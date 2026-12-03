@@ -63,6 +63,17 @@ pub fn is_dns_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 253 && s.split('.').all(is_dns_label)
 }
 
+/// `infisical://` reference made of safe characters only, so it can be
+/// interpolated into rendered comments and placeholders verbatim.
+pub fn is_secret_ref(s: &str) -> bool {
+    s.strip_prefix("infisical://").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c))
+    })
+}
+
 /// Lowercase colon-separated MAC.
 pub fn is_normalized_mac(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
@@ -134,7 +145,7 @@ pub fn validate_state(s: &DesiredState) -> Issues {
                 d.domain
             ));
         }
-        if !d.token_ref.starts_with("infisical://") {
+        if !is_secret_ref(&d.token_ref) {
             i.error(format!(
                 "ddns[{n}]: token_ref must be an infisical:// reference"
             ));
@@ -199,7 +210,7 @@ fn validate_wan(s: &DesiredState, i: &mut Issues) {
         ("wan.pppoe.username_ref", &w.pppoe.username_ref),
         ("wan.pppoe.password_ref", &w.pppoe.password_ref),
     ] {
-        if !r.starts_with("infisical://") {
+        if !is_secret_ref(r) {
             i.error(format!("{name} must be an infisical:// reference"));
         }
     }
@@ -473,6 +484,16 @@ mod tests {
         );
         assert_eq!(normalize_mac("aa:bb:cc:dd:ee"), None);
         assert_eq!(normalize_mac("aa:bb:cc:dd:ee:zz"), None);
+    }
+
+    #[test]
+    fn secret_refs() {
+        assert!(is_secret_ref(PPPOE_PASSWORD_REF));
+        assert!(is_secret_ref(CLOUDFLARE_DDNS_TOKEN_REF));
+        assert!(!is_secret_ref("infisical://a\nb"));
+        assert!(!is_secret_ref("infisical://a\"b"));
+        assert!(!is_secret_ref("infisical://"));
+        assert!(!is_secret_ref("vault://x"));
     }
 
     #[test]

@@ -98,6 +98,8 @@ pub fn convert(
     let mut by_ip: BTreeMap<u32, String> = BTreeMap::new();
     let mut macs: BTreeMap<String, Ipv4Addr> = BTreeMap::new();
 
+    // Every lease is checked so the report lists all problems at once; any
+    // error (unlike the counted skips) fails the whole conversion below.
     for (idx, l) in data.iter().enumerate() {
         let raw_ip = s(l, "ip");
         let who = format!("lease[{idx}] ({raw_ip})");

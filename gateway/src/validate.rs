@@ -82,12 +82,22 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let p = std::env::temp_dir().join(format!(
-            "panoptikon-gw-validate-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&p).with_context(|| format!("creating {}", p.display()))?;
-        Ok(Scratch(p))
+        // pid + time is unique per run; the counter covers a name that exists anyway.
+        for attempt in 0..100 {
+            let p = std::env::temp_dir().join(format!(
+                "panoptikon-gw-validate-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return Ok(Scratch(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("creating {}", p.display())),
+            }
+        }
+        anyhow::bail!(
+            "could not create a scratch directory in {}",
+            std::env::temp_dir().display()
+        )
     }
 }
 
