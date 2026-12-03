@@ -48,7 +48,6 @@
 		<primaryconsole>video</primaryconsole>
 		<sshguard_threshold></sshguard_threshold>
 		<maximumstates></maximumstates>
-		<dhcpbackend>isc</dhcpbackend>
 	</system>
 	<interfaces>
 		<wan>
@@ -130,7 +129,12 @@
 			<domain></domain>
 			<domainsearchlist></domainsearchlist>
 			<ddnsdomain></ddnsdomain>
+			<dnsregpolicy></dnsregpolicy>
+			<earlydnsregpolicy></earlydnsregpolicy>
 			<ddnsdomainprimary></ddnsdomainprimary>
+			<ddnsdomainprimaryport></ddnsdomainprimaryport>
+			<ddnsdomainsecondary></ddnsdomainsecondary>
+			<ddnsdomainsecondaryport></ddnsdomainsecondaryport>
 			<ddnsdomainkeyname></ddnsdomainkeyname>
 			<ddnsdomainkeyalgorithm>hmac-md5</ddnsdomainkeyalgorithm>
 			<ddnsdomainkey></ddnsdomainkey>
@@ -173,6 +177,7 @@
 			</staticmap>
 			<staticmap>
 				<mac>aa:bb:cc:00:00:02</mac>
+				<cid>desk-client</cid>
 				<ipaddr>10.99.0.11</ipaddr>
 				<hostname>desk</hostname>
 				<descr><![CDATA[Desk workstation]]></descr>
@@ -247,6 +252,20 @@
 					<time>1700000000</time>
 					<username><![CDATA[admin@10.99.0.11 (Local Database)]]></username>
 				</updated>
+			</rule>
+			<rule>
+				<interface>wan</interface>
+				<protocol>udp</protocol>
+				<source>
+					<network>10.99.0.10/32</network>
+				</source>
+				<sourceport>41641</sourceport>
+				<destination>
+					<any></any>
+				</destination>
+				<target>wanip</target>
+				<staticnatport></staticnatport>
+				<descr><![CDATA[NAS mesh VPN keeps its UDP port]]></descr>
 			</rule>
 		</outbound>
 		<separator></separator>
@@ -326,6 +345,7 @@
 			<max-src-conn></max-src-conn>
 			<max-src-states></max-src-states>
 			<statetimeout></statetimeout>
+			<statepolicy></statepolicy>
 			<statetype><![CDATA[keep state]]></statetype>
 			<os></os>
 			<source>
@@ -335,6 +355,7 @@
 				<any></any>
 			</destination>
 			<descr><![CDATA[Default allow LAN to any rule]]></descr>
+			<gateway>WAN_PPPOE</gateway>
 		</rule>
 		<rule>
 			<id></id>
@@ -363,7 +384,6 @@
 			<descr><![CDATA[NAT HTTPS to ingress]]></descr>
 			<associated-rule-id>nat_000000000001</associated-rule-id>
 			<tracker>1700000001</tracker>
-			<type>pass</type>
 			<ipprotocol>inet</ipprotocol>
 		</rule>
 		<rule>
@@ -411,7 +431,6 @@
 			<descr><![CDATA[NAT STUN/TURN]]></descr>
 			<associated-rule-id>nat_000000000004</associated-rule-id>
 			<tracker>1700000004</tracker>
-			<type>pass</type>
 			<ipprotocol>inet</ipprotocol>
 		</rule>
 		<separator>
@@ -528,7 +547,7 @@
 	<gateways>
 		<gateway_item>
 			<interface>wan</interface>
-			<gateway>dynamic</gateway>
+			<gateway></gateway>
 			<name>WAN_PPPOE</name>
 			<weight>1</weight>
 			<ipprotocol>inet</ipprotocol>
@@ -552,7 +571,7 @@
 	<dyndnses>
 		<dyndns>
 			<type>cloudflare</type>
-			<username></username>
+			<username>fedcba9876543210fedcba9876543210</username>
 			<password><![CDATA[FIXTURE-CF-TOKEN-0123456789abcdef]]></password>
 			<host>home</host>
 			<domainname>example.test</domainname>
@@ -564,6 +583,12 @@
 			<verboselog></verboselog>
 			<curl_ipresolve_v4></curl_ipresolve_v4>
 			<curl_ssl_verifypeer></curl_ssl_verifypeer>
+			<zoneid></zoneid>
+			<maxcacheage></maxcacheage>
+			<updateurl></updateurl>
+			<resultmatch></resultmatch>
+			<requestif>wan</requestif>
+			<force></force>
 			<id>0</id>
 		</dyndns>
 	</dyndnses>
@@ -574,6 +599,7 @@
 		<crt>RklYVFVSRS1DRVJU</crt>
 		<prv>RklYVFVSRS1LRVk=</prv>
 	</cert>
+	<dhcpbackend>isc</dhcpbackend>
 	<installedpackages>
 		<package>
 			<name>RESTAPI</name>

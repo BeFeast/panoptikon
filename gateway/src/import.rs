@@ -156,6 +156,8 @@ const TOP_LEVEL: &[(&str, P)] = &[
     ("upnp", P::Value),
     ("switches", P::Value),
     ("proxyarp", P::Value),
+    // pfSense 2.8 writes the DHCP backend at top level; only ISC is understood.
+    ("dhcpbackend", P::Default(&["", "isc"])),
 ];
 
 /// Packages that only add management APIs and do not change traffic.
@@ -668,7 +670,8 @@ impl<'a> Importer<'a, '_> {
                     "gateways/gateway_item {name:?}: ipprotocol {proto:?} not understood"
                 ));
             }
-            if txt(item, "gateway") != "dynamic" {
+            // pfSense writes an empty <gateway> for a PPPoE (dynamic) gateway.
+            if !matches!(txt(item, "gateway").as_str(), "" | "dynamic") {
                 self.err(format!(
                     "gateways/gateway_item {name:?}: WAN gateway must be dynamic (PPPoE peer)"
                 ));
@@ -754,6 +757,14 @@ impl<'a> Importer<'a, '_> {
         m
     }
 
+    /// Name of the IPv4 gateway on WAN, if configured.
+    fn wan_gateway_name(&mut self) -> Option<String> {
+        let g = self.section("gateways")?;
+        els(g, "gateway_item")
+            .find(|i| txt(*i, "interface") == "wan" && txt(*i, "ipprotocol") != "inet6")
+            .map(|i| txt(i, "name"))
+    }
+
     fn filter(&mut self) -> Firewall {
         let mut fw = Firewall {
             lan_to_wan_allowed: false,
@@ -766,6 +777,7 @@ impl<'a> Importer<'a, '_> {
                     .collect()
             })
             .unwrap_or_default();
+        let wan_gw = self.wan_gateway_name();
         let Some(f) = self.section("filter") else {
             return fw;
         };
@@ -810,12 +822,13 @@ impl<'a> Importer<'a, '_> {
                     ("max-src-conn-rate", P::Default(&[""])),
                     ("max-src-conn-rates", P::Default(&[""])),
                     ("statetimeout", P::Default(&[""])),
+                    ("statepolicy", P::Default(&[""])),
                     ("statetype", P::Default(&["", "keep state"])),
                     ("os", P::Default(&[""])),
                     ("floating", P::Flag),
                     ("quick", P::Flag),
                     ("direction", P::Value),
-                    ("gateway", P::Value),
+                    ("gateway", P::One),
                     ("sched", P::Value),
                     ("dnpipe", P::Value),
                     ("pdnpipe", P::Value),
@@ -837,12 +850,28 @@ impl<'a> Importer<'a, '_> {
                 self.issues,
             );
             let disabled = has(r, "disabled");
+            // A policy-route gateway is only harmless when it is the WAN
+            // gateway, i.e. the default route anyway.
+            if let Some(gw) = opt_txt(r, "gateway") {
+                if Some(&gw) == wan_gw.as_ref() {
+                    self.warn(format!(
+                        "{who}: policy route via the WAN gateway {gw} is the default route; imported without it"
+                    ));
+                } else {
+                    self.err(format!(
+                        "{who}: policy routing via gateway {gw:?} is not supported (only the WAN gateway)"
+                    ));
+                }
+            }
             if let Some(assoc) = opt_txt(r, "associated-rule-id") {
                 if !nat_ids.contains(&assoc) {
                     self.err(format!(
                         "{who}: associated-rule-id {assoc:?} matches no port forward"
                     ));
-                } else if txt(r, "type") != "pass" || txt(r, "interface") != "wan" {
+                } else if !matches!(txt(r, "type").as_str(), "" | "pass")
+                    || txt(r, "interface") != "wan"
+                {
+                    // pfSense writes associated NAT rules without <type> (= pass).
                     self.err(format!(
                         "{who}: port-forward rule must be a pass rule on WAN"
                     ));
@@ -917,6 +946,9 @@ impl<'a> Importer<'a, '_> {
                 ("failover_peerip", P::Value),
                 ("ddnsdomain", P::Value),
                 ("ddnsdomainprimary", P::Value),
+                ("ddnsdomainprimaryport", P::Value),
+                ("ddnsdomainsecondaryport", P::Value),
+                ("dnsregpolicy", P::Default(&["", "default"])),
                 ("ddnsdomainsecondary", P::Value),
                 ("ddnsdomainkeyname", P::Value),
                 ("ddnsdomainkeyalgorithm", P::Default(&["", "hmac-md5"])),
@@ -1043,7 +1075,7 @@ impl<'a> Importer<'a, '_> {
             &who,
             &[
                 ("mac", P::One),
-                ("cid", P::Default(&[""])),
+                ("cid", P::One),
                 ("ipaddr", P::One),
                 ("hostname", P::One),
                 ("descr", P::One),
@@ -1054,6 +1086,9 @@ impl<'a> Importer<'a, '_> {
                 ("domainsearchlist", P::Default(&[""])),
                 ("ddnsdomain", P::Value),
                 ("ddnsdomainprimary", P::Value),
+                ("ddnsdomainprimaryport", P::Value),
+                ("ddnsdomainsecondaryport", P::Value),
+                ("dnsregpolicy", P::Default(&["", "default"])),
                 ("ddnsdomainsecondary", P::Value),
                 ("ddnsdomainkeyname", P::Value),
                 ("ddnsdomainkeyalgorithm", P::Default(&["", "hmac-md5"])),
@@ -1079,6 +1114,11 @@ impl<'a> Importer<'a, '_> {
             true,
             self.issues,
         );
+        if opt_txt(m, "cid").is_some() {
+            self.warn(format!(
+                "{who}: DHCP client identifier ignored; dnsmasq matches this reservation by MAC"
+            ));
+        }
         let Some(mac) = normalize_mac(&raw_mac) else {
             self.err(format!("{who}: MAC {raw_mac:?} is not valid"));
             return None;
@@ -1427,10 +1467,11 @@ impl<'a> Importer<'a, '_> {
                 ("staticnatport", P::One),
                 ("disabled", P::One),
                 ("descr", P::One),
-                ("sourceport", P::Default(&[""])),
+                ("sourceport", P::One),
                 ("dstport", P::Default(&[""])),
                 ("natport", P::Default(&[""])),
-                ("target", P::Default(&[""])),
+                // "wanip" (2.8) and empty both mean the WAN interface address.
+                ("target", P::Default(&["", "wanip"])),
                 ("targetip", P::Default(&[""])),
                 ("targetip_subnet", P::Default(&["", "0"])),
                 ("poolopts", P::Default(&[""])),
@@ -1485,9 +1526,21 @@ impl<'a> Importer<'a, '_> {
                 None
             }
         };
+        let source_port = match opt_txt(r, "sourceport") {
+            None => None,
+            Some(p) => {
+                if protocol.is_none() {
+                    self.err(format!(
+                        "{who}: a source port needs protocol tcp, udp or tcp/udp"
+                    ));
+                }
+                self.port(&p, &who, "source port")
+            }
+        };
         Some(OutboundMapping {
             source,
             protocol,
+            source_port,
             static_port: has(r, "staticnatport"),
             description: opt_txt(r, "descr"),
         })
@@ -1609,7 +1662,7 @@ impl<'a> Importer<'a, '_> {
                 &who,
                 &[
                     ("type", P::One),
-                    ("username", P::Default(&[""])),
+                    ("username", P::One),
                     ("password", P::One),
                     ("host", P::One),
                     ("domainname", P::One),
@@ -1652,6 +1705,13 @@ impl<'a> Importer<'a, '_> {
             }
             if txt(x, "password").is_empty() {
                 self.err(format!("{who}: API token is empty"));
+            }
+            if opt_txt(x, "username").is_some() {
+                // Never echo it: depending on the pfSense auth mode it is an
+                // account e-mail or identifier paired with a global API key.
+                self.warn(format!(
+                    "{who}: username is set (value not shown) and is not carried over; the rendered updater authenticates only with the API token from Infisical (Bearer), so that secret must be an API token with DNS edit on the zone"
+                ));
             }
             let ttl = match opt_txt(x, "ttl") {
                 None => 1,

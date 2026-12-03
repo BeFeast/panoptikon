@@ -15,8 +15,21 @@ use crate::model::{fqdn, DesiredState};
 pub const PORT_FORWARDS: &str = "firewall_nat_port_forwards.json";
 pub const HOST_OVERRIDES: &str = "services_dns_resolver_host_overrides.json";
 pub const DHCP_SERVERS: &str = "services_dhcp_servers.json";
+pub const DNS_RESOLVER_SETTINGS: &str = "services_dns_resolver_settings.json";
+pub const OUTBOUND_MODE: &str = "firewall_nat_outbound_mode.json";
 /// Input of `import-leases`; recognized here so it is not reported as unused.
 pub const LEASES: &str = "status_dhcp_server_leases.json";
+
+/// Read the `data` object of a single-object endpoint (settings, modes).
+pub fn load_object(path: &Path) -> Result<Value, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let v: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("{}: not JSON: {e}", path.display()))?;
+    match v.get("data") {
+        Some(o @ Value::Object(_)) => Ok(o.clone()),
+        _ => Err(format!("{}: no \"data\" object", path.display())),
+    }
+}
 
 /// Read `{"data": [...]}` (REST API envelope) or a bare array.
 pub fn load_data(path: &Path) -> Result<Vec<Value>, String> {
@@ -87,8 +100,29 @@ pub fn cross_check(state: &DesiredState, dir: &Path) -> (Vec<String>, Issues) {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
+    let mut unused = Vec::new();
     for name in names {
         let path = dir.join(&name);
+        if name == DNS_RESOLVER_SETTINGS || name == OUTBOUND_MODE {
+            match load_object(&path) {
+                Ok(obj) => {
+                    if name == DNS_RESOLVER_SETTINGS {
+                        check_resolver_settings(state, &obj, &mut issues);
+                    } else {
+                        let mode = s(&obj, "mode");
+                        if mode != state.nat.outbound_mode {
+                            issues.error(format!(
+                                "API cross-check (outbound NAT mode): API says {mode:?}, config.xml {:?}",
+                                state.nat.outbound_mode
+                            ));
+                        }
+                    }
+                    checked.push(name);
+                }
+                Err(e) => issues.error(format!("API cross-check: {e}")),
+            }
+            continue;
+        }
         let data = match name.as_str() {
             PORT_FORWARDS | HOST_OVERRIDES | DHCP_SERVERS => match load_data(&path) {
                 Ok(d) => d,
@@ -98,10 +132,8 @@ pub fn cross_check(state: &DesiredState, dir: &Path) -> (Vec<String>, Issues) {
                 }
             },
             LEASES => continue,
-            other => {
-                issues.warn(format!(
-                    "API cross-check: {other} is not used (known: {PORT_FORWARDS}, {HOST_OVERRIDES}, {DHCP_SERVERS})"
-                ));
+            _ => {
+                unused.push(name);
                 continue;
             }
         };
@@ -203,5 +235,65 @@ pub fn cross_check(state: &DesiredState, dir: &Path) -> (Vec<String>, Issues) {
         }
         checked.push(name);
     }
+    if !unused.is_empty() {
+        issues.warn(format!(
+            "API cross-check: {} dump file(s) not compared (only {PORT_FORWARDS}, {HOST_OVERRIDES}, {DHCP_SERVERS}, {DNS_RESOLVER_SETTINGS}, {OUTBOUND_MODE} are): {}",
+            unused.len(),
+            unused.join(", ")
+        ));
+    }
     (checked, issues)
+}
+
+/// The resolver settings endpoint returns custom options as decoded text
+/// (base64 is accepted too) plus the boolean flags.
+fn check_resolver_settings(state: &DesiredState, obj: &Value, issues: &mut Issues) {
+    use base64::Engine;
+    let xml = state
+        .dns
+        .custom_options
+        .as_ref()
+        .map(|c| c.verbatim.as_str())
+        .unwrap_or("");
+    let api = obj
+        .get("custom_options")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(
+            api.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>(),
+        )
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok());
+    if api != xml && decoded.as_deref() != Some(xml) {
+        issues.error(format!(
+            "API cross-check (resolver custom_options): API text ({} bytes) differs from config.xml ({} bytes)",
+            api.len(),
+            xml.len()
+        ));
+    }
+    let d = &state.dns;
+    for (key, val) in [
+        ("dnssec", d.dnssec),
+        ("forwarding", d.forwarding),
+        ("regdhcp", d.register_dhcp),
+        ("regdhcpstatic", d.register_dhcp_static),
+    ] {
+        if let Some(Value::Bool(b)) = obj.get(key) {
+            if *b != val {
+                issues.error(format!(
+                    "API cross-check (resolver settings): {key} is {b} in the API, {val} in config.xml"
+                ));
+            }
+        }
+    }
+    let zt = s(obj, "system_domain_local_zone_type");
+    if !zt.is_empty() && zt != d.system_domain_local_zone_type {
+        issues.error(format!(
+            "API cross-check (resolver settings): system_domain_local_zone_type {zt:?} vs {:?}",
+            d.system_domain_local_zone_type
+        ));
+    }
 }

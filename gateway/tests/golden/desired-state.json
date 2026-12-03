@@ -3,14 +3,20 @@
   "source": {
     "kind": "pfsense-config-xml",
     "pfsense_config_version": "24.0",
-    "config_sha256": "2c0f44b17e5eed37bac4ba0efd84eb8764eace11e17d4c04028cc1f2b16ff3b4",
+    "config_sha256": "ae8d05584b15b134fb13b5964c84e104cce017fb86c3803dd62f0fab29363017",
     "api_cross_checked": [
+      "firewall_nat_outbound_mode.json",
       "firewall_nat_port_forwards.json",
       "services_dhcp_servers.json",
-      "services_dns_resolver_host_overrides.json"
+      "services_dns_resolver_host_overrides.json",
+      "services_dns_resolver_settings.json"
     ],
     "warnings": [
+      "API cross-check: 2 dump file(s) not compared (only firewall_nat_port_forwards.json, services_dns_resolver_host_overrides.json, services_dhcp_servers.json, services_dns_resolver_settings.json, firewall_nat_outbound_mode.json are): services_wake_on_lan.json, system_version.json",
       "dhcp reservation aa:bb:cc:00:00:04 (10.99.0.150): IP is inside the dynamic range 10.99.0.100..10.99.0.199 (allowed; dnsmasq never leases it to another client)",
+      "dhcpd/lan/staticmap[1] (aa:bb:cc:00:00:02): DHCP client identifier ignored; dnsmasq matches this reservation by MAC",
+      "dyndnses/dyndns[0] (home): username is set (value not shown) and is not carried over; the rendered updater authenticates only with the API token from Infisical (Bearer), so that secret must be an API token with DNS edit on the zone",
+      "filter/rule[0] (Default allow LAN to any rule): policy route via the WAN gateway WAN_PPPOE is the default route; imported without it",
       "filter/rule[1] (Default allow LAN IPv6 to any rule): IPv6 LAN allow rule ignored (IPv6 is not enabled)",
       "gateways/gateway_item \"OPT1_DHCP\": interface \"opt1\" does not exist; ignored",
       "ppps/ppp \"pppoe1\" (pppoe): not referenced by any interface; ignored",
@@ -216,6 +222,13 @@
         "protocol": null,
         "static_port": true,
         "description": "Console keeps its source ports"
+      },
+      {
+        "source": "10.99.0.10/32",
+        "protocol": "udp",
+        "source_port": 41641,
+        "static_port": true,
+        "description": "NAS mesh VPN keeps its UDP port"
       }
     ],
     "port_forwards": [

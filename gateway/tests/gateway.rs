@@ -212,15 +212,22 @@ fn fixture_imports_with_expected_warnings() {
         "inside the dynamic range",    // console reservation
         "IPv6 LAN allow rule ignored", // default IPv6 rule
         "system/dnsallowoverride",
+        // pfSense 2.8 real-world shapes accepted with a warning:
+        "DHCP client identifier ignored",
+        "username is set (value not shown)",
+        "policy route via the WAN gateway WAN_PPPOE",
+        "dump file(s) not compared",
     ] {
         assert!(w.contains(needle), "missing warning {needle:?} in:\n{w}");
     }
     assert_eq!(
         state.source.api_cross_checked,
         vec![
+            "firewall_nat_outbound_mode.json",
             "firewall_nat_port_forwards.json",
             "services_dhcp_servers.json",
-            "services_dns_resolver_host_overrides.json"
+            "services_dns_resolver_host_overrides.json",
+            "services_dns_resolver_settings.json"
         ]
     );
     // pfSense names stay in the state; Linux names are render parameters.
@@ -238,6 +245,10 @@ fn fixture_imports_with_expected_warnings() {
     assert_eq!(state.nat.port_forwards.len(), 4);
     assert_eq!(state.nat.outbound_mode, "hybrid");
     assert!(state.nat.outbound_mappings[0].static_port);
+    let vpn = &state.nat.outbound_mappings[1];
+    assert_eq!(vpn.source, "10.99.0.10/32");
+    assert_eq!(vpn.source_port, Some(41641));
+    assert!(vpn.static_port);
     assert_eq!(state.dns.host_overrides.len(), 5);
     let web = state
         .dns
@@ -357,6 +368,51 @@ fn unknown_and_unsupported_elements_are_refused() {
         ),
         "only the default LAN allow rules",
     );
+    // pfSense 2.8 shapes that stay refused when the feature is really used.
+    for (from, to, needle) in [
+        (
+            "<dhcpbackend>isc</dhcpbackend>",
+            "<dhcpbackend>kea</dhcpbackend>",
+            "pfsense/dhcpbackend",
+        ),
+        (
+            "<gateway>WAN_PPPOE</gateway>",
+            "<gateway>OTHER_GW</gateway>",
+            "policy routing via gateway \"OTHER_GW\"",
+        ),
+        (
+            "<sourceport>41641</sourceport>",
+            "<sourceport>41641:41650</sourceport>",
+            "not a single port number",
+        ),
+        (
+            "<target>wanip</target>",
+            "<target>192.0.2.77</target>",
+            "/target: value",
+        ),
+        (
+            "<gateway></gateway>\n\t\t\t<name>WAN_PPPOE</name>",
+            "<gateway>192.0.2.1</gateway>\n\t\t\t<name>WAN_PPPOE</name>",
+            "WAN gateway must be dynamic",
+        ),
+        (
+            "<tracker>1700000001</tracker>",
+            "<tracker>1700000001</tracker><type>block</type>",
+            "must be a pass rule on WAN",
+        ),
+    ] {
+        assert!(base.contains(from), "fixture lacks {from:?}");
+        refused_with(&base.replacen(from, to, 1), needle);
+    }
+    refused_with(
+        &base.replacen(
+            "<protocol>udp</protocol>\n\t\t\t\t<source>\n\t\t\t\t\t<network>10.99.0.10/32",
+            "<source>\n\t\t\t\t\t<network>10.99.0.10/32",
+            1,
+        ),
+        "a source port needs protocol",
+    );
+
     // Duplicate reservation IP.
     refused_with(
         &base.replacen(
@@ -430,6 +486,62 @@ fn host_interfaces_are_render_parameters() {
         .join("\n");
         assert!(e.contains(needle), "{wan}/{lan}: {e}");
     }
+}
+
+/// Snapshots replace secret values with REDACTED; that is accepted (only
+/// presence is checked) and never emitted.
+#[test]
+fn redacted_secrets_are_accepted_and_never_emitted() {
+    let xml = fixture_xml()
+        .replace(&base64_of("FIXTURE-PPPOE-PASSWORD"), "REDACTED")
+        .replace(&base64_of("FIXTURE-DEAD-PPP-PASSWORD"), "REDACTED")
+        .replace("FIXTURE-CF-TOKEN-0123456789abcdef", "REDACTED");
+    assert!(!xml.contains("FIXTURE-CF-TOKEN"));
+    let (state, _) = import_str(&xml).unwrap_or_else(|i| panic!("{}", i.report()));
+    assert!(!canonical_json(&state).contains("REDACTED"));
+    for f in render::render(&state, Some(&fixture_overlay())).unwrap() {
+        assert!(!f.content.contains("REDACTED"), "{}", f.path);
+    }
+    // An empty secret is still refused.
+    let empty = xml.replacen(
+        "<password><![CDATA[REDACTED]]></password>",
+        "<password></password>",
+        1,
+    );
+    refused_with(&empty, "PPPoE password is empty");
+}
+
+fn base64_of(s: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+#[test]
+fn api_resolver_settings_mismatch_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    for f in std::fs::read_dir(fixtures().join("api")).unwrap() {
+        let p = f.unwrap().path();
+        std::fs::copy(&p, tmp.path().join(p.file_name().unwrap())).unwrap();
+    }
+    let p = tmp.path().join("services_dns_resolver_settings.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    // Base64 of the same text is accepted too.
+    let text = v["data"]["custom_options"].as_str().unwrap().to_string();
+    v["data"]["custom_options"] = serde_json::Value::String(base64_of(&text));
+    std::fs::write(&p, v.to_string()).unwrap();
+    import_pfsense(fixture_xml().as_bytes(), Some(tmp.path()), &opts())
+        .unwrap_or_else(|i| panic!("{}", i.report()));
+    // Different text or flags are refused.
+    v["data"]["custom_options"] = serde_json::Value::String(format!("{text}# extra\n"));
+    v["data"]["regdhcp"] = serde_json::Value::Bool(false);
+    std::fs::write(&p, v.to_string()).unwrap();
+    let e = import_pfsense(fixture_xml().as_bytes(), Some(tmp.path()), &opts())
+        .expect_err("mismatch")
+        .errors
+        .join("\n");
+    assert!(e.contains("resolver custom_options"), "{e}");
+    assert!(e.contains("regdhcp is false in the API"), "{e}");
 }
 
 #[test]
@@ -506,6 +618,9 @@ fn every_configured_item_is_rendered() {
     }
     assert!(nft.contains("meta l4proto { tcp, udp } th dport 3478 dnat to 10.99.0.40:3478"));
     assert!(nft.contains("ip saddr 10.99.0.150 masquerade comment \"static port"));
+    assert!(nft.contains(
+        "oifname \"ppp0\" ip saddr 10.99.0.10 udp sport 41641 masquerade comment \"static port"
+    ));
 
     let co = state.dns.custom_options.as_ref().unwrap();
     assert!(custom.contains(&co.verbatim), "custom options not verbatim");
@@ -672,6 +787,8 @@ fn secrets_never_appear_in_outputs() {
         "fixture-old-user".to_string(),
         "FIXTURE-CF-TOKEN".to_string(),
         "0123456789abcdef".to_string(),
+        // dyndns <username>: never echoed, never stored.
+        "fedcba9876543210".to_string(),
         "fixturefixture".to_string(),
         "RklYVFVSRS1LRVk".to_string(),
     ];

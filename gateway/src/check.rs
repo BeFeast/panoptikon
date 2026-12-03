@@ -397,6 +397,15 @@ fn validate_nat(s: &DesiredState, i: &mut Issues) {
         i.error("nat.reflection is not supported");
     }
     for m in &n.outbound_mappings {
+        if m.source_port.is_some() && m.protocol.is_none() {
+            i.error(format!(
+                "outbound mapping {}: a source port needs a protocol",
+                m.source
+            ));
+        }
+        if m.source_port == Some(0) {
+            i.error(format!("outbound mapping {}: source port 0", m.source));
+        }
         match parse_cidr(&m.source) {
             Some((ip, prefix)) => {
                 let net_ok = prefix >= s.lan.prefix && s.lan.contains(ip);

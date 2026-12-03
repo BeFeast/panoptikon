@@ -445,11 +445,12 @@ fn nftables(s: &DesiredState) -> String {
     o.push_str("\tchain postrouting {\n");
     o.push_str("\t\ttype nat hook postrouting priority srcnat; policy accept;\n");
     for m in &s.nat.outbound_mappings {
-        let l4 = match m.protocol {
-            None => String::new(),
-            Some(Protocol::Tcp) => " meta l4proto tcp".into(),
-            Some(Protocol::Udp) => " meta l4proto udp".into(),
-            Some(Protocol::TcpUdp) => " meta l4proto { tcp, udp }".into(),
+        let l4 = match (m.protocol, m.source_port) {
+            (None, _) => String::new(),
+            (Some(Protocol::Tcp), None) => " meta l4proto tcp".into(),
+            (Some(Protocol::Udp), None) => " meta l4proto udp".into(),
+            (Some(Protocol::TcpUdp), None) => " meta l4proto { tcp, udp }".into(),
+            (Some(p), Some(port)) => format!(" {} sport {port}", nft_l4(p)),
         };
         let src = m.source.strip_suffix("/32").unwrap_or(&m.source);
         let descr = clean(m.description.as_deref().unwrap_or("outbound mapping"));

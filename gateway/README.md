@@ -51,8 +51,19 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
 
 - `config.xml` is the only source. REST API v2 dumps in `--api-dir` (named
   after the endpoint path: `firewall_nat_port_forwards.json`,
-  `services_dns_resolver_host_overrides.json`, `services_dhcp_servers.json`)
-  are only cross-checked; any disagreement is an error.
+  `services_dns_resolver_host_overrides.json`, `services_dhcp_servers.json`,
+  `services_dns_resolver_settings.json` (custom options text and flags),
+  `firewall_nat_outbound_mode.json`) are only cross-checked; any disagreement
+  is an error. Other dump files are listed in one warning.
+- Snapshots may replace secret values with `REDACTED`; secrets are only
+  checked for presence, so that is accepted and never emitted.
+- pfSense 2.8 shapes accepted on purpose: top-level `dhcpbackend` `isc`
+  (`kea` is refused), port-forward filter rules without `<type>`, empty
+  `statepolicy`, an empty `<gateway>` on the PPPoE gateway, outbound `target`
+  `wanip`, a single outbound `sourceport` (with tcp/udp), the default LAN
+  allow rule policy-routed via the WAN gateway itself (warning), a static map
+  `cid` (warning; dnsmasq matches by MAC) and a DDNS `username` (warning,
+  never echoed; the updater uses the Infisical API token only).
 - Every element the importer does not know, and every supported section with
   an unsupported feature turned on (VLANs, VPNs, extra enabled interfaces,
   gateway groups, filter rules other than the default LAN allow rule and

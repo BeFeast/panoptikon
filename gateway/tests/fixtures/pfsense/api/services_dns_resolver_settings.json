@@ -1,0 +1,31 @@
+{
+  "code": 200,
+  "status": "ok",
+  "response_id": "SUCCESS",
+  "message": "",
+  "data": {
+    "enable": true,
+    "port": "53",
+    "enablessl": false,
+    "sslcertref": "",
+    "tlsport": "",
+    "active_interface": [
+      "lan",
+      "lo0"
+    ],
+    "outgoing_interface": [
+      "wan"
+    ],
+    "system_domain_local_zone_type": "transparent",
+    "dnssec": true,
+    "python": false,
+    "python_order": "pre_validator",
+    "python_script": "",
+    "forwarding": true,
+    "regdhcp": true,
+    "regdhcpstatic": true,
+    "regovpnclients": false,
+    "strictout": false,
+    "custom_options": "server:\n# Redirect the whole lab domain to the ingress proxy\nlocal-zone: \"lab.example.test.\" redirect\nlocal-data: \"lab.example.test. A 10.99.0.30\"\n\n# Single name redirected to the media box\nlocal-zone: \"media.example.test.\" redirect\nlocal-data: \"media.example.test. A 10.99.0.31\"\n\n# Carve-outs: names below the redirect zone that resolve on their own\nlocal-zone: \"direct.lab.example.test.\" transparent\nlocal-data: \"direct.lab.example.test. A 10.99.0.32\"\nlocal-zone: \"printer.lab.example.test.\" transparent   # trailing comment\nlocal-data: \"printer.lab.example.test. A 10.99.0.33\"\n"
+  }
+}

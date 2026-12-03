@@ -361,6 +361,9 @@ pub struct OutboundMapping {
     pub source: String,
     /// `None` = any protocol.
     pub protocol: Option<Protocol>,
+    /// Match only this source port (needs a protocol).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
     pub static_port: bool,
     pub description: Option<String>,
 }

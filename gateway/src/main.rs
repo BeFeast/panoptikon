@@ -187,6 +187,14 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         } => {
             let s = load_state(&state)?;
             let o = overlay.as_deref().map(load_overlay).transpose()?;
+            // Report warnings of the merged state (render itself stays quiet).
+            match merged(&s, o.as_ref()) {
+                Ok(m) if o.is_none() => {
+                    eprint!("{}", panoptikon_gw::check::validate_state(&m).report())
+                }
+                Ok(_) => {}
+                Err(code) => return Ok(code),
+            }
             match render::render(&s, o.as_ref()) {
                 Ok(files) => {
                     render::write_tree(&files, &out)?;
