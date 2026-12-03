@@ -1,0 +1,47 @@
+{
+  "code": 200,
+  "status": "ok",
+  "response_id": "SUCCESS",
+  "message": "",
+  "data": [
+    {
+      "id": "lan",
+      "interface": "lan",
+      "enable": true,
+      "range_from": "10.99.0.100",
+      "range_to": "10.99.0.199",
+      "staticmap": [
+        {
+          "id": 0,
+          "mac": "AA:BB:CC:00:00:01",
+          "ipaddr": "10.99.0.10",
+          "hostname": "nas"
+        },
+        {
+          "id": 1,
+          "mac": "aa:bb:cc:00:00:02",
+          "ipaddr": "10.99.0.11",
+          "hostname": "desk"
+        },
+        {
+          "id": 2,
+          "mac": "Aa:Bb:Cc:00:00:03",
+          "ipaddr": "10.99.0.12",
+          "hostname": "tv"
+        },
+        {
+          "id": 3,
+          "mac": "AA:bb:CC:00:00:04",
+          "ipaddr": "10.99.0.150",
+          "hostname": "console"
+        },
+        {
+          "id": 4,
+          "mac": "aa:BB:cc:00:00:05",
+          "ipaddr": "10.99.0.13",
+          "hostname": "phone-a"
+        }
+      ]
+    }
+  ]
+}

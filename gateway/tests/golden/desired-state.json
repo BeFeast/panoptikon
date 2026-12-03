@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "source": {
+    "kind": "pfsense-config-xml",
+    "pfsense_config_version": "24.0",
+    "config_sha256": "2c0f44b17e5eed37bac4ba0efd84eb8764eace11e17d4c04028cc1f2b16ff3b4",
+    "api_cross_checked": [
+      "firewall_nat_port_forwards.json",
+      "services_dhcp_servers.json",
+      "services_dns_resolver_host_overrides.json"
+    ],
+    "warnings": [
+      "dhcp reservation aa:bb:cc:00:00:04 (10.99.0.150): IP is inside the dynamic range 10.99.0.100..10.99.0.199 (allowed; dnsmasq never leases it to another client)",
+      "filter/rule[1] (Default allow LAN IPv6 to any rule): IPv6 LAN allow rule ignored (IPv6 is not enabled)",
+      "gateways/gateway_item \"OPT1_DHCP\": interface \"opt1\" does not exist; ignored",
+      "ppps/ppp \"pppoe1\" (pppoe): not referenced by any interface; ignored",
+      "system/dnsallowoverride: DNS servers learned from the ISP are not used; only system/dnsserver upstreams are rendered"
+    ]
+  },
+  "system": {
+    "hostname": "gw",
+    "domain": "home.example.test"
+  },
+  "wan": {
+    "nic": "ens18",
+    "source_nic": "vtnet0",
+    "ppp_ifname": "ppp0",
+    "pppoe": {
+      "username_ref": "infisical://infrastructure/prod/pfsense/pppoe-user",
+      "password_ref": "infisical://infrastructure/prod/pfsense/pppoe-password",
+      "service_name": null
+    },
+    "mtu": 1492,
+    "mss_clamp": true,
+    "block_private": true,
+    "block_bogons": true,
+    "monitor": {
+      "ip": "192.0.2.53",
+      "disabled": false
+    }
+  },
+  "lan": {
+    "nic": "ens19",
+    "source_nic": "vtnet1",
+    "address": "10.99.0.1",
+    "prefix": 24
+  },
+  "firewall": {
+    "lan_to_wan_allowed": true
+  },
+  "dhcp": {
+    "range_start": "10.99.0.100",
+    "range_end": "10.99.0.199",
+    "default_lease_secs": 7200,
+    "max_lease_secs": 86400,
+    "gateway": "10.99.0.1",
+    "dns_servers": [
+      "10.99.0.1"
+    ],
+    "domain": "home.example.test",
+    "reservations": [
+      {
+        "mac": "aa:bb:cc:00:00:01",
+        "ip": "10.99.0.10",
+        "hostname": "nas",
+        "description": "NAS box",
+        "default_lease_secs": null,
+        "max_lease_secs": null
+      },
+      {
+        "mac": "aa:bb:cc:00:00:02",
+        "ip": "10.99.0.11",
+        "hostname": "desk",
+        "description": "Desk workstation",
+        "default_lease_secs": null,
+        "max_lease_secs": null
+      },
+      {
+        "mac": "aa:bb:cc:00:00:03",
+        "ip": "10.99.0.12",
+        "hostname": "tv",
+        "description": "Living room \"TV\"",
+        "default_lease_secs": 3600,
+        "max_lease_secs": 7200
+      },
+      {
+        "mac": "aa:bb:cc:00:00:05",
+        "ip": "10.99.0.13",
+        "hostname": "phone-a",
+        "description": null,
+        "default_lease_secs": null,
+        "max_lease_secs": null
+      },
+      {
+        "mac": "aa:bb:cc:00:00:04",
+        "ip": "10.99.0.150",
+        "hostname": "console",
+        "description": "Game console (static port NAT)",
+        "default_lease_secs": null,
+        "max_lease_secs": null
+      }
+    ]
+  },
+  "dns": {
+    "dnssec": true,
+    "hide_identity": true,
+    "hide_version": true,
+    "harden_dnssec_stripped": true,
+    "forwarding": true,
+    "forward_tls_upstream": true,
+    "register_dhcp": true,
+    "register_dhcp_static": true,
+    "register_system_host": true,
+    "system_domain_local_zone_type": "transparent",
+    "upstream_servers": [
+      "1.1.1.1",
+      "1.0.0.1"
+    ],
+    "host_overrides": [
+      {
+        "host": "ingress",
+        "domain": "example.test",
+        "ips": [
+          "10.99.0.30"
+        ],
+        "description": "Reverse proxy",
+        "aliases": []
+      },
+      {
+        "host": "mqtt",
+        "domain": "iot.example.test",
+        "ips": [
+          "10.99.0.60"
+        ],
+        "description": "MQTT broker",
+        "aliases": [
+          {
+            "host": "broker",
+            "domain": "iot.example.test",
+            "description": null
+          }
+        ]
+      },
+      {
+        "host": "nas",
+        "domain": "home.example.test",
+        "ips": [
+          "10.99.0.10"
+        ],
+        "description": "NAS by its role name",
+        "aliases": [
+          {
+            "host": "files",
+            "domain": "home.example.test",
+            "description": "SMB share"
+          }
+        ]
+      },
+      {
+        "host": "printer",
+        "domain": "home.example.test",
+        "ips": [
+          "10.99.0.20"
+        ],
+        "description": null,
+        "aliases": []
+      },
+      {
+        "host": "web",
+        "domain": "example.test",
+        "ips": [
+          "10.99.0.40",
+          "10.99.0.41"
+        ],
+        "description": "Two web nodes",
+        "aliases": []
+      }
+    ],
+    "custom_options": {
+      "verbatim": "server:\n# Redirect the whole lab domain to the ingress proxy\nlocal-zone: \"lab.example.test.\" redirect\nlocal-data: \"lab.example.test. A 10.99.0.30\"\n\n# Single name redirected to the media box\nlocal-zone: \"media.example.test.\" redirect\nlocal-data: \"media.example.test. A 10.99.0.31\"\n\n# Carve-outs: names below the redirect zone that resolve on their own\nlocal-zone: \"direct.lab.example.test.\" transparent\nlocal-data: \"direct.lab.example.test. A 10.99.0.32\"\nlocal-zone: \"printer.lab.example.test.\" transparent   # trailing comment\nlocal-data: \"printer.lab.example.test. A 10.99.0.33\"\n",
+      "parsed": {
+        "clauses": [
+          "server"
+        ],
+        "local_zones": [
+          {
+            "name": "lab.example.test.",
+            "type": "redirect"
+          },
+          {
+            "name": "media.example.test.",
+            "type": "redirect"
+          },
+          {
+            "name": "direct.lab.example.test.",
+            "type": "transparent"
+          },
+          {
+            "name": "printer.lab.example.test.",
+            "type": "transparent"
+          }
+        ],
+        "local_data": [
+          "lab.example.test. A 10.99.0.30",
+          "media.example.test. A 10.99.0.31",
+          "direct.lab.example.test. A 10.99.0.32",
+          "printer.lab.example.test. A 10.99.0.33"
+        ],
+        "other_directives": []
+      }
+    }
+  },
+  "nat": {
+    "outbound_mode": "hybrid",
+    "outbound_mappings": [
+      {
+        "source": "10.99.0.150/32",
+        "protocol": null,
+        "static_port": true,
+        "description": "Console keeps its source ports"
+      }
+    ],
+    "port_forwards": [
+      {
+        "protocol": "tcp",
+        "external_port": 443,
+        "target": "10.99.0.30",
+        "target_port": 443,
+        "description": "HTTPS to ingress"
+      },
+      {
+        "protocol": "tcp",
+        "external_port": 2222,
+        "target": "10.99.0.10",
+        "target_port": 22,
+        "description": "SSH to NAS"
+      },
+      {
+        "protocol": "tcp/udp",
+        "external_port": 3478,
+        "target": "10.99.0.40",
+        "target_port": 3478,
+        "description": "STUN/TURN"
+      },
+      {
+        "protocol": "udp",
+        "external_port": 51820,
+        "target": "10.99.0.10",
+        "target_port": 51820,
+        "description": "WireGuard to NAS"
+      }
+    ],
+    "reflection": false
+  },
+  "ddns": [
+    {
+      "provider": "cloudflare",
+      "host": "home",
+      "domain": "example.test",
+      "ttl": 300,
+      "proxied": false,
+      "token_ref": "infisical://external/prod/cloudflare/api-token-ddns-oklabs-me"
+    }
+  ]
+}

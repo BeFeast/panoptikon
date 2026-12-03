@@ -1,0 +1,322 @@
+//! `panoptikon-gw`: Gateway v0 config importer and renderer.
+//!
+//! Exit codes: 0 success; 1 the check ran and found something (differences
+//! for `diff`, a failed or required-but-skipped validator for `validate`);
+//! 2 the command refused or could not do its job (unsupported config,
+//! invalid state, I/O error, bad usage).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+
+use panoptikon_gw::model::{DesiredState, SCHEMA_VERSION};
+use panoptikon_gw::overlay::{self, Overlay};
+use panoptikon_gw::validate::{Status, VALIDATORS};
+use panoptikon_gw::{diff, import, leases, render, validate};
+
+#[derive(Parser)]
+#[command(
+    name = "panoptikon-gw",
+    version,
+    about = "Panoptikon Gateway v0: import pfSense config, render standard Linux daemon configs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Import pfSense config.xml into a desired-state JSON. Fails on anything unsupported.
+    ImportPfsense {
+        #[arg(long)]
+        config_xml: PathBuf,
+        /// Directory with pfSense REST API v2 JSON dumps to cross-check against.
+        #[arg(long)]
+        api_dir: Option<PathBuf>,
+        /// pfSense NIC = Linux NIC on the gateway VM, e.g. vtnet0=ens18. Repeat per NIC.
+        #[arg(long = "nic-map", value_name = "PFSENSE=LINUX")]
+        nic_map: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Render config files from a desired state into an empty directory.
+    Render {
+        #[arg(long)]
+        state: PathBuf,
+        /// Overlay JSON merged on top of the state (e.g. extra DHCP reservations).
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Convert active dynamic leases (REST API dump) into a dnsmasq lease file.
+    ImportLeases {
+        #[arg(long)]
+        api_leases: PathBuf,
+        #[arg(long)]
+        state: PathBuf,
+        /// Overlay JSON merged on top of the state before checking reservations.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        /// Epoch seconds treated as "now" when dropping expired leases (default: system time).
+        #[arg(long)]
+        now: Option<i64>,
+    },
+    /// Check a rendered tree with unbound-checkconf, nft -c, dnsmasq --test, sh -n.
+    Validate {
+        #[arg(long)]
+        rendered: PathBuf,
+        /// Validator that must PASS (manifest, sh, unbound, nftables, dnsmasq). Repeatable.
+        #[arg(long = "require")]
+        require: Vec<String>,
+    },
+    /// Human-readable diff of two desired states.
+    Diff {
+        #[arg(long)]
+        state: PathBuf,
+        /// Overlay merged on top of --state.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        #[arg(long = "state-b")]
+        state_b: PathBuf,
+        /// Overlay merged on top of --state-b.
+        #[arg(long = "overlay-b")]
+        overlay_b: Option<PathBuf>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli.cmd) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("panoptikon-gw: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Write via a temporary file in the same directory, then rename.
+fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no file name", path.display()))?
+        .to_string_lossy();
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, content).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+    Ok(())
+}
+
+fn load_state(path: &Path) -> Result<DesiredState> {
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("{} is not JSON", path.display()))?;
+    let version = v.get("schema_version").and_then(|x| x.as_u64());
+    if version != Some(u64::from(SCHEMA_VERSION)) {
+        bail!(
+            "{}: schema_version {:?} is not supported (expected {SCHEMA_VERSION})",
+            path.display(),
+            version
+        );
+    }
+    serde_json::from_value(v)
+        .with_context(|| format!("{} is not a valid desired state", path.display()))
+}
+
+fn load_overlay(path: &Path) -> Result<Overlay> {
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("{} is not a valid overlay", path.display()))
+}
+
+/// State with the optional overlay merged; `Err(code)` after reporting.
+fn merged(state: &DesiredState, overlay: Option<&Overlay>) -> Result<DesiredState, ExitCode> {
+    match overlay {
+        None => Ok(state.clone()),
+        Some(o) => match overlay::apply(state, o) {
+            Ok((s, issues)) => {
+                eprint!("{}", issues.report());
+                Ok(s)
+            }
+            Err(issues) => {
+                eprint!("{}", issues.report());
+                eprintln!("overlay refused; nothing written");
+                Err(ExitCode::from(2))
+            }
+        },
+    }
+}
+
+fn parse_nic_map(items: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut m = BTreeMap::new();
+    for it in items {
+        let (a, b) = it
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--nic-map {it:?}: expected PFSENSE=LINUX"))?;
+        if a.is_empty() || b.is_empty() {
+            bail!("--nic-map {it:?}: empty name");
+        }
+        if m.insert(a.to_string(), b.to_string()).is_some() {
+            bail!("--nic-map: {a} given twice");
+        }
+    }
+    Ok(m)
+}
+
+fn run(cmd: Cmd) -> Result<ExitCode> {
+    match cmd {
+        Cmd::ImportPfsense {
+            config_xml,
+            api_dir,
+            nic_map,
+            out,
+        } => {
+            let xml = std::fs::read(&config_xml)
+                .with_context(|| format!("reading {}", config_xml.display()))?;
+            let opts = import::ImportOptions {
+                nic_map: parse_nic_map(&nic_map)?,
+            };
+            match import::import_pfsense(&xml, api_dir.as_deref(), &opts) {
+                Ok((state, issues)) => {
+                    eprint!("{}", issues.report());
+                    write_atomic(&out, render::canonical_json(&state).as_bytes())?;
+                    eprintln!("wrote {}", out.display());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(issues) => {
+                    eprint!("{}", issues.report());
+                    eprintln!("import refused: config.xml uses something this importer does not support; nothing written");
+                    Ok(ExitCode::from(2))
+                }
+            }
+        }
+        Cmd::Render {
+            state,
+            overlay,
+            out,
+        } => {
+            let s = load_state(&state)?;
+            let o = overlay.as_deref().map(load_overlay).transpose()?;
+            match render::render(&s, o.as_ref()) {
+                Ok(files) => {
+                    render::write_tree(&files, &out)?;
+                    eprintln!("rendered {} files into {}", files.len(), out.display());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(issues) => {
+                    eprint!("{}", issues.report());
+                    eprintln!("render refused: desired state is invalid; nothing written");
+                    Ok(ExitCode::from(2))
+                }
+            }
+        }
+        Cmd::ImportLeases {
+            api_leases,
+            state,
+            overlay,
+            out,
+            now,
+        } => {
+            let s = load_state(&state)?;
+            let o = overlay.as_deref().map(load_overlay).transpose()?;
+            let s = match merged(&s, o.as_ref()) {
+                Ok(s) => s,
+                Err(code) => return Ok(code),
+            };
+            let now = match now {
+                Some(n) => n,
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .context("system clock before 1970")?
+                    .as_secs() as i64,
+            };
+            match leases::convert(&api_leases, &s, now) {
+                Ok((text, report, issues)) => {
+                    eprint!("{}", issues.report());
+                    write_atomic(&out, text.as_bytes())?;
+                    eprintln!(
+                        "wrote {}: {} active dynamic leases (skipped: {} static, {} expired, {} now reserved)",
+                        out.display(),
+                        report.converted,
+                        report.skipped_static,
+                        report.skipped_expired,
+                        report.skipped_reserved
+                    );
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(issues) => {
+                    eprint!("{}", issues.report());
+                    eprintln!("lease import refused; nothing written");
+                    Ok(ExitCode::from(2))
+                }
+            }
+        }
+        Cmd::Validate { rendered, require } => {
+            for r in &require {
+                if !VALIDATORS.contains(&r.as_str()) {
+                    bail!(
+                        "--require {r:?}: unknown validator (known: {})",
+                        VALIDATORS.join(", ")
+                    );
+                }
+            }
+            let outcomes = validate::validate(&rendered)?;
+            let mut bad = false;
+            for o in &outcomes {
+                println!("{}", o.line());
+                match &o.status {
+                    Status::Fail(_) => bad = true,
+                    Status::Pass => {}
+                    _ if require.iter().any(|r| r == o.name) => {
+                        println!("         ^ required validator did not pass");
+                        bad = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(if bad {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+        Cmd::Diff {
+            state,
+            overlay,
+            state_b,
+            overlay_b,
+        } => {
+            let oa = overlay.as_deref().map(load_overlay).transpose()?;
+            let ob = overlay_b.as_deref().map(load_overlay).transpose()?;
+            let a = match merged(&load_state(&state)?, oa.as_ref()) {
+                Ok(s) => s,
+                Err(code) => return Ok(code),
+            };
+            let b = match merged(&load_state(&state_b)?, ob.as_ref()) {
+                Ok(s) => s,
+                Err(code) => return Ok(code),
+            };
+            let d = diff::diff(&a, &b);
+            if d.is_empty() {
+                println!("no differences");
+                Ok(ExitCode::SUCCESS)
+            } else {
+                print!("{d}");
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
+}

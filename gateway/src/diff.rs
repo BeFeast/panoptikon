@@ -1,0 +1,96 @@
+//! Human-readable diff of two desired states. Lists are matched by identity
+//! (MAC, FQDN, port, ...) rather than position, so a reorder is not a change.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::model::DesiredState;
+use crate::render::canonical_json;
+
+/// Identity of a list element, by the list it lives in.
+fn identity(list: &str, v: &Value) -> Option<String> {
+    let s = |k: &str| v.get(k).map(scalar).unwrap_or_default();
+    let fq = |h: String, d: String| if h.is_empty() { d } else { format!("{h}.{d}") };
+    match list {
+        "reservations" => Some(s("mac")),
+        "host_overrides" | "aliases" => Some(fq(s("host"), s("domain"))),
+        "port_forwards" => Some(format!("{} {}", s("protocol"), s("external_port"))),
+        "outbound_mappings" => Some(format!("{} {}", s("source"), s("protocol"))),
+        "ddns" => Some(fq(s("host"), s("domain"))),
+        "local_zones" => Some(s("name")),
+        _ => None,
+    }
+}
+
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "null".into(),
+        other => other.to_string(),
+    }
+}
+
+fn flatten(v: &Value, path: &str, list_name: &str, out: &mut BTreeMap<String, String>) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o {
+                let p = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                flatten(x, &p, k, out);
+            }
+        }
+        Value::Array(a) => {
+            if a.is_empty() {
+                out.insert(path.to_string(), "[]".into());
+            }
+            for (i, x) in a.iter().enumerate() {
+                match x {
+                    Value::Object(_) => {
+                        let id = identity(list_name, x).unwrap_or_else(|| i.to_string());
+                        flatten(x, &format!("{path}[{id}]"), "", out);
+                    }
+                    // Lists of scalars are compared as sets.
+                    _ => {
+                        out.insert(format!("{path}[{}]", scalar(x)), "present".into());
+                    }
+                }
+            }
+        }
+        Value::String(s) if s.contains('\n') => {
+            for (n, line) in s.lines().enumerate() {
+                out.insert(format!("{path} line {:>4}", n + 1), line.to_string());
+            }
+        }
+        other => {
+            out.insert(path.to_string(), scalar(other));
+        }
+    }
+}
+
+/// Returns the diff text; empty when the states are equivalent.
+pub fn diff(a: &DesiredState, b: &DesiredState) -> String {
+    let va: Value = serde_json::from_str(&canonical_json(a)).expect("json");
+    let vb: Value = serde_json::from_str(&canonical_json(b)).expect("json");
+    let mut fa = BTreeMap::new();
+    let mut fb = BTreeMap::new();
+    flatten(&va, "", "", &mut fa);
+    flatten(&vb, "", "", &mut fb);
+    let mut out = String::new();
+    let mut keys: Vec<&String> = fa.keys().chain(fb.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    for k in keys {
+        match (fa.get(k), fb.get(k)) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(x), Some(y)) => out.push_str(&format!("~ {k}: {x} -> {y}\n")),
+            (Some(x), None) => out.push_str(&format!("- {k}: {x}\n")),
+            (None, Some(y)) => out.push_str(&format!("+ {k}: {y}\n")),
+            (None, None) => {}
+        }
+    }
+    out
+}

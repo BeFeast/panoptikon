@@ -1,0 +1,64 @@
+{
+  "code": 200,
+  "status": "ok",
+  "response_id": "SUCCESS",
+  "message": "",
+  "data": [
+    {
+      "id": 0,
+      "interface": "wan",
+      "ipprotocol": "inet",
+      "protocol": "tcp",
+      "source": "any",
+      "destination": "wan:ip",
+      "destination_port": "443",
+      "target": "10.99.0.30",
+      "local_port": "443",
+      "disabled": false,
+      "descr": "HTTPS to ingress",
+      "associated_rule_id": "nat_000000000001"
+    },
+    {
+      "id": 1,
+      "interface": "wan",
+      "ipprotocol": "inet",
+      "protocol": "tcp",
+      "source": "any",
+      "destination": "wan:ip",
+      "destination_port": "2222",
+      "target": "10.99.0.10",
+      "local_port": "22",
+      "disabled": false,
+      "descr": "SSH to NAS",
+      "associated_rule_id": "nat_000000000002"
+    },
+    {
+      "id": 2,
+      "interface": "wan",
+      "ipprotocol": "inet",
+      "protocol": "udp",
+      "source": "any",
+      "destination": "wan:ip",
+      "destination_port": "51820",
+      "target": "10.99.0.10",
+      "local_port": "51820",
+      "disabled": false,
+      "descr": "WireGuard to NAS",
+      "associated_rule_id": "nat_000000000003"
+    },
+    {
+      "id": 3,
+      "interface": "wan",
+      "ipprotocol": "inet",
+      "protocol": "tcp/udp",
+      "source": "any",
+      "destination": "wan:ip",
+      "destination_port": "3478",
+      "target": "10.99.0.40",
+      "local_port": "3478",
+      "disabled": false,
+      "descr": "STUN/TURN",
+      "associated_rule_id": "nat_000000000004"
+    }
+  ]
+}

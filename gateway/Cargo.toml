@@ -1,0 +1,26 @@
+[package]
+name = "panoptikon-gw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Panoptikon Gateway v0: import pfSense config into a desired state and render standard Linux daemon configs"
+
+[[bin]]
+name = "panoptikon-gw"
+path = "src/main.rs"
+
+[lib]
+name = "panoptikon_gw"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+tempfile = "3"

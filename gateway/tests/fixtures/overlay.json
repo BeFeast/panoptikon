@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "dhcp": {
+    "extra_reservations": [
+      {
+        "mac": "AA:BB:CC:00:02:01",
+        "ip": "10.99.0.160",
+        "hostname": "camera-1",
+        "description": "Doorbell camera (inside the dynamic range)"
+      },
+      {
+        "mac": "aa:bb:cc:00:02:02",
+        "ip": "10.99.0.14",
+        "hostname": "sensor-1",
+        "description": null
+      }
+    ]
+  }
+}

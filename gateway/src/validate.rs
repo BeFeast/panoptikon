@@ -1,0 +1,304 @@
+//! Check a rendered tree with the real daemons' own config checkers, when
+//! they are installed: `unbound-checkconf`, `nft -c`, `dnsmasq --test`,
+//! `sh -n`. A checker that is missing (or lacks privileges) is reported as
+//! skipped, never as passed.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::import::sha256_hex;
+use crate::render::{CUSTOM_OPTIONS_PATH, DHCP_NAMES_PATH, TRUST_ANCHOR};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Pass,
+    Fail(String),
+    SkippedMissingTool(String),
+    SkippedNoPrivilege(String),
+    NotApplicable,
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub name: &'static str,
+    pub status: Status,
+}
+
+impl Outcome {
+    pub fn line(&self) -> String {
+        match &self.status {
+            Status::Pass => format!("PASS     {}", self.name),
+            Status::Fail(e) => format!("FAIL     {}\n{}", self.name, indent(e)),
+            Status::SkippedMissingTool(t) => {
+                format!("SKIPPED  {}: `{t}` is not installed", self.name)
+            }
+            Status::SkippedNoPrivilege(why) => format!("SKIPPED  {}: {why}", self.name),
+            Status::NotApplicable => format!("N/A      {}: file not rendered", self.name),
+        }
+    }
+}
+
+fn indent(s: &str) -> String {
+    s.lines()
+        .map(|l| format!("         {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub const VALIDATORS: &[&str] = &["manifest", "sh", "unbound", "nftables", "dnsmasq"];
+
+/// Find an executable in PATH or the usual sbin directories.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for d in ["/usr/local/sbin", "/usr/sbin", "/sbin"] {
+        dirs.push(PathBuf::from(d));
+    }
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn run(cmd: &mut Command) -> Result<(bool, String)> {
+    let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.success(), text.trim().to_string()))
+}
+
+/// A private scratch directory under $TMPDIR, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = std::env::temp_dir().join(format!(
+            "panoptikon-gw-validate-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&p).with_context(|| format!("creating {}", p.display()))?;
+        Ok(Scratch(p))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn validate(rendered: &Path) -> Result<Vec<Outcome>> {
+    Ok(vec![
+        Outcome {
+            name: "manifest",
+            status: manifest(rendered)?,
+        },
+        Outcome {
+            name: "sh",
+            status: shell_scripts(rendered)?,
+        },
+        Outcome {
+            name: "unbound",
+            status: unbound(rendered)?,
+        },
+        Outcome {
+            name: "nftables",
+            status: nftables(rendered)?,
+        },
+        Outcome {
+            name: "dnsmasq",
+            status: dnsmasq(rendered)?,
+        },
+    ])
+}
+
+/// Every file listed with the right hash, and nothing unlisted.
+fn manifest(root: &Path) -> Result<Status> {
+    let path = root.join("MANIFEST.json");
+    let raw = match std::fs::read(&path) {
+        Ok(r) => r,
+        Err(e) => return Ok(Status::Fail(format!("{}: {e}", path.display()))),
+    };
+    let v: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => return Ok(Status::Fail(format!("MANIFEST.json: {e}"))),
+    };
+    let mut problems = Vec::new();
+    let mut listed = std::collections::BTreeSet::new();
+    for f in v["files"].as_array().into_iter().flatten() {
+        let rel = f["path"].as_str().unwrap_or_default().to_string();
+        let want = f["sha256"].as_str().unwrap_or_default();
+        match std::fs::read(root.join(&rel)) {
+            Ok(bytes) if sha256_hex(&bytes) == want => {}
+            Ok(_) => problems.push(format!("{rel}: sha256 mismatch")),
+            Err(e) => problems.push(format!("{rel}: {e}")),
+        }
+        listed.insert(rel);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let p = e?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p
+                    .strip_prefix(root)
+                    .expect("below root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel != "MANIFEST.json" && !listed.contains(&rel) {
+                    problems.push(format!("{rel}: not listed in MANIFEST.json"));
+                }
+            }
+        }
+    }
+    Ok(if problems.is_empty() {
+        Status::Pass
+    } else {
+        Status::Fail(problems.join("\n"))
+    })
+}
+
+fn shell_scripts(root: &Path) -> Result<Status> {
+    let scripts = [
+        "usr/local/lib/panoptikon-gw/dhcp-event",
+        "usr/local/lib/panoptikon-gw/ddns-update",
+        "etc/ppp/ip-up.d/50-ddns",
+    ];
+    let present: Vec<PathBuf> = scripts
+        .iter()
+        .map(|s| root.join(s))
+        .filter(|p| p.is_file())
+        .collect();
+    if present.is_empty() {
+        return Ok(Status::NotApplicable);
+    }
+    let Some(sh) = find_tool("sh") else {
+        return Ok(Status::SkippedMissingTool("sh".into()));
+    };
+    let mut fails = Vec::new();
+    for p in present {
+        let (ok, out) = run(Command::new(&sh).arg("-n").arg(&p))?;
+        if !ok {
+            fails.push(format!("{}: {out}", p.display()));
+        }
+    }
+    Ok(if fails.is_empty() {
+        Status::Pass
+    } else {
+        Status::Fail(fails.join("\n"))
+    })
+}
+
+/// Public DS record of the DNSSEC root KSK-2017 (IANA root-anchors).
+const ROOT_DS: &str =
+    ". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n";
+
+fn unbound(root: &Path) -> Result<Status> {
+    let main = root.join("etc/unbound/unbound.conf.d/panoptikon.conf");
+    if !main.is_file() {
+        return Ok(Status::NotApplicable);
+    }
+    let Some(tool) = find_tool("unbound-checkconf") else {
+        return Ok(Status::SkippedMissingTool("unbound-checkconf".into()));
+    };
+    // Check the rendered files in a scratch copy: absolute include paths and
+    // the trust anchor point into the scratch dir, and a wrapper top-level
+    // config disables chroot and privilege drop.
+    let scratch = Scratch::new()?;
+    let dir = &scratch.0;
+    let dir_s = dir.to_string_lossy();
+    let rewrite = |text: String| -> String {
+        text.replace(DHCP_NAMES_PATH, &format!("{dir_s}/dhcp-names.conf"))
+            .replace(CUSTOM_OPTIONS_PATH, &format!("{dir_s}/custom-options.conf"))
+            .replace(TRUST_ANCHOR, &format!("{dir_s}/root.key"))
+    };
+    std::fs::write(
+        dir.join("panoptikon.conf"),
+        rewrite(std::fs::read_to_string(&main)?),
+    )?;
+    for (src, dst) in [
+        ("etc/unbound/panoptikon/dhcp-names.conf", "dhcp-names.conf"),
+        (
+            "etc/unbound/panoptikon/custom-options.conf",
+            "custom-options.conf",
+        ),
+    ] {
+        let p = root.join(src);
+        if p.is_file() {
+            std::fs::copy(&p, dir.join(dst))?;
+        }
+    }
+    std::fs::write(dir.join("root.key"), ROOT_DS)?;
+    let wrapper = format!(
+        "server:\n\tchroot: \"\"\n\tusername: \"\"\n\tdirectory: \"{dir_s}\"\n\tpidfile: \"\"\n\tuse-syslog: no\ninclude-toplevel: \"{dir_s}/panoptikon.conf\"\n"
+    );
+    let wrapper_path = dir.join("unbound.conf");
+    std::fs::write(&wrapper_path, wrapper)?;
+    let (ok, out) = run(Command::new(tool).arg(&wrapper_path))?;
+    Ok(if ok {
+        Status::Pass
+    } else {
+        Status::Fail(out.replace(dir_s.as_ref(), "<rendered>"))
+    })
+}
+
+fn nftables(root: &Path) -> Result<Status> {
+    let file = root.join("etc/nftables.conf");
+    if !file.is_file() {
+        return Ok(Status::NotApplicable);
+    }
+    let Some(nft) = find_tool("nft") else {
+        return Ok(Status::SkippedMissingTool("nft".into()));
+    };
+    let denied = |s: &str| s.contains("Operation not permitted") || s.contains("Permission denied");
+    let (ok, out) = run(Command::new(&nft).arg("-c").arg("-f").arg(&file))?;
+    if ok {
+        return Ok(Status::Pass);
+    }
+    if !denied(&out) {
+        return Ok(Status::Fail(out));
+    }
+    // Not root: retry in a private user + network namespace.
+    let Some(unshare) = find_tool("unshare") else {
+        return Ok(Status::SkippedNoPrivilege(
+            "nft -c needs CAP_NET_ADMIN and `unshare` is not installed".into(),
+        ));
+    };
+    let (ok2, out2) = run(Command::new(unshare)
+        .arg("-rn")
+        .arg(&nft)
+        .arg("-c")
+        .arg("-f")
+        .arg(&file))?;
+    if ok2 {
+        return Ok(Status::Pass);
+    }
+    if denied(&out2) || out2.contains("unshare failed") {
+        return Ok(Status::SkippedNoPrivilege(format!(
+            "nft -c needs CAP_NET_ADMIN and a user namespace is not available ({})",
+            out2.lines().next().unwrap_or_default()
+        )));
+    }
+    Ok(Status::Fail(out2))
+}
+
+fn dnsmasq(root: &Path) -> Result<Status> {
+    let file = root.join("etc/dnsmasq.d/panoptikon-dhcp.conf");
+    if !file.is_file() {
+        return Ok(Status::NotApplicable);
+    }
+    let Some(tool) = find_tool("dnsmasq") else {
+        return Ok(Status::SkippedMissingTool("dnsmasq".into()));
+    };
+    let (ok, out) = run(Command::new(tool)
+        .arg("--test")
+        .arg(format!("--conf-file={}", file.display())))?;
+    Ok(if ok { Status::Pass } else { Status::Fail(out) })
+}

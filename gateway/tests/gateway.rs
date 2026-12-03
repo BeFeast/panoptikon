@@ -1,0 +1,1037 @@
+//! End-to-end tests of panoptikon-gw on the synthetic pfSense fixture.
+//!
+//! Golden files live in tests/golden/. Regenerate them with
+//! `UPDATE_GOLDEN=1 cargo test -p panoptikon-gw` and review the diff.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use panoptikon_gw::check::Issues;
+use panoptikon_gw::import::{import_pfsense, ImportOptions};
+use panoptikon_gw::model::DesiredState;
+use panoptikon_gw::overlay::{self, Overlay};
+use panoptikon_gw::render::{self, canonical_json, RenderedFile};
+use panoptikon_gw::{diff, leases};
+
+const NOW: i64 = 1_796_299_200; // 2026-12-03 12:00:00 UTC
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+fn fixtures() -> PathBuf {
+    root().join("tests/fixtures/pfsense")
+}
+fn golden() -> PathBuf {
+    root().join("tests/golden")
+}
+fn update_golden() -> bool {
+    std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1")
+}
+
+fn opts() -> ImportOptions {
+    let mut nic_map = BTreeMap::new();
+    nic_map.insert("vtnet0".to_string(), "ens18".to_string());
+    nic_map.insert("vtnet1".to_string(), "ens19".to_string());
+    ImportOptions { nic_map }
+}
+
+fn fixture_xml() -> String {
+    std::fs::read_to_string(fixtures().join("config.xml")).unwrap()
+}
+
+fn import_str(xml: &str) -> Result<(DesiredState, Issues), Issues> {
+    import_pfsense(xml.as_bytes(), None, &opts())
+}
+
+fn import_fixture() -> DesiredState {
+    match import_pfsense(
+        fixture_xml().as_bytes(),
+        Some(&fixtures().join("api")),
+        &opts(),
+    ) {
+        Ok((s, _)) => s,
+        Err(i) => panic!("fixture import failed:\n{}", i.report()),
+    }
+}
+
+fn fixture_overlay() -> Overlay {
+    serde_json::from_str(
+        &std::fs::read_to_string(root().join("tests/fixtures/overlay.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Imported fixture with the synthetic overlay merged (what a deploy renders).
+fn merged_fixture() -> DesiredState {
+    overlay::apply(&import_fixture(), &fixture_overlay())
+        .unwrap_or_else(|i| panic!("{}", i.report()))
+        .0
+}
+
+fn rendered() -> Vec<RenderedFile> {
+    render::render(&import_fixture(), Some(&fixture_overlay()))
+        .unwrap_or_else(|i| panic!("{}", i.report()))
+}
+
+fn content<'a>(files: &'a [RenderedFile], path: &str) -> &'a str {
+    &files
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("{path} not rendered"))
+        .content
+}
+
+fn first_difference(a: &str, b: &str) -> String {
+    for (n, (x, y)) in a.lines().zip(b.lines()).enumerate() {
+        if x != y {
+            return format!("line {}:\n  golden: {x}\n  actual: {y}", n + 1);
+        }
+    }
+    format!(
+        "length differs (golden {} lines, actual {} lines)",
+        a.lines().count(),
+        b.lines().count()
+    )
+}
+
+fn check_golden_file(rel: &str, actual: &str) {
+    let p = golden().join(rel);
+    if update_golden() {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, actual).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&p).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run UPDATE_GOLDEN=1 cargo test -p panoptikon-gw",
+            p.display()
+        )
+    });
+    assert!(
+        want == actual,
+        "{rel} differs from golden ({}); run UPDATE_GOLDEN=1 cargo test -p panoptikon-gw and review",
+        first_difference(&want, actual)
+    );
+}
+
+fn list_tree(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(
+                    p.strip_prefix(dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ------------------------------------------------------------------ golden
+
+#[test]
+fn golden_desired_state() {
+    check_golden_file("desired-state.json", &canonical_json(&import_fixture()));
+}
+
+#[test]
+fn golden_render_tree() {
+    let files = rendered();
+    let dir = golden().join("render");
+    if update_golden() {
+        let _ = std::fs::remove_dir_all(&dir);
+        render::write_tree(&files, &dir).unwrap();
+        return;
+    }
+    let want = list_tree(&dir);
+    let have: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(want, have, "rendered file set differs from golden");
+    for f in &files {
+        check_golden_file(&format!("render/{}", f.path), &f.content);
+    }
+}
+
+#[test]
+fn golden_leases() {
+    let state = merged_fixture();
+    let (text, report, _) = leases::convert(
+        &fixtures().join("api/status_dhcp_server_leases.json"),
+        &state,
+        NOW,
+    )
+    .unwrap_or_else(|i| panic!("{}", i.report()));
+    assert_eq!(report.converted, 3);
+    assert_eq!(report.skipped_static, 2); // pfSense static + overlay camera's MAC
+    assert_eq!(report.skipped_expired, 2);
+    assert_eq!(report.skipped_reserved, 2); // console IP + overlay camera IP
+    check_golden_file("dnsmasq.leases", &text);
+}
+
+#[test]
+fn import_and_render_are_deterministic() {
+    let a = import_fixture();
+    let b = import_fixture();
+    assert_eq!(canonical_json(&a), canonical_json(&b));
+    let o = fixture_overlay();
+    assert_eq!(
+        render::render(&a, None).unwrap(),
+        render::render(&b, None).unwrap()
+    );
+    assert_eq!(
+        render::render(&a, Some(&o)).unwrap(),
+        render::render(&b, Some(&o)).unwrap()
+    );
+    // A state read back from its own JSON renders identically.
+    let back: DesiredState = serde_json::from_str(&canonical_json(&a)).unwrap();
+    assert_eq!(
+        render::render(&back, Some(&o)).unwrap(),
+        render::render(&a, Some(&o)).unwrap()
+    );
+}
+
+// ------------------------------------------------------------------ import
+
+#[test]
+fn fixture_imports_with_expected_warnings() {
+    let (state, issues) = import_pfsense(
+        fixture_xml().as_bytes(),
+        Some(&fixtures().join("api")),
+        &opts(),
+    )
+    .unwrap_or_else(|i| panic!("{}", i.report()));
+    let w = issues.warnings.join("\n");
+    for needle in [
+        "ppps/ppp \"pppoe1\"",         // dead PPP entry
+        "OPT1_DHCP",                   // gateway on a missing interface
+        "inside the dynamic range",    // console reservation
+        "IPv6 LAN allow rule ignored", // default IPv6 rule
+        "system/dnsallowoverride",
+    ] {
+        assert!(w.contains(needle), "missing warning {needle:?} in:\n{w}");
+    }
+    assert_eq!(
+        state.source.api_cross_checked,
+        vec![
+            "firewall_nat_port_forwards.json",
+            "services_dhcp_servers.json",
+            "services_dns_resolver_host_overrides.json"
+        ]
+    );
+    assert_eq!(state.wan.nic, "ens18");
+    assert_eq!(state.lan.nic, "ens19");
+    assert_eq!(state.wan.monitor.ip, Some("192.0.2.53".parse().unwrap()));
+    let dhcp = state.dhcp.as_ref().unwrap();
+    assert_eq!(dhcp.reservations.len(), 5);
+    assert!(dhcp
+        .reservations
+        .iter()
+        .all(|r| r.mac == r.mac.to_ascii_lowercase()));
+    assert_eq!(dhcp.domain, "home.example.test");
+    assert_eq!(state.nat.port_forwards.len(), 4);
+    assert_eq!(state.nat.outbound_mode, "hybrid");
+    assert!(state.nat.outbound_mappings[0].static_port);
+    assert_eq!(state.dns.host_overrides.len(), 5);
+    let web = state
+        .dns
+        .host_overrides
+        .iter()
+        .find(|h| h.host == "web")
+        .unwrap();
+    assert_eq!(web.ips.len(), 2);
+    assert!(state.dns.forward_tls_upstream && state.dns.dnssec);
+    assert_eq!(state.ddns.len(), 1);
+}
+
+#[test]
+fn vlan_fixture_is_refused() {
+    let xml = std::fs::read_to_string(fixtures().join("config-vlan.xml")).unwrap();
+    let issues = import_str(&xml).expect_err("VLAN config must be refused");
+    let e = issues.errors.join("\n");
+    assert!(e.contains("pfsense/vlans"), "{e}");
+    assert!(e.contains("interfaces/opt1"), "{e}");
+}
+
+fn refused_with(xml: &str, needle: &str) {
+    match import_str(xml) {
+        Ok(_) => panic!("import accepted a config that should fail with {needle:?}"),
+        Err(i) => {
+            let e = i.errors.join("\n");
+            assert!(e.contains(needle), "expected {needle:?} in errors:\n{e}");
+        }
+    }
+}
+
+#[test]
+fn unknown_and_unsupported_elements_are_refused() {
+    let base = fixture_xml();
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "<unbound>\n",
+            "<unbound>\n\t\t<frobnicate></frobnicate>\n",
+            "unbound/frobnicate",
+        ),
+        (
+            "<unbound>\n",
+            "<unbound>\n\t\t<prefetch></prefetch>\n",
+            "unbound/prefetch",
+        ),
+        (
+            "<unbound>\n",
+            "<unbound>\n\t\t<msgcachesize>64</msgcachesize>\n",
+            "unbound/msgcachesize",
+        ),
+        (
+            "</pfsense>",
+            "<frobnicate/></pfsense>",
+            "pfsense/frobnicate",
+        ),
+        (
+            "<hostname>gw</hostname>",
+            "<hostname>gw</hostname><ipv6allow></ipv6allow>",
+            "system/ipv6allow",
+        ),
+        (
+            "<openvpn></openvpn>",
+            "<openvpn><openvpn-server><vpnid>1</vpnid></openvpn-server></openvpn>",
+            "pfsense/openvpn",
+        ),
+        (
+            "<defaultgw4>WAN_PPPOE</defaultgw4>",
+            "<gateway_group><name>G</name></gateway_group><defaultgw4>WAN_PPPOE</defaultgw4>",
+            "gateways/gateway_group",
+        ),
+        (
+            "<port>3478</port>",
+            "<port>3478-3480</port>",
+            "not a single port number",
+        ),
+        (
+            "<mode>hybrid</mode>",
+            "<mode>advanced</mode>",
+            "nat/outbound/mode",
+        ),
+        (
+            "<disablenatreflection>yes</disablenatreflection>",
+            "",
+            "NAT reflection is enabled",
+        ),
+        (
+            "<dnsserver>1.0.0.1</dnsserver>",
+            "<dnsserver>9.9.9.9</dnsserver>",
+            "no known DNS-over-TLS name",
+        ),
+        (
+            "<ports>vtnet0</ports>",
+            "<ports>vtnet0.7</ports>",
+            "WAN must be untagged",
+        ),
+        (
+            "<ipaddr>pppoe</ipaddr>",
+            "<ipaddr>dhcp</ipaddr>",
+            "only PPPoE WAN",
+        ),
+        (
+            "<name>RESTAPI</name>",
+            "<name>haproxy</name>",
+            "package \"haproxy\"",
+        ),
+    ];
+    for (from, to, needle) in cases {
+        assert!(base.contains(from), "fixture lacks {from:?}");
+        refused_with(&base.replacen(from, to, 1), needle);
+    }
+    // A filter rule beyond the supported set.
+    refused_with(
+        &base.replacen(
+            "<filter>",
+            "<filter><rule><type>block</type><interface>lan</interface><ipprotocol>inet</ipprotocol><source><any></any></source><destination><any></any></destination></rule>",
+            1,
+        ),
+        "only the default LAN allow rules",
+    );
+    // Duplicate reservation IP.
+    refused_with(
+        &base.replacen(
+            "<ipaddr>10.99.0.11</ipaddr>",
+            "<ipaddr>10.99.0.10</ipaddr>",
+            1,
+        ),
+        "IP already reserved",
+    );
+    // Reservation outside the subnet.
+    refused_with(
+        &base.replacen(
+            "<ipaddr>10.99.0.11</ipaddr>",
+            "<ipaddr>10.98.0.11</ipaddr>",
+            1,
+        ),
+        "outside LAN",
+    );
+}
+
+#[test]
+fn missing_nic_map_is_refused() {
+    let issues = import_pfsense(fixture_xml().as_bytes(), None, &ImportOptions::default())
+        .expect_err("must refuse");
+    assert!(issues
+        .errors
+        .iter()
+        .any(|e| e.contains("--nic-map vtnet0=")));
+}
+
+#[test]
+fn api_cross_check_mismatch_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    for f in std::fs::read_dir(fixtures().join("api")).unwrap() {
+        let p = f.unwrap().path();
+        std::fs::copy(&p, tmp.path().join(p.file_name().unwrap())).unwrap();
+    }
+    let pf = tmp.path().join("firewall_nat_port_forwards.json");
+    let text = std::fs::read_to_string(&pf)
+        .unwrap()
+        .replace("\"2222\"", "\"2223\"");
+    std::fs::write(&pf, text).unwrap();
+    let issues =
+        import_pfsense(fixture_xml().as_bytes(), Some(tmp.path()), &opts()).expect_err("mismatch");
+    let e = issues.errors.join("\n");
+    assert!(e.contains("tcp 2222"), "{e}");
+    assert!(e.contains("tcp 2223"), "{e}");
+}
+
+// ------------------------------------------------------------------ semantics
+
+#[test]
+fn every_configured_item_is_rendered() {
+    let state = merged_fixture();
+    let files = rendered();
+    let unbound = content(&files, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    let names = content(&files, "etc/unbound/panoptikon/dhcp-names.conf");
+    let custom = content(&files, "etc/unbound/panoptikon/custom-options.conf");
+    let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
+    let nft = content(&files, "etc/nftables.conf");
+    let all_dns = format!("{unbound}{names}{custom}");
+
+    for h in &state.dns.host_overrides {
+        for ip in &h.ips {
+            let rr = if ip.is_ipv4() { "A" } else { "AAAA" };
+            assert!(unbound.contains(&format!("local-data: \"{}. {rr} {ip}\"", h.fqdn())));
+            assert!(
+                unbound.contains(&format!("local-data-ptr: \"{ip} {}.\"", h.fqdn())),
+                "PTR for host override {} {ip}",
+                h.fqdn()
+            );
+            for a in &h.aliases {
+                assert!(unbound.contains(&format!("local-data: \"{}. {rr} {ip}\"", a.fqdn())));
+            }
+        }
+    }
+    let dhcp = state.dhcp.as_ref().unwrap();
+    for r in &dhcp.reservations {
+        assert!(
+            dnsmasq.contains(&format!("dhcp-host={},{}", r.mac, r.ip)),
+            "reservation {} missing",
+            r.mac
+        );
+        if r.hostname.is_some() {
+            assert!(
+                all_dns.contains(&format!("local-data-ptr: \"{} ", r.ip)),
+                "PTR for reservation {} missing",
+                r.ip
+            );
+        }
+    }
+    assert!(dnsmasq.contains("dhcp-host=aa:bb:cc:00:00:03,10.99.0.12,tv,3600"));
+    for p in &state.nat.port_forwards {
+        assert!(
+            nft.contains(&format!(
+                "dport {} dnat to {}:{}",
+                p.external_port, p.target, p.target_port
+            )),
+            "port forward {} missing",
+            p.external_port
+        );
+    }
+    assert!(nft.contains("meta l4proto { tcp, udp } th dport 3478 dnat to 10.99.0.40:3478"));
+    assert!(nft.contains("ip saddr 10.99.0.150 masquerade comment \"static port"));
+
+    let co = state.dns.custom_options.as_ref().unwrap();
+    assert!(custom.contains(&co.verbatim), "custom options not verbatim");
+    for z in [
+        "local-zone: \"lab.example.test.\" redirect",
+        "local-zone: \"media.example.test.\" redirect",
+        "local-zone: \"direct.lab.example.test.\" transparent",
+        "local-zone: \"printer.lab.example.test.\" transparent",
+    ] {
+        assert!(custom.contains(z), "{z} missing");
+    }
+    assert_eq!(co.parsed.local_zones.len(), 4);
+    assert!(unbound.contains("forward-addr: 1.1.1.1@853#cloudflare-dns.com"));
+    assert!(unbound.contains("forward-addr: 1.0.0.1@853#cloudflare-dns.com"));
+    assert!(unbound.contains("local-zone: \"home.example.test.\" transparent"));
+    // The custom options include comes last so its clauses cannot swallow ours.
+    let last_clause = unbound
+        .lines()
+        .rfind(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .unwrap();
+    assert!(last_clause.contains("custom-options.conf"), "{last_clause}");
+}
+
+#[test]
+fn services_are_not_reachable_from_wan() {
+    let files = rendered();
+    let nft = content(&files, "etc/nftables.conf");
+    let input = nft
+        .split("chain input {")
+        .nth(1)
+        .and_then(|s| s.split("\n\t}").next())
+        .expect("input chain");
+    for line in input
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("accept"))
+    {
+        let ok = line == "ct state established,related accept"
+            || line.starts_with("iif \"lo\" ")
+            || line.starts_with("iifname \"ens19\" ");
+        assert!(ok, "unexpected accept in input chain: {line}");
+        assert!(!line.contains("ppp0") && !line.contains("ens18"), "{line}");
+    }
+    assert!(input.contains("policy drop;"));
+    assert!(input.contains("iifname \"ppp0\" drop"));
+    let forward = nft.split("chain forward {").nth(1).unwrap();
+    assert!(forward.contains("iifname \"ppp0\" oifname \"ens19\" ct status dnat accept"));
+
+    let unbound = content(&files, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    let ifaces: Vec<&str> = unbound
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("interface:"))
+        .collect();
+    assert_eq!(ifaces, vec!["interface: 10.99.0.1", "interface: 127.0.0.1"]);
+    assert!(unbound.contains("access-control: 0.0.0.0/0 refuse"));
+
+    let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
+    for l in ["port=0", "interface=ens19", "bind-interfaces"] {
+        assert!(dnsmasq.lines().any(|x| x == l), "{l}");
+    }
+    assert!(!dnsmasq.lines().any(|l| l.trim() == "no-ping"));
+    let chrony = content(&files, "etc/chrony/conf.d/panoptikon.conf");
+    assert!(chrony.contains("bindaddress 10.99.0.1\n"));
+    assert!(chrony.contains("allow 10.99.0.0/24\n"));
+}
+
+#[test]
+fn mss_clamp_and_sysctl() {
+    let files = rendered();
+    let nft = content(&files, "etc/nftables.conf");
+    assert!(nft.contains(
+        "oifname \"ppp0\" tcp flags & (syn | rst) == syn tcp option maxseg size > 1452 tcp option maxseg size set 1452"
+    ));
+    let sysctl = content(&files, "etc/sysctl.d/90-panoptikon-gw.conf");
+    for l in [
+        "net.ipv4.ip_forward = 1",
+        "net.ipv6.conf.all.disable_ipv6 = 1",
+        "net.ipv6.conf.all.forwarding = 0",
+        "net.ipv6.conf.all.accept_ra = 0",
+        "net.netfilter.nf_conntrack_max = 65536",
+        "net.netfilter.nf_conntrack_udp_timeout_stream = 180",
+        "net.ipv4.conf.ens19.rp_filter = 1",
+    ] {
+        assert!(sysctl.lines().any(|x| x == l), "{l}");
+    }
+    let peer = content(&files, "etc/ppp/peers/wan");
+    for l in [
+        "plugin pppoe.so",
+        "nic-ens18",
+        "persist",
+        "maxfail 0",
+        "holdoff 5",
+        "defaultroute",
+        "noipdefault",
+        "mtu 1492",
+        "mru 1492",
+        "lcp-echo-interval 10",
+        "lcp-echo-failure 6",
+    ] {
+        assert!(peer.lines().any(|x| x == l), "{l}");
+    }
+}
+
+#[test]
+fn every_file_has_header_and_manifest_lists_modes() {
+    let files = rendered();
+    for f in &files {
+        if f.path == "MANIFEST.json" {
+            assert!(f
+                .content
+                .contains("\"generated_by\": \"generated by panoptikon-gw, do not edit\""));
+            continue;
+        }
+        let head: Vec<&str> = f.content.lines().take(2).collect();
+        assert!(
+            head.iter()
+                .any(|l| l.contains("generated by panoptikon-gw, do not edit")),
+            "{} lacks the header",
+            f.path
+        );
+        if f.content.starts_with("#!") {
+            assert_eq!(f.mode, 0o755, "{}", f.path);
+        }
+        if f.path.ends_with(".template") {
+            assert_eq!(f.mode, 0o600, "{}", f.path);
+        }
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_str(content(&files, "MANIFEST.json")).unwrap();
+    assert_eq!(manifest["files"].as_array().unwrap().len(), files.len() - 1);
+}
+
+#[test]
+fn secrets_never_appear_in_outputs() {
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let secrets = [
+        "FIXTURE-PPPOE-PASSWORD".to_string(),
+        b64("FIXTURE-PPPOE-PASSWORD"),
+        "FIXTURE-DEAD-PPP-PASSWORD".to_string(),
+        b64("FIXTURE-DEAD-PPP-PASSWORD"),
+        "fixture-pppoe-user".to_string(),
+        "fixture-old-user".to_string(),
+        "FIXTURE-CF-TOKEN".to_string(),
+        "0123456789abcdef".to_string(),
+        "fixturefixture".to_string(),
+        "RklYVFVSRS1LRVk".to_string(),
+    ];
+    let state = import_fixture();
+    let mut outputs = vec![("desired-state.json".to_string(), canonical_json(&state))];
+    for f in render::render(&state, Some(&fixture_overlay())).unwrap() {
+        outputs.push((f.path, f.content));
+    }
+    let (leases, _, _) = leases::convert(
+        &fixtures().join("api/status_dhcp_server_leases.json"),
+        &state,
+        NOW,
+    )
+    .unwrap();
+    outputs.push(("dnsmasq.leases".into(), leases));
+    // Import diagnostics must not leak them either.
+    let vlan = std::fs::read_to_string(fixtures().join("config-vlan.xml")).unwrap();
+    outputs.push((
+        "vlan import report".into(),
+        import_str(&vlan).unwrap_err().report(),
+    ));
+    for (name, text) in &outputs {
+        for s in &secrets {
+            assert!(!text.contains(s.as_str()), "{s:?} leaked into {name}");
+        }
+    }
+    // References are there instead.
+    let peer = render::render(&state, None).unwrap();
+    let chap = content(&peer, "etc/ppp/chap-secrets.template");
+    assert!(chap.contains("{{infisical://infrastructure/prod/pfsense/pppoe-password}}"));
+    assert!(chap.contains("{{infisical://infrastructure/prod/pfsense/pppoe-user}}"));
+    let tok = content(&peer, "etc/panoptikon-gw/cloudflare-ddns.token.template");
+    assert!(tok.contains("{{infisical://external/prod/cloudflare/api-token-ddns-oklabs-me}}"));
+}
+
+#[test]
+fn render_refuses_an_invalid_state() {
+    let mut state = import_fixture();
+    let dhcp = state.dhcp.as_mut().unwrap();
+    let ip = dhcp.reservations[0].ip;
+    dhcp.reservations[1].ip = ip;
+    let e = render::render(&state, None)
+        .expect_err("must refuse")
+        .errors
+        .join("\n");
+    assert!(e.contains("IP already reserved"), "{e}");
+
+    let mut state = import_fixture();
+    state
+        .dns
+        .custom_options
+        .as_mut()
+        .unwrap()
+        .verbatim
+        .push_str("local-zone: \"x.test.\" static\n");
+    let e = render::render(&state, None)
+        .expect_err("must refuse")
+        .errors
+        .join("\n");
+    assert!(e.contains("does not match"), "{e}");
+}
+
+#[test]
+fn diff_reports_changes_by_identity() {
+    let a = import_fixture();
+    assert_eq!(diff::diff(&a, &a), "");
+    let mut b = a.clone();
+    b.nat.port_forwards.retain(|p| p.external_port != 2222);
+    b.dhcp.as_mut().unwrap().reservations[0].hostname = Some("nas2".into());
+    b.dns.host_overrides.reverse(); // order alone is not a change
+    let d = diff::diff(&a, &b);
+    assert!(
+        d.contains("- nat.port_forwards[tcp 2222].target: 10.99.0.10"),
+        "{d}"
+    );
+    assert!(
+        d.contains("~ dhcp.reservations[aa:bb:cc:00:00:01].hostname: nas -> nas2"),
+        "{d}"
+    );
+    assert!(!d.contains("host_overrides"), "{d}");
+}
+
+#[test]
+fn overlay_reservations() {
+    let (state, issues) = overlay::apply(&import_fixture(), &fixture_overlay())
+        .unwrap_or_else(|i| panic!("{}", i.report()));
+    let dhcp = state.dhcp.as_ref().unwrap();
+    assert_eq!(dhcp.reservations.len(), 7);
+    let cam = dhcp
+        .reservations
+        .iter()
+        .find(|r| r.ip.to_string() == "10.99.0.160")
+        .unwrap();
+    assert!(cam.from_overlay);
+    assert_eq!(cam.mac, "aa:bb:cc:00:02:01");
+    assert!(
+        issues
+            .warnings
+            .iter()
+            .any(|w| w.contains("10.99.0.160") && w.contains("inside the dynamic range")),
+        "{:?}",
+        issues.warnings
+    );
+    // Imported state JSON is unchanged by the field (skipped when false).
+    assert!(!canonical_json(&import_fixture()).contains("from_overlay"));
+
+    let files = rendered();
+    let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
+    assert!(dnsmasq.contains(
+        "# overlay (not in pfSense): Doorbell camera (inside the dynamic range)\ndhcp-host=aa:bb:cc:00:02:01,10.99.0.160,camera-1\n"
+    ), "{dnsmasq}");
+    assert!(dnsmasq
+        .contains("# overlay (not in pfSense)\ndhcp-host=aa:bb:cc:00:02:02,10.99.0.14,sensor-1\n"));
+    let names = content(&files, "etc/unbound/panoptikon/dhcp-names.conf");
+    assert!(names.contains(
+        "\t# overlay (not in pfSense)\n\tlocal-data: \"camera-1.home.example.test. A 10.99.0.160\""
+    ));
+    assert!(names.contains("local-data-ptr: \"10.99.0.160 camera-1.home.example.test.\""));
+    let manifest = content(&files, "MANIFEST.json");
+    assert!(manifest.contains("\"overlay_sha256\""));
+    let plain = render::render(&import_fixture(), None).unwrap();
+    assert!(!content(&plain, "MANIFEST.json").contains("overlay_sha256"));
+    assert_eq!(
+        manifest
+            .lines()
+            .find(|l| l.contains("desired_state_sha256")),
+        content(&plain, "MANIFEST.json")
+            .lines()
+            .find(|l| l.contains("desired_state_sha256")),
+    );
+
+    let base = import_fixture();
+    let bad = |mac: &str, ip: &str| -> String {
+        let o: Overlay = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "dhcp": {"extra_reservations": [{"mac": mac, "ip": ip, "hostname": "x"}]}
+        }))
+        .unwrap();
+        overlay::apply(&base, &o)
+            .expect_err("must refuse")
+            .errors
+            .join("\n")
+    };
+    assert!(
+        bad("aa:bb:cc:00:00:01", "10.99.0.161").contains("MAC clashes with imported reservation")
+    );
+    assert!(bad("aa:bb:cc:00:09:01", "10.99.0.10").contains("IP clashes with imported reservation"));
+    assert!(bad("aa:bb:cc:00:09:01", "10.98.0.10").contains("outside LAN"));
+    assert!(bad("not-a-mac", "10.99.0.161").contains("MAC is not valid"));
+    let v2: Overlay = serde_json::from_value(serde_json::json!({"schema_version": 2})).unwrap();
+    assert!(overlay::apply(&base, &v2).is_err());
+    assert!(
+        serde_json::from_value::<Overlay>(serde_json::json!({"schema_version": 1, "dns": {}}))
+            .is_err()
+    );
+}
+
+// ------------------------------------------------------------------ scripts
+
+fn have(tool: &str) -> bool {
+    panoptikon_gw::validate::find_tool(tool).is_some()
+}
+
+/// Run the rendered dhcp-event script against a scratch names file with a
+/// stub unbound-control, as dnsmasq would.
+#[test]
+fn dhcp_event_script_behaviour() {
+    if !["sh", "awk", "flock", "mktemp", "tr"]
+        .iter()
+        .all(|t| have(t))
+    {
+        eprintln!("SKIPPED dhcp_event_script_behaviour: sh/awk/flock/mktemp/tr not all installed");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let names = dir.join("dhcp-names.conf");
+    std::fs::write(
+        &names,
+        content(&files, "etc/unbound/panoptikon/dhcp-names.conf"),
+    )
+    .unwrap();
+    let script = content(&files, "usr/local/lib/panoptikon-gw/dhcp-event")
+        .replace(
+            "NAMES_FILE=\"/etc/unbound/panoptikon/dhcp-names.conf\"",
+            &format!("NAMES_FILE=\"{}\"", names.display()),
+        )
+        .replace(
+            "LOCK=\"/run/panoptikon-gw-dhcp-names.lock\"",
+            &format!("LOCK=\"{}/lock\"", dir.display()),
+        );
+    let script_path = dir.join("dhcp-event");
+    std::fs::write(&script_path, script).unwrap();
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let calls = dir.join("calls.log");
+    for (tool, body) in [
+        (
+            "unbound-control",
+            format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", calls.display()),
+        ),
+        ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+    ] {
+        let p = bin.join(tool);
+        std::fs::write(&p, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |args: &[&str]| {
+        let st = Command::new("sh")
+            .arg(&script_path)
+            .args(args)
+            .env("PATH", &path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "{args:?}");
+        std::fs::read_to_string(&names).unwrap()
+    };
+
+    let before = std::fs::read_to_string(&names).unwrap();
+    let a = "local-data: \"laptop.home.example.test. A 10.99.0.120\"";
+    let p = "local-data-ptr: \"10.99.0.120 laptop.home.example.test.\"";
+    let t = run(&["add", "aa:bb:cc:00:01:01", "10.99.0.120", "Laptop"]);
+    assert!(t.contains(a) && t.contains(p), "{t}");
+    // Renewal does not duplicate.
+    let t = run(&["old", "aa:bb:cc:00:01:01", "10.99.0.120", "laptop"]);
+    assert_eq!(t.matches(a).count(), 1, "{t}");
+    // Same IP, new name: old A and PTR replaced.
+    let t = run(&["add", "aa:bb:cc:00:01:01", "10.99.0.120", "laptop2"]);
+    assert!(!t.contains(a) && !t.contains(p), "{t}");
+    assert!(t.contains("local-data-ptr: \"10.99.0.120 laptop2.home.example.test.\""));
+    // Hostile or invalid input changes nothing.
+    for args in [
+        ["add", "x", "10.99.0.121", "evil;rm -rf /"],
+        ["add", "x", "10.99.0.121", "-bad"],
+        ["add", "x", "10.99.0.121", "a\nlocal-zone: \"x.\" static"],
+        ["add", "x", "10.99.0.121", "\"quoted\""],
+        ["add", "x", "10.98.0.5", "outside"],
+        ["add", "x", "10.99.0.010", "octal"],
+        ["add", "x", "10.99.0.1999", "bigoctet"],
+        ["add", "x", "10.99.0.12", "steal-static-ip"],
+        ["add", "x", "10.99.0.122", "nas"],
+        ["add", "x", "10.99.0.122", "printer"],
+    ] {
+        let after = run(&args);
+        assert!(!after.contains("10.99.0.121"), "{args:?}\n{after}");
+        assert!(!after.contains("x.\" static"), "{args:?}");
+        assert!(
+            !after.contains("10.98.0.5") && !after.contains("10.99.0.010"),
+            "{args:?}"
+        );
+        assert!(
+            !after.contains("steal-static-ip") && !after.contains("10.99.0.122"),
+            "{args:?}"
+        );
+    }
+    // Release removes A and PTR; the static entries are untouched.
+    let t = run(&["del", "aa:bb:cc:00:01:01", "10.99.0.120", "laptop2"]);
+    assert!(!t.contains("10.99.0.120"), "{t}");
+    assert_eq!(t, before);
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.contains("local_data laptop.home.example.test. A 10.99.0.120"),
+        "{log}"
+    );
+    assert!(
+        log.contains("local_data 120.0.99.10.in-addr.arpa. PTR laptop.home.example.test."),
+        "{log}"
+    );
+    assert!(
+        log.contains("local_data_remove laptop.home.example.test."),
+        "{log}"
+    );
+}
+
+// ------------------------------------------------------------------ CLI
+
+fn gw() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_panoptikon-gw"))
+}
+
+#[test]
+fn cli_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state.json");
+    let out = gw()
+        .args(["import-pfsense", "--config-xml"])
+        .arg(fixtures().join("config.xml"))
+        .arg("--api-dir")
+        .arg(fixtures().join("api"))
+        .args([
+            "--nic-map",
+            "vtnet0=ens18",
+            "--nic-map",
+            "vtnet1=ens19",
+            "--out",
+        ])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state).unwrap(),
+        canonical_json(&import_fixture())
+    );
+
+    let rendered_dir = tmp.path().join("rendered");
+    let overlay_path = root().join("tests/fixtures/overlay.json");
+    let st = gw()
+        .args(["render", "--state"])
+        .arg(&state)
+        .arg("--overlay")
+        .arg(&overlay_path)
+        .arg("--out")
+        .arg(&rendered_dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(
+        std::fs::read_to_string(rendered_dir.join("MANIFEST.json")).unwrap(),
+        std::fs::read_to_string(golden().join("render/MANIFEST.json")).unwrap()
+    );
+    // Refuses to render into a non-empty directory.
+    let st = gw()
+        .args(["render", "--state"])
+        .arg(&state)
+        .arg("--out")
+        .arg(&rendered_dir)
+        .status()
+        .unwrap();
+    assert_eq!(st.code(), Some(2));
+
+    let out = gw()
+        .args(["validate", "--rendered"])
+        .arg(&rendered_dir)
+        .args(["--require", "manifest"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("PASS     manifest"), "{text}");
+    assert!(!text.contains("FAIL"), "{text}");
+    assert!(out.status.success(), "{text}");
+
+    // Tampering is caught by the manifest check.
+    std::fs::write(rendered_dir.join("etc/nftables.conf"), "flush ruleset\n").unwrap();
+    let out = gw()
+        .args(["validate", "--rendered"])
+        .arg(&rendered_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    let leases_out = tmp.path().join("dnsmasq.leases");
+    let st = gw()
+        .args(["import-leases", "--api-leases"])
+        .arg(fixtures().join("api/status_dhcp_server_leases.json"))
+        .arg("--state")
+        .arg(&state)
+        .arg("--overlay")
+        .arg(&overlay_path)
+        .arg("--out")
+        .arg(&leases_out)
+        .args(["--now", &NOW.to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(
+        std::fs::read_to_string(&leases_out).unwrap(),
+        std::fs::read_to_string(golden().join("dnsmasq.leases")).unwrap()
+    );
+
+    let st = gw()
+        .args(["diff", "--state"])
+        .arg(&state)
+        .arg("--state-b")
+        .arg(&state)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let out = gw()
+        .args(["diff", "--state"])
+        .arg(&state)
+        .arg("--state-b")
+        .arg(&state)
+        .arg("--overlay-b")
+        .arg(&overlay_path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("+ dhcp.reservations[aa:bb:cc:00:02:01].hostname: camera-1"),
+        "{text}"
+    );
+
+    let vlan_out = tmp.path().join("vlan.json");
+    let out = gw()
+        .args(["import-pfsense", "--config-xml"])
+        .arg(fixtures().join("config-vlan.xml"))
+        .args([
+            "--nic-map",
+            "vtnet0=ens18",
+            "--nic-map",
+            "vtnet1=ens19",
+            "--out",
+        ])
+        .arg(&vlan_out)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!vlan_out.exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ERROR"));
+}
