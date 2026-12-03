@@ -291,12 +291,15 @@ fn nftables(root: &Path) -> Result<Status> {
     ))
 }
 
-/// True when every reported error is a refused netlink/namespace operation.
+/// True when every error line is a refused netlink/namespace operation.
+/// Error lines are nft's `...: Error: ...` diagnostics and `unshare:` failures;
+/// any other output (rule echo, caret markers) is context. Output that has no
+/// error line at all is not treated as a permission problem.
 fn only_permission_errors(out: &str) -> bool {
     let denied = |l: &str| l.contains("Operation not permitted") || l.contains("Permission denied");
     let errors: Vec<&str> = out
         .lines()
-        .filter(|l| l.contains("Error:") || l.contains("error:") || l.contains("failed"))
+        .filter(|l| l.contains("Error:") || l.trim_start().starts_with("unshare:"))
         .collect();
     !errors.is_empty() && errors.iter().all(|l| denied(l))
 }
@@ -330,5 +333,11 @@ mod tests {
         let mixed = format!("{eperm}\n{syntax}");
         assert!(!only_permission_errors(&mixed));
         assert!(!only_permission_errors(""));
+        // A non-error line mentioning "failed" does not turn a real error into PARTIAL.
+        let noisy = format!("{eperm}\nnote: cache update failed\n{syntax}");
+        assert!(!only_permission_errors(&noisy));
+        assert!(only_permission_errors(&format!(
+            "{eperm}\nnote: cache update failed"
+        )));
     }
 }

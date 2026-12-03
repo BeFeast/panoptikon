@@ -176,11 +176,11 @@ pub fn convert(
         } else {
             "*".into()
         };
-        let line = format!("{end} {mac} {ip} {host} *\n");
-        if by_ip.insert(u32::from(ip), line).is_some() {
+        if by_ip.contains_key(&u32::from(ip)) {
             issues.error(format!("{who}: two active leases for the same IP"));
             continue;
         }
+        by_ip.insert(u32::from(ip), format!("{end} {mac} {ip} {host} *\n"));
         report.converted += 1;
     }
     if issues.has_errors() {
