@@ -971,7 +971,7 @@ fn dhcp_event_script_behaviour() {
     let names = dir.join("var/unbound/dhcp-dynamic.conf");
     let script = content(&files, "usr/local/lib/panoptikon-gw/dhcp-event")
         .replace(
-            "NAMES_FILE=\"/var/lib/panoptikon-gw/unbound/dhcp-dynamic.conf\"",
+            "NAMES_FILE=\"/var/lib/unbound/panoptikon/dhcp-dynamic.conf\"",
             &format!("NAMES_FILE=\"{}\"", names.display()),
         )
         .replace(
@@ -1277,21 +1277,34 @@ fn dns_rebinding_protection() {
             "{a}"
         );
     }
-    // Direction 2: zones answered here keep private answers (split horizon).
-    for d in [
-        "home.example.test.",
-        "example.test.",
-        "iot.example.test.",
+    // Direction 2, pfSense semantics: the system domain and the host override
+    // domains keep private answers from upstream (split horizon).
+    let domains: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("private-domain: "))
+        .collect();
+    assert_eq!(
+        domains,
+        vec![
+            "\"example.test.\"",
+            "\"home.example.test.\"",
+            "\"iot.example.test.\""
+        ]
+    );
+    // Redirect zones and carve-outs are not exempted: redirect zones are
+    // answered from local data, which unbound never strips.
+    for z in [
         "lab.example.test.",
         "media.example.test.",
+        "direct.lab.example.test.",
     ] {
         assert!(
-            lines.contains(&format!("private-domain: \"{d}\"").as_str()),
-            "{d}"
+            !unbound.contains(&format!("private-domain: \"{z}\"")),
+            "{z}"
         );
     }
-    // Carve-outs sit below a redirect zone that is already a private domain.
-    assert!(!unbound.contains("private-domain: \"direct.lab.example.test.\""));
+    let custom = content(&files, "etc/unbound/panoptikon/custom-options.conf");
+    assert!(custom.contains("local-zone: \"lab.example.test.\" redirect"));
 
     // pfSense "disable DNS rebinding checks" turns it off.
     let xml = fixture_xml().replacen(
@@ -1313,13 +1326,19 @@ fn systemd_ordering_units_and_pppd() {
         &files,
         "etc/systemd/system/ppp@wan.service.d/10-panoptikon-gw.conf",
     );
-    assert!(dropin.contains("\nRequires=nftables.service\n"));
+    // Bound: ppp@wan stops whenever nftables stops, never starts without it.
+    assert!(dropin.contains("\nBindsTo=nftables.service\n"));
+    assert!(!dropin.contains("Requires="));
     assert!(dropin.contains("\nAfter=nftables.service\n"));
     let nft = content(
         &files,
         "etc/systemd/system/nftables.service.d/10-panoptikon-gw.conf",
     );
-    assert!(nft.contains("Before=network-pre.target ppp@wan.service"));
+    assert!(nft.contains("\nBefore=network-pre.target ppp@wan.service\n"));
+    // Starting nftables brings the WAN back after a stop.
+    assert!(nft.contains("\nWants=network-pre.target ppp@wan.service\n"));
+    let tmpfiles = content(&files, "etc/tmpfiles.d/panoptikon-gw.conf");
+    assert!(tmpfiles.contains("\nd /var/lib/unbound/panoptikon 0755 root root -\n"));
     let peer = content(&files, "etc/ppp/peers/wan");
     assert!(peer.lines().any(|l| l == "noipv6"));
     let manifest: serde_json::Value =
@@ -1403,9 +1422,12 @@ fn wan_monitor_behaviour() {
     let state = dir.join("state/wan-monitor.json");
     let conf = dir.join("wan-monitor.conf");
     let alerts = dir.join("alerts.log");
-    // Rendered config with the alert command taken from the overlay.
+    // Rendered config: peer monitor IP, secondary target and alert command
+    // from the overlay, hysteresis default 3.
     let rendered_conf = content(&files, "etc/panoptikon-gw/wan-monitor.conf");
-    assert!(rendered_conf.contains("MONITOR_IP=\"192.0.2.53\""));
+    assert!(rendered_conf.contains("\nMONITOR_IP=\"192.0.2.53\"\n"));
+    assert!(rendered_conf.contains("\nSECONDARY_IP=\"198.51.100.53\"\n"));
+    assert!(rendered_conf.contains("\nCONSECUTIVE=3\n"));
     assert!(rendered_conf.contains("ALERT_CMD='logger -t gw-alert'"));
     std::fs::write(
         &conf,
@@ -1426,23 +1448,26 @@ fn wan_monitor_behaviour() {
         );
     let script_path = dir.join("wan-monitor");
     std::fs::write(&script_path, script).unwrap();
-    let mode_file = dir.join("ping-mode");
+    // The stub answers per target from a mode file named after the address.
+    let modes = dir.join("modes");
+    std::fs::create_dir(&modes).unwrap();
     let path = stub_bin(
         dir,
         &[
             (
                 "ping",
                 format!(
-                    "#!/bin/sh\ncase \"$(cat {})\" in\n ok) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 9.1/12.7/20.3/2.0 ms' ;;\n slow) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 250.1/260.4/300.3/2.0 ms' ;;\n lossy) echo '10 packets transmitted, 7 received, 30% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 9.1/12.7/20.3/2.0 ms' ;;\n *) echo '10 packets transmitted, 0 received, 100% packet loss, time 4504ms'; exit 1 ;;\nesac\n",
-                    mode_file.display()
+                    "#!/bin/sh\nfor a; do t=$a; done\ncase \"$(cat {}/$t)\" in\n ok) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 9.1/12.7/20.3/2.0 ms' ;;\n slow) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 250.1/260.4/300.3/2.0 ms' ;;\n lossy) echo '10 packets transmitted, 7 received, 30% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 9.1/12.7/20.3/2.0 ms' ;;\n *) echo '10 packets transmitted, 0 received, 100% packet loss, time 4504ms'; exit 1 ;;\nesac\n",
+                    modes.display()
                 ),
             ),
             ("ip", "#!/bin/sh\nexit 0\n".to_string()),
             ("logger", "#!/bin/sh\nexit 0\n".to_string()),
         ],
     );
-    let run = |mode: &str| -> serde_json::Value {
-        std::fs::write(&mode_file, mode).unwrap();
+    let run = |peer: &str, secondary: &str| -> serde_json::Value {
+        std::fs::write(modes.join("192.0.2.53"), peer).unwrap();
+        std::fs::write(modes.join("198.51.100.53"), secondary).unwrap();
         let st = Command::new("sh")
             .arg(&script_path)
             .env("PATH", &path)
@@ -1451,28 +1476,55 @@ fn wan_monitor_behaviour() {
         assert!(st.success());
         serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap()
     };
-    let v = run("ok");
+    // First round sets the state at once (no alert for unknown -> up).
+    let v = run("ok", "ok");
     assert_eq!(v["state"], "up");
-    assert_eq!(v["loss_percent"], 0);
     assert_eq!(v["rtt_avg_ms"], 12);
     assert_eq!(v["monitor_ip"], "192.0.2.53");
+    assert_eq!(v["secondary_ip"], "198.51.100.53");
     let since = v["since"].clone();
-    assert_eq!(
-        run("ok")["since"],
-        since,
-        "since is kept while the state holds"
-    );
-    assert_eq!(run("slow")["state"], "degraded");
-    assert_eq!(run("lossy")["state"], "down");
-    let v = run("dead");
+    // Hysteresis: bad rounds are pending, a good round resets them.
+    let v = run("lossy", "ok");
+    assert_eq!(v["state"], "up");
+    assert_eq!(v["pending_state"], "down");
+    assert_eq!(v["pending_count"], 1);
+    assert_eq!(run("lossy", "ok")["pending_count"], 2);
+    let v = run("ok", "ok");
+    assert_eq!(v["state"], "up");
+    assert_eq!(v["pending_count"], 0);
+    assert_eq!(v["since"], since, "since is kept while the state holds");
+    // A flapping line never changes the state.
+    for _ in 0..3 {
+        assert_eq!(run("lossy", "ok")["state"], "up");
+        assert_eq!(run("ok", "ok")["state"], "up");
+    }
+    // Three bad rounds in a row (degraded or down) change it, one alert
+    // naming the failed target.
+    run("lossy", "ok");
+    run("slow", "ok");
+    let v = run("lossy", "ok");
     assert_eq!(v["state"], "down");
-    assert_eq!(v["loss_percent"], 100);
-    assert_eq!(run("ok")["state"], "up");
+    assert_eq!(v["failed_targets"], "peer=192.0.2.53");
+    assert_eq!(run("dead", "dead")["state"], "down");
+    for _ in 0..2 {
+        assert_eq!(run("ok", "ok")["state"], "down");
+    }
+    assert_eq!(run("ok", "ok")["state"], "up");
+    // Outage beyond the ISP: the PPPoE peer answers, the public target not.
+    for _ in 0..2 {
+        assert_eq!(run("ok", "dead")["state"], "up");
+    }
+    let v = run("ok", "dead");
+    assert_eq!(v["state"], "down");
+    assert_eq!(v["failed_targets"], "secondary=198.51.100.53");
     let log = std::fs::read_to_string(&alerts).unwrap();
-    // unknown->up is not alerted; every later change is, exactly once.
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
-        vec!["up degraded 0 260", "degraded down 30 12", "down up 0 12"],
+        vec![
+            "up down 30 12 peer=192.0.2.53",
+            "down up 0 12 ",
+            "up down 100 0 secondary=198.51.100.53",
+        ],
         "{log}"
     );
 }
@@ -1611,6 +1663,13 @@ fn apply_confirm_rollback_and_crash() {
     );
     assert!(child.wait().unwrap().success());
     assert_eq!(tree_text(&root, dns), a_dns);
+    // Secret templates are never installed on the target.
+    assert!(a.join("etc/ppp/chap-secrets.template").exists());
+    assert!(!root.join("etc/ppp/chap-secrets.template").exists());
+    assert!(!root
+        .join("etc/panoptikon-gw/cloudflare-ddns.token.template")
+        .exists());
+    assert!(root.join("etc/tmpfiles.d/panoptikon-gw.conf").exists());
     let tx1 = current();
 
     // Nothing to do for the same tree.
@@ -1679,4 +1738,48 @@ fn apply_confirm_rollback_and_crash() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(tree_text(&root, dns), a_dns);
+}
+
+/// G-1: unbound must start on a fresh host before any DHCP event. The
+/// validator checks the include paths statically (AppArmor profile, a
+/// directory that exists before unbound starts) and never creates runtime
+/// directories itself.
+#[test]
+fn validate_catches_unbound_runtime_include_problems() {
+    use panoptikon_gw::validate::{validate, Status};
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = tmp.path().join("t");
+    render::write_tree(&rendered(), &tree).unwrap();
+    let unbound_status = |t: &Path| {
+        validate(t)
+            .unwrap()
+            .into_iter()
+            .find(|o| o.name == "unbound")
+            .unwrap()
+            .status
+    };
+    let st = unbound_status(&tree);
+    assert!(
+        matches!(st, Status::Pass | Status::SkippedMissingTool(_)),
+        "{st:?}"
+    );
+    // Without the tmpfiles.d entry nobody creates the runtime directory.
+    std::fs::remove_file(tree.join("etc/tmpfiles.d/panoptikon-gw.conf")).unwrap();
+    match unbound_status(&tree) {
+        Status::Fail(e) => assert!(e.contains("tmpfiles.d"), "{e}"),
+        other => panic!("expected FAIL, got {other:?}"),
+    }
+    // An include outside the AppArmor-readable directories (the old path).
+    let tree2 = tmp.path().join("t2");
+    render::write_tree(&rendered(), &tree2).unwrap();
+    let conf = tree2.join("etc/unbound/unbound.conf.d/panoptikon.conf");
+    let text = std::fs::read_to_string(&conf).unwrap().replace(
+        "/var/lib/unbound/panoptikon/*.conf",
+        "/var/lib/panoptikon-gw/unbound/*.conf",
+    );
+    std::fs::write(&conf, text).unwrap();
+    match unbound_status(&tree2) {
+        Status::Fail(e) => assert!(e.contains("AppArmor"), "{e}"),
+        other => panic!("expected FAIL, got {other:?}"),
+    }
 }

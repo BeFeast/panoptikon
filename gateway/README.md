@@ -62,9 +62,11 @@ independent guards before it touches anything: a transient systemd unit that
 waits for `confirm` (its `ExecStopPost` rolls back if the watcher dies for
 any reason) and a transient timer at the deadline + 60 s that rolls back if
 both are gone. Files are installed atomically; affected services are
-reloaded in a fixed order (daemon-reload, `nft -f`, sysctl, resolved,
-unbound, dnsmasq, chrony, `ppp@wan` last; services are only restarted when
-running). Without `confirm` before the deadline the previous files are
+reloaded in a fixed order (daemon-reload, systemd-tmpfiles, `nft -f`,
+sysctl, resolved, unbound, dnsmasq, chrony, `ppp@wan` last; services are
+only restarted when running). Secret templates (`*.template`) are never
+installed: filling secrets is the deploy step's job, so a credential change
+still goes through the deploy tooling. Without `confirm` before the deadline the previous files are
 restored and reloaded. The decision file is created with `O_EXCL`, so a late
 confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
 
@@ -98,7 +100,9 @@ confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
   Linux NIC names are render parameters from the overlay (`host.interfaces`,
   default `ens18` = WAN/PPPoE, `ens19` = LAN).
 - DNS rebinding protection follows pfSense (`system/webgui/nodnsrebindcheck`
-  turns it off): see Rendered files.
+  turns it off): `private-domain` exemptions for the system domain, domain
+  overrides (none: unsupported) and host override domains; redirect zones
+  are answered from local data, which unbound never strips.
 - Descriptions are stored with pfSense's HTML entities decoded.
 - Secrets are never read beyond a presence check. The state holds Infisical
   references (`infisical://infrastructure/prod/pfsense/pppoe-user`,
@@ -112,14 +116,19 @@ confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
 ```json
 {"schema_version": 1,
  "host": {"interfaces": {"wan_nic": "ens18", "lan_nic": "ens19"},
-          "wan_monitor": {"alert_command": "logger -t gw-alert"}},
+          "wan_monitor": {"alert_command": "logger -t gw-alert",
+                          "secondary_ip": "198.51.100.53", "consecutive": 3}},
  "dhcp": {"extra_reservations": [{"mac": "...", "ip": "...", "hostname": "...", "description": "..."}]}}
 ```
 
 `host.interfaces` names the gateway VM's NICs (defaults `ens18`/`ens19`, the
 predictable names on the Debian 13 VM); they must be untagged and distinct.
 `host.wan_monitor.alert_command` runs on every WAN state change as
-`sh -c CMD wan-monitor OLD NEW LOSS RTT` (one line, no single quotes).
+`sh -c CMD wan-monitor OLD NEW LOSS RTT FAILED_TARGETS` (one line, no single
+quotes; FAILED_TARGETS e.g. `peer=192.0.2.1` or `secondary=198.51.100.53`).
+`secondary_ip` adds a target beyond the ISP's PPPoE endpoint (catches an ISP
+core outage while the session stays up); `consecutive` (1..10, default 3) is
+the number of rounds in a row that must disagree before the state changes.
 
 Use it for reservations pfSense cannot hold because the IP is inside the
 dynamic range (ISC dhcpd refuses that; dnsmasq pins the address). A MAC or IP
@@ -134,11 +143,12 @@ and `MANIFEST.json` records the overlay hash.
 | `etc/ppp/peers/wan`, `etc/ppp/panoptikon/wan-user.template`, `etc/ppp/{chap,pap}-secrets.template` | pppd PPPoE (credentials only as `{{infisical://...}}` placeholders) |
 | `etc/nftables.conf` | one atomic ruleset: input (LAN services only, WAN dropped), forward (LAN→WAN, DNAT'ed WAN→LAN, IPv6 dropped, MSS 1452), NAT |
 | `etc/sysctl.d/90-panoptikon-gw.conf`, `etc/modules-load.d/panoptikon-gw.conf` | forwarding on, IPv6 off, conntrack sizing, LAN rp_filter |
-| `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-static}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, DNS rebinding protection (`private-address` for RFC 1918, link-local, loopback, IPv4-mapped, ULA, IPv6 link-local; `private-domain` for the system/DHCP domain, host override domains and redirect zones), host overrides, one PTR per address (gateway, then overrides by FQDN, then static DHCP names, like pfSense), pfSense custom options verbatim |
-| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script owns the runtime file `/var/lib/panoptikon-gw/unbound/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. dnsmasq pings only before an OFFER, so import the active leases at cutover; pfSense's max lease time has no dnsmasq equivalent |
+| `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-static}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, DNS rebinding protection (`private-address` for RFC 1918, link-local, loopback, IPv4-mapped, ULA, IPv6 link-local; `private-domain` for the system domain and host override domains, as pfSense), host overrides, one PTR per address (gateway, then overrides by FQDN, then static DHCP names, like pfSense), pfSense custom options verbatim |
+| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script owns the runtime file `/var/lib/unbound/panoptikon/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. The directory sits below `/var/lib/unbound`, which Debian's stock AppArmor profile of unbound already reads, and is created at boot by `etc/tmpfiles.d/panoptikon-gw.conf` (a missing directory fails unbound's include glob; `validate` checks both). dnsmasq pings only before an OFFER, so import the active leases at cutover; pfSense's max lease time has no dnsmasq equivalent |
 | `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily; `ddns-update --dry-run` only reads |
-| `usr/local/lib/panoptikon-gw/wan-monitor`, `etc/panoptikon-gw/wan-monitor.conf`, `etc/systemd/system/panoptikon-gw-wan-monitor.{service,timer}` | dpinger replacement: every 30 s, 10 pings via `ppp0` to the monitor IP (default the PPPoE peer); up / degraded (loss ≥ 10 % or RTT ≥ 200 ms) / down (≥ 20 % or ≥ 500 ms); state in `/var/lib/panoptikon-gw/wan-monitor.json`; alert command on change |
-| `etc/systemd/system/ppp@wan.service.d/`, `etc/systemd/system/nftables.service.d/` | the WAN never starts without the firewall (`Requires=`/`After=nftables.service`); nftables before networking |
+| `usr/local/lib/panoptikon-gw/wan-monitor`, `etc/panoptikon-gw/wan-monitor.conf`, `etc/systemd/system/panoptikon-gw-wan-monitor.{service,timer}` | dpinger replacement: every 30 s, 10 pings via `ppp0` to the monitor IP (default the PPPoE peer) and an optional second target; up / degraded (loss ≥ 10 % or RTT ≥ 200 ms) / down (≥ 20 % or ≥ 500 ms), the worse target wins; a change needs `consecutive` rounds in a row (default 3); state in `/var/lib/panoptikon-gw/wan-monitor.json`; alert command on change, naming the failed target |
+| `etc/systemd/system/ppp@wan.service.d/`, `etc/systemd/system/nftables.service.d/` | the WAN never runs without the firewall (`BindsTo=`/`After=nftables.service`: no start without it, stops with it); nftables before networking, and starting nftables starts `ppp@wan` again (`Wants=`) |
+| `etc/tmpfiles.d/panoptikon-gw.conf` | directories that must exist before the daemons start (unbound runtime include, monitor state, apply transactions) |
 | `etc/chrony/conf.d/panoptikon.conf` | NTP for the LAN |
 | `etc/systemd/resolved.conf.d/panoptikon.conf`, `etc/resolv.conf` | systemd-resolved gives up port 53 (no stub, LLMNR, mDNS) and asks unbound; the gateway's own resolver is `127.0.0.1` |
 | `MANIFEST.json` | every file with mode and sha256, the state and overlay hashes, and `units_to_enable` |

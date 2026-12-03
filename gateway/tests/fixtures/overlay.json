@@ -6,7 +6,8 @@
       "lan_nic": "ens19"
     },
     "wan_monitor": {
-      "alert_command": "logger -t gw-alert"
+      "alert_command": "logger -t gw-alert",
+      "secondary_ip": "198.51.100.53"
     }
   },
   "dhcp": {

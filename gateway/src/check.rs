@@ -199,6 +199,22 @@ fn validate_interfaces(s: &DesiredState, i: &mut Issues) {
             i.error("host.wan_monitor.alert_command must be one line, at most 512 characters, without single quotes");
         }
     }
+    if let Some(m) = s.host.as_ref().map(|h| &h.wan_monitor) {
+        if let Some(n) = m.consecutive {
+            if !(1..=10).contains(&n) {
+                i.error(format!(
+                    "host.wan_monitor.consecutive {n} out of range (1..10)"
+                ));
+            }
+        }
+        if let Some(ip) = m.secondary_ip {
+            if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || s.lan.contains(ip) {
+                i.error(format!(
+                    "host.wan_monitor.secondary_ip {ip} must be an address beyond the WAN"
+                ));
+            }
+        }
+    }
 }
 
 fn validate_wan(s: &DesiredState, i: &mut Issues) {

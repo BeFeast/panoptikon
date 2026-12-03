@@ -24,8 +24,17 @@ pub const DHCP_EVENT_PATH: &str = "/usr/local/lib/panoptikon-gw/dhcp-event";
 /// Static DHCP names (reservations), rendered and never touched at runtime.
 pub const DHCP_STATIC_PATH: &str = "/etc/unbound/panoptikon/dhcp-static.conf";
 /// Runtime DHCP registrations, owned by `dhcp-event`; never rendered.
-pub const DHCP_DYNAMIC_DIR: &str = "/var/lib/panoptikon-gw/unbound";
-pub const DHCP_DYNAMIC_PATH: &str = "/var/lib/panoptikon-gw/unbound/dhcp-dynamic.conf";
+///
+/// It lives below /var/lib/unbound, which the stock Debian AppArmor profile
+/// of unbound already lets it read (`/var/lib/unbound/**`), so no profile
+/// change is needed. The directory itself comes from the rendered
+/// tmpfiles.d entry, so it exists before unbound starts at every boot; a
+/// missing directory makes unbound's include glob fail.
+pub const DHCP_DYNAMIC_DIR: &str = "/var/lib/unbound/panoptikon";
+pub const DHCP_DYNAMIC_PATH: &str = "/var/lib/unbound/panoptikon/dhcp-dynamic.conf";
+/// Directory of the unbound package (exists whenever unbound is installed).
+pub const UNBOUND_PACKAGE_DIR: &str = "/var/lib/unbound";
+pub const TMPFILES_PATH: &str = "/etc/tmpfiles.d/panoptikon-gw.conf";
 pub const CUSTOM_OPTIONS_PATH: &str = "/etc/unbound/panoptikon/custom-options.conf";
 pub const DDNS_TOKEN_PATH: &str = "/etc/panoptikon-gw/cloudflare-ddns.token";
 pub const DDNS_UPDATE_PATH: &str = "/usr/local/lib/panoptikon-gw/ddns-update";
@@ -103,6 +112,7 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         ),
         file("etc/chrony/conf.d/panoptikon.conf", 0o644, chrony(state)),
         file("etc/sysctl.d/90-panoptikon-gw.conf", 0o644, sysctl(state)),
+        file(TMPFILES_PATH.trim_start_matches('/'), 0o644, tmpfiles()),
         file(
             "etc/systemd/resolved.conf.d/panoptikon.conf",
             0o644,
@@ -286,7 +296,9 @@ fn clean(s: &str) -> String {
         return out.to_string();
     }
     let cut = out[..97].rfind(' ').filter(|i| *i >= 40).unwrap_or(97);
-    format!("{}...", out[..cut].trim_end())
+    // No "...." when the cut lands after punctuation.
+    let head = out[..cut].trim_end_matches(|c: char| c == ' ' || ".,;:-".contains(c));
+    format!("{head}...")
 }
 
 fn placeholder(r: &str) -> String {
@@ -582,25 +594,17 @@ pub fn ptr_owners(s: &DesiredState) -> BTreeMap<IpAddr, String> {
     owners
 }
 
-/// Rebinding protection exceptions: zones the gateway answers itself, so
-/// upstream answers below them may legitimately carry private addresses.
+/// Rebinding protection exceptions, with pfSense's semantics: the system
+/// domain, domain overrides (not supported by the importer, so none) and
+/// host override domains. Redirect zones are answered locally (local data is
+/// never stripped), so they need no exception.
 pub fn private_domains(s: &DesiredState) -> BTreeSet<String> {
     let mut d = BTreeSet::new();
     d.insert(s.system.domain.clone());
-    if let Some(dhcp) = &s.dhcp {
-        d.insert(dhcp.domain.clone());
-    }
     for h in &s.dns.host_overrides {
         d.insert(h.domain.clone());
         for a in &h.aliases {
             d.insert(a.domain.clone());
-        }
-    }
-    if let Some(c) = &s.dns.custom_options {
-        for z in &c.parsed.local_zones {
-            if matches!(z.zone_type.as_str(), "redirect" | "inform_redirect") {
-                d.insert(z.name.trim_end_matches('.').to_string());
-            }
         }
     }
     d
@@ -713,8 +717,11 @@ fn unbound(s: &DesiredState) -> String {
     o.push('\n');
     o.push_str("# Static DHCP names (rendered).\n");
     let _ = writeln!(o, "include-toplevel: \"{DHCP_STATIC_PATH}\"");
-    o.push_str("# Runtime DHCP registrations, owned by the dnsmasq DHCP script. A glob, so a\n");
-    o.push_str("# missing file is not an error; redeploys never touch it.\n");
+    o.push_str("# Runtime DHCP registrations, owned by the dnsmasq DHCP script; redeploys never\n");
+    o.push_str(
+        "# touch them. The directory comes from tmpfiles.d (a missing directory fails the\n",
+    );
+    o.push_str("# glob; an empty one is fine) and is readable under unbound's AppArmor profile.\n");
     let _ = writeln!(o, "include-toplevel: \"{DHCP_DYNAMIC_DIR}/*.conf\"");
     if d.forwarding {
         o.push('\n');
@@ -1199,9 +1206,17 @@ pub const WAN_MONITOR_CONF: &str = "/etc/panoptikon-gw/wan-monitor.conf";
 /// State file read by Panoptikon (JSON).
 pub const WAN_MONITOR_STATE: &str = "/var/lib/panoptikon-gw/wan-monitor.json";
 
+/// Default number of consecutive disagreeing rounds before a state change.
+pub const WAN_MONITOR_CONSECUTIVE: u8 = 3;
+
 /// Settings sourced by the monitor script. Thresholds are pfSense's gateway
 /// monitor defaults (latency 200/500 ms, loss 10/20 %).
 fn wan_monitor_conf(s: &DesiredState) -> String {
+    let settings = s
+        .host
+        .as_ref()
+        .map(|h| h.wan_monitor.clone())
+        .unwrap_or_default();
     let mut o = String::new();
     let _ = writeln!(o, "# {HEADER}");
     o.push_str(
@@ -1213,17 +1228,24 @@ fn wan_monitor_conf(s: &DesiredState) -> String {
         "# Empty = the PPPoE peer address.\nMONITOR_IP=\"{}\"",
         s.wan.monitor.ip.map(|i| i.to_string()).unwrap_or_default()
     );
+    let _ = writeln!(
+        o,
+        "# Optional second target beyond the ISP's PPPoE endpoint (empty = none).\nSECONDARY_IP=\"{}\"",
+        settings.secondary_ip.map(|i| i.to_string()).unwrap_or_default()
+    );
     o.push_str("PROBES=10\nINTERVAL=0.5\n");
     o.push_str("LOSS_WARN=10\nLOSS_DOWN=20\nRTT_WARN_MS=200\nRTT_DOWN_MS=500\n");
-    let alert = s
-        .host
-        .as_ref()
-        .and_then(|h| h.wan_monitor.alert_command.clone())
-        .unwrap_or_default();
-    o.push_str(
-        "# Run on every state change as: sh -c \"$ALERT_CMD\" wan-monitor OLD NEW LOSS% RTT_MS\n",
+    let _ = writeln!(
+        o,
+        "# Rounds in a row that must disagree with the current state before it changes.\nCONSECUTIVE={}",
+        settings.consecutive.unwrap_or(WAN_MONITOR_CONSECUTIVE)
     );
-    let _ = writeln!(o, "ALERT_CMD='{alert}'");
+    o.push_str("# Run on every state change as:\n#   sh -c \"$ALERT_CMD\" wan-monitor OLD NEW LOSS% RTT_MS FAILED_TARGETS\n");
+    let _ = writeln!(
+        o,
+        "ALERT_CMD='{}'",
+        settings.alert_command.unwrap_or_default()
+    );
     o
 }
 
@@ -1235,24 +1257,47 @@ fn wan_monitor_script() -> String {
     let _ = writeln!(o, "STATE_FILE=\"{WAN_MONITOR_STATE}\"");
     o.push_str(
         r#"# WAN monitor (dpinger replacement), run by panoptikon-gw-wan-monitor.timer.
-# Pings the monitor address through the WAN interface, classifies the link as
-# up / degraded / down by loss and average latency, writes STATE_FILE (JSON
-# for Panoptikon, atomically) and runs ALERT_CMD when the state changes.
+# Each round pings the monitor address (default: the PPPoE peer) and, if set,
+# a second target beyond the ISP through the WAN interface, and classifies
+# the link as up / degraded / down by loss and average latency (the worse
+# target wins). The state changes only after CONSECUTIVE rounds in a row
+# disagree with it. Writes STATE_FILE (JSON for Panoptikon, atomically) and
+# runs ALERT_CMD on a change, naming the failed target(s).
 set -u
 IFACE="ppp0"
 MONITOR_IP=""
+SECONDARY_IP=""
 PROBES=10
 INTERVAL=0.5
 LOSS_WARN=10
 LOSS_DOWN=20
 RTT_WARN_MS=200
 RTT_DOWN_MS=500
+CONSECUTIVE=3
 ALERT_CMD=""
 # shellcheck disable=SC1090
 [ -r "$CONF" ] && . "$CONF"
 
 log() { logger -t panoptikon-wan-monitor -- "$*"; }
 num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+rank() { case "$1" in up) echo 0 ;; degraded) echo 1 ;; *) echo 2 ;; esac; }
+classify() {
+	if [ "$1" -ge "$LOSS_DOWN" ] || [ "$2" -ge "$RTT_DOWN_MS" ]; then echo down
+	elif [ "$1" -ge "$LOSS_WARN" ] || [ "$2" -ge "$RTT_WARN_MS" ]; then echo degraded
+	else echo up
+	fi
+}
+# probe IP: sets p_loss, p_rtt, p_state
+probe() {
+	out=$(ping -n -q -I "$IFACE" -c "$PROBES" -i "$INTERVAL" -W 2 "$1" 2>&1)
+	p_loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n 1)
+	p_rtt=$(printf '%s\n' "$out" | sed -n 's/^rtt [^=]*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p' | head -n 1)
+	p_loss=$(num "${p_loss%%.*}" 100)
+	p_rtt=$(num "${p_rtt%%.*}" 0)
+	p_state=$(classify "$p_loss" "$p_rtt")
+}
+CONSECUTIVE=$(num "$CONSECUTIVE" 3)
+[ "$CONSECUTIVE" -ge 1 ] || CONSECUTIVE=1
 
 now=$(date +%s)
 target="$MONITOR_IP"
@@ -1262,44 +1307,62 @@ if [ -z "$target" ]; then
 fi
 loss=100
 rtt=0
+failed=""
 if [ -z "$target" ] || ! ip link show dev "$IFACE" >/dev/null 2>&1; then
-	reason="$IFACE is down or has no peer"
+	raw=down
+	failed="peer=${target:-none}"
 else
-	out=$(ping -n -q -I "$IFACE" -c "$PROBES" -i "$INTERVAL" -W 2 "$target" 2>&1)
-	loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n 1)
-	rtt=$(printf '%s\n' "$out" | sed -n 's/^rtt [^=]*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p' | head -n 1)
-	loss=$(num "${loss%%.*}" 100)
-	rtt=$(num "${rtt%%.*}" 0)
-	reason="loss ${loss}% rtt ${rtt}ms"
-fi
-if [ "$loss" -ge "$LOSS_DOWN" ] || [ "$rtt" -ge "$RTT_DOWN_MS" ]; then
-	new=down
-elif [ "$loss" -ge "$LOSS_WARN" ] || [ "$rtt" -ge "$RTT_WARN_MS" ]; then
-	new=degraded
-else
-	new=up
+	probe "$target"
+	raw=$p_state; loss=$p_loss; rtt=$p_rtt
+	[ "$raw" = up ] || failed="peer=$target"
+	if [ -n "$SECONDARY_IP" ]; then
+		probe "$SECONDARY_IP"
+		if [ "$p_state" != up ]; then
+			failed="${failed:+$failed,}secondary=$SECONDARY_IP"
+		fi
+		if [ "$(rank "$p_state")" -gt "$(rank "$raw")" ]; then
+			raw=$p_state; loss=$p_loss; rtt=$p_rtt
+		fi
+	fi
 fi
 
+# Previous state and hysteresis counter.
 old=unknown
 since=$now
+pending=""
+count=0
 if [ -r "$STATE_FILE" ]; then
 	prev=$(sed -n 's/.*"state": *"\([a-z]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
 	prev_since=$(sed -n 's/.*"since": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
+	prev_count=$(sed -n 's/.*"pending_count": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
 	[ -n "$prev" ] && old=$prev
-	[ "$old" = "$new" ] && [ -n "$prev_since" ] && since=$prev_since
+	[ -n "$prev_since" ] && since=$prev_since
+	count=$(num "$prev_count" 0)
+fi
+if [ "$old" = unknown ]; then
+	new=$raw; since=$now; count=0
+elif [ "$raw" = "$old" ]; then
+	new=$old; count=0
+else
+	count=$((count + 1))
+	if [ "$count" -ge "$CONSECUTIVE" ]; then
+		new=$raw; since=$now; count=0
+	else
+		new=$old; pending=$raw
+	fi
 fi
 
 mkdir -p "${STATE_FILE%/*}" || exit 1
 tmp=$(mktemp "$STATE_FILE.XXXXXX") || exit 1
-printf '{"state": "%s", "since": %s, "checked_at": %s, "interface": "%s", "monitor_ip": "%s", "loss_percent": %s, "rtt_avg_ms": %s, "previous_state": "%s"}\n' \
-	"$new" "$since" "$now" "$IFACE" "$target" "$loss" "$rtt" "$old" > "$tmp"
+printf '{"state": "%s", "since": %s, "checked_at": %s, "interface": "%s", "monitor_ip": "%s", "secondary_ip": "%s", "loss_percent": %s, "rtt_avg_ms": %s, "failed_targets": "%s", "previous_state": "%s", "pending_state": "%s", "pending_count": %s, "consecutive": %s}\n' \
+	"$new" "$since" "$now" "$IFACE" "$target" "$SECONDARY_IP" "$loss" "$rtt" "$failed" "$old" "$pending" "$count" "$CONSECUTIVE" > "$tmp"
 chmod 0644 "$tmp"
 mv -f "$tmp" "$STATE_FILE"
 
 if [ "$old" != "$new" ]; then
-	log "WAN $old -> $new ($reason, monitor ${target:-none})"
+	log "WAN $old -> $new (loss ${loss}% rtt ${rtt}ms; failed: ${failed:-none})"
 	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
-		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" ||
+		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" ||
 			log "alert command failed"
 	fi
 fi
@@ -1321,19 +1384,27 @@ fn wan_monitor_units() -> (String, String) {
 
 // ---------------------------------------------------------------- systemd ordering
 
-/// The WAN never comes up without the firewall: ppp@wan requires nftables.
+/// The WAN never runs without the firewall: ppp@wan is bound to nftables.
 fn ppp_wan_dropin() -> String {
     format!(
-        "# {HEADER}\n# Never bring the WAN up without the firewall: if nftables.service fails,\n# ppp@wan does not start.\n[Unit]\nRequires=nftables.service\nAfter=nftables.service\n"
+        "# {HEADER}\n# Never run the WAN without the firewall: if nftables.service fails, ppp@wan\n# does not start; when nftables stops (for any reason), ppp@wan stops with it.\n[Unit]\nBindsTo=nftables.service\nAfter=nftables.service\n"
     )
 }
 
 /// nftables loads before any interface is configured (Debian already orders
 /// it before network-pre.target; stated here so the gateway does not depend
-/// on the package default).
+/// on the package default), and starting it brings the WAN back.
 fn nftables_dropin() -> String {
     format!(
-        "# {HEADER}\n# Load the ruleset before networking and before the WAN.\n[Unit]\nDefaultDependencies=no\nWants=network-pre.target\nBefore=network-pre.target ppp@wan.service\n"
+        "# {HEADER}\n# Load the ruleset before networking and before the WAN. Starting nftables also\n# starts ppp@wan (Wants=), so `systemctl stop nftables; systemctl start nftables`\n# restores the WAN; ppp@wan stays bound to nftables (its BindsTo=), so the\n# WAN still never runs without the firewall.\n[Unit]\nDefaultDependencies=no\nWants=network-pre.target ppp@wan.service\nBefore=network-pre.target ppp@wan.service\n"
+    )
+}
+
+/// Directories that must exist before the daemons start (created at boot by
+/// systemd-tmpfiles-setup.service; `apply` runs systemd-tmpfiles too).
+fn tmpfiles() -> String {
+    format!(
+        "# {HEADER}\n# unbound includes {DHCP_DYNAMIC_DIR}/*.conf and fails to start if the directory\n# is missing. Written by dhcp-event (root), read by unbound.\nd {DHCP_DYNAMIC_DIR} 0755 root root -\n# WAN monitor state for Panoptikon.\nd /var/lib/panoptikon-gw 0755 root root -\n# apply/confirm transactions (backups of config files).\nd /var/lib/panoptikon-gw/apply 0700 root root -\n"
     )
 }
 
@@ -1393,5 +1464,12 @@ mod tests {
         let long = format!("{} tail", "word ".repeat(30));
         let c = clean(&long);
         assert!(c.ends_with("word...") && c.len() <= 100, "{c}");
+        let dotted = format!(
+            "{} (renamed from host/.44 2026-08-28). And more text after it",
+            "x".repeat(50)
+        );
+        let c = clean(&dotted);
+        assert!(!c.contains("...."), "{c}");
+        assert!(c.ends_with("...") && c.len() <= 100, "{c}");
     }
 }

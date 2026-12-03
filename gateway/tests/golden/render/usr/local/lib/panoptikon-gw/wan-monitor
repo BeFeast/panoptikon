@@ -3,24 +3,47 @@
 CONF="/etc/panoptikon-gw/wan-monitor.conf"
 STATE_FILE="/var/lib/panoptikon-gw/wan-monitor.json"
 # WAN monitor (dpinger replacement), run by panoptikon-gw-wan-monitor.timer.
-# Pings the monitor address through the WAN interface, classifies the link as
-# up / degraded / down by loss and average latency, writes STATE_FILE (JSON
-# for Panoptikon, atomically) and runs ALERT_CMD when the state changes.
+# Each round pings the monitor address (default: the PPPoE peer) and, if set,
+# a second target beyond the ISP through the WAN interface, and classifies
+# the link as up / degraded / down by loss and average latency (the worse
+# target wins). The state changes only after CONSECUTIVE rounds in a row
+# disagree with it. Writes STATE_FILE (JSON for Panoptikon, atomically) and
+# runs ALERT_CMD on a change, naming the failed target(s).
 set -u
 IFACE="ppp0"
 MONITOR_IP=""
+SECONDARY_IP=""
 PROBES=10
 INTERVAL=0.5
 LOSS_WARN=10
 LOSS_DOWN=20
 RTT_WARN_MS=200
 RTT_DOWN_MS=500
+CONSECUTIVE=3
 ALERT_CMD=""
 # shellcheck disable=SC1090
 [ -r "$CONF" ] && . "$CONF"
 
 log() { logger -t panoptikon-wan-monitor -- "$*"; }
 num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+rank() { case "$1" in up) echo 0 ;; degraded) echo 1 ;; *) echo 2 ;; esac; }
+classify() {
+	if [ "$1" -ge "$LOSS_DOWN" ] || [ "$2" -ge "$RTT_DOWN_MS" ]; then echo down
+	elif [ "$1" -ge "$LOSS_WARN" ] || [ "$2" -ge "$RTT_WARN_MS" ]; then echo degraded
+	else echo up
+	fi
+}
+# probe IP: sets p_loss, p_rtt, p_state
+probe() {
+	out=$(ping -n -q -I "$IFACE" -c "$PROBES" -i "$INTERVAL" -W 2 "$1" 2>&1)
+	p_loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n 1)
+	p_rtt=$(printf '%s\n' "$out" | sed -n 's/^rtt [^=]*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p' | head -n 1)
+	p_loss=$(num "${p_loss%%.*}" 100)
+	p_rtt=$(num "${p_rtt%%.*}" 0)
+	p_state=$(classify "$p_loss" "$p_rtt")
+}
+CONSECUTIVE=$(num "$CONSECUTIVE" 3)
+[ "$CONSECUTIVE" -ge 1 ] || CONSECUTIVE=1
 
 now=$(date +%s)
 target="$MONITOR_IP"
@@ -30,44 +53,62 @@ if [ -z "$target" ]; then
 fi
 loss=100
 rtt=0
+failed=""
 if [ -z "$target" ] || ! ip link show dev "$IFACE" >/dev/null 2>&1; then
-	reason="$IFACE is down or has no peer"
+	raw=down
+	failed="peer=${target:-none}"
 else
-	out=$(ping -n -q -I "$IFACE" -c "$PROBES" -i "$INTERVAL" -W 2 "$target" 2>&1)
-	loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n 1)
-	rtt=$(printf '%s\n' "$out" | sed -n 's/^rtt [^=]*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p' | head -n 1)
-	loss=$(num "${loss%%.*}" 100)
-	rtt=$(num "${rtt%%.*}" 0)
-	reason="loss ${loss}% rtt ${rtt}ms"
-fi
-if [ "$loss" -ge "$LOSS_DOWN" ] || [ "$rtt" -ge "$RTT_DOWN_MS" ]; then
-	new=down
-elif [ "$loss" -ge "$LOSS_WARN" ] || [ "$rtt" -ge "$RTT_WARN_MS" ]; then
-	new=degraded
-else
-	new=up
+	probe "$target"
+	raw=$p_state; loss=$p_loss; rtt=$p_rtt
+	[ "$raw" = up ] || failed="peer=$target"
+	if [ -n "$SECONDARY_IP" ]; then
+		probe "$SECONDARY_IP"
+		if [ "$p_state" != up ]; then
+			failed="${failed:+$failed,}secondary=$SECONDARY_IP"
+		fi
+		if [ "$(rank "$p_state")" -gt "$(rank "$raw")" ]; then
+			raw=$p_state; loss=$p_loss; rtt=$p_rtt
+		fi
+	fi
 fi
 
+# Previous state and hysteresis counter.
 old=unknown
 since=$now
+pending=""
+count=0
 if [ -r "$STATE_FILE" ]; then
 	prev=$(sed -n 's/.*"state": *"\([a-z]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
 	prev_since=$(sed -n 's/.*"since": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
+	prev_count=$(sed -n 's/.*"pending_count": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
 	[ -n "$prev" ] && old=$prev
-	[ "$old" = "$new" ] && [ -n "$prev_since" ] && since=$prev_since
+	[ -n "$prev_since" ] && since=$prev_since
+	count=$(num "$prev_count" 0)
+fi
+if [ "$old" = unknown ]; then
+	new=$raw; since=$now; count=0
+elif [ "$raw" = "$old" ]; then
+	new=$old; count=0
+else
+	count=$((count + 1))
+	if [ "$count" -ge "$CONSECUTIVE" ]; then
+		new=$raw; since=$now; count=0
+	else
+		new=$old; pending=$raw
+	fi
 fi
 
 mkdir -p "${STATE_FILE%/*}" || exit 1
 tmp=$(mktemp "$STATE_FILE.XXXXXX") || exit 1
-printf '{"state": "%s", "since": %s, "checked_at": %s, "interface": "%s", "monitor_ip": "%s", "loss_percent": %s, "rtt_avg_ms": %s, "previous_state": "%s"}\n' \
-	"$new" "$since" "$now" "$IFACE" "$target" "$loss" "$rtt" "$old" > "$tmp"
+printf '{"state": "%s", "since": %s, "checked_at": %s, "interface": "%s", "monitor_ip": "%s", "secondary_ip": "%s", "loss_percent": %s, "rtt_avg_ms": %s, "failed_targets": "%s", "previous_state": "%s", "pending_state": "%s", "pending_count": %s, "consecutive": %s}\n' \
+	"$new" "$since" "$now" "$IFACE" "$target" "$SECONDARY_IP" "$loss" "$rtt" "$failed" "$old" "$pending" "$count" "$CONSECUTIVE" > "$tmp"
 chmod 0644 "$tmp"
 mv -f "$tmp" "$STATE_FILE"
 
 if [ "$old" != "$new" ]; then
-	log "WAN $old -> $new ($reason, monitor ${target:-none})"
+	log "WAN $old -> $new (loss ${loss}% rtt ${rtt}ms; failed: ${failed:-none})"
 	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
-		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" ||
+		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" ||
 			log "alert command failed"
 	fi
 fi

@@ -68,9 +68,17 @@ pub struct Host {
 #[serde(deny_unknown_fields)]
 pub struct WanMonitorSettings {
     /// Shell command run on every state change with arguments
-    /// `<old-state> <new-state> <loss-percent> <avg-rtt-ms>`.
+    /// `<old-state> <new-state> <loss-percent> <avg-rtt-ms> <failed-targets>`.
     #[serde(default)]
     pub alert_command: Option<String>,
+    /// Second target beyond the ISP's PPPoE endpoint (e.g. a public IP), to
+    /// catch outages in the ISP core while the PPPoE session stays up.
+    #[serde(default)]
+    pub secondary_ip: Option<std::net::Ipv4Addr>,
+    /// Consecutive rounds that must disagree with the current state before it
+    /// changes (and alerts). Default 3; 1 disables the hysteresis.
+    #[serde(default)]
+    pub consecutive: Option<u8>,
 }
 
 /// Default Linux NIC names of the Debian 13 gateway VM (predictable names).

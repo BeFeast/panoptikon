@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::import::sha256_hex;
-use crate::render::{CUSTOM_OPTIONS_PATH, DHCP_DYNAMIC_DIR, DHCP_STATIC_PATH, TRUST_ANCHOR};
+use crate::render::TRUST_ANCHOR;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -216,51 +216,133 @@ fn shell_scripts(root: &Path) -> Result<Status> {
 const ROOT_DS: &str =
     ". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n";
 
+/// Directories the stock Debian AppArmor profile of unbound can read.
+const UNBOUND_READABLE: &[&str] = &["/etc/unbound/", "/var/lib/unbound/"];
+
+/// `d PATH ...` entries of the rendered tmpfiles.d files.
+fn tmpfiles_dirs(root: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root.join("etc/tmpfiles.d")) else {
+        return dirs;
+    };
+    for e in entries.flatten() {
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
+        for line in text.lines() {
+            let mut f = line.split_whitespace();
+            if matches!(f.next(), Some("d") | Some("D")) {
+                if let Some(p) = f.next() {
+                    dirs.push(p.trim_end_matches('/').to_string());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Static checks of unbound's include paths, independent of the host:
+/// every included file must be readable under the AppArmor profile and its
+/// directory must exist before unbound starts (rendered, shipped by the
+/// package, or created by a rendered tmpfiles.d entry).
+fn unbound_include_problems(root: &Path, conf: &str) -> Vec<String> {
+    let tmp_dirs = tmpfiles_dirs(root);
+    let mut problems = Vec::new();
+    for line in conf.lines() {
+        let l = line.trim();
+        let Some(rest) = l
+            .strip_prefix("include-toplevel:")
+            .or_else(|| l.strip_prefix("include:"))
+        else {
+            continue;
+        };
+        let path = rest.trim().trim_matches('"');
+        let Some((dir, name)) = path.rsplit_once('/') else {
+            problems.push(format!("include {path:?} is not an absolute path"));
+            continue;
+        };
+        if !UNBOUND_READABLE.iter().any(|p| path.starts_with(p)) {
+            problems.push(format!(
+                "include {path}: outside {} (the stock AppArmor profile of unbound denies it; unbound would not start)",
+                UNBOUND_READABLE.join(", ")
+            ));
+        }
+        let rel = dir.trim_start_matches('/');
+        let dir_exists = root.join(rel).is_dir()
+            || dir == "/var/lib/unbound"
+            || dir == "/etc/unbound"
+            || dir == "/etc/unbound/unbound.conf.d"
+            || tmp_dirs.iter().any(|d| d == dir);
+        if !dir_exists {
+            problems.push(format!(
+                "include {path}: directory {dir} is neither rendered, shipped by the unbound package, nor created by a rendered tmpfiles.d entry (unbound fails on a missing directory)"
+            ));
+        }
+        let globbed = name.contains(['*', '?', '[']);
+        if !globbed && !root.join(path.trim_start_matches('/')).is_file() {
+            problems.push(format!("include {path}: file is not rendered"));
+        }
+    }
+    problems
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let to = dst.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &to)?;
+        } else {
+            std::fs::copy(e.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
 fn unbound(root: &Path) -> Result<Status> {
     let main = root.join("etc/unbound/unbound.conf.d/panoptikon.conf");
     if !main.is_file() {
         return Ok(Status::NotApplicable);
     }
+    let conf = std::fs::read_to_string(&main)?;
+    let problems = unbound_include_problems(root, &conf);
+    if !problems.is_empty() {
+        return Ok(Status::Fail(problems.join("\n")));
+    }
     let Some(tool) = find_tool("unbound-checkconf") else {
         return Ok(Status::SkippedMissingTool("unbound-checkconf".into()));
     };
-    // Check the rendered files in a scratch copy: absolute include paths and
-    // the trust anchor point into the scratch dir, and a wrapper top-level
-    // config disables chroot and privilege drop.
+    // The scratch dir is a fake root holding only what exists on a fresh host
+    // before unbound starts: the rendered /etc/unbound tree, the package's
+    // /var/lib/unbound (with a trust anchor) and the directories of the
+    // rendered tmpfiles.d entries. Nothing else is created, so an include of
+    // a directory nobody creates fails here as it would on the host.
     let scratch = Scratch::new()?;
     let dir = &scratch.0;
     let dir_s = dir.to_string_lossy();
-    std::fs::create_dir(dir.join("dynamic"))?;
-    let rewrite = |text: String| -> String {
-        // The runtime directory stays empty: unbound must start before
-        // dnsmasq has registered anything (the glob matches no file).
-        text.replace(DHCP_STATIC_PATH, &format!("{dir_s}/dhcp-static.conf"))
-            .replace(DHCP_DYNAMIC_DIR, &format!("{dir_s}/dynamic"))
-            .replace(CUSTOM_OPTIONS_PATH, &format!("{dir_s}/custom-options.conf"))
-            .replace(TRUST_ANCHOR, &format!("{dir_s}/root.key"))
-    };
-    std::fs::write(
-        dir.join("panoptikon.conf"),
-        rewrite(std::fs::read_to_string(&main)?),
-    )?;
-    for (src, dst) in [
-        (
-            "etc/unbound/panoptikon/dhcp-static.conf",
-            "dhcp-static.conf",
-        ),
-        (
-            "etc/unbound/panoptikon/custom-options.conf",
-            "custom-options.conf",
-        ),
-    ] {
-        let p = root.join(src);
-        if p.is_file() {
-            std::fs::copy(&p, dir.join(dst))?;
+    copy_tree(&root.join("etc/unbound"), &dir.join("etc/unbound"))?;
+    std::fs::create_dir_all(dir.join("var/lib/unbound"))?;
+    for d in tmpfiles_dirs(root) {
+        if UNBOUND_READABLE
+            .iter()
+            .any(|p| format!("{d}/").starts_with(p))
+        {
+            std::fs::create_dir_all(dir.join(d.trim_start_matches('/')))?;
         }
     }
-    std::fs::write(dir.join("root.key"), ROOT_DS)?;
+    std::fs::write(dir.join(TRUST_ANCHOR.trim_start_matches('/')), ROOT_DS)?;
+    let rewritten = conf
+        .replace("\"/etc/unbound/", &format!("\"{dir_s}/etc/unbound/"))
+        .replace(
+            "\"/var/lib/unbound/",
+            &format!("\"{dir_s}/var/lib/unbound/"),
+        );
+    let conf_path = dir.join("etc/unbound/unbound.conf.d/panoptikon.conf");
+    std::fs::write(&conf_path, rewritten)?;
     let wrapper = format!(
-        "server:\n\tchroot: \"\"\n\tusername: \"\"\n\tdirectory: \"{dir_s}\"\n\tpidfile: \"\"\n\tuse-syslog: no\ninclude-toplevel: \"{dir_s}/panoptikon.conf\"\n"
+        "server:\n\tchroot: \"\"\n\tusername: \"\"\n\tdirectory: \"{dir_s}\"\n\tpidfile: \"\"\n\tuse-syslog: no\ninclude-toplevel: \"{}\"\n",
+        conf_path.display()
     );
     let wrapper_path = dir.join("unbound.conf");
     std::fs::write(&wrapper_path, wrapper)?;

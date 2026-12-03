@@ -105,7 +105,15 @@ fn safe_rel(p: &str) -> Result<&str> {
     Ok(p)
 }
 
-/// (path, mode) of every file in a rendered tree's MANIFEST.json.
+/// Secret templates (`*.template`, `{{infisical://...}}` placeholders) are
+/// never installed: filling them is the deploy step's job, and `apply` must
+/// not put placeholder files next to real secrets.
+pub fn is_template(path: &str) -> bool {
+    path.ends_with(".template")
+}
+
+/// (path, mode) of every installable file in a rendered tree's MANIFEST.json
+/// (templates excluded).
 fn manifest_files(rendered: &Path) -> Result<Vec<(String, u32)>> {
     let raw = std::fs::read(rendered.join("MANIFEST.json")).context("reading MANIFEST.json")?;
     let v: Value = serde_json::from_slice(&raw).context("MANIFEST.json is not JSON")?;
@@ -114,6 +122,9 @@ fn manifest_files(rendered: &Path) -> Result<Vec<(String, u32)>> {
         let path = safe_rel(f["path"].as_str().unwrap_or_default())?.to_string();
         let mode = u32::from_str_radix(f["mode"].as_str().unwrap_or("0644"), 8)
             .map_err(|_| anyhow!("{path}: bad mode in MANIFEST.json"))?;
+        if is_template(&path) {
+            continue;
+        }
         out.push((path, mode));
     }
     Ok(out)
@@ -235,6 +246,14 @@ pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     let mut a = Vec::new();
     if any(&|p| p.starts_with("etc/systemd/")) {
         a.push(cmd(&["systemctl", "daemon-reload"]));
+    }
+    // Directories unbound includes must exist before it restarts.
+    if any(&|p| p.starts_with("etc/tmpfiles.d/") || p.starts_with("etc/unbound/")) {
+        a.push(cmd(&[
+            "sh",
+            "-c",
+            "[ ! -f /etc/tmpfiles.d/panoptikon-gw.conf ] || systemd-tmpfiles --create /etc/tmpfiles.d/panoptikon-gw.conf",
+        ]));
     }
     if any(&|p| p == "etc/nftables.conf") {
         a.push(cmd(&["nft", "-f", "/etc/nftables.conf"]));
@@ -568,6 +587,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn templates_are_not_installable() {
+        assert!(is_template("etc/ppp/chap-secrets.template"));
+        assert!(!is_template("etc/ppp/peers/wan"));
+    }
+
+    #[test]
     fn unsafe_paths_are_refused() {
         assert!(safe_rel("etc/x").is_ok());
         assert!(safe_rel("/etc/x").is_err());
@@ -592,6 +617,7 @@ mod tests {
             a,
             vec![
                 "systemctl daemon-reload",
+                "sh -c [ ! -f /etc/tmpfiles.d/panoptikon-gw.conf ] || systemd-tmpfiles --create /etc/tmpfiles.d/panoptikon-gw.conf",
                 "nft -f /etc/nftables.conf",
                 "systemctl try-restart unbound.service",
                 "systemctl try-restart ppp@wan.service",
