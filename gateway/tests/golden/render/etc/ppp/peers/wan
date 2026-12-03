@@ -16,6 +16,8 @@ maxfail 0
 holdoff 5
 defaultroute
 noipdefault
+# IPv6 is off (sysctl); do not negotiate IPv6CP.
+noipv6
 # DNS comes from the configured resolver, not from the ISP.
 mtu 1492
 mru 1492

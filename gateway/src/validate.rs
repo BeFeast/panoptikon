@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::import::sha256_hex;
-use crate::render::{CUSTOM_OPTIONS_PATH, DHCP_NAMES_PATH, TRUST_ANCHOR};
+use crate::render::{CUSTOM_OPTIONS_PATH, DHCP_DYNAMIC_DIR, DHCP_STATIC_PATH, TRUST_ANCHOR};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -184,6 +184,7 @@ fn shell_scripts(root: &Path) -> Result<Status> {
     let scripts = [
         "usr/local/lib/panoptikon-gw/dhcp-event",
         "usr/local/lib/panoptikon-gw/ddns-update",
+        "usr/local/lib/panoptikon-gw/wan-monitor",
         "etc/ppp/ip-up.d/50-ddns",
     ];
     let present: Vec<PathBuf> = scripts
@@ -229,8 +230,12 @@ fn unbound(root: &Path) -> Result<Status> {
     let scratch = Scratch::new()?;
     let dir = &scratch.0;
     let dir_s = dir.to_string_lossy();
+    std::fs::create_dir(dir.join("dynamic"))?;
     let rewrite = |text: String| -> String {
-        text.replace(DHCP_NAMES_PATH, &format!("{dir_s}/dhcp-names.conf"))
+        // The runtime directory stays empty: unbound must start before
+        // dnsmasq has registered anything (the glob matches no file).
+        text.replace(DHCP_STATIC_PATH, &format!("{dir_s}/dhcp-static.conf"))
+            .replace(DHCP_DYNAMIC_DIR, &format!("{dir_s}/dynamic"))
             .replace(CUSTOM_OPTIONS_PATH, &format!("{dir_s}/custom-options.conf"))
             .replace(TRUST_ANCHOR, &format!("{dir_s}/root.key"))
     };
@@ -239,7 +244,10 @@ fn unbound(root: &Path) -> Result<Status> {
         rewrite(std::fs::read_to_string(&main)?),
     )?;
     for (src, dst) in [
-        ("etc/unbound/panoptikon/dhcp-names.conf", "dhcp-names.conf"),
+        (
+            "etc/unbound/panoptikon/dhcp-static.conf",
+            "dhcp-static.conf",
+        ),
         (
             "etc/unbound/panoptikon/custom-options.conf",
             "custom-options.conf",

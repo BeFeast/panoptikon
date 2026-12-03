@@ -23,6 +23,58 @@ use crate::xml::{check_children, el, elements, els, has, node_text, opt_txt, txt
 #[derive(Debug, Default, Clone)]
 pub struct ImportOptions {}
 
+/// Free-text description: pfSense stores HTML entities (`&mdash;`, `&amp;`).
+fn descr(n: XNode<'_>, name: &str) -> Option<String> {
+    opt_txt(n, name).map(|t| decode_entities(&t))
+}
+
+/// Decode the HTML entities pfSense writes into descriptions.
+pub fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let end = tail.find(';').filter(|e| *e <= 10);
+        let decoded = end.and_then(|e| {
+            let ent = &tail[1..e];
+            let named = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" => Some(' '),
+                "mdash" | "ndash" | "minus" => Some('-'),
+                "hellip" => Some('.'),
+                _ => None,
+            };
+            named
+                .or_else(|| {
+                    let num = ent.strip_prefix('#')?;
+                    let code = match num.strip_prefix(['x', 'X']) {
+                        Some(h) => u32::from_str_radix(h, 16).ok()?,
+                        None => num.parse().ok()?,
+                    };
+                    char::from_u32(code)
+                })
+                .map(|c| (c, e))
+        });
+        match decoded {
+            Some((c, e)) => {
+                out.push(c);
+                rest = &tail[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -1137,7 +1189,7 @@ impl<'a> Importer<'a, '_> {
             mac,
             ip,
             hostname: opt_txt(m, "hostname").map(|h| h.to_ascii_lowercase()),
-            description: opt_txt(m, "descr"),
+            description: descr(m, "descr"),
             default_lease_secs: self.secs(m, &who, "defaultleasetime"),
             max_lease_secs: self.secs(m, &who, "maxleasetime"),
             from_overlay: false,
@@ -1167,6 +1219,7 @@ impl<'a> Importer<'a, '_> {
             register_dhcp: false,
             register_dhcp_static: false,
             register_system_host: false,
+            rebind_protection: true,
             system_domain_local_zone_type: "transparent".into(),
             upstream_servers: upstream.clone(),
             host_overrides: Vec::new(),
@@ -1286,6 +1339,10 @@ impl<'a> Importer<'a, '_> {
             register_dhcp: has(u, "regdhcp"),
             register_dhcp_static: has(u, "regdhcpstatic"),
             register_system_host: !has(u, "disable_auto_added_host_entries"),
+            rebind_protection: !self
+                .section("system")
+                .and_then(|s| el(s, "webgui"))
+                .is_some_and(|w| has(w, "nodnsrebindcheck")),
             system_domain_local_zone_type: zone_type,
             upstream_servers: upstream,
             host_overrides,
@@ -1345,7 +1402,7 @@ impl<'a> Importer<'a, '_> {
                 aliases.push(HostAlias {
                     host: txt(item, "host").to_ascii_lowercase(),
                     domain: txt(item, "domain").to_ascii_lowercase(),
-                    description: opt_txt(item, "description"),
+                    description: descr(item, "description"),
                 });
             }
         }
@@ -1354,7 +1411,7 @@ impl<'a> Importer<'a, '_> {
             host,
             domain,
             ips,
-            description: opt_txt(h, "descr"),
+            description: descr(h, "descr"),
             aliases,
         })
     }
@@ -1542,7 +1599,7 @@ impl<'a> Importer<'a, '_> {
             protocol,
             source_port,
             static_port: has(r, "staticnatport"),
-            description: opt_txt(r, "descr"),
+            description: descr(r, "descr"),
         })
     }
 
@@ -1633,7 +1690,7 @@ impl<'a> Importer<'a, '_> {
             external_port: ext?,
             target: target?,
             target_port: local?,
-            description: opt_txt(r, "descr"),
+            description: descr(r, "descr"),
         })
     }
 
@@ -1731,5 +1788,20 @@ impl<'a> Importer<'a, '_> {
         }
         out.sort_by_key(|d| d.record_name());
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_entities;
+
+    #[test]
+    fn entities() {
+        assert_eq!(decode_entities("A &mdash; B &amp; C"), "A - B & C");
+        assert_eq!(decode_entities("&#39;x&#x27; &quot;q&quot;"), "'x' \"q\"");
+        assert_eq!(
+            decode_entities("AT&T & co; &unknown; &"),
+            "AT&T & co; &unknown; &"
+        );
     }
 }

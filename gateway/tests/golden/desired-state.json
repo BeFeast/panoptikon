@@ -3,7 +3,7 @@
   "source": {
     "kind": "pfsense-config-xml",
     "pfsense_config_version": "24.0",
-    "config_sha256": "ae8d05584b15b134fb13b5964c84e104cce017fb86c3803dd62f0fab29363017",
+    "config_sha256": "a7c9d72256d6eff9fd1ad65053e73e9f7d5cc7b75f32f233486d31e70b4dd89f",
     "api_cross_checked": [
       "firewall_nat_outbound_mode.json",
       "firewall_nat_port_forwards.json",
@@ -115,12 +115,31 @@
     "register_dhcp": true,
     "register_dhcp_static": true,
     "register_system_host": true,
+    "rebind_protection": true,
     "system_domain_local_zone_type": "transparent",
     "upstream_servers": [
       "1.1.1.1",
       "1.0.0.1"
     ],
     "host_overrides": [
+      {
+        "host": "alpha",
+        "domain": "example.test",
+        "ips": [
+          "10.99.0.30"
+        ],
+        "description": "Proxy & first name on its address",
+        "aliases": []
+      },
+      {
+        "host": "grafana",
+        "domain": "home.example.test",
+        "ips": [
+          "10.99.0.30"
+        ],
+        "description": "Dashboards - behind the proxy",
+        "aliases": []
+      },
       {
         "host": "ingress",
         "domain": "example.test",

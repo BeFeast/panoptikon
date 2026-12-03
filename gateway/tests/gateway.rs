@@ -249,7 +249,7 @@ fn fixture_imports_with_expected_warnings() {
     assert_eq!(vpn.source, "10.99.0.10/32");
     assert_eq!(vpn.source_port, Some(41641));
     assert!(vpn.static_port);
-    assert_eq!(state.dns.host_overrides.len(), 5);
+    assert_eq!(state.dns.host_overrides.len(), 7);
     let web = state
         .dns
         .host_overrides
@@ -570,7 +570,7 @@ fn every_configured_item_is_rendered() {
     let state = merged_fixture();
     let files = rendered();
     let unbound = content(&files, "etc/unbound/unbound.conf.d/panoptikon.conf");
-    let names = content(&files, "etc/unbound/panoptikon/dhcp-names.conf");
+    let names = content(&files, "etc/unbound/panoptikon/dhcp-static.conf");
     let custom = content(&files, "etc/unbound/panoptikon/custom-options.conf");
     let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
     let nft = content(&files, "etc/nftables.conf");
@@ -581,7 +581,7 @@ fn every_configured_item_is_rendered() {
             let rr = if ip.is_ipv4() { "A" } else { "AAAA" };
             assert!(unbound.contains(&format!("local-data: \"{}. {rr} {ip}\"", h.fqdn())));
             assert!(
-                unbound.contains(&format!("local-data-ptr: \"{ip} {}.\"", h.fqdn())),
+                all_dns.contains(&format!("local-data-ptr: \"{ip} ")),
                 "PTR for host override {} {ip}",
                 h.fqdn()
             );
@@ -902,7 +902,7 @@ fn overlay_reservations() {
     ), "{dnsmasq}");
     assert!(dnsmasq
         .contains("# overlay (not in pfSense)\ndhcp-host=aa:bb:cc:00:02:02,10.99.0.14,sensor-1\n"));
-    let names = content(&files, "etc/unbound/panoptikon/dhcp-names.conf");
+    let names = content(&files, "etc/unbound/panoptikon/dhcp-static.conf");
     assert!(names.contains(
         "\t# overlay (not in pfSense)\n\tlocal-data: \"camera-1.home.example.test. A 10.99.0.160\""
     ));
@@ -966,15 +966,12 @@ fn dhcp_event_script_behaviour() {
     let files = rendered();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let names = dir.join("dhcp-names.conf");
-    std::fs::write(
-        &names,
-        content(&files, "etc/unbound/panoptikon/dhcp-names.conf"),
-    )
-    .unwrap();
+    // Runtime file: absent until the first registration, in a directory
+    // the script creates itself.
+    let names = dir.join("var/unbound/dhcp-dynamic.conf");
     let script = content(&files, "usr/local/lib/panoptikon-gw/dhcp-event")
         .replace(
-            "NAMES_FILE=\"/etc/unbound/panoptikon/dhcp-names.conf\"",
+            "NAMES_FILE=\"/var/lib/panoptikon-gw/unbound/dhcp-dynamic.conf\"",
             &format!("NAMES_FILE=\"{}\"", names.display()),
         )
         .replace(
@@ -1014,10 +1011,10 @@ fn dhcp_event_script_behaviour() {
             .status()
             .unwrap();
         assert!(st.success(), "{args:?}");
-        std::fs::read_to_string(&names).unwrap()
+        std::fs::read_to_string(&names).unwrap_or_default()
     };
 
-    let before = std::fs::read_to_string(&names).unwrap();
+    let before = "# runtime DHCP registrations, written by dhcp-event only\nserver:\n";
     let a = "local-data: \"laptop.home.example.test. A 10.99.0.120\"";
     let p = "local-data-ptr: \"10.99.0.120 laptop.home.example.test.\"";
     let t = run(&["add", "aa:bb:cc:00:01:01", "10.99.0.120", "Laptop"]);
@@ -1054,11 +1051,24 @@ fn dhcp_event_script_behaviour() {
             "{args:?}"
         );
     }
-    // Release removes A and PTR; the static entries are untouched.
+    // An address with a configured PTR (host override) gets only an A record.
+    let t = run(&["add", "aa:bb:cc:00:01:02", "10.99.0.40", "webclient"]);
+    assert!(
+        t.contains("local-data: \"webclient.home.example.test. A 10.99.0.40\""),
+        "{t}"
+    );
+    assert!(!t.contains("local-data-ptr: \"10.99.0.40 "), "{t}");
+    let t = run(&["del", "aa:bb:cc:00:01:02", "10.99.0.40", "webclient"]);
+    assert!(!t.contains("10.99.0.40"), "{t}");
+    // Release removes A and PTR; only the header is left.
     let t = run(&["del", "aa:bb:cc:00:01:01", "10.99.0.120", "laptop2"]);
     assert!(!t.contains("10.99.0.120"), "{t}");
     assert_eq!(t, before);
     let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        !log.contains("40.0.99.10.in-addr.arpa"),
+        "a configured PTR must not be touched: {log}"
+    );
     assert!(
         log.contains("local_data laptop.home.example.test. A 10.99.0.120"),
         "{log}"
@@ -1202,4 +1212,471 @@ fn cli_end_to_end() {
     assert_eq!(out.status.code(), Some(2));
     assert!(!vlan_out.exists());
     assert!(String::from_utf8_lossy(&out.stderr).contains("ERROR"));
+}
+
+// ------------------------------------------------------------------ review 2026-12-03
+
+fn ptr_lines(files: &[RenderedFile]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .flat_map(|f| f.content.lines())
+        .filter_map(|l| l.trim().strip_prefix("local-data-ptr: \""))
+        .map(|l| {
+            let l = l.trim_end_matches('"');
+            let (ip, name) = l.split_once(' ').unwrap();
+            (ip.to_string(), name.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn one_ptr_per_address() {
+    let files = rendered();
+    let ptrs = ptr_lines(&files);
+    let mut seen = std::collections::BTreeMap::new();
+    for (ip, name) in &ptrs {
+        assert!(
+            seen.insert(ip.clone(), name.clone()).is_none(),
+            "two PTRs for {ip}"
+        );
+    }
+    // Three overrides share 10.99.0.30: the first by FQDN wins, as in pfSense.
+    assert_eq!(seen["10.99.0.30"], "alpha.example.test.");
+    // A host override owns the PTR over the static DHCP name on the same IP.
+    assert_eq!(seen["10.99.0.10"], "nas.home.example.test.");
+    assert_eq!(seen["10.99.0.1"], "gw.home.example.test.");
+    assert_eq!(seen["10.99.0.12"], "tv.home.example.test.");
+    // The other names still have their A records.
+    let unbound = content(&files, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    for n in ["ingress.example.test", "grafana.home.example.test"] {
+        assert!(
+            unbound.contains(&format!("local-data: \"{n}. A 10.99.0.30\"")),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn dns_rebinding_protection() {
+    let files = rendered();
+    let unbound = content(&files, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    let lines: Vec<&str> = unbound.lines().map(str::trim).collect();
+    // Direction 1: private answers from upstream are stripped.
+    for a in [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "127.0.0.0/8",
+        "::ffff:0:0/96",
+        "fd00::/8",
+        "fe80::/10",
+    ] {
+        assert!(
+            lines.contains(&format!("private-address: {a}").as_str()),
+            "{a}"
+        );
+    }
+    // Direction 2: zones answered here keep private answers (split horizon).
+    for d in [
+        "home.example.test.",
+        "example.test.",
+        "iot.example.test.",
+        "lab.example.test.",
+        "media.example.test.",
+    ] {
+        assert!(
+            lines.contains(&format!("private-domain: \"{d}\"").as_str()),
+            "{d}"
+        );
+    }
+    // Carve-outs sit below a redirect zone that is already a private domain.
+    assert!(!unbound.contains("private-domain: \"direct.lab.example.test.\""));
+
+    // pfSense "disable DNS rebinding checks" turns it off.
+    let xml = fixture_xml().replacen(
+        "<protocol>https</protocol>",
+        "<protocol>https</protocol>\n\t\t\t<nodnsrebindcheck></nodnsrebindcheck>",
+        1,
+    );
+    let (state, _) = import_str(&xml).unwrap();
+    assert!(!state.dns.rebind_protection);
+    let off = render::render(&state, None).unwrap();
+    let u = content(&off, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    assert!(!u.contains("private-address:") && !u.contains("private-domain:"));
+}
+
+#[test]
+fn systemd_ordering_units_and_pppd() {
+    let files = rendered();
+    let dropin = content(
+        &files,
+        "etc/systemd/system/ppp@wan.service.d/10-panoptikon-gw.conf",
+    );
+    assert!(dropin.contains("\nRequires=nftables.service\n"));
+    assert!(dropin.contains("\nAfter=nftables.service\n"));
+    let nft = content(
+        &files,
+        "etc/systemd/system/nftables.service.d/10-panoptikon-gw.conf",
+    );
+    assert!(nft.contains("Before=network-pre.target ppp@wan.service"));
+    let peer = content(&files, "etc/ppp/peers/wan");
+    assert!(peer.lines().any(|l| l == "noipv6"));
+    let manifest: serde_json::Value =
+        serde_json::from_str(content(&files, "MANIFEST.json")).unwrap();
+    let units: Vec<&str> = manifest["units_to_enable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        units,
+        vec![
+            "chrony.service",
+            "dnsmasq.service",
+            "nftables.service",
+            "panoptikon-gw-ddns-force.timer",
+            "panoptikon-gw-ddns.timer",
+            "panoptikon-gw-wan-monitor.timer",
+            "ppp@wan.service",
+            "systemd-resolved.service",
+            "unbound.service",
+        ]
+    );
+    // Every rendered unit or timer that must be enabled exists.
+    for u in units.iter().filter(|u| u.starts_with("panoptikon-gw")) {
+        content(&files, &format!("etc/systemd/system/{u}"));
+    }
+    let nftc = content(&files, "etc/nftables.conf");
+    assert!(nftc.contains("ip saddr 10.99.0.0/24 udp sport 500 udp dport 500 masquerade comment"));
+    let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
+    assert!(dnsmasq.contains("pings only before an OFFER"));
+}
+
+#[test]
+fn comments_decode_html_entities() {
+    let files = rendered();
+    let unbound = content(&files, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    assert!(unbound.contains("# alpha.example.test: Proxy & first name on its address\n"));
+    assert!(unbound.contains("# grafana.home.example.test: Dashboards - behind the proxy\n"));
+    for f in &files {
+        assert!(
+            !f.content.contains("&mdash;") && !f.content.contains("&amp;"),
+            "{}",
+            f.path
+        );
+    }
+}
+
+fn stub_bin(dir: &Path, tools: &[(&str, String)]) -> String {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (tool, body) in tools {
+        let p = bin.join(tool);
+        std::fs::write(&p, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[test]
+fn wan_monitor_behaviour() {
+    if !["sh", "sed", "awk", "mktemp", "timeout", "date"]
+        .iter()
+        .all(|t| have(t))
+    {
+        eprintln!("SKIPPED wan_monitor_behaviour: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let state = dir.join("state/wan-monitor.json");
+    let conf = dir.join("wan-monitor.conf");
+    let alerts = dir.join("alerts.log");
+    // Rendered config with the alert command taken from the overlay.
+    let rendered_conf = content(&files, "etc/panoptikon-gw/wan-monitor.conf");
+    assert!(rendered_conf.contains("MONITOR_IP=\"192.0.2.53\""));
+    assert!(rendered_conf.contains("ALERT_CMD='logger -t gw-alert'"));
+    std::fs::write(
+        &conf,
+        rendered_conf.replace(
+            "ALERT_CMD='logger -t gw-alert'",
+            &format!("ALERT_CMD='echo \"$@\" >> {}'", alerts.display()),
+        ),
+    )
+    .unwrap();
+    let script = content(&files, "usr/local/lib/panoptikon-gw/wan-monitor")
+        .replace(
+            "CONF=\"/etc/panoptikon-gw/wan-monitor.conf\"",
+            &format!("CONF=\"{}\"", conf.display()),
+        )
+        .replace(
+            "STATE_FILE=\"/var/lib/panoptikon-gw/wan-monitor.json\"",
+            &format!("STATE_FILE=\"{}\"", state.display()),
+        );
+    let script_path = dir.join("wan-monitor");
+    std::fs::write(&script_path, script).unwrap();
+    let mode_file = dir.join("ping-mode");
+    let path = stub_bin(
+        dir,
+        &[
+            (
+                "ping",
+                format!(
+                    "#!/bin/sh\ncase \"$(cat {})\" in\n ok) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 9.1/12.7/20.3/2.0 ms' ;;\n slow) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 250.1/260.4/300.3/2.0 ms' ;;\n lossy) echo '10 packets transmitted, 7 received, 30% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 9.1/12.7/20.3/2.0 ms' ;;\n *) echo '10 packets transmitted, 0 received, 100% packet loss, time 4504ms'; exit 1 ;;\nesac\n",
+                    mode_file.display()
+                ),
+            ),
+            ("ip", "#!/bin/sh\nexit 0\n".to_string()),
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let run = |mode: &str| -> serde_json::Value {
+        std::fs::write(&mode_file, mode).unwrap();
+        let st = Command::new("sh")
+            .arg(&script_path)
+            .env("PATH", &path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap()
+    };
+    let v = run("ok");
+    assert_eq!(v["state"], "up");
+    assert_eq!(v["loss_percent"], 0);
+    assert_eq!(v["rtt_avg_ms"], 12);
+    assert_eq!(v["monitor_ip"], "192.0.2.53");
+    let since = v["since"].clone();
+    assert_eq!(
+        run("ok")["since"],
+        since,
+        "since is kept while the state holds"
+    );
+    assert_eq!(run("slow")["state"], "degraded");
+    assert_eq!(run("lossy")["state"], "down");
+    let v = run("dead");
+    assert_eq!(v["state"], "down");
+    assert_eq!(v["loss_percent"], 100);
+    assert_eq!(run("ok")["state"], "up");
+    let log = std::fs::read_to_string(&alerts).unwrap();
+    // unknown->up is not alerted; every later change is, exactly once.
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        vec!["up degraded 0 260", "degraded down 30 12", "down up 0 12"],
+        "{log}"
+    );
+}
+
+#[test]
+fn ddns_dry_run_never_writes() {
+    if !["sh", "jq", "grep", "head"].iter().all(|t| have(t)) {
+        eprintln!("SKIPPED ddns_dry_run_never_writes: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let token = dir.join("token");
+    std::fs::write(&token, "# template header\nFixtureToken_123\n").unwrap();
+    let calls = dir.join("curl.log");
+    let script = content(&files, "usr/local/lib/panoptikon-gw/ddns-update").replace(
+        "TOKEN_FILE=\"/etc/panoptikon-gw/cloudflare-ddns.token\"",
+        &format!("TOKEN_FILE=\"{}\"", token.display()),
+    );
+    let script_path = dir.join("ddns-update");
+    std::fs::write(&script_path, script).unwrap();
+    let curl = format!(
+        r#"#!/bin/sh
+method=GET; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in -X) method=$2; shift ;; http*) url=$1 ;; esac
+  shift
+done
+cat > /dev/null
+echo "$method $url" >> {log}
+case "$method $url" in
+  "GET "*"/zones?name="*) echo '{{"success":true,"result":[{{"id":"zone1"}}]}}' ;;
+  "GET "*"/dns_records?"*) echo '{{"success":true,"result":[{{"id":"rec1","content":"192.0.2.99"}}]}}' ;;
+  *) echo '{{"success":true,"result":{{}}}}' ;;
+esac
+"#,
+        log = calls.display()
+    );
+    let path = stub_bin(
+        dir,
+        &[
+            ("curl", curl),
+            (
+                "ip",
+                "#!/bin/sh\necho '5: ppp0    inet 192.0.2.10 peer 192.0.2.1/32 scope global ppp0'\n"
+                    .to_string(),
+            ),
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let run = |arg: Option<&str>| {
+        let mut c = Command::new("sh");
+        c.arg(&script_path).env("PATH", &path);
+        if let Some(a) = arg {
+            c.arg(a);
+        }
+        assert!(c.status().unwrap().success());
+    };
+    run(Some("--dry-run"));
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.lines().all(|l| l.starts_with("GET ")), "{log}");
+    run(None);
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.contains("PUT https://api.cloudflare.com/client/v4/zones/zone1/dns_records/rec1"),
+        "{log}"
+    );
+    assert!(!log.contains("FixtureToken_123"), "token leaked into argv");
+}
+
+// ------------------------------------------------------------------ apply
+
+fn apply_root_state(root: &Path) -> PathBuf {
+    root.join("var/lib/panoptikon-gw/apply")
+}
+
+fn wait_for(cond: impl Fn() -> bool, what: &str) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn tree_text(root: &Path, rel: &str) -> String {
+    std::fs::read_to_string(root.join(rel)).unwrap_or_default()
+}
+
+#[test]
+fn apply_confirm_rollback_and_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    render::write_tree(&rendered(), &b).unwrap();
+    let dns = "etc/dnsmasq.d/panoptikon-dhcp.conf";
+    let a_dns = std::fs::read_to_string(a.join(dns)).unwrap();
+    let b_dns = std::fs::read_to_string(b.join(dns)).unwrap();
+    assert_ne!(a_dns, b_dns);
+    let apply = |tree: &Path, timeout: &str| {
+        gw().args([
+            "apply",
+            "--foreground",
+            "--confirm-timeout",
+            timeout,
+            "--root",
+        ])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(tree)
+        .spawn()
+        .unwrap()
+    };
+    let confirm = || {
+        gw().args(["confirm", "--root"])
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+    let current =
+        || std::fs::read_to_string(apply_root_state(&root).join("current")).unwrap_or_default();
+
+    // 1. First install, confirmed.
+    let mut child = apply(&a, "30");
+    wait_for(|| tree_text(&root, dns) == a_dns, "install of tree a");
+    let out = confirm();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(child.wait().unwrap().success());
+    assert_eq!(tree_text(&root, dns), a_dns);
+    let tx1 = current();
+
+    // Nothing to do for the same tree.
+    let st = apply(&a, "30").wait().unwrap();
+    assert!(st.success());
+    assert_eq!(current(), tx1);
+
+    // 2. Second tree, no confirm: rolled back at the deadline.
+    let mut child = apply(&b, "2");
+    wait_for(|| tree_text(&root, dns) == b_dns, "install of tree b");
+    let st = child.wait().unwrap();
+    assert_eq!(
+        st.code(),
+        Some(1),
+        "unconfirmed apply must report the rollback"
+    );
+    assert_eq!(tree_text(&root, dns), a_dns, "previous file restored");
+    let late = confirm();
+    assert!(
+        !late.status.success(),
+        "a confirm after the rollback must fail"
+    );
+
+    // 3. Watcher killed hard: the guard (ExecStopPost / backstop) restores.
+    let mut child = apply(&b, "60");
+    wait_for(|| tree_text(&root, dns) == b_dns, "install of tree b again");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let tx = current();
+    assert_ne!(tx, tx1);
+    // Another apply is refused while the transaction is unresolved.
+    let busy = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "5", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&a)
+        .output()
+        .unwrap();
+    assert_eq!(busy.status.code(), Some(2));
+    let st = gw()
+        .args(["_post", "--root"])
+        .arg(&root)
+        .args(["--tx", tx.trim()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(tree_text(&root, dns), a_dns, "guard restored tree a");
+    // The guard is idempotent (the backstop timer runs it again).
+    let st = gw()
+        .args(["_deadline", "--root"])
+        .arg(&root)
+        .args(["--tx", tx.trim()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(tree_text(&root, dns), a_dns);
+
+    // A tampered tree is refused before anything is touched.
+    std::fs::write(b.join(dns), "tampered\n").unwrap();
+    let out = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "5", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&b)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(tree_text(&root, dns), a_dns);
 }

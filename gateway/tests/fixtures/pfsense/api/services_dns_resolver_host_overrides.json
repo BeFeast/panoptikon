@@ -66,6 +66,26 @@
           "descr": ""
         }
       ]
+    },
+    {
+      "id": 5,
+      "host": "grafana",
+      "domain": "home.example.test",
+      "ip": [
+        "10.99.0.30"
+      ],
+      "descr": "Dashboards &mdash; behind the proxy",
+      "aliases": []
+    },
+    {
+      "id": 6,
+      "host": "alpha",
+      "domain": "example.test",
+      "ip": [
+        "10.99.0.30"
+      ],
+      "descr": "Proxy &amp; first name on its address",
+      "aliases": []
     }
   ]
 }

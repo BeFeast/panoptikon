@@ -190,6 +190,15 @@ fn validate_interfaces(s: &DesiredState, i: &mut Issues) {
     if ifs.wan_nic == ifs.lan_nic {
         i.error("host.interfaces: wan_nic and lan_nic are the same interface");
     }
+    if let Some(cmd) = s
+        .host
+        .as_ref()
+        .and_then(|h| h.wan_monitor.alert_command.as_ref())
+    {
+        if cmd.trim().is_empty() || cmd.len() > 512 || cmd.contains(['\'', '\n', '\r', '\0']) {
+            i.error("host.wan_monitor.alert_command must be one line, at most 512 characters, without single quotes");
+        }
+    }
 }
 
 fn validate_wan(s: &DesiredState, i: &mut Issues) {

@@ -1,9 +1,9 @@
 //! Panoptikon Gateway v0: pfSense `config.xml` -> versioned desired state ->
 //! deterministic configs for standard Debian daemons (pppd, nftables,
-//! unbound, dnsmasq, chrony). This crate renders files only; it never applies
-//! them to a host.
+//! unbound, dnsmasq, chrony), and an `apply` with timed automatic rollback.
 
 pub mod api_check;
+pub mod apply;
 pub mod check;
 pub mod custom_options;
 pub mod diff;

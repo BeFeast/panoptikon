@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use panoptikon_gw::model::{DesiredState, SCHEMA_VERSION};
 use panoptikon_gw::overlay::{self, Overlay};
 use panoptikon_gw::validate::{Status, VALIDATORS};
-use panoptikon_gw::{diff, import, leases, render, validate};
+use panoptikon_gw::{apply, diff, import, leases, render, validate};
 
 #[derive(Parser)]
 #[command(
@@ -71,6 +71,41 @@ enum Cmd {
         /// Validator that must PASS (manifest, sh, unbound, nftables, dnsmasq). Repeatable.
         #[arg(long = "require")]
         require: Vec<String>,
+    },
+    /// Install a rendered tree with automatic rollback unless confirmed in time.
+    Apply {
+        #[arg(long)]
+        rendered: PathBuf,
+        /// Seconds to wait for `panoptikon-gw confirm` before rolling back.
+        #[arg(long, default_value_t = 300)]
+        confirm_timeout: u64,
+        /// Install root (tests only; anything but / skips service actions).
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// Wait for the decision in this process instead of a systemd unit.
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Keep the pending `apply` transaction.
+    Confirm {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Watcher of a transaction (run by systemd).
+    #[command(name = "_watch", hide = true)]
+    Watch {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        tx: String,
+    },
+    /// Rollback guard: watcher ExecStopPost and backstop timer (run by systemd).
+    #[command(name = "_post", hide = true, alias = "_deadline")]
+    Guard {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        tx: String,
     },
     /// Human-readable diff of two desired states.
     Diff {
@@ -279,6 +314,48 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             } else {
                 ExitCode::SUCCESS
             })
+        }
+        Cmd::Apply {
+            rendered,
+            confirm_timeout,
+            root,
+            foreground,
+        } => {
+            let opts = apply::ApplyOptions {
+                root,
+                confirm_timeout,
+                foreground,
+            };
+            Ok(match apply::apply(&rendered, &opts)? {
+                apply::ApplyResult::NothingToDo => {
+                    eprintln!("apply: nothing changed");
+                    ExitCode::SUCCESS
+                }
+                apply::ApplyResult::Armed(id) => {
+                    println!("{id}");
+                    ExitCode::SUCCESS
+                }
+                apply::ApplyResult::Confirmed(id) => {
+                    eprintln!("apply: transaction {id} confirmed");
+                    ExitCode::SUCCESS
+                }
+                apply::ApplyResult::RolledBack(id) => {
+                    eprintln!("apply: transaction {id} rolled back");
+                    ExitCode::from(1)
+                }
+            })
+        }
+        Cmd::Confirm { root } => {
+            println!("{}", apply::confirm(&root)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Watch { root, tx } => {
+            apply::watch(&root, &tx)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Guard { root, tx } => {
+            apply::guard(&root, &tx)?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Diff {
             state,

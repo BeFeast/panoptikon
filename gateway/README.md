@@ -10,11 +10,14 @@ deterministic config files from it. Tracking issue:
 ## Status
 
 - **Current (this crate):** importer, renderer, lease converter, validators
-  and state diff. The output is a directory of files plus `MANIFEST.json`. Nothing is applied to a host.
-- **Planned:** deploy tooling that fills the `*.template` secrets from
-  Infisical and installs the tree on the Gateway VM; cutover tooling; UI.
-- **Blocked:** Panoptikon does not ship forwarding. Applying these files to a
-  host, routerd, and commit-confirm/rollback are out of scope until the gates in
+  and state diff. `apply`/`confirm` (timed automatic rollback, see below) is
+  implemented and tested against a scratch root; on a host it is unverified.
+- **Planned:** verifying `apply` on the lab Gateway VM; deploy tooling that
+  fills the `*.template` secrets from Infisical and enables the units;
+  cutover tooling; UI.
+- **Blocked:** commit-confirm is not claimed as shipped, and no forwarding
+  feature, routerd or OpenWrt support is shipped, until the packet-path,
+  failure and recovery gates in
   [`docs/GATEWAY-ARCHITECTURE.md`](../docs/GATEWAY-ARCHITECTURE.md) pass.
 
 ## Commands
@@ -33,6 +36,10 @@ panoptikon-gw import-leases --api-leases status_dhcp_server_leases.json \
 # check a rendered tree with the daemons' own checkers
 panoptikon-gw validate --rendered rendered/ [--require unbound ...]
 
+# on the gateway: install with automatic rollback unless confirmed in time
+panoptikon-gw apply --rendered rendered/ [--confirm-timeout 300]
+panoptikon-gw confirm
+
 # compare two desired states (e.g. final pfSense snapshot vs lab)
 panoptikon-gw diff --state a.json [--overlay o.json] --state-b b.json [--overlay-b o.json]
 ```
@@ -46,6 +53,20 @@ and PARTIAL.
 Exit codes: `0` success; `1` the check ran and found something (`diff`
 differences, a failed or required-but-skipped validator); `2` the command
 refused or could not run (unsupported config, invalid state, I/O, usage).
+
+## apply and confirm
+
+`apply` validates the tree, backs up every file it will change (and every
+file the previous apply installed that the new tree drops), then arms two
+independent guards before it touches anything: a transient systemd unit that
+waits for `confirm` (its `ExecStopPost` rolls back if the watcher dies for
+any reason) and a transient timer at the deadline + 60 s that rolls back if
+both are gone. Files are installed atomically; affected services are
+reloaded in a fixed order (daemon-reload, `nft -f`, sysctl, resolved,
+unbound, dnsmasq, chrony, `ppp@wan` last; services are only restarted when
+running). Without `confirm` before the deadline the previous files are
+restored and reloaded. The decision file is created with `O_EXCL`, so a late
+confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
 
 ## Import rules
 
@@ -76,6 +97,9 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
 - The state keeps the pfSense NIC names (`wan.pfsense_nic`, `lan.pfsense_nic`).
   Linux NIC names are render parameters from the overlay (`host.interfaces`,
   default `ens18` = WAN/PPPoE, `ens19` = LAN).
+- DNS rebinding protection follows pfSense (`system/webgui/nodnsrebindcheck`
+  turns it off): see Rendered files.
+- Descriptions are stored with pfSense's HTML entities decoded.
 - Secrets are never read beyond a presence check. The state holds Infisical
   references (`infisical://infrastructure/prod/pfsense/pppoe-user`,
   `.../pppoe-password`, `infisical://external/prod/cloudflare/api-token-ddns-oklabs-me`).
@@ -87,12 +111,15 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
 
 ```json
 {"schema_version": 1,
- "host": {"interfaces": {"wan_nic": "ens18", "lan_nic": "ens19"}},
+ "host": {"interfaces": {"wan_nic": "ens18", "lan_nic": "ens19"},
+          "wan_monitor": {"alert_command": "logger -t gw-alert"}},
  "dhcp": {"extra_reservations": [{"mac": "...", "ip": "...", "hostname": "...", "description": "..."}]}}
 ```
 
 `host.interfaces` names the gateway VM's NICs (defaults `ens18`/`ens19`, the
 predictable names on the Debian 13 VM); they must be untagged and distinct.
+`host.wan_monitor.alert_command` runs on every WAN state change as
+`sh -c CMD wan-monitor OLD NEW LOSS RTT` (one line, no single quotes).
 
 Use it for reservations pfSense cannot hold because the IP is inside the
 dynamic range (ISC dhcpd refuses that; dnsmasq pins the address). A MAC or IP
@@ -107,16 +134,23 @@ and `MANIFEST.json` records the overlay hash.
 | `etc/ppp/peers/wan`, `etc/ppp/panoptikon/wan-user.template`, `etc/ppp/{chap,pap}-secrets.template` | pppd PPPoE (credentials only as `{{infisical://...}}` placeholders) |
 | `etc/nftables.conf` | one atomic ruleset: input (LAN services only, WAN dropped), forward (LAN→WAN, DNAT'ed WAN→LAN, IPv6 dropped, MSS 1452), NAT |
 | `etc/sysctl.d/90-panoptikon-gw.conf`, `etc/modules-load.d/panoptikon-gw.conf` | forwarding on, IPv6 off, conntrack sizing, LAN rp_filter |
-| `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-names}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, host overrides with PTR, pfSense custom options verbatim |
-| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script registers DHCP names (A + PTR) in unbound |
-| `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily |
+| `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-static}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, DNS rebinding protection (`private-address` for RFC 1918, link-local, loopback, IPv4-mapped, ULA, IPv6 link-local; `private-domain` for the system/DHCP domain, host override domains and redirect zones), host overrides, one PTR per address (gateway, then overrides by FQDN, then static DHCP names, like pfSense), pfSense custom options verbatim |
+| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script owns the runtime file `/var/lib/panoptikon-gw/unbound/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. dnsmasq pings only before an OFFER, so import the active leases at cutover; pfSense's max lease time has no dnsmasq equivalent |
+| `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily; `ddns-update --dry-run` only reads |
+| `usr/local/lib/panoptikon-gw/wan-monitor`, `etc/panoptikon-gw/wan-monitor.conf`, `etc/systemd/system/panoptikon-gw-wan-monitor.{service,timer}` | dpinger replacement: every 30 s, 10 pings via `ppp0` to the monitor IP (default the PPPoE peer); up / degraded (loss ≥ 10 % or RTT ≥ 200 ms) / down (≥ 20 % or ≥ 500 ms); state in `/var/lib/panoptikon-gw/wan-monitor.json`; alert command on change |
+| `etc/systemd/system/ppp@wan.service.d/`, `etc/systemd/system/nftables.service.d/` | the WAN never starts without the firewall (`Requires=`/`After=nftables.service`); nftables before networking |
 | `etc/chrony/conf.d/panoptikon.conf` | NTP for the LAN |
 | `etc/systemd/resolved.conf.d/panoptikon.conf`, `etc/resolv.conf` | systemd-resolved gives up port 53 (no stub, LLMNR, mDNS) and asks unbound; the gateway's own resolver is `127.0.0.1` |
-| `MANIFEST.json` | every file with mode and sha256, plus the state and overlay hashes |
+| `MANIFEST.json` | every file with mode and sha256, the state and overlay hashes, and `units_to_enable` |
+
+NAT notes: static-port outbound mappings use a plain `masquerade` (Linux keeps
+the port unless it collides); LAN UDP 500 → 500 (ISAKMP) keeps its port, as
+pfSense's automatic outbound NAT does; everything else is `masquerade random`.
 
 Deploy prerequisites (for the planned deploy step): Debian 13 with the full
 kernel `linux-image-amd64` (the cloud kernel has no PPP modules); packages
-`ppp`, `nftables`, `unbound`, `dnsmasq`, `chrony`, `curl`, `jq`; replace the
+`ppp`, `nftables`, `unbound`, `dnsmasq`, `chrony`, `curl`, `jq`, `iputils-ping`;
+enable the units in `MANIFEST.json` `units_to_enable` (WAN unit `ppp@wan.service`); replace the
 `/etc/resolv.conf` stub symlink with the rendered file; the unbound
 package's `remote-control` config (used by `dhcp-event`); remove the package's
 `root-auto-trust-anchor-file.conf` when DNSSEC is on (panoptikon.conf owns the

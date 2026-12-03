@@ -4,6 +4,9 @@
     "interfaces": {
       "wan_nic": "ens18",
       "lan_nic": "ens19"
+    },
+    "wan_monitor": {
+      "alert_command": "logger -t gw-alert"
     }
   },
   "dhcp": {

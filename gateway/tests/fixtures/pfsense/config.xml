@@ -523,6 +523,20 @@
 				</item>
 			</aliases>
 		</hosts>
+		<hosts>
+			<host>grafana</host>
+			<domain>home.example.test</domain>
+			<ip>10.99.0.30</ip>
+			<descr><![CDATA[Dashboards &mdash; behind the proxy]]></descr>
+			<aliases></aliases>
+		</hosts>
+		<hosts>
+			<host>alpha</host>
+			<domain>example.test</domain>
+			<ip>10.99.0.30</ip>
+			<descr><![CDATA[Proxy &amp; first name on its address]]></descr>
+			<aliases></aliases>
+		</hosts>
 	</unbound>
 	<revision>
 		<time>1700000000</time>

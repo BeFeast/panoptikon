@@ -59,6 +59,18 @@ impl DesiredState {
 pub struct Host {
     #[serde(default)]
     pub interfaces: HostInterfaces,
+    #[serde(default)]
+    pub wan_monitor: WanMonitorSettings,
+}
+
+/// WAN monitor (dpinger replacement) settings that pfSense does not hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WanMonitorSettings {
+    /// Shell command run on every state change with arguments
+    /// `<old-state> <new-state> <loss-percent> <avg-rtt-ms>`.
+    #[serde(default)]
+    pub alert_command: Option<String>,
 }
 
 /// Default Linux NIC names of the Debian 13 gateway VM (predictable names).
@@ -245,6 +257,9 @@ pub struct Dns {
     pub register_dhcp_static: bool,
     /// pfSense adds `<hostname>.<domain>` for the firewall itself unless disabled.
     pub register_system_host: bool,
+    /// DNS rebinding protection: strip private addresses from upstream
+    /// answers (pfSense default unless `system/webgui/nodnsrebindcheck`).
+    pub rebind_protection: bool,
     pub system_domain_local_zone_type: String,
     pub upstream_servers: Vec<Ipv4Addr>,
     /// Sorted by FQDN.
