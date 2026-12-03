@@ -1,5 +1,11 @@
 {
   "schema_version": 1,
+  "host": {
+    "interfaces": {
+      "wan_nic": "ens18",
+      "lan_nic": "ens19"
+    }
+  },
   "dhcp": {
     "extra_reservations": [
       {

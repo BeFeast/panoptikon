@@ -110,6 +110,7 @@ pub fn validate_state(s: &DesiredState) -> Issues {
             s.system.domain
         ));
     }
+    validate_interfaces(s, &mut i);
     validate_wan(s, &mut i);
     validate_lan(s, &mut i);
     if let Some(d) = &s.dhcp {
@@ -161,16 +162,29 @@ fn is_nic_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
+fn validate_interfaces(s: &DesiredState, i: &mut Issues) {
+    let ifs = s.interfaces();
+    for (name, nic) in [
+        ("host.interfaces.wan_nic", &ifs.wan_nic),
+        ("host.interfaces.lan_nic", &ifs.lan_nic),
+    ] {
+        if !is_nic_name(nic) {
+            i.error(format!("{name} {nic:?} is not a valid interface name"));
+        } else if nic.contains('.') {
+            i.error(format!(
+                "{name} {nic:?} looks like a VLAN interface; only untagged NICs are supported"
+            ));
+        }
+    }
+    if ifs.wan_nic == ifs.lan_nic {
+        i.error("host.interfaces: wan_nic and lan_nic are the same interface");
+    }
+}
+
 fn validate_wan(s: &DesiredState, i: &mut Issues) {
     let w = &s.wan;
-    if !is_nic_name(&w.nic) {
-        i.error(format!("wan.nic {:?} is not a valid interface name", w.nic));
-    }
-    if w.nic.contains('.') {
-        i.error(format!(
-            "wan.nic {:?} looks like a VLAN interface; WAN must be untagged",
-            w.nic
-        ));
+    if w.pfsense_nic.is_empty() {
+        i.error("wan.pfsense_nic is empty");
     }
     if w.ppp_ifname != PPP_IFNAME {
         i.error(format!("wan.ppp_ifname must be {PPP_IFNAME}"));
@@ -204,12 +218,6 @@ fn validate_wan(s: &DesiredState, i: &mut Issues) {
 
 fn validate_lan(s: &DesiredState, i: &mut Issues) {
     let l = &s.lan;
-    if !is_nic_name(&l.nic) {
-        i.error(format!("lan.nic {:?} is not a valid interface name", l.nic));
-    }
-    if l.nic == s.wan.nic {
-        i.error("lan.nic and wan.nic are the same interface");
-    }
     if !(8..=30).contains(&l.prefix) {
         i.error(format!("lan.prefix /{} is not supported (8..30)", l.prefix));
         return;

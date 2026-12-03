@@ -92,6 +92,12 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         file("etc/chrony/conf.d/panoptikon.conf", 0o644, chrony(state)),
         file("etc/sysctl.d/90-panoptikon-gw.conf", 0o644, sysctl(state)),
         file(
+            "etc/systemd/resolved.conf.d/panoptikon.conf",
+            0o644,
+            resolved_dropin(state),
+        ),
+        file("etc/resolv.conf", 0o644, resolv_conf(state)),
+        file(
             "etc/modules-load.d/panoptikon-gw.conf",
             0o644,
             format!("# {HEADER}\n# Loaded before systemd-sysctl so the net.netfilter.* keys exist.\nnf_conntrack\n"),
@@ -247,7 +253,8 @@ fn ppp_peer(s: &DesiredState) -> String {
     let _ = writeln!(
         o,
         "# WAN: PPPoE over {} (untagged; pfSense NIC {}).",
-        w.nic, w.source_nic
+        s.interfaces().wan_nic,
+        w.pfsense_nic
     );
     let _ = writeln!(
         o,
@@ -267,7 +274,7 @@ fn ppp_peer(s: &DesiredState) -> String {
     );
     let _ = writeln!(o, "# does not replace an existing one.");
     o.push_str("plugin pppoe.so\n");
-    let _ = writeln!(o, "nic-{}", w.nic);
+    let _ = writeln!(o, "nic-{}", s.interfaces().wan_nic);
     if let Some(sn) = &w.pppoe.service_name {
         let _ = writeln!(o, "pppoe-service {sn}");
     }
@@ -333,7 +340,8 @@ fn nft_l4(p: Protocol) -> &'static str {
 
 fn nftables(s: &DesiredState) -> String {
     let wan = &s.wan.ppp_ifname;
-    let lan = &s.lan.nic;
+    let ifs = s.interfaces();
+    let lan = &ifs.lan_nic;
     let lan_net = s.lan.cidr();
     let mut o = String::new();
     let _ = writeln!(o, "#!/usr/sbin/nft -f");
@@ -342,7 +350,7 @@ fn nftables(s: &DesiredState) -> String {
     let _ = writeln!(
         o,
         "# WAN = {wan} (PPPoE over {}), LAN = {lan} ({lan_net}).",
-        s.wan.nic
+        ifs.wan_nic
     );
     o.push_str("# IPv6 is not enabled: IPv6 is never forwarded.\n\n");
     o.push_str("flush ruleset\n\n");
@@ -654,7 +662,7 @@ fn dnsmasq(s: &DesiredState, d: &Dhcp) -> String {
     let _ = writeln!(o, "# {HEADER}");
     o.push_str("# DHCP only; DNS is served by unbound.\n");
     o.push_str("port=0\n");
-    let _ = writeln!(o, "interface={}", s.lan.nic);
+    let _ = writeln!(o, "interface={}", s.interfaces().lan_nic);
     o.push_str("bind-interfaces\n");
     o.push_str("dhcp-authoritative\n");
     o.push_str("# Ping check before offering an address stays on (no `no-ping`).\n");
@@ -1003,8 +1011,28 @@ fn sysctl(s: &DesiredState) -> String {
     o.push_str("# Strict reverse-path filter on the LAN. The kernel uses the max of\n");
     o.push_str("# conf.all and conf.<if>, so conf.all must not stay at systemd's loose 2.\n");
     o.push_str("net.ipv4.conf.all.rp_filter = 1\n");
-    let _ = writeln!(o, "net.ipv4.conf.{}.rp_filter = 1", s.lan.nic);
+    let _ = writeln!(o, "net.ipv4.conf.{}.rp_filter = 1", s.interfaces().lan_nic);
     o
+}
+
+// ---------------------------------------------------------------- resolver
+
+/// systemd-resolved stays running for local clients of its D-Bus API but
+/// gives up port 53 (stub), LLMNR and mDNS, and itself asks unbound.
+fn resolved_dropin(s: &DesiredState) -> String {
+    format!(
+        "# {HEADER}\n# unbound owns port 53 on LAN and localhost: no stub listener, no LLMNR/mDNS.\n[Resolve]\nDNS=127.0.0.1\nDomains={}\nDNSStubListener=no\nLLMNR=no\nMulticastDNS=no\n",
+        s.system.domain
+    )
+}
+
+/// Static resolver config for the gateway itself. Replaces the
+/// systemd-resolved stub symlink at deploy time.
+fn resolv_conf(s: &DesiredState) -> String {
+    format!(
+        "# {HEADER}\n# Static file (not the systemd-resolved stub symlink): the gateway asks its own unbound.\nnameserver 127.0.0.1\nsearch {}\n",
+        s.system.domain
+    )
 }
 
 #[cfg(test)]

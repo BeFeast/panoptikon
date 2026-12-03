@@ -8,12 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 use crate::check::{self, normalize_mac, Issues};
-use crate::model::{DesiredState, Reservation, SCHEMA_VERSION};
+use crate::model::{DesiredState, Host, Reservation, SCHEMA_VERSION};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Overlay {
     pub schema_version: u32,
+    /// Gateway host render parameters (Linux NIC names); defaults apply when absent.
+    #[serde(default)]
+    pub host: Option<Host>,
     #[serde(default)]
     pub dhcp: Option<OverlayDhcp>,
 }
@@ -55,6 +58,9 @@ pub fn apply(base: &DesiredState, overlay: &Overlay) -> Result<(DesiredState, Is
         return Err(issues);
     }
     let mut state = base.clone();
+    if let Some(h) = &overlay.host {
+        state.host = Some(h.clone());
+    }
     let extras = overlay
         .dhcp
         .as_ref()

@@ -22,8 +22,7 @@
     "domain": "home.example.test"
   },
   "wan": {
-    "nic": "ens18",
-    "source_nic": "vtnet0",
+    "pfsense_nic": "vtnet0",
     "ppp_ifname": "ppp0",
     "pppoe": {
       "username_ref": "infisical://infrastructure/prod/pfsense/pppoe-user",
@@ -40,8 +39,7 @@
     }
   },
   "lan": {
-    "nic": "ens19",
-    "source_nic": "vtnet1",
+    "pfsense_nic": "vtnet1",
     "address": "10.99.0.1",
     "prefix": 24
   },

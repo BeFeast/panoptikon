@@ -5,7 +5,6 @@
 //! 2 the command refused or could not do its job (unsupported config,
 //! invalid state, I/O error, bad usage).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -37,9 +36,6 @@ enum Cmd {
         /// Directory with pfSense REST API v2 JSON dumps to cross-check against.
         #[arg(long)]
         api_dir: Option<PathBuf>,
-        /// pfSense NIC = Linux NIC on the gateway VM, e.g. vtnet0=ens18. Repeat per NIC.
-        #[arg(long = "nic-map", value_name = "PFSENSE=LINUX")]
-        nic_map: Vec<String>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -160,35 +156,16 @@ fn merged(state: &DesiredState, overlay: Option<&Overlay>) -> Result<DesiredStat
     }
 }
 
-fn parse_nic_map(items: &[String]) -> Result<BTreeMap<String, String>> {
-    let mut m = BTreeMap::new();
-    for it in items {
-        let (a, b) = it
-            .split_once('=')
-            .ok_or_else(|| anyhow!("--nic-map {it:?}: expected PFSENSE=LINUX"))?;
-        if a.is_empty() || b.is_empty() {
-            bail!("--nic-map {it:?}: empty name");
-        }
-        if m.insert(a.to_string(), b.to_string()).is_some() {
-            bail!("--nic-map: {a} given twice");
-        }
-    }
-    Ok(m)
-}
-
 fn run(cmd: Cmd) -> Result<ExitCode> {
     match cmd {
         Cmd::ImportPfsense {
             config_xml,
             api_dir,
-            nic_map,
             out,
         } => {
             let xml = std::fs::read(&config_xml)
                 .with_context(|| format!("reading {}", config_xml.display()))?;
-            let opts = import::ImportOptions {
-                nic_map: parse_nic_map(&nic_map)?,
-            };
+            let opts = import::ImportOptions::default();
             match import::import_pfsense(&xml, api_dir.as_deref(), &opts) {
                 Ok((state, issues)) => {
                     eprint!("{}", issues.report());

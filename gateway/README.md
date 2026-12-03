@@ -21,8 +21,7 @@ deterministic config files from it. Tracking issue:
 
 ```sh
 # pfSense config.xml -> desired state (fails on anything unsupported)
-panoptikon-gw import-pfsense --config-xml config.xml [--api-dir api/] \
-    --nic-map vtnet0=ens18 --nic-map vtnet1=ens19 --out desired-state.json
+panoptikon-gw import-pfsense --config-xml config.xml [--api-dir api/] --out desired-state.json
 
 # desired state (+ optional overlay) -> files in an empty directory
 panoptikon-gw render --state desired-state.json [--overlay overlay.json] --out rendered/
@@ -63,20 +62,26 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
   disabled rules and scopes) are warnings and are recorded in
   `source.warnings`. `system` is only checked for keys that change traffic
   (DNS servers, IPv6, NAT reflection); users, web GUI and time zone are ignored.
-- pfSense NIC names do not exist on Linux: give `--nic-map` for every NIC in
-  use, or the import fails.
+- The state keeps the pfSense NIC names (`wan.pfsense_nic`, `lan.pfsense_nic`).
+  Linux NIC names are render parameters from the overlay (`host.interfaces`,
+  default `ens18` = WAN/PPPoE, `ens19` = LAN).
 - Secrets are never read beyond a presence check. The state holds Infisical
   references (`infisical://infrastructure/prod/pfsense/pppoe-user`,
   `.../pppoe-password`, `infisical://external/prod/cloudflare/api-token-ddns-oklabs-me`).
 
 ## Overlay
 
-`--overlay` merges local additions on top of the imported state. Schema:
+`--overlay` merges local additions on top of the imported state. Schema
+(every section optional):
 
 ```json
 {"schema_version": 1,
+ "host": {"interfaces": {"wan_nic": "ens18", "lan_nic": "ens19"}},
  "dhcp": {"extra_reservations": [{"mac": "...", "ip": "...", "hostname": "...", "description": "..."}]}}
 ```
+
+`host.interfaces` names the gateway VM's NICs (defaults `ens18`/`ens19`, the
+predictable names on the Debian 13 VM); they must be untagged and distinct.
 
 Use it for reservations pfSense cannot hold because the IP is inside the
 dynamic range (ISC dhcpd refuses that; dnsmasq pins the address). A MAC or IP
@@ -95,10 +100,13 @@ and `MANIFEST.json` records the overlay hash.
 | `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script registers DHCP names (A + PTR) in unbound |
 | `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily |
 | `etc/chrony/conf.d/panoptikon.conf` | NTP for the LAN |
+| `etc/systemd/resolved.conf.d/panoptikon.conf`, `etc/resolv.conf` | systemd-resolved gives up port 53 (no stub, LLMNR, mDNS) and asks unbound; the gateway's own resolver is `127.0.0.1` |
 | `MANIFEST.json` | every file with mode and sha256, plus the state and overlay hashes |
 
-Deploy prerequisites (for the planned deploy step): Debian 13 packages
-`ppp`, `nftables`, `unbound`, `dnsmasq`, `chrony`, `curl`, `jq`; the unbound
+Deploy prerequisites (for the planned deploy step): Debian 13 with the full
+kernel `linux-image-amd64` (the cloud kernel has no PPP modules); packages
+`ppp`, `nftables`, `unbound`, `dnsmasq`, `chrony`, `curl`, `jq`; replace the
+`/etc/resolv.conf` stub symlink with the rendered file; the unbound
 package's `remote-control` config (used by `dhcp-event`); remove the package's
 `root-auto-trust-anchor-file.conf` when DNSSEC is on (panoptikon.conf owns the
 trust anchor); fill each `*.template` into the file without the suffix, mode 0600.

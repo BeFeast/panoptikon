@@ -3,7 +3,6 @@
 //! Golden files live in tests/golden/. Regenerate them with
 //! `UPDATE_GOLDEN=1 cargo test -p panoptikon-gw` and review the diff.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,10 +29,7 @@ fn update_golden() -> bool {
 }
 
 fn opts() -> ImportOptions {
-    let mut nic_map = BTreeMap::new();
-    nic_map.insert("vtnet0".to_string(), "ens18".to_string());
-    nic_map.insert("vtnet1".to_string(), "ens19".to_string());
-    ImportOptions { nic_map }
+    ImportOptions::default()
 }
 
 fn fixture_xml() -> String {
@@ -227,8 +223,10 @@ fn fixture_imports_with_expected_warnings() {
             "services_dns_resolver_host_overrides.json"
         ]
     );
-    assert_eq!(state.wan.nic, "ens18");
-    assert_eq!(state.lan.nic, "ens19");
+    // pfSense names stay in the state; Linux names are render parameters.
+    assert_eq!(state.wan.pfsense_nic, "vtnet0");
+    assert_eq!(state.lan.pfsense_nic, "vtnet1");
+    assert_eq!(state.host, None);
     assert_eq!(state.wan.monitor.ip, Some("192.0.2.53".parse().unwrap()));
     let dhcp = state.dhcp.as_ref().unwrap();
     assert_eq!(dhcp.reservations.len(), 5);
@@ -380,13 +378,58 @@ fn unknown_and_unsupported_elements_are_refused() {
 }
 
 #[test]
-fn missing_nic_map_is_refused() {
-    let issues = import_pfsense(fixture_xml().as_bytes(), None, &ImportOptions::default())
-        .expect_err("must refuse");
-    assert!(issues
+fn host_interfaces_are_render_parameters() {
+    let base = import_fixture();
+    // Defaults: the Debian 13 VM's predictable names.
+    let plain = render::render(&base, None).unwrap();
+    assert!(content(&plain, "etc/ppp/peers/wan").contains("\nnic-ens18\n"));
+    assert!(content(&plain, "etc/dnsmasq.d/panoptikon-dhcp.conf").contains("\ninterface=ens19\n"));
+    assert!(content(&plain, "etc/nftables.conf").contains("iifname \"ens19\" udp dport"));
+    assert!(content(&plain, "etc/sysctl.d/90-panoptikon-gw.conf")
+        .contains("net.ipv4.conf.ens19.rp_filter = 1"));
+
+    let with = |v: serde_json::Value| -> Result<Vec<RenderedFile>, Issues> {
+        let o: Overlay = serde_json::from_value(v).unwrap();
+        render::render(&base, Some(&o))
+    };
+    let files = with(serde_json::json!({
+        "schema_version": 1,
+        "host": {"interfaces": {"wan_nic": "enp1s0", "lan_nic": "enp2s0"}}
+    }))
+    .unwrap();
+    for f in &files {
+        if f.path == "MANIFEST.json" {
+            continue;
+        }
+        assert!(
+            !f.content.contains("ens18") && !f.content.contains("ens19"),
+            "{} still names a default NIC",
+            f.path
+        );
+    }
+    assert!(content(&files, "etc/ppp/peers/wan").contains("\nnic-enp1s0\n"));
+    assert!(content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf").contains("\ninterface=enp2s0\n"));
+    // One field given: the other keeps its default.
+    let files = with(
+        serde_json::json!({"schema_version": 1, "host": {"interfaces": {"lan_nic": "enp2s0"}}}),
+    )
+    .unwrap();
+    assert!(content(&files, "etc/ppp/peers/wan").contains("\nnic-ens18\n"));
+
+    for (wan, lan, needle) in [
+        ("ens18", "ens18", "same interface"),
+        ("ens18.7", "ens19", "VLAN"),
+        ("bad name", "ens19", "not a valid interface name"),
+    ] {
+        let e = with(serde_json::json!({
+            "schema_version": 1,
+            "host": {"interfaces": {"wan_nic": wan, "lan_nic": lan}}
+        }))
+        .expect_err("must refuse")
         .errors
-        .iter()
-        .any(|e| e.contains("--nic-map vtnet0=")));
+        .join("\n");
+        assert!(e.contains(needle), "{wan}/{lan}: {e}");
+    }
 }
 
 #[test]
@@ -525,6 +568,26 @@ fn services_are_not_reachable_from_wan() {
         assert!(dnsmasq.lines().any(|x| x == l), "{l}");
     }
     assert!(!dnsmasq.lines().any(|l| l.trim() == "no-ping"));
+    // systemd-resolved gives up port 53, LLMNR and mDNS; the host asks unbound.
+    let resolved = content(&files, "etc/systemd/resolved.conf.d/panoptikon.conf");
+    for l in [
+        "[Resolve]",
+        "DNS=127.0.0.1",
+        "DNSStubListener=no",
+        "LLMNR=no",
+        "MulticastDNS=no",
+    ] {
+        assert!(resolved.lines().any(|x| x == l), "{l}");
+    }
+    let resolv = content(&files, "etc/resolv.conf");
+    assert!(resolv.contains("\nnameserver 127.0.0.1\nsearch home.example.test\n"));
+    assert_eq!(
+        resolv
+            .lines()
+            .filter(|l| l.starts_with("nameserver"))
+            .count(),
+        1
+    );
     let chrony = content(&files, "etc/chrony/conf.d/panoptikon.conf");
     assert!(chrony.contains("bindaddress 10.99.0.1\n"));
     assert!(chrony.contains("allow 10.99.0.0/24\n"));
@@ -908,13 +971,7 @@ fn cli_end_to_end() {
         .arg(fixtures().join("config.xml"))
         .arg("--api-dir")
         .arg(fixtures().join("api"))
-        .args([
-            "--nic-map",
-            "vtnet0=ens18",
-            "--nic-map",
-            "vtnet1=ens19",
-            "--out",
-        ])
+        .arg("--out")
         .arg(&state)
         .output()
         .unwrap();
@@ -1021,13 +1078,7 @@ fn cli_end_to_end() {
     let out = gw()
         .args(["import-pfsense", "--config-xml"])
         .arg(fixtures().join("config-vlan.xml"))
-        .args([
-            "--nic-map",
-            "vtnet0=ens18",
-            "--nic-map",
-            "vtnet1=ens19",
-            "--out",
-        ])
+        .arg("--out")
         .arg(&vlan_out)
         .output()
         .unwrap();

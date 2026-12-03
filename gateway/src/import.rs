@@ -19,11 +19,9 @@ use crate::custom_options;
 use crate::model::*;
 use crate::xml::{check_children, el, elements, els, has, node_text, opt_txt, txt, XNode, P};
 
+/// Import options (none yet; Linux NIC names are render parameters).
 #[derive(Debug, Default, Clone)]
-pub struct ImportOptions {
-    /// pfSense NIC name -> Linux NIC name on the gateway VM.
-    pub nic_map: BTreeMap<String, String>,
-}
+pub struct ImportOptions {}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
@@ -63,7 +61,7 @@ pub fn import_pfsense(
 
     let mut imp = Importer {
         root,
-        opts,
+        _opts: opts,
         issues: &mut issues,
     };
     let state = imp.run(sha256_hex(xml));
@@ -91,7 +89,7 @@ pub fn import_pfsense(
 
 struct Importer<'a, 'o> {
     root: XNode<'a>,
-    opts: &'o ImportOptions,
+    _opts: &'o ImportOptions,
     issues: &'o mut Issues,
 }
 
@@ -175,18 +173,6 @@ impl<'a> Importer<'a, '_> {
         el(self.root, name)
     }
 
-    fn map_nic(&mut self, pf: &str, role: &str) -> String {
-        match self.opts.nic_map.get(pf) {
-            Some(l) => l.clone(),
-            None => {
-                self.err(format!(
-                    "{role}: no --nic-map entry for pfSense NIC {pf:?} (give --nic-map {pf}=<linux-nic>)"
-                ));
-                String::new()
-            }
-        }
-    }
-
     fn run(&mut self, config_sha256: String) -> Option<DesiredState> {
         check_children(self.root, "pfsense", TOP_LEVEL, true, self.issues);
         self.check_disabled_sections();
@@ -203,6 +189,7 @@ impl<'a> Importer<'a, '_> {
 
         Some(DesiredState {
             schema_version: SCHEMA_VERSION,
+            host: None,
             source: Source {
                 kind: "pfsense-config-xml".into(),
                 pfsense_config_version: version,
@@ -457,14 +444,8 @@ impl<'a> Importer<'a, '_> {
                 "interfaces/wan/if {ppp_if:?}: no matching ppps/ppp entry"
             ));
         }
-        let linux_nic = if nic.is_empty() {
-            String::new()
-        } else {
-            self.map_nic(&nic, "WAN")
-        };
         Wan {
-            nic: linux_nic,
-            source_nic: nic,
+            pfsense_nic: nic,
             ppp_ifname: PPP_IFNAME.into(),
             pppoe: Pppoe {
                 username_ref: PPPOE_USER_REF.into(),
@@ -619,15 +600,11 @@ impl<'a> Importer<'a, '_> {
                 24
             }
         };
-        let nic = if pf_nic.is_empty() {
+        if pf_nic.is_empty() {
             self.err("interfaces/lan/if is empty");
-            String::new()
-        } else {
-            self.map_nic(&pf_nic, "LAN")
-        };
+        }
         Lan {
-            nic,
-            source_nic: pf_nic,
+            pfsense_nic: pf_nic,
             address,
             prefix,
         }

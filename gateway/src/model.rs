@@ -29,6 +29,9 @@ pub const PPPOE_MTU: u16 = 1492;
 #[serde(deny_unknown_fields)]
 pub struct DesiredState {
     pub schema_version: u32,
+    /// Host-specific render parameters. Never imported; set by an overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Host>,
     pub source: Source,
     pub system: System,
     pub wan: Wan,
@@ -38,6 +41,54 @@ pub struct DesiredState {
     pub dns: Dns,
     pub nat: Nat,
     pub ddns: Vec<Ddns>,
+}
+
+impl DesiredState {
+    /// Linux NIC names on the gateway VM: overlay values or the defaults.
+    pub fn interfaces(&self) -> HostInterfaces {
+        self.host
+            .as_ref()
+            .map(|h| h.interfaces.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Render parameters of the gateway host itself (not part of pfSense).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Host {
+    #[serde(default)]
+    pub interfaces: HostInterfaces,
+}
+
+/// Default Linux NIC names of the Debian 13 gateway VM (predictable names).
+pub const DEFAULT_WAN_NIC: &str = "ens18";
+pub const DEFAULT_LAN_NIC: &str = "ens19";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostInterfaces {
+    /// NIC carrying PPPoE (untagged).
+    #[serde(default = "default_wan_nic")]
+    pub wan_nic: String,
+    #[serde(default = "default_lan_nic")]
+    pub lan_nic: String,
+}
+
+fn default_wan_nic() -> String {
+    DEFAULT_WAN_NIC.into()
+}
+fn default_lan_nic() -> String {
+    DEFAULT_LAN_NIC.into()
+}
+
+impl Default for HostInterfaces {
+    fn default() -> Self {
+        HostInterfaces {
+            wan_nic: default_wan_nic(),
+            lan_nic: default_lan_nic(),
+        }
+    }
 }
 
 /// Where the state came from. Deterministic: no timestamps.
@@ -66,10 +117,9 @@ pub struct System {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Wan {
-    /// Linux NIC carrying PPPoE (untagged).
-    pub nic: String,
-    /// NIC name on the pfSense host (informational).
-    pub source_nic: String,
+    /// NIC carrying PPPoE on the pfSense host. The Linux name is a render
+    /// parameter (`host.interfaces.wan_nic`).
+    pub pfsense_nic: String,
     /// Linux interface created by pppd.
     pub ppp_ifname: String,
     pub pppoe: Pppoe,
@@ -103,8 +153,8 @@ pub struct Monitor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lan {
-    pub nic: String,
-    pub source_nic: String,
+    /// LAN NIC on the pfSense host; Linux name is `host.interfaces.lan_nic`.
+    pub pfsense_nic: String,
     pub address: Ipv4Addr,
     pub prefix: u8,
 }
