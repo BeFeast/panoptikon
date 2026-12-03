@@ -38,6 +38,12 @@ panoptikon-gw validate --rendered rendered/ [--require unbound ...]
 panoptikon-gw diff --state a.json [--overlay o.json] --state-b b.json [--overlay-b o.json]
 ```
 
+`validate` prints PASS, FAIL, SKIPPED (tool missing or no privileges) or
+PARTIAL per checker. PARTIAL is `nft -c` without CAP_NET_ADMIN and without a
+usable user namespace (as in an unprivileged CI container): nft parses and
+evaluates the ruleset, but the kernel never sees it. `--require` accepts PASS
+and PARTIAL.
+
 Exit codes: `0` success; `1` the check ran and found something (`diff`
 differences, a failed or required-but-skipped validator); `2` the command
 refused or could not run (unsupported config, invalid state, I/O, usage).

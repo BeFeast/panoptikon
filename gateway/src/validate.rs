@@ -1,7 +1,9 @@
 //! Check a rendered tree with the real daemons' own config checkers, when
 //! they are installed: `unbound-checkconf`, `nft -c`, `dnsmasq --test`,
 //! `sh -n`. A checker that is missing (or lacks privileges) is reported as
-//! skipped, never as passed.
+//! skipped, never as passed. PARTIAL means the checker ran but could not do
+//! all of its work (nft without CAP_NET_ADMIN: the ruleset was parsed and
+//! evaluated in userspace, the kernel did not see it).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +17,8 @@ use crate::render::{CUSTOM_OPTIONS_PATH, DHCP_NAMES_PATH, TRUST_ANCHOR};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Pass,
+    /// Ran with a reduced scope; the reason says what was not checked.
+    Partial(String),
     Fail(String),
     SkippedMissingTool(String),
     SkippedNoPrivilege(String),
@@ -31,6 +35,7 @@ impl Outcome {
     pub fn line(&self) -> String {
         match &self.status {
             Status::Pass => format!("PASS     {}", self.name),
+            Status::Partial(why) => format!("PARTIAL  {}: {why}", self.name),
             Status::Fail(e) => format!("FAIL     {}\n{}", self.name, indent(e)),
             Status::SkippedMissingTool(t) => {
                 format!("SKIPPED  {}: `{t}` is not installed", self.name)
@@ -257,36 +262,43 @@ fn nftables(root: &Path) -> Result<Status> {
     let Some(nft) = find_tool("nft") else {
         return Ok(Status::SkippedMissingTool("nft".into()));
     };
-    let denied = |s: &str| s.contains("Operation not permitted") || s.contains("Permission denied");
     let (ok, out) = run(Command::new(&nft).arg("-c").arg("-f").arg(&file))?;
     if ok {
         return Ok(Status::Pass);
     }
-    if !denied(&out) {
+    // Without CAP_NET_ADMIN nft still parses and evaluates the whole ruleset
+    // and reports those errors; only the final netlink check is refused.
+    if !only_permission_errors(&out) {
         return Ok(Status::Fail(out));
     }
-    // Not root: retry in a private user + network namespace.
-    let Some(unshare) = find_tool("unshare") else {
-        return Ok(Status::SkippedNoPrivilege(
-            "nft -c needs CAP_NET_ADMIN and `unshare` is not installed".into(),
-        ));
-    };
-    let (ok2, out2) = run(Command::new(unshare)
-        .arg("-rn")
-        .arg(&nft)
-        .arg("-c")
-        .arg("-f")
-        .arg(&file))?;
-    if ok2 {
-        return Ok(Status::Pass);
+    // Retry in a private user + network namespace for the full check.
+    if let Some(unshare) = find_tool("unshare") {
+        let (ok2, out2) = run(Command::new(unshare)
+            .arg("-rn")
+            .arg(&nft)
+            .arg("-c")
+            .arg("-f")
+            .arg(&file))?;
+        if ok2 {
+            return Ok(Status::Pass);
+        }
+        if !only_permission_errors(&out2) && !out2.contains("unshare failed") {
+            return Ok(Status::Fail(out2));
+        }
     }
-    if denied(&out2) || out2.contains("unshare failed") {
-        return Ok(Status::SkippedNoPrivilege(format!(
-            "nft -c needs CAP_NET_ADMIN and a user namespace is not available ({})",
-            out2.lines().next().unwrap_or_default()
-        )));
-    }
-    Ok(Status::Fail(out2))
+    Ok(Status::Partial(
+        "ruleset parsed and evaluated by nft; kernel acceptance not checked (no CAP_NET_ADMIN and no user namespace)".into(),
+    ))
+}
+
+/// True when every reported error is a refused netlink/namespace operation.
+fn only_permission_errors(out: &str) -> bool {
+    let denied = |l: &str| l.contains("Operation not permitted") || l.contains("Permission denied");
+    let errors: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("Error:") || l.contains("error:") || l.contains("failed"))
+        .collect();
+    !errors.is_empty() && errors.iter().all(|l| denied(l))
 }
 
 fn dnsmasq(root: &Path) -> Result<Status> {
@@ -301,4 +313,22 @@ fn dnsmasq(root: &Path) -> Result<Status> {
         .arg("--test")
         .arg(format!("--conf-file={}", file.display())))?;
     Ok(if ok { Status::Pass } else { Status::Fail(out) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_permission_errors;
+
+    #[test]
+    fn nft_permission_vs_real_errors() {
+        let eperm = "x.nft:7:1-14: Error: Could not process rule: Operation not permitted\nflush ruleset\n^^^^";
+        assert!(only_permission_errors(eperm));
+        let unshare = "unshare: unshare failed: Operation not permitted";
+        assert!(only_permission_errors(unshare));
+        let syntax = "x.nft:54:59-65: Error: syntax error, unexpected comment\n\toifname x";
+        assert!(!only_permission_errors(syntax));
+        let mixed = format!("{eperm}\n{syntax}");
+        assert!(!only_permission_errors(&mixed));
+        assert!(!only_permission_errors(""));
+    }
 }

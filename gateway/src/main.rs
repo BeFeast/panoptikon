@@ -279,7 +279,9 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 println!("{}", o.line());
                 match &o.status {
                     Status::Fail(_) => bad = true,
-                    Status::Pass => {}
+                    // PARTIAL ran and found nothing wrong in what it could check;
+                    // the printed line says what it could not check.
+                    Status::Pass | Status::Partial(_) => {}
                     _ if require.iter().any(|r| r == o.name) => {
                         println!("         ^ required validator did not pass");
                         bad = true;
