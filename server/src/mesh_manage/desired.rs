@@ -9,10 +9,6 @@ use crate::xiaomi::types::WifiRadioIface;
 pub const IFACE_5G: &str = "wl0";
 pub const IFACE_24G: &str = "wl1";
 
-/// `wifiIndex` values of `set_wifi`.
-pub const WIFI_INDEX_24G: u8 = 1;
-pub const WIFI_INDEX_5G: u8 = 2;
-
 const VALID_BANDWIDTHS: &[&str] = &["0", "20", "40", "80", "160", "320"];
 const VALID_TXPWR: &[&str] = &["min", "mid", "max"];
 
@@ -195,20 +191,17 @@ pub struct DriftItem {
     pub field: String,
     pub want: String,
     pub got: String,
-    /// Whether "Fix" can re-apply it through `set_wifi`.
-    pub fixable: bool,
 }
 
 fn on_off(v: bool) -> String {
     if v { "on" } else { "off" }.to_string()
 }
 
-fn item(field: &str, want: String, got: String, fixable: bool) -> DriftItem {
+fn item(field: &str, want: String, got: String) -> DriftItem {
     DriftItem {
         field: field.to_string(),
         want,
         got,
-        fixable,
     }
 }
 
@@ -217,7 +210,7 @@ pub fn radio_drift(target: &RadioTarget, actual: &RadioActual) -> Vec<DriftItem>
     let mut out = Vec::new();
     if let Some(on) = actual.band5_on {
         if on != target.band5_on {
-            out.push(item("band5_on", on_off(target.band5_on), on_off(on), true));
+            out.push(item("band5_on", on_off(target.band5_on), on_off(on)));
         }
     }
     // Width, channel and power only matter while 5 GHz should be on.
@@ -238,19 +231,14 @@ pub fn radio_drift(target: &RadioTarget, actual: &RadioActual) -> Vec<DriftItem>
         for (field, want, got) in pairs {
             if let Some(got) = got {
                 if got.trim() != want.trim() {
-                    out.push(item(field, want.clone(), got.clone(), true));
+                    out.push(item(field, want.clone(), got.clone()));
                 }
             }
         }
     }
     if let Some(on) = actual.band24_on {
         if on != target.band24_on {
-            out.push(item(
-                "band24_on",
-                on_off(target.band24_on),
-                on_off(on),
-                true,
-            ));
+            out.push(item("band24_on", on_off(target.band24_on), on_off(on)));
         }
     }
     out
@@ -260,7 +248,7 @@ pub fn radio_drift(target: &RadioTarget, actual: &RadioActual) -> Vec<DriftItem>
 pub fn backhaul_drift(required_wired: bool, backhaul: Option<&str>) -> Option<DriftItem> {
     let got = backhaul?;
     if required_wired && got != "wired" {
-        return Some(item("backhaul", "wired".into(), got.to_string(), false));
+        return Some(item("backhaul", "wired".into(), got.to_string()));
     }
     None
 }
@@ -269,21 +257,9 @@ pub fn backhaul_drift(required_wired: bool, backhaul: Option<&str>) -> Option<Dr
 pub fn mlo_drift(off_required: bool, mlo: Option<&str>) -> Option<DriftItem> {
     let got = mlo?.trim();
     if off_required && !got.is_empty() && got != "0" {
-        return Some(item("mlo", "0".into(), got.to_string(), false));
+        return Some(item("mlo", "0".into(), got.to_string()));
     }
     None
-}
-
-/// True when the 5 GHz band needs a `set_wifi` call.
-pub fn needs_5g_fix(drift: &[DriftItem]) -> bool {
-    drift
-        .iter()
-        .any(|d| d.fixable && d.field.starts_with("band5_"))
-}
-
-/// True when the 2.4 GHz band needs a `set_wifi` call.
-pub fn needs_24g_fix(drift: &[DriftItem]) -> bool {
-    drift.iter().any(|d| d.fixable && d.field == "band24_on")
 }
 
 #[cfg(test)]
@@ -338,8 +314,6 @@ mod tests {
                 "band24_on"
             ]
         );
-        assert!(needs_5g_fix(&drift));
-        assert!(needs_24g_fix(&drift));
     }
 
     #[test]
@@ -370,13 +344,13 @@ mod tests {
     }
 
     #[test]
-    fn backhaul_and_mlo_are_not_fixable() {
+    fn backhaul_and_mlo_drift() {
         let b = backhaul_drift(true, Some("wireless")).unwrap();
-        assert!(!b.fixable);
+        assert_eq!(b.got, "wireless");
         assert!(backhaul_drift(true, Some("wired")).is_none());
         assert!(backhaul_drift(true, None).is_none());
         let m = mlo_drift(true, Some("1")).unwrap();
-        assert!(!m.fixable);
+        assert_eq!(m.want, "0");
         assert!(mlo_drift(true, Some("0")).is_none());
         assert!(mlo_drift(false, Some("1")).is_none());
     }
@@ -399,7 +373,7 @@ mod tests {
     fn parses_radio_ifaces() {
         let ifaces: Vec<WifiRadioIface> = serde_json::from_value(serde_json::json!([
             {"ifname": "wl0", "status": "1", "bandwidth": "160", "channel": "0",
-             "channelInfo": {"channel": 40}, "txpwr": "max", "password": "x"},
+             "channelInfo": {"channel": 40}, "txpwr": "max", "password": "secret-psk"},
             {"ifname": "wl1", "status": 0}
         ]))
         .unwrap();
@@ -407,8 +381,9 @@ mod tests {
         assert_eq!(a.band5_channel.as_deref(), Some("40"));
         assert_eq!(a.band5_on, Some(true));
         assert_eq!(a.band24_on, Some(false));
-        // No secret in the serialized form.
+        // The Wi-Fi password is not even read.
         let json = serde_json::to_string(&a).unwrap();
-        assert!(!json.contains("password"));
+        assert!(!json.contains("secret-psk"));
+        assert!(!format!("{ifaces:?}").contains("secret-psk"));
     }
 }

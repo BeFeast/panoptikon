@@ -476,12 +476,6 @@ impl XiaomiClient {
         }
     }
 
-    /// Drop the cached token, e.g. after a reboot, so the next call logs in
-    /// again. The login backoff is kept.
-    pub async fn invalidate_session(&self) {
-        *self.stok.write().await = None;
-    }
-
     /// Make the cached token look older than it is (tests only).
     #[cfg(test)]
     pub(crate) async fn age_stok_for_test(&self, by: Duration) {
@@ -532,12 +526,6 @@ impl XiaomiClient {
     /// GET an authenticated endpoint (uses stok token in URL path).
     async fn get_authed(&self, api_path: &str) -> Result<Value> {
         self.request_authed(reqwest::Method::GET, api_path, None)
-            .await
-    }
-
-    /// POST a form to an authenticated endpoint.
-    async fn post_authed(&self, api_path: &str, form: &[(&str, &str)]) -> Result<Value> {
-        self.request_authed(reqwest::Method::POST, api_path, Some(form))
             .await
     }
 
@@ -734,10 +722,8 @@ impl XiaomiClient {
         Ok(res.uptime)
     }
 
-    /// Fetch raw per-interface radio state (`wl0` = 5 GHz, `wl1` = 2.4 GHz).
-    ///
-    /// The result carries the Wi-Fi password, which `set_wifi` must send back
-    /// unchanged; it is never serialized or logged.
+    /// Fetch per-interface radio state (`wl0` = 5 GHz, `wl1` = 2.4 GHz).
+    /// The Wi-Fi password in the response is not deserialized.
     pub async fn wifi_radios(&self) -> Result<Vec<WifiRadioIface>> {
         let val = self.get_authed("xqnetwork/wifi_detail_all").await?;
         ensure_app_ok(&val, "xqnetwork/wifi_detail_all")?;
@@ -754,50 +740,6 @@ impl XiaomiClient {
             serde_json::from_value(val).context("failed to parse get_hostap_mlo")?;
         Ok(res.mlo_enable)
     }
-
-    /// Apply radio settings to one band (`xqnetwork/set_wifi`).
-    pub async fn set_wifi(&self, req: &SetWifiRequest<'_>) -> Result<()> {
-        let index = req.wifi_index.to_string();
-        let on = if req.on { "1" } else { "0" };
-        let form = [
-            ("wifiIndex", index.as_str()),
-            ("on", on),
-            ("ssid", req.ssid),
-            ("pwd", req.password),
-            ("encryption", req.encryption),
-            ("channel", req.channel),
-            ("bandwidth", req.bandwidth),
-            ("txpwr", req.txpwr),
-        ];
-        let val = self.post_authed("xqnetwork/set_wifi", &form).await?;
-        let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-        if code != 0 {
-            anyhow::bail!("set_wifi answered code {code}");
-        }
-        Ok(())
-    }
-
-    /// Ask the router to reboot (`xqsystem/reboot`, `client=web`).
-    ///
-    /// The router may drop the connection before answering; callers verify
-    /// the reboot separately (uptime reset).
-    pub async fn reboot(&self) -> Result<Value> {
-        self.post_authed("xqsystem/reboot", &[("client", "web")])
-            .await
-    }
-}
-
-/// Parameters for [`XiaomiClient::set_wifi`].
-pub struct SetWifiRequest<'a> {
-    /// 1 = 2.4 GHz, 2 = 5 GHz.
-    pub wifi_index: u8,
-    pub on: bool,
-    pub ssid: &'a str,
-    pub password: &'a str,
-    pub encryption: &'a str,
-    pub channel: &'a str,
-    pub bandwidth: &'a str,
-    pub txpwr: &'a str,
 }
 
 /// Registry key: router IP and optional proxy host.

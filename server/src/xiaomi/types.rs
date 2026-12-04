@@ -375,9 +375,8 @@ pub struct WifiChannelInfo {
     pub channel: Option<String>,
 }
 
-/// One radio interface from `xqnetwork/wifi_detail_all`, including the
-/// fields `set_wifi` needs. Holds the Wi-Fi password: not `Serialize`, and
-/// `Debug` redacts it.
+/// One radio interface from `xqnetwork/wifi_detail_all`. The Wi-Fi password
+/// in that response is not deserialized.
 #[derive(Clone, Default, Deserialize)]
 pub struct WifiRadioIface {
     #[serde(default, deserialize_with = "de_opt_string_from_any")]
@@ -398,8 +397,6 @@ pub struct WifiRadioIface {
     pub ssid: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string_from_any")]
     pub encryption: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_string_from_any")]
-    pub password: Option<String>,
 }
 
 impl WifiRadioIface {
@@ -420,7 +417,6 @@ impl std::fmt::Debug for WifiRadioIface {
             .field("bandwidth", &self.bandwidth)
             .field("channel", &self.active_channel())
             .field("txpwr", &self.txpwr)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }

@@ -1,6 +1,6 @@
--- Migration 033: Xiaomi mesh management (#941).
--- Per-node health observations, MiWiFi login events (latency history and the
--- daily login budget) and the audit trail of management actions.
+-- Migration 033: Xiaomi mesh health (#941).
+-- Per-node health observations and MiWiFi login events (latency history and
+-- the durable daily login budget: each row is reserved before the POST).
 
 CREATE TABLE IF NOT EXISTS mesh_node_observations (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,16 +33,3 @@ CREATE TABLE IF NOT EXISTS mesh_login_events (
 
 CREATE INDEX IF NOT EXISTS idx_mesh_login_node_time ON mesh_login_events (node_ip, at);
 CREATE INDEX IF NOT EXISTS idx_mesh_login_time ON mesh_login_events (at);
-
-CREATE TABLE IF NOT EXISTS mesh_actions (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind         TEXT NOT NULL CHECK (kind IN ('fix', 'reboot')),
-    node_ip      TEXT NOT NULL,
-    requested_at TEXT NOT NULL,
-    finished_at  TEXT,
-    state        TEXT NOT NULL CHECK (state IN ('running', 'ok', 'failed', 'skipped', 'refused')),
-    reboot_sent  INTEGER NOT NULL DEFAULT 0,
-    note         TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_mesh_actions_node ON mesh_actions (node_ip, kind, requested_at);

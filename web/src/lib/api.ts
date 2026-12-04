@@ -1961,12 +1961,12 @@ export function fetchMeshTopology(): Promise<
   );
 }
 
-// ─── Mesh management (Xiaomi) ───────────────────────────────
+// ─── Mesh health (Xiaomi, read-only) ────────────────────────
 
-export function fetchMeshManageState(): Promise<
-  import("./types").MeshManageState
+export function fetchMeshHealthState(): Promise<
+  import("./types").MeshHealthState
 > {
-  return apiGet<import("./types").MeshManageState>("/api/v1/mesh/manage/state");
+  return apiGet<import("./types").MeshHealthState>("/api/v1/mesh/manage/state");
 }
 
 export function fetchMeshLatency(
@@ -1974,32 +1974,6 @@ export function fetchMeshLatency(
 ): Promise<import("./types").MeshLatencyResponse> {
   return apiGet<import("./types").MeshLatencyResponse>(
     `/api/v1/mesh/manage/latency?hours=${hours}`
-  );
-}
-
-export function updateMeshManageConfig(
-  body: Partial<import("./types").MeshManageConfig>
-): Promise<import("./types").MeshManageConfig> {
-  return apiPut<import("./types").MeshManageConfig>(
-    "/api/v1/mesh/manage/config",
-    body
-  );
-}
-
-export function fixMeshDrift(
-  nodes?: string[]
-): Promise<import("./types").MeshActionStarted> {
-  return apiPost<import("./types").MeshActionStarted>(
-    "/api/v1/mesh/manage/fix",
-    nodes ? { nodes } : {}
-  );
-}
-
-export function rebootMeshNode(
-  ip: string
-): Promise<import("./types").MeshActionStarted> {
-  return apiPost<import("./types").MeshActionStarted>(
-    `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/reboot`
   );
 }
 

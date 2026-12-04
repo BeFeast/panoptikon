@@ -4,6 +4,9 @@
 //! loopback port and counts logins, so tests can assert how often a caller
 //! really authenticates against the router.
 
+// Shared test infrastructure: not every helper is used by every test set.
+#![allow(dead_code)]
+
 use axum::{
     body::Bytes,
     http::{Method, Uri},

@@ -443,37 +443,9 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
     next.run(req).await
 }
 
-/// Role of the session behind these request headers: `admin`, `operator`
-/// or `read-only`. The legacy single-password session (no user) is `admin`.
-/// `None` when there is no valid session.
-pub(crate) async fn session_role(
-    db: &sqlx::SqlitePool,
-    headers: &axum::http::HeaderMap,
-) -> Option<String> {
-    let token = token_from_headers(headers)?;
-    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT s.user_id, u.role FROM sessions s LEFT JOIN users u ON u.id = s.user_id \
-         WHERE s.token = ? AND s.expires_at > datetime('now')",
-    )
-    .bind(token)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-    match row? {
-        (None, _) => Some("admin".to_string()),
-        // A session whose user no longer exists has no role.
-        (Some(_), role) => role,
-    }
-}
-
 /// Extract the session token from the Cookie header.
 fn extract_session_token(req: &Request) -> Option<String> {
-    token_from_headers(req.headers())
-}
-
-fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    let cookie_header = req.headers().get(header::COOKIE)?.to_str().ok()?;
     for part in cookie_header.split(';') {
         let trimmed = part.trim();
         if let Some(value) = trimmed.strip_prefix("panoptikon_session=") {

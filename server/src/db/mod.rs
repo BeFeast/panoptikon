@@ -106,7 +106,7 @@ const FASTFETCH_DATA_MIGRATION: &str = include_str!("migrations/031_fastfetch_da
 /// Migration 032: RBAC multi-user, SMTP email notifications, SNMP management.
 const RBAC_SMTP_SNMP_MIGRATION: &str = include_str!("migrations/032_rbac_smtp_snmp.sql");
 
-/// Migration 033: Xiaomi mesh management (observations, login events, actions).
+/// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
 
 /// Initialize the SQLite database pool and run migrations.
@@ -816,7 +816,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         info!("Applied migration 032_rbac_smtp_snmp.sql");
     }
 
-    // Migration 033: Xiaomi mesh management.
+    // Migration 033: Xiaomi mesh health.
     let applied_33: bool = sqlx::query("SELECT 1 FROM _migrations WHERE version = 33")
         .fetch_optional(pool)
         .await?
