@@ -328,6 +328,20 @@ fn credentials(i: &WifiRadioIface, band: &str) -> Result<(String, String, String
     }
 }
 
+fn existing_radio_parameters(
+    iface: &WifiRadioIface,
+    band: &str,
+) -> Result<(String, String, String), String> {
+    match (&iface.channel, &iface.bandwidth, &iface.txpwr) {
+        (Some(channel), Some(bandwidth), Some(txpwr)) => {
+            Ok((channel.clone(), bandwidth.clone(), txpwr.clone()))
+        }
+        _ => Err(format!(
+            "could not read the current channel, bandwidth and power of {band}"
+        )),
+    }
+}
+
 /// One `set_wifi` call to make. Holds the Wi-Fi password: no `Debug`.
 struct BandPlan {
     label: String,
@@ -433,11 +447,7 @@ async fn fix_node(
                             target.band5_txpwr.clone(),
                         )
                     } else {
-                        (
-                            w5.channel.clone().unwrap_or_else(|| "0".into()),
-                            w5.bandwidth.clone().unwrap_or_else(|| "0".into()),
-                            w5.txpwr.clone().unwrap_or_else(|| "max".into()),
-                        )
+                        existing_radio_parameters(w5, "5 GHz")?
                     };
                     let label = if target.band5_on {
                         format!("5 GHz {bandwidth} MHz ch {channel} txpwr {txpwr}")
@@ -464,6 +474,7 @@ async fn fix_node(
                 .ok_or_else(|| "2.4 GHz interface not found".to_string())
                 .and_then(|w2| {
                     let (ssid, password, encryption) = credentials(w2, "2.4 GHz")?;
+                    let (channel, bandwidth, txpwr) = existing_radio_parameters(w2, "2.4 GHz")?;
                     Ok(BandPlan {
                         label: format!("2.4 GHz {}", if target.band24_on { "on" } else { "off" }),
                         wifi_index: WIFI_INDEX_24G,
@@ -471,9 +482,9 @@ async fn fix_node(
                         ssid,
                         password,
                         encryption,
-                        channel: w2.channel.clone().unwrap_or_else(|| "0".into()),
-                        bandwidth: w2.bandwidth.clone().unwrap_or_else(|| "0".into()),
-                        txpwr: w2.txpwr.clone().unwrap_or_else(|| "max".into()),
+                        channel,
+                        bandwidth,
+                        txpwr,
                     })
                 }),
         );
@@ -1618,6 +1629,21 @@ mod tests {
             .expect("fix starts");
         let row = wait_finished(&m, id).await;
         assert_eq!(row.state, "failed");
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mesh_fix_does_not_default_unmanaged_radio_settings() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl1", "status", "0");
+        m.sat_b.set_radio("wl1", "bandwidth", "");
+        poll(&m).await;
+        let id = start_fix(&m.db, &m.manager, &m.sat_b.addr)
+            .await
+            .unwrap()
+            .expect("fix starts");
+        let row = wait_finished(&m, id).await;
+        assert_eq!(row.state, "failed", "{:?}", row.note);
         assert!(m.sat_b.set_wifi_calls().is_empty());
     }
 
