@@ -86,6 +86,44 @@ pub struct Backup {
     /// The path was a symlink to this target (restored as a symlink).
     #[serde(default)]
     pub symlink: Option<String>,
+    /// Raw bytes of a symlink target that is not UTF-8 (wins over `symlink`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_bytes: Option<Vec<u8>>,
+}
+
+impl Backup {
+    fn link_target(&self) -> Option<PathBuf> {
+        if let Some(b) = &self.symlink_bytes {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                return Some(PathBuf::from(std::ffi::OsString::from_vec(b.clone())));
+            }
+            #[cfg(not(unix))]
+            return Some(PathBuf::from(String::from_utf8_lossy(b).into_owned()));
+        }
+        self.symlink.as_ref().map(PathBuf::from)
+    }
+}
+
+/// (UTF-8 target, raw target) of a symlink, byte-exact.
+fn read_link_exact(p: &Path) -> Option<(Option<String>, Option<Vec<u8>>)> {
+    if !is_symlink(p) {
+        return None;
+    }
+    let t = std::fs::read_link(p).ok()?;
+    match t.to_str() {
+        Some(s) => Some((Some(s.to_string()), None)),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                Some((None, Some(t.as_os_str().as_bytes().to_vec())))
+            }
+            #[cfg(not(unix))]
+            Some((Some(t.to_string_lossy().into_owned()), None))
+        }
+    }
 }
 
 /// Outcome of `apply` for the CLI.
@@ -162,11 +200,51 @@ fn manifest_files(rendered: &Path) -> Result<Vec<(String, u32)>> {
     Ok(out)
 }
 
+/// `installed.json`: `{"tx": id, "paths": [...]}`; r1 wrote a bare array.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Inventory {
+    tx: Option<String>,
+    paths: Vec<String>,
+}
+
+fn read_inventory(root: &Path) -> Inventory {
+    let Ok(raw) = std::fs::read(state_dir(root).join("installed.json")) else {
+        return Inventory::default();
+    };
+    if let Ok(inv) = serde_json::from_slice::<Inventory>(&raw) {
+        return inv;
+    }
+    Inventory {
+        tx: None,
+        paths: serde_json::from_slice::<Vec<String>>(&raw).unwrap_or_default(),
+    }
+}
+
+fn write_inventory(root: &Path, tx: Option<&str>, paths: &BTreeSet<String>) -> Result<()> {
+    let inv = Inventory {
+        tx: tx.map(str::to_string),
+        paths: paths.iter().cloned().collect(),
+    };
+    write_atomic(
+        &state_dir(root).join("installed.json"),
+        serde_json::to_string_pretty(&inv)?.as_bytes(),
+        0o644,
+    )
+}
+
+/// Paths installed by the last confirmed transaction. The commit record is
+/// the transaction itself (`state` = confirmed + `tx.json` `installed`);
+/// `installed.json` is a cache that may lag it after a crash.
 fn installed_list(root: &Path) -> Vec<String> {
-    std::fs::read(state_dir(root).join("installed.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
-        .unwrap_or_default()
+    let inv = read_inventory(root);
+    if let Some(cur) = current_tx(root) {
+        if tx_state(root, &cur) == CONFIRMED && inv.tx.as_deref() != Some(cur.as_str()) {
+            if let Ok(t) = load_tx(root, &cur) {
+                return t.installed;
+            }
+        }
+    }
+    inv.paths
 }
 
 fn fsync_dir(dir: &Path) -> Result<()> {
@@ -175,12 +253,41 @@ fn fsync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
+/// Create a directory and its missing ancestors, each one made durable by
+/// syncing its parent right after it is created (dependency order).
+pub fn ensure_dir(dir: &Path) -> Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+
+/// Remove a file and make the removal durable.
+fn remove_durable(p: &Path) -> Result<()> {
+    std::fs::remove_file(p).with_context(|| format!("removing {}", p.display()))?;
+    if let Some(parent) = p.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+
 /// Write a file durably: temp file + fsync, rename, fsync of the directory.
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    ensure_dir(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.panoptikon-gw-tmp"));
     {
@@ -194,11 +301,11 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn write_symlink(path: &Path, target: &str) -> Result<()> {
+fn write_symlink(path: &Path, target: &Path) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
-    std::fs::create_dir_all(dir)?;
+    ensure_dir(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.panoptikon-gw-link"));
     let _ = std::fs::remove_file(&tmp);
@@ -209,7 +316,7 @@ fn write_symlink(path: &Path, target: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_symlink(_path: &Path, _target: &str) -> Result<()> {
+fn write_symlink(_path: &Path, _target: &Path) -> Result<()> {
     bail!("symlinks are not supported on this platform")
 }
 
@@ -257,12 +364,39 @@ fn current_tx(root: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// State of a transaction. A transaction directory without a state file is
-/// one whose apply died while writing it: treated as `installing`.
+/// State of a transaction.
+///
+/// Journals written before the state machine (r1, up to 1fd0b13) have no
+/// `state` file: their outcome is the `decision` file (`confirm` or
+/// `rollback`) plus a `rolled-back` marker file once a rollback finished.
+/// Those are read as `confirmed`, `rolled-back` or `rolling-back`; a decided
+/// legacy transaction is never treated as pending. Only a directory with
+/// neither a state nor a decision (an apply that died) is `installing`.
 pub fn tx_state(root: &Path, id: &str) -> String {
-    std::fs::read_to_string(tx_dir(root, id).join("state"))
+    let dir = tx_dir(root, id);
+    if let Ok(s) = std::fs::read_to_string(dir.join("state")) {
+        return s.trim().to_string();
+    }
+    match std::fs::read_to_string(dir.join("decision"))
         .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| INSTALLING.to_string())
+        .as_deref()
+    {
+        Ok("confirm") => CONFIRMED.to_string(),
+        Ok("rollback") if dir.join("rolled-back").exists() => ROLLED_BACK.to_string(),
+        Ok("rollback") => ROLLING_BACK.to_string(),
+        _ => INSTALLING.to_string(),
+    }
+}
+
+/// Write the derived state of a legacy journal as a `state` file (caller
+/// holds the lock), so later readers never depend on the old layout.
+fn migrate_legacy(root: &Path, id: &str) -> Result<()> {
+    let dir = tx_dir(root, id);
+    if dir.is_dir() && !dir.join("state").exists() && dir.join("decision").exists() {
+        let st = tx_state(root, id);
+        set_state(root, id, &st)?;
+    }
+    Ok(())
 }
 
 fn set_state(root: &Path, id: &str, state: &str) -> Result<()> {
@@ -282,7 +416,7 @@ fn unresolved(state: &str) -> bool {
 /// the returned file is dropped (or the process dies).
 pub fn lock(root: &Path) -> Result<File> {
     let dir = state_dir(root);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    ensure_dir(&dir)?;
     let f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -305,6 +439,7 @@ fn affected_units(paths: &BTreeSet<String>) -> Vec<&'static str> {
     if any(&|p| {
         p.starts_with("etc/unbound/")
             || p.ends_with("/dhcp-event")
+            || p == RUNTIME_NAMES
             || p.starts_with("etc/systemd/system/unbound.service.d/")
     }) {
         u.push("unbound.service");
@@ -396,6 +531,16 @@ fn change_kind(unit: &str, paths: &BTreeSet<String>, unbound_restart: bool) -> C
     }
 }
 
+/// Runtime DHCP registrations (outside the manifest). Snapshotted with every
+/// transaction that touches DNS, restored on rollback, then reconciled.
+pub const RUNTIME_NAMES: &str = "var/lib/unbound/panoptikon/dhcp-dynamic.conf";
+
+fn touches_dns(paths: &BTreeSet<String>) -> bool {
+    paths
+        .iter()
+        .any(|p| p.starts_with("etc/unbound/") || p.ends_with("/dhcp-event"))
+}
+
 fn cmd(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -426,7 +571,7 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     }
     // Runtime DHCP names that collide with configured ones go before unbound
     // loads them again.
-    if any(&|p| p.starts_with("etc/unbound/") || p.ends_with("/dhcp-event")) {
+    if any(&|p| p.starts_with("etc/unbound/") || p.ends_with("/dhcp-event") || p == RUNTIME_NAMES) {
         a.push(cmd(&[
             "sh",
             "-c",
@@ -482,9 +627,15 @@ pub fn restore_actions(
 /// Rollback at boot, ordered before the services: put the files back and
 /// load what is not owned by a service; the services then start normally.
 fn boot_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
+    // systemd-sysctl, nftables and the services start after recovery and
+    // read the restored files themselves; reconcile runs in unbound's
+    // ExecStartPre.
     config_actions(paths)
         .into_iter()
-        .filter(|c| !c.iter().any(|w| w.contains("dhcp-event")))
+        .filter(|c| {
+            !c.iter()
+                .any(|w| w.contains("dhcp-event") || w == "sysctl" || w == "nft")
+        })
         .collect()
 }
 
@@ -539,6 +690,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     }
     let lock = lock(root)?;
     if let Some(id) = current_tx(root) {
+        migrate_legacy(root, &id)?;
         let state = tx_state(root, &id);
         if unresolved(&state) {
             let deadline = load_tx(root, &id).map(|t| t.deadline).unwrap_or(0);
@@ -578,11 +730,8 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         }
     }
     if changed.is_empty() {
-        write_atomic(
-            &state_dir(root).join("installed.json"),
-            serde_json::to_string_pretty(&new_paths)?.as_bytes(),
-            0o644,
-        )?;
+        let cur = current_tx(root).filter(|c| tx_state(root, c) == CONFIRMED);
+        write_inventory(root, cur.as_deref(), &new_paths)?;
         return Ok(ApplyResult::NothingToDo);
     }
 
@@ -595,21 +744,27 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     let created = now();
     let id = new_tx_id(root, created)?;
     let dir = tx_dir(root, &id);
-    std::fs::create_dir_all(dir.join("backup"))?;
+    ensure_dir(&dir.join("backup"))?;
     let mut files = Vec::new();
-    for p in &changed {
+    let mut snapshot: Vec<&String> = changed.iter().collect();
+    let runtime = RUNTIME_NAMES.to_string();
+    if touches_dns(&changed) {
+        snapshot.push(&runtime);
+    }
+    for p in snapshot {
         let dst = root.join(p);
-        let link = std::fs::read_link(&dst)
-            .ok()
-            .filter(|_| is_symlink(&dst))
-            .map(|t| t.to_string_lossy().into_owned());
-        let existed = link.is_some() || dst.is_file();
-        let mode = if existed && link.is_none() {
+        let (link, link_bytes) = match read_link_exact(&dst) {
+            Some((s, b)) => (s, b),
+            None => (None, None),
+        };
+        let is_link = link.is_some() || link_bytes.is_some();
+        let existed = is_link || dst.is_file();
+        let mode = if existed && !is_link {
             mode_of(&dst)
         } else {
             0
         };
-        if existed && link.is_none() {
+        if existed && !is_link {
             let bytes = std::fs::read(&dst).with_context(|| format!("backing up {p}"))?;
             write_atomic(&dir.join("backup").join(p), &bytes, 0o600)?;
         }
@@ -618,6 +773,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
             existed,
             mode,
             symlink: link,
+            symlink_bytes: link_bytes,
         });
     }
     let services = if is_live(root) {
@@ -670,7 +826,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         }
         for p in old_paths.difference(&new_paths) {
             if changed.contains(p) {
-                std::fs::remove_file(root.join(p)).with_context(|| format!("removing {p}"))?;
+                remove_durable(&root.join(p))?;
             }
         }
         run_actions(root, &actions_for(&changed, unbound_restart))
@@ -698,7 +854,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
 /// directory is created exclusively, so an id is never reused.
 fn new_tx_id(root: &Path, created: u64) -> Result<String> {
     let parent = state_dir(root).join("tx");
-    std::fs::create_dir_all(&parent)?;
+    ensure_dir(&parent)?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -706,7 +862,10 @@ fn new_tx_id(root: &Path, created: u64) -> Result<String> {
     for n in 0..1000u32 {
         let id = format!("{created}-{}-{nanos:09}-{n}", std::process::id());
         match std::fs::create_dir(parent.join(&id)) {
-            Ok(()) => return Ok(id),
+            Ok(()) => {
+                fsync_dir(&parent)?;
+                return Ok(id);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).context("creating the transaction directory"),
         }
@@ -716,8 +875,35 @@ fn new_tx_id(root: &Path, created: u64) -> Result<String> {
 
 fn recovery_unit_text() -> String {
     format!(
-        "# managed by panoptikon-gw apply, do not edit\n[Unit]\nDescription=Panoptikon gateway: roll back an unconfirmed apply left by a crash or reboot\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/panoptikon-gw /etc\nAfter=local-fs.target\nBefore=sysinit.target network-pre.target nftables.service unbound.service dnsmasq.service chrony.service systemd-resolved.service ppp@wan.service\nConditionPathExists=/{STATE_DIR}/current\n\n[Service]\nType=oneshot\nExecStart={RECOVERY_BIN} _recover --root /\nTimeoutStartSec=300\n\n[Install]\nWantedBy=sysinit.target\n"
+        "# managed by panoptikon-gw apply, do not edit\n[Unit]\nDescription=Panoptikon gateway: roll back an unconfirmed apply left by a crash or reboot\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/panoptikon-gw /etc\nAfter=local-fs.target\nBefore=systemd-sysctl.service sysinit.target network-pre.target {}\nConditionPathExists=/{STATE_DIR}/current\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={RECOVERY_BIN} _recover --root /\nTimeoutStartSec=300\n\n[Install]\nWantedBy=sysinit.target\n",
+        GATED_UNITS.join(" ")
     )
+}
+
+/// Units that must not start with candidate files when boot recovery fails.
+pub const GATED_UNITS: &[&str] = &[
+    "nftables.service",
+    "unbound.service",
+    "dnsmasq.service",
+    "chrony.service",
+    "ppp@wan.service",
+];
+
+/// Drop-in that makes a gated unit require successful recovery. With the
+/// recovery unit skipped (no transaction) the dependency is satisfied; with
+/// recovery failed the unit does not start: the WAN stays down (fail
+/// closed), and the gateway stays reachable on the LAN by SSH (no ruleset
+/// loaded) and on the hypervisor console.
+fn recovery_dropin_text() -> String {
+    format!(
+        "# managed by panoptikon-gw apply, do not edit\n# Start only after a successful boot recovery of an unconfirmed apply.\n[Unit]\nRequires={RECOVERY_UNIT}\nAfter={RECOVERY_UNIT}\n"
+    )
+}
+
+fn recovery_dropin_path(unit: &str) -> PathBuf {
+    Path::new("/etc/systemd/system")
+        .join(format!("{unit}.d"))
+        .join("05-panoptikon-gw-recover.conf")
 }
 
 /// Install the recovery unit and its binary, and enable the unit.
@@ -729,8 +915,20 @@ fn ensure_recovery() -> Result<()> {
     }
     let unit = Path::new("/etc/systemd/system").join(RECOVERY_UNIT);
     let text = recovery_unit_text();
+    let mut reload = false;
     if std::fs::read_to_string(&unit).ok().as_deref() != Some(text.as_str()) {
         write_atomic(&unit, text.as_bytes(), 0o644)?;
+        reload = true;
+    }
+    let dropin = recovery_dropin_text();
+    for u in GATED_UNITS {
+        let p = recovery_dropin_path(u);
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(dropin.as_str()) {
+            write_atomic(&p, dropin.as_bytes(), 0o644)?;
+            reload = true;
+        }
+    }
+    if reload {
         run_actions(Path::new("/"), &[cmd(&["systemctl", "daemon-reload"])])?;
     }
     let enabled = Command::new("systemctl")
@@ -743,6 +941,9 @@ fn ensure_recovery() -> Result<()> {
             Path::new("/"),
             &[cmd(&["systemctl", "enable", "--quiet", RECOVERY_UNIT])],
         )?;
+        // The wants link and its directory must survive a power loss.
+        fsync_dir(Path::new("/etc/systemd/system/sysinit.target.wants"))?;
+        fsync_dir(Path::new("/etc/systemd/system"))?;
     }
     Ok(())
 }
@@ -829,6 +1030,7 @@ pub fn watch(root: &Path, id: &str) -> Result<ApplyResult> {
 /// still unresolved. A no-op after confirm or a finished rollback.
 pub fn guard(root: &Path, id: &str) -> Result<()> {
     let _lock = lock(root)?;
+    migrate_legacy(root, id)?;
     let state = tx_state(root, id);
     if !tx_dir(root, id).exists() || !unresolved(&state) {
         return Ok(());
@@ -844,6 +1046,7 @@ pub fn recover(root: &Path) -> Result<()> {
     let Some(id) = current_tx(root) else {
         return Ok(());
     };
+    migrate_legacy(root, &id)?;
     let state = tx_state(root, &id);
     if !tx_dir(root, &id).exists() || !unresolved(&state) {
         return Ok(());
@@ -879,8 +1082,8 @@ fn rollback(root: &Path, id: &str, boot: bool) -> Result<()> {
     let mut paths = BTreeSet::new();
     for b in &tx.files {
         let dst = root.join(safe_rel(&b.path)?);
-        match (&b.symlink, b.existed) {
-            (Some(target), _) => write_symlink(&dst, target)?,
+        match (b.link_target(), b.existed) {
+            (Some(target), _) => write_symlink(&dst, &target)?,
             (None, true) => {
                 let bytes = std::fs::read(dir.join("backup").join(&b.path))
                     .with_context(|| format!("reading backup of {}", b.path))?;
@@ -888,7 +1091,7 @@ fn rollback(root: &Path, id: &str, boot: bool) -> Result<()> {
             }
             (None, false) => {
                 if dst.exists() || is_symlink(&dst) {
-                    std::fs::remove_file(&dst).with_context(|| format!("removing {}", b.path))?;
+                    remove_durable(&dst)?;
                 }
             }
         }
@@ -922,6 +1125,7 @@ fn rollback(root: &Path, id: &str, boot: bool) -> Result<()> {
 pub fn confirm(root: &Path, tx: Option<&str>) -> Result<String> {
     let _lock = lock(root)?;
     let id = current_tx(root).ok_or_else(|| anyhow!("no apply transaction to confirm"))?;
+    migrate_legacy(root, &id)?;
     if let Some(want) = tx {
         if want != id {
             bail!("transaction {want} is not the current one ({id})");
@@ -936,12 +1140,15 @@ pub fn confirm(root: &Path, tx: Option<&str>) -> Result<String> {
         s => bail!("transaction {id} is {s}; it cannot be confirmed"),
     }
     let t = load_tx(root, &id)?;
+    // Checked under the lock: a confirm that arrives after the deadline
+    // (e.g. queued behind a slow install) never overrides the rollback.
+    if now() >= t.deadline {
+        bail!("transaction {id} is past its deadline; it is rolled back, not confirmed");
+    }
+    // Commit record: the state file. The inventory is the transaction's own
+    // `installed` list; installed.json only caches it (see installed_list).
     set_state(root, &id, CONFIRMED)?;
-    write_atomic(
-        &state_dir(root).join("installed.json"),
-        serde_json::to_string_pretty(&t.installed)?.as_bytes(),
-        0o644,
-    )?;
+    write_inventory(root, Some(&id), &t.installed.iter().cloned().collect())?;
     if is_live(root) {
         let _ = Command::new("systemctl")
             .args(["stop", &format!("panoptikon-gw-apply-deadline-{id}.timer")])
@@ -1017,6 +1224,56 @@ mod tests {
         assert!(u.contains("\nRequiresMountsFor=/var/lib/panoptikon-gw /etc\n"));
         assert!(u.contains(&format!("\nExecStart={RECOVERY_BIN} _recover --root /\n")));
         assert!(u.contains("\nWantedBy=sysinit.target\n"));
+        // r2 B2: before systemd-sysctl, and the gated units require it.
+        let before = u.lines().find(|l| l.starts_with("Before=")).unwrap();
+        assert!(before.contains("systemd-sysctl.service"), "{before}");
+        assert!(u.contains("\nRemainAfterExit=yes\n"));
+        let d = recovery_dropin_text();
+        assert!(d.contains(&format!("\nRequires={RECOVERY_UNIT}\n")));
+        assert!(d.contains(&format!("\nAfter={RECOVERY_UNIT}\n")));
+        for u in [
+            "nftables.service",
+            "ppp@wan.service",
+            "unbound.service",
+            "dnsmasq.service",
+        ] {
+            assert!(GATED_UNITS.contains(&u), "{u}");
+        }
+        let paths: BTreeSet<String> = [
+            "etc/nftables.conf".to_string(),
+            "etc/sysctl.d/90-panoptikon-gw.conf".to_string(),
+        ]
+        .into();
+        assert!(
+            boot_actions(&paths).is_empty(),
+            "systemd-sysctl and nftables start after recovery"
+        );
+    }
+
+    #[test]
+    fn legacy_r1_journal_states() {
+        let tmp = std::env::temp_dir().join(format!(
+            "panoptikon-gw-legacy-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        for (id, decision, marker, want) in [
+            ("1-1", Some("confirm"), false, CONFIRMED),
+            ("1-2", Some("rollback"), true, ROLLED_BACK),
+            ("1-3", Some("rollback"), false, ROLLING_BACK),
+            ("1-4", None, false, INSTALLING),
+        ] {
+            let d = tx_dir(&tmp, id);
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(x) = decision {
+                std::fs::write(d.join("decision"), x).unwrap();
+            }
+            if marker {
+                std::fs::write(d.join("rolled-back"), "1700000000\n").unwrap();
+            }
+            assert_eq!(tx_state(&tmp, id), want, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
