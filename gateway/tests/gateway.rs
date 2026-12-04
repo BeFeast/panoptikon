@@ -1380,8 +1380,10 @@ fn systemd_ordering_units_and_pppd() {
             "chrony.service",
             "dnsmasq.service",
             "nftables.service",
+            "panoptikon-gw-api.service",
             "panoptikon-gw-ddns-force.timer",
             "panoptikon-gw-ddns.timer",
+            "panoptikon-gw-priv.socket",
             "panoptikon-gw-wan-monitor.timer",
             "ppp@wan.service",
             "systemd-resolved.service",
@@ -1807,4 +1809,145 @@ fn validate_catches_unbound_runtime_include_problems() {
         Status::Fail(e) => assert!(e.contains("AppArmor"), "{e}"),
         other => panic!("expected FAIL, got {other:?}"),
     }
+}
+
+// ------------------------------------------------------------------ management API, zones
+
+#[test]
+fn management_api_zones_and_drop_logging() {
+    use panoptikon_gw::model::{DnsZone, ZoneKind};
+    use panoptikon_gw::validate::{self as v, Status};
+
+    let files = rendered();
+    let nft = content(&files, "etc/nftables.conf");
+    let api_line = nft
+        .lines()
+        .find(|l| l.contains("tcp dport 8443"))
+        .expect("API accept rule");
+    assert!(
+        api_line.contains("iifname \"ens19\" ip saddr { 10.99.0.10 } ip daddr 10.99.0.1"),
+        "LAN only, Controller only: {api_line}"
+    );
+    assert_eq!(nft.matches("log prefix \"pgw-drop \"").count(), 2);
+    let unit = content(&files, "etc/systemd/system/panoptikon-gw-api.service");
+    for want in [
+        "User=panoptikon-gw-api",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=\n",
+        "ProtectSystem=strict",
+        "PrivateTmp=yes",
+        "--listen 10.99.0.1:8443",
+        "--allow-cn panoptikon-controller",
+    ] {
+        assert!(unit.contains(want), "api unit lacks {want:?}");
+    }
+    let sock = content(&files, "etc/systemd/system/panoptikon-gw-priv.socket");
+    assert!(sock.contains("SocketMode=0660") && sock.contains("SocketGroup=panoptikon-gw-api"));
+    assert!(sock.contains("Accept=yes"));
+    let helper = content(&files, "etc/systemd/system/panoptikon-gw-priv@.service");
+    assert!(helper.contains("ExecStart=/usr/local/sbin/panoptikon-gw _priv"));
+    assert!(content(&files, "etc/tmpfiles.d/panoptikon-gw.conf")
+        .contains("d /var/lib/panoptikon-gw/store 0750 root panoptikon-gw-api -"));
+
+    // Without a management section: no API files, no API rule.
+    let plain = render::render(&import_fixture(), None).unwrap();
+    assert!(!plain
+        .iter()
+        .any(|f| f.path.contains("panoptikon-gw-api") || f.path.contains("sysusers")));
+    assert!(!content(&plain, "etc/nftables.conf").contains("8443"));
+
+    // Drop logging can be turned off.
+    let mut quiet = merged_fixture();
+    quiet.firewall.log_drops = false;
+    let f = render::render(&quiet, None).unwrap();
+    assert!(!content(&f, "etc/nftables.conf").contains("pgw-drop"));
+
+    // Structured zones render as unbound local zones.
+    let mut z = merged_fixture();
+    z.dns.zones = vec![
+        DnsZone {
+            name: "apps.example.test".into(),
+            kind: ZoneKind::Redirect,
+            ips: vec!["10.99.0.40".parse().unwrap()],
+            description: Some("ingress".into()),
+        },
+        DnsZone {
+            name: "direct.apps.example.test".into(),
+            kind: ZoneKind::CarveOut,
+            ips: vec![],
+            description: None,
+        },
+        DnsZone {
+            name: "nas.example.test".into(),
+            kind: ZoneKind::SingleName,
+            ips: vec!["10.99.0.41".parse().unwrap()],
+            description: None,
+        },
+    ];
+    let f = render::render(&z, None).unwrap();
+    let u = content(&f, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    assert!(u.contains(
+        "\tlocal-zone: \"apps.example.test.\" redirect\n\tlocal-data: \"apps.example.test. A 10.99.0.40\"\n"
+    ));
+    assert!(u.contains("\tlocal-zone: \"direct.apps.example.test.\" transparent\n"));
+    assert!(u.contains(
+        "\tlocal-zone: \"nas.example.test.\" typetransparent\n\tlocal-data: \"nas.example.test. A 10.99.0.41\"\n"
+    ));
+    if have("unbound-checkconf") {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("r");
+        render::write_tree(&f, &out).unwrap();
+        for o in v::validate(&out).unwrap() {
+            if o.name == "unbound" {
+                assert!(!matches!(o.status, Status::Fail(_)), "{}", o.line());
+            }
+        }
+    }
+
+    // Bad zones and bad management settings are refused.
+    let refused = |s: &DesiredState, needle: &str| {
+        let i = render::render(s, None).expect_err("must be refused");
+        assert!(
+            i.errors.iter().any(|e| e.contains(needle)),
+            "{needle}: {}",
+            i.report()
+        );
+    };
+    let mut bad = z.clone();
+    bad.dns.zones[2].ips.clear();
+    refused(&bad, "needs at least one IP");
+    let mut bad = z.clone();
+    bad.dns.zones.remove(0);
+    refused(&bad, "carve-out must be below a redirect zone");
+    let mut bad = z.clone();
+    bad.dns.zones[0].name = "lab.example.test".into();
+    bad.dns.zones.remove(1);
+    refused(&bad, "custom options");
+    let mut bad = merged_fixture();
+    {
+        let api = bad.management.as_mut().unwrap().api.as_mut().unwrap();
+        api.controller_ips = vec!["198.51.100.1".parse().unwrap()];
+    }
+    refused(&bad, "controller_ips");
+    let mut bad = merged_fixture();
+    bad.management
+        .as_mut()
+        .unwrap()
+        .api
+        .as_mut()
+        .unwrap()
+        .allowed_client_cns = vec!["bad cn".into()];
+    refused(&bad, "allowed_client_cns");
+    let mut bad = merged_fixture();
+    bad.management.as_mut().unwrap().api.as_mut().unwrap().port = 53;
+    refused(&bad, "management.api.port");
+    let mut bad = merged_fixture();
+    bad.management
+        .as_mut()
+        .unwrap()
+        .api
+        .as_mut()
+        .unwrap()
+        .listen = Some("10.99.0.2".parse().unwrap());
+    refused(&bad, "management.api.listen");
 }

@@ -1092,9 +1092,10 @@ components:
       description: |
         Error. Codes: `bad_request` 400, `client_not_allowed` 403,
         `not_found` 404, `transaction_pending` / `no_pending_transaction` /
-        `transaction_decided` 409, `etag_mismatch` 412, `invalid_state` /
-        `protected_field` 422, `if_match_required` 428, `helper_failed` 502,
-        `timeout` 504, `internal` 500.
+        `transaction_decided` / `already_exists` 409, `etag_mismatch` 412,
+        `invalid_state` / `protected_field` 422, `if_match_required` 428,
+        `internal` 500, `helper_failed` / `apply_failed` / `rollback_failed`
+        502, `unavailable` 503, `timeout` 504.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

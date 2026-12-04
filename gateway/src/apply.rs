@@ -42,6 +42,9 @@ pub struct ApplyOptions {
     pub confirm_timeout: u64,
     /// Wait for the decision in this process instead of a systemd unit.
     pub foreground: bool,
+    /// Scratch roots only (tests): return `Armed` without any watcher; the
+    /// caller confirms, rolls back or runs the guard itself.
+    pub no_guards: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +250,10 @@ pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     if any(&|p| p.starts_with("etc/systemd/")) {
         a.push(cmd(&["systemctl", "daemon-reload"]));
     }
+    // System users before tmpfiles lines that name their groups.
+    if any(&|p| p.starts_with("etc/sysusers.d/")) {
+        a.push(cmd(&["systemd-sysusers"]));
+    }
     // Directories unbound includes must exist before it restarts.
     if any(&|p| p.starts_with("etc/tmpfiles.d/") || p.starts_with("etc/unbound/")) {
         a.push(cmd(&[
@@ -277,6 +284,13 @@ pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     if any(&|p| p.starts_with("etc/chrony/")) {
         a.push(cmd(&["systemctl", "try-restart", "chrony.service"]));
     }
+    if any(&|p| p == "etc/systemd/system/panoptikon-gw-api.service") {
+        a.push(cmd(&[
+            "systemctl",
+            "try-restart",
+            "panoptikon-gw-api.service",
+        ]));
+    }
     if any(&|p| p.starts_with("etc/ppp/peers/") || p.starts_with("etc/systemd/system/ppp@")) {
         a.push(cmd(&["systemctl", "try-restart", "ppp@wan.service"]));
     }
@@ -306,9 +320,112 @@ fn run_actions(root: &Path, paths: &BTreeSet<String>) -> Result<()> {
 
 // ------------------------------------------------------------------ apply
 
+/// What installing a rendered tree would change.
+pub struct Plan {
+    pub new_files: Vec<(String, u32)>,
+    pub new_paths: BTreeSet<String>,
+    pub old_paths: BTreeSet<String>,
+    /// Paths written or removed (installable files only, no templates).
+    pub changed: BTreeSet<String>,
+}
+
+/// Compare a rendered tree with what is installed below `root`.
+pub fn plan(rendered: &Path, root: &Path) -> Result<Plan> {
+    let new_files = manifest_files(rendered)?;
+    let new_paths: BTreeSet<String> = new_files.iter().map(|(p, _)| p.clone()).collect();
+    let old_paths: BTreeSet<String> = installed_list(root)
+        .into_iter()
+        .filter(|p| safe_rel(p).is_ok())
+        .collect();
+    let mut changed = BTreeSet::new();
+    for (p, mode) in &new_files {
+        let src = std::fs::read(rendered.join(p)).with_context(|| format!("reading {p}"))?;
+        let dst = root.join(p);
+        let same = std::fs::read(&dst).map(|b| b == src).unwrap_or(false) && mode_of(&dst) == *mode;
+        if !same {
+            changed.insert(p.clone());
+        }
+    }
+    for p in old_paths.difference(&new_paths) {
+        if root.join(p).exists() {
+            changed.insert(p.clone());
+        }
+    }
+    Ok(Plan {
+        new_files,
+        new_paths,
+        old_paths,
+        changed,
+    })
+}
+
+/// State of an apply transaction as seen from outside the watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxState {
+    Pending,
+    Confirmed,
+    /// Decided for rollback; the restore has finished.
+    RolledBack,
+    /// Decided for rollback; the restore is still running (or crashed).
+    RollingBack,
+}
+
+pub fn tx_state(root: &Path, id: &str) -> TxState {
+    match decision(root, id).as_deref() {
+        None | Some("") => TxState::Pending,
+        Some("confirm") => TxState::Confirmed,
+        Some(_) if tx_dir(root, id).join(ROLLED_BACK).exists() => TxState::RolledBack,
+        Some(_) => TxState::RollingBack,
+    }
+}
+
+/// The latest transaction and its state.
+pub fn latest(root: &Path) -> Option<(Tx, TxState)> {
+    let id = current_tx(root)?;
+    let tx = load_tx(root, &id).ok()?;
+    Some((tx, tx_state(root, &id)))
+}
+
+/// Roll back the pending transaction now. On the live root the watcher
+/// performs the restore (it polls the decision); this waits up to `wait`
+/// for it. On a scratch root (no watcher) the restore runs here.
+pub fn request_rollback(root: &Path, wait: Duration) -> Result<String> {
+    let id = current_tx(root).ok_or_else(|| anyhow!("no apply transaction to roll back"))?;
+    match decision(root, &id).as_deref() {
+        Some("confirm") => bail!("transaction {id} was already confirmed"),
+        Some(_) if tx_dir(root, &id).join(ROLLED_BACK).exists() => {
+            return Ok(id);
+        }
+        _ => {}
+    }
+    if decide(root, &id, "rollback")? != "rollback" {
+        bail!("transaction {id} was confirmed before the rollback arrived");
+    }
+    if !is_live(root) {
+        rollback(root, &id)?;
+        return Ok(id);
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < wait {
+        if tx_dir(root, &id).join(ROLLED_BACK).exists() {
+            return Ok(id);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The watcher did not finish in time: run the guard (idempotent).
+    guard(root, &id)?;
+    if !tx_dir(root, &id).join(ROLLED_BACK).exists() {
+        rollback(root, &id)?;
+    }
+    Ok(id)
+}
+
 pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     let root = opts.root.as_path();
-    if !is_live(root) && !opts.foreground {
+    if is_live(root) && opts.no_guards {
+        bail!("apply without rollback guards is only possible on a scratch root");
+    }
+    if !is_live(root) && !opts.foreground && !opts.no_guards {
         bail!("--root other than / needs --foreground (no systemd units outside the live root)");
     }
     if is_live(root) && opts.confirm_timeout < 10 {
@@ -325,28 +442,13 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
             bail!("transaction {id} is still waiting for confirm or rollback; run `panoptikon-gw confirm` or wait");
         }
     }
-    let new_files = manifest_files(rendered)?;
-    let new_paths: BTreeSet<String> = new_files.iter().map(|(p, _)| p.clone()).collect();
-    let old_paths: BTreeSet<String> = installed_list(root)
-        .into_iter()
-        .filter(|p| safe_rel(p).is_ok())
-        .collect();
-
     // 2. What changes.
-    let mut changed = BTreeSet::new();
-    for (p, mode) in &new_files {
-        let src = std::fs::read(rendered.join(p)).with_context(|| format!("reading {p}"))?;
-        let dst = root.join(p);
-        let same = std::fs::read(&dst).map(|b| b == src).unwrap_or(false) && mode_of(&dst) == *mode;
-        if !same {
-            changed.insert(p.clone());
-        }
-    }
-    for p in old_paths.difference(&new_paths) {
-        if root.join(p).exists() {
-            changed.insert(p.clone());
-        }
-    }
+    let Plan {
+        new_files,
+        new_paths,
+        old_paths,
+        changed,
+    } = plan(rendered, root)?;
     if changed.is_empty() {
         std::fs::create_dir_all(state_dir(root))?;
         write_atomic(
@@ -359,8 +461,23 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
 
     // 3. Backup.
     let created = now();
-    let id = format!("{created}-{}", std::process::id());
-    let dir = tx_dir(root, &id);
+    // Claim a fresh transaction directory: two applies from one process in
+    // the same second (the API helper, tests) must never share an id.
+    std::fs::create_dir_all(state_dir(root).join("tx"))?;
+    let mut n = 0u32;
+    let (id, dir) = loop {
+        let id = if n == 0 {
+            format!("{created}-{}", std::process::id())
+        } else {
+            format!("{created}-{}-{n}", std::process::id())
+        };
+        let dir = tx_dir(root, &id);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break (id, dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    };
     std::fs::create_dir_all(dir.join("backup"))?;
     let mut files = Vec::new();
     for p in &changed {
@@ -393,7 +510,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     write_atomic(&state_dir(root).join("current"), id.as_bytes(), 0o644)?;
 
     // 4. Arm the guards before touching anything.
-    if !opts.foreground {
+    if !opts.foreground && !opts.no_guards {
         if let Err(e) = arm(&id, opts.confirm_timeout) {
             let _ = decide(root, &id, "rollback");
             let _ = std::fs::write(dir.join(ROLLED_BACK), b"not installed\n");

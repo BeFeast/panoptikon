@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 use crate::check::{self, normalize_mac, Issues};
-use crate::model::{DesiredState, Host, Reservation, SCHEMA_VERSION};
+use crate::model::{DesiredState, Host, Management, Reservation, SCHEMA_VERSION};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,9 @@ pub struct Overlay {
     pub host: Option<Host>,
     #[serde(default)]
     pub dhcp: Option<OverlayDhcp>,
+    /// Management plane (gateway API listener, Controller IPs, client CNs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<Management>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +63,9 @@ pub fn apply(base: &DesiredState, overlay: &Overlay) -> Result<(DesiredState, Is
     let mut state = base.clone();
     if let Some(h) = &overlay.host {
         state.host = Some(h.clone());
+    }
+    if let Some(m) = &overlay.management {
+        state.management = Some(m.clone());
     }
     let extras = overlay
         .dhcp
