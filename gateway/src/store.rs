@@ -1195,39 +1195,36 @@ impl Store {
                     state_diff: state_diff.clone(),
                     rendered_diff: rdiff.clone(),
                 };
-                let record = serde_json::to_vec_pretty(&pending)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|b| self.write(&self.dir().join("pending.json"), &b));
+                meta.transaction_id = Some(id.clone());
+                meta.deadline = Some(deadline);
+                let record = self.save_meta(&meta).and_then(|()| {
+                    serde_json::to_vec_pretty(&pending)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|b| self.write(&self.dir().join("pending.json"), &b))
+                });
                 if let Err(e) = record {
                     // Without its record the API could neither show nor
                     // decide this transaction: undo it now.
                     let undo = apply::rollback_generation(&self.root, Some(n));
                     meta.status = GenStatus::Failed;
-                    meta.transaction_id = Some(id.clone());
-                    let msg = match &undo {
-                        Ok(_) => format!(
-                            "transaction {id} was installed but its record could not be written ({e:#}); it was rolled back"
-                        ),
-                        Err(u) => format!(
-                            "transaction {id} was installed but its record could not be written ({e:#}); the rollback failed too ({u:#}); its guards roll it back at the deadline"
-                        ),
+                    let (code, msg) = match &undo {
+                        Ok(_) => {
+                            let _ = self.clear_pending_if(&id);
+                            ("store_write_failed", format!(
+                                "transaction {id} was installed but its record could not be written ({e:#}); it was rolled back"
+                            ))
+                        }
+                        Err(u) => ("rollback_failed", format!(
+                            "transaction {id} could not be recorded ({e:#}); rollback reported an error ({u:#}). Check the active configuration on the gateway"
+                        )),
                     };
                     meta.reason = Some(reason_text(&msg));
                     let _ = self.save_meta(&meta);
-                    self.audit_result(
-                        caller,
-                        "store_write_failed",
-                        Some(generation),
-                        Some(id),
-                        audit_diff,
-                    );
-                    let mut err = StoreError::new(502, "store_write_failed", msg);
+                    self.audit_result(caller, code, Some(generation), Some(id), audit_diff);
+                    let mut err = StoreError::new(502, code, msg);
                     err.audited = true;
                     return Err(err);
                 }
-                meta.transaction_id = Some(id.clone());
-                meta.deadline = Some(deadline);
-                self.save_meta(&meta)?;
                 self.audit_result(caller, "pending", Some(generation), Some(id), audit_diff);
                 Ok(ApplyOutcome {
                     status: ApplyStatus::Pending,

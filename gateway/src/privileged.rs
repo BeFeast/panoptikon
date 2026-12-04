@@ -375,13 +375,7 @@ fn restart_inner(store: &Store, name: &str, caller: &Caller) -> SResult<Value> {
             RESTARTABLE.join(", ")
         )));
     }
-    if let Some(p) = store.sync_locked()? {
-        return Err(StoreError::new(
-            409,
-            "transaction_pending",
-            format!("transaction {} waits for confirm or rollback", p.id),
-        ));
-    }
+    let _lock = lock_while_idle(store)?;
     need_live(store.root())?;
     let r = cmd::run(
         &cmd::argv(&["systemctl", "restart", &format!("{name}.service")]),
@@ -393,11 +387,26 @@ fn restart_inner(store: &Store, name: &str, caller: &Caller) -> SResult<Value> {
 
 pub const DDNS_FORCE_UNIT: &str = "panoptikon-gw-ddns-force.service";
 
+fn lock_while_idle(store: &Store) -> SResult<std::fs::File> {
+    let lock = store.writer_lock()?;
+    if store.sync_under_writer_lock()?.is_some()
+        || crate::apply::read_state(store.root())?.pending.is_some()
+    {
+        return Err(StoreError::new(
+            409,
+            "transaction_pending",
+            "a generation waits for confirm or rollback",
+        ));
+    }
+    Ok(lock)
+}
+
 fn ddns_update(store: &Store, caller: &Caller) -> SResult<Value> {
     ddns_update_inner(store, caller).map_err(|e| refused(store, caller, e))
 }
 
 fn ddns_update_inner(store: &Store, caller: &Caller) -> SResult<Value> {
+    let _lock = lock_while_idle(store)?;
     if !store
         .root()
         .join("etc/systemd/system")
