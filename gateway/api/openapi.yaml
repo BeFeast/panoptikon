@@ -28,7 +28,9 @@ info:
     of the current state server-side under the writer lock; `If-Match` is
     optional there and checked when sent, except on `/nat/outbound`, whose
     rules are addressed by position: every outbound write needs `If-Match`
-    (`428` without it).
+    with exactly one strong ETag (`428` without it, or for `*`, a weak tag
+    or a list). `GET /nat/outbound` returns the ETag of the snapshot its
+    mappings come from.
 
     **Decisions.** `POST /confirm` and `POST /rollback` take
     `{"transaction_id": ...}`: the transaction the operator reviewed. Another
@@ -70,7 +72,11 @@ info:
     time, client CN (`by`), optional `X-Panoptikon-Actor` (the Controller
     user), operation, result (`ok`, `pending`, or the error code), message
     and state diff. CLI `confirm`/`rollback`/`apply-state` are logged too
-    (`by` = `cli:<user>`).
+    (`by` = `cli:<user>`). `by` is the authenticated identity (client
+    certificate CN); `actor` is an unverified assertion made by that client.
+    Audit writes are best effort: if appending to the log fails, the
+    gateway reports it on stderr (its journal) and the request outcome is
+    unchanged.
 
     Times are Unix epoch seconds unless stated otherwise. All error bodies
     are `Error`.
@@ -746,7 +752,10 @@ paths:
       operationId: getOutboundNat
       responses:
         '200':
-          description: Outbound NAT mode and mappings (in rule order).
+          description: Outbound NAT mode and mappings (in rule order), with the ETag of that snapshot.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Panoptikon-Generation: { $ref: '#/components/headers/Generation' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OutboundNat' }
@@ -1089,7 +1098,7 @@ components:
       name: X-Panoptikon-Actor
       in: header
       required: false
-      description: Controller user on whose behalf the call is made, percent-encoded UTF-8; recorded (decoded) in the audit log next to the client CN. Informational only.
+      description: Controller user on whose behalf the call is made, percent-encoded UTF-8; recorded (decoded, control characters dropped, at most 128 characters) in the audit log next to the client CN. An unverified assertion of the client; `by` (the CN) is the authenticated identity.
       schema: { type: string, maxLength: 128 }
     GenerationPath:
       name: generation
