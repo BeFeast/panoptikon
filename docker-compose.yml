@@ -16,9 +16,6 @@ services:
       - panoptikon-data:/data
     environment:
       - DATABASE_PATH=/data/panoptikon.db
-      # VyOS router connection
-      - VYOS_URL=${VYOS_URL:-}
-      - VYOS_API_KEY=${VYOS_API_KEY:-}
       # MikroTik router connection (configured via web UI)
       - MIKROTIK_URL=${MIKROTIK_URL:-}
       - MIKROTIK_USER=${MIKROTIK_USER:-}

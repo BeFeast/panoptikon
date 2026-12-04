@@ -110,10 +110,16 @@ pub async fn add_service(
     // ── Step 1: Create Caddy Proxy Host ──
     if has_caddy {
         let result = create_caddy_proxy_step(&state, &body).await;
-        if !result.success {
+        let created = result.success;
+        if !created {
             all_ok = false;
         }
         steps.push(result);
+        if created {
+            // SQLite is the source of truth; the push outcome is reported as
+            // its own step and does not undo the created host.
+            steps.push(caddy_sync_step(&state).await);
+        }
     }
 
     // ── Step 2: Create MikroTik Port-Forward (dst-nat) Rule ──
@@ -163,7 +169,26 @@ pub async fn add_service(
     }))
 }
 
-/// Create a Caddy proxy host in SQLite, then sync to Caddy.
+/// Push the config after a wizard change and describe the outcome.
+async fn caddy_sync_step(state: &AppState) -> StepResult {
+    let result = super::caddy::sync_to_caddy(state, super::caddy::SyncOptions::mutation()).await;
+    let (success, message) = match result {
+        Ok(r) if r.skipped => (true, "Caddy sync skipped: Caddy is unmanaged".to_string()),
+        Ok(r) => (
+            true,
+            format!("Caddy config synced ({} routes)", r.route_count),
+        ),
+        Err(e) => (false, format!("Caddy sync failed: {e}")),
+    };
+    StepResult {
+        step: "caddy_sync".into(),
+        success,
+        message,
+        resource_id: None,
+    }
+}
+
+/// Create a Caddy proxy host in SQLite (the push is a separate step).
 async fn create_caddy_proxy_step(state: &AppState, body: &AddServiceRequest) -> StepResult {
     let domain = match &body.domain {
         Some(d) if !d.is_empty() => d.clone(),
@@ -194,9 +219,6 @@ async fn create_caddy_proxy_step(state: &AppState, body: &AddServiceRequest) -> 
 
     match insert_result {
         Ok(_) => {
-            // Sync to Caddy after insert
-            super::caddy::sync_to_caddy(state).await;
-
             info!(
                 "Caddy proxy host created: {} → {}:{}",
                 domain, body.internal_ip, body.internal_port
@@ -442,12 +464,15 @@ async fn remove_caddy_proxy_host(state: &AppState, resource: &RemoveResource) ->
 
     match affected {
         Ok(result) if result.rows_affected() > 0 => {
-            super::caddy::sync_to_caddy(state).await;
+            let push = caddy_sync_step(state).await;
             info!("Caddy proxy host {} deleted", resource.resource_id);
             StepResult {
                 step: "remove_caddy_proxy_host".into(),
                 success: true,
-                message: format!("Caddy proxy host {} deleted", resource.resource_id),
+                message: format!(
+                    "Caddy proxy host {} deleted ({})",
+                    resource.resource_id, push.message
+                ),
                 resource_id: Some(resource.resource_id.clone()),
             }
         }
