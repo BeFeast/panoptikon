@@ -1052,6 +1052,73 @@ mod tests {
         remove_store(&path);
     }
 
+    /// Wait until the mock has held `n` requests.
+    async fn wait_held(mock: &MockMiwifi, n: usize) {
+        for _ in 0..500 {
+            if mock.held_count() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("mock never held {n} request(s)");
+    }
+
+    /// r2 B1: while a retry on a broken endpoint is in flight, another
+    /// caller's rejection on the same endpoint must not renew again.
+    #[tokio::test]
+    async fn overlapping_rejections_on_a_broken_path_cost_one_relogin() {
+        let mock = MockMiwifi::start().await;
+        let client = XiaomiClients::new().client_for(&mock.addr, "pw", None);
+        client.device_list().await.expect("login 1");
+        mock.reject_path("xqnetwork/get_hostap_mlo");
+        mock.hold_path("xqnetwork/get_hostap_mlo");
+
+        // Y: rejected with token A, renews (login 2), retries with B (held).
+        let y = tokio::spawn({
+            let c = client.clone();
+            async move { c.hostap_mlo().await }
+        });
+        wait_held(&mock, 1).await;
+        mock.release(0);
+        wait_held(&mock, 2).await;
+
+        // X: uses B at its first attempt; its rejection comes back first.
+        let x = tokio::spawn({
+            let c = client.clone();
+            async move { c.hostap_mlo().await }
+        });
+        wait_held(&mock, 3).await;
+        mock.release(2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        mock.release(1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        mock.release_all();
+        assert!(y.await.unwrap().is_err());
+        assert!(x.await.unwrap().is_err());
+        assert_eq!(mock.logins(), 2, "one renewal for the whole burst");
+    }
+
+    /// r2 new #3: a redirect on the login POST is not followed (it would
+    /// replay the credentials outside the budget and to another host).
+    #[tokio::test]
+    async fn login_redirects_are_not_followed() {
+        let mock = MockMiwifi::start().await;
+        let elsewhere = MockMiwifi::start().await;
+        mock.redirect_logins_to(&format!(
+            "http://{}/cgi-bin/luci/api/xqsystem/login",
+            elsewhere.addr
+        ));
+        let clients = XiaomiClients::new();
+        let client = clients.client_for(&mock.addr, "pw", None);
+        assert!(client.device_list().await.is_err());
+        assert_eq!(elsewhere.login_attempts(), 0, "credentials stayed home");
+        assert_eq!(
+            mock.login_attempts() as u32,
+            clients.ledger().usage(&mock.addr).attempts,
+            "every POST that reached the router was reserved"
+        );
+    }
+
     /// r1 non-blocking: on a BE3600 only the first login sends two POSTs;
     /// every renewal, from any caller of the registry, sends one.
     #[tokio::test]
