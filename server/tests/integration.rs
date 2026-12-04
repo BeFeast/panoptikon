@@ -902,3 +902,134 @@ async fn test_mesh_management_writes_require_role() {
     // admin: configuration allowed.
     assert_eq!(put_config(admin).await.unwrap().status(), StatusCode::OK);
 }
+
+// ── Review r2 (write path), written before the fixes ─────────
+
+/// Like `session_for_role`, also returning the user id.
+async fn user_session(pool: &sqlx::SqlitePool, role: &str) -> (String, String) {
+    let user_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, 'x', ?)")
+        .bind(&user_id)
+        .bind(format!("u-{role}-{user_id}"))
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("insert user");
+    let token = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO sessions (token, expires_at, user_id) VALUES (?, datetime('now', '+1 hour'), ?)",
+    )
+    .bind(&token)
+    .bind(&user_id)
+    .execute(pool)
+    .await
+    .expect("insert session");
+    (format!("panoptikon_session={token}"), user_id)
+}
+
+/// r2 B5: a read-only or operator account cannot raise its own role (and so
+/// cannot reach the mesh write endpoints that way).
+#[tokio::test]
+async fn test_users_cannot_escalate_their_own_role() {
+    let (base_url, pool) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    for role in ["read-only", "operator"] {
+        let (cookie, id) = user_session(&pool, role).await;
+        let resp = client
+            .put(format!("{base_url}/api/v1/users/{id}"))
+            .header("Cookie", cookie.clone())
+            .json(&serde_json::json!({"role": "admin"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{role}");
+        let now: String = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(now, role);
+        // Creating a new admin account is refused too.
+        let resp = client
+            .post(format!("{base_url}/api/v1/users"))
+            .header("Cookie", cookie.clone())
+            .json(&serde_json::json!({"username": format!("evil-{id}"), "password": "password123", "role": "admin"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{role} create");
+        // And the mesh switch stays off.
+        let resp = client
+            .put(format!("{base_url}/api/v1/mesh/manage/config"))
+            .header("Cookie", cookie)
+            .json(&serde_json::json!({"manage_enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{role} mesh");
+    }
+}
+
+/// r2 new #2: a config save that fails part-way does not leave writes
+/// enabled.
+#[tokio::test]
+async fn test_failed_mesh_config_save_keeps_writes_off() {
+    let (base_url, pool) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (admin, _) = user_session(&pool, "admin").await;
+    for timing in ["INSERT", "UPDATE"] {
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail_desired_{timing} BEFORE {timing} ON settings \
+             WHEN NEW.key = 'xiaomi_mesh_desired_state' BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let resp = client
+        .put(format!("{base_url}/api/v1/mesh/manage/config"))
+        .header("Cookie", admin.clone())
+        .json(&serde_json::json!({
+            "manage_enabled": true,
+            "quiet_window": "03:00-03:20",
+            "desired": {"expected_satellites": 2}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!resp.status().is_success());
+    let cfg: Value = client
+        .get(format!("{base_url}/api/v1/mesh/manage/config"))
+        .header("Cookie", admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg["manage_enabled"], false, "{cfg}");
+    assert_eq!(cfg["quiet_window"], "01:55-02:15", "{cfg}");
+}
+
+/// r2 N2: a reboot request for a node that is not in the mesh is recorded.
+#[tokio::test]
+async fn test_reboot_of_unknown_node_is_audited() {
+    let (base_url, pool) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (admin, _) = user_session(&pool, "admin").await;
+    let resp = client
+        .post(format!(
+            "{base_url}/api/v1/mesh/manage/nodes/192.0.2.250/reboot"
+        ))
+        .header("Cookie", admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'mesh_reboot'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1);
+}

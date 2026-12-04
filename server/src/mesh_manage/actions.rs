@@ -18,7 +18,6 @@ use super::desired::{
 };
 use super::guards::{
     check_fix, check_reboot, RebootContext, Refusal, FIX_LOGIN_RESERVE, MIN_UPTIME_S,
-    VERIFY_LOGIN_S,
 };
 use super::{redact, store, MeshConfig, MeshManager, RunningAction};
 use crate::api::audit;
@@ -701,7 +700,7 @@ async fn reboot_job(
                     up.map_or("n/a".into(), |u| format!("{u:.0} s"))
                 );
                 let since = sent.elapsed().as_secs_f64();
-                let fast = login.is_some_and(|s| s < VERIFY_LOGIN_S);
+                let fast = login.is_some_and(|s| s < timing.verify_login_s);
                 let reset = up.is_some_and(|u| u < since + 60.0 || u < pre_up);
                 if fast && reset {
                     return (
@@ -757,6 +756,7 @@ mod tests {
         db: SqlitePool,
         db_path: std::path::PathBuf,
         manager: Arc<MeshManager>,
+        macs: FakeMacs,
         primary: MockMiwifi,
         sat_a: MockMiwifi,
         sat_b: MockMiwifi,
@@ -837,6 +837,7 @@ mod tests {
             fix_band_gap: Duration::from_millis(1),
             fix_settle: Duration::from_millis(1),
             before_write,
+            verify_login_s: crate::mesh_manage::guards::VERIFY_LOGIN_S,
         };
         let macs = FakeMacs::default();
         macs.set(&sat_a.addr, "02:00:00:00:00:02");
@@ -850,6 +851,7 @@ mod tests {
             db,
             db_path,
             manager,
+            macs,
             primary,
             sat_a,
             sat_b,
@@ -1450,5 +1452,139 @@ mod tests {
         assert!(snap.node(&m.sat_a.addr).is_none());
         assert!(snap.untrusted.iter().any(|u| u.ip == m.sat_a.addr));
         assert!(snap.node(&m.sat_b.addr).is_some());
+    }
+
+    // ── Review r2 (write path), written before the fixes ────
+
+    /// Wait until the mock has held `n` requests.
+    async fn wait_held(mock: &MockMiwifi, n: usize) {
+        for _ in 0..500 {
+            if mock.held_count() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("mock never held {n} request(s)");
+    }
+
+    /// r2 B6: the quiet window is checked again right before the reboot POST
+    /// leaves, after any session renewal the send needed.
+    #[tokio::test]
+    async fn quiet_window_checked_after_session_renewal() {
+        let m = mesh_timed(true, Duration::from_millis(300)).await;
+        poll(&m).await;
+        start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .expect("admitted outside the window");
+        // Let the peer check and pre-check finish; the job then waits before
+        // the write gate.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The session expires and the renewal login will be held.
+        m.sat_a.revoke_token();
+        m.sat_a.hold_path("xqsystem/login");
+        wait_held(&m.sat_a, 1).await;
+        // The window starts during the renewal.
+        let now = Utc::now();
+        let window = format!(
+            "{}-{}",
+            now.format("%H:%M"),
+            (now + chrono::Duration::minutes(5)).format("%H:%M")
+        );
+        set(&m.db, KEY_QUIET_WINDOW, &window).await;
+        m.sat_a.release_all();
+        wait_idle(&m).await;
+        assert_eq!(m.sat_a.reboots(), 0, "no reboot inside the window");
+    }
+
+    /// r2 B7: a primary reboot needs every expected satellite present.
+    #[tokio::test]
+    async fn reboot_refused_when_expected_peers_are_missing() {
+        let m = mesh(true).await;
+        m.primary.set_topology(serde_json::json!({
+            "ip": m.primary.addr, "mac": "02:00:00:00:00:01",
+            "leafs": [
+                {"ip": m.sat_a.addr, "mac": "02:00:00:00:00:02", "link_type": "wired"}
+            ]
+        }));
+        let snap = poll(&m).await;
+        assert_eq!(snap.satellites_seen, 1);
+        let _ = start_reboot(&m.db, &m.manager, &m.primary.addr).await;
+        wait_idle(&m).await;
+        assert_eq!(m.primary.reboots(), 0);
+    }
+
+    /// r2 B8: the cooldown is read again under the action lock before the
+    /// reboot is sent.
+    #[tokio::test]
+    async fn cooldown_rechecked_under_the_action_lock() {
+        let m = mesh_timed(true, Duration::from_millis(300)).await;
+        poll(&m).await;
+        start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .expect("admitted with a clean history");
+        // Another reboot of the node was recorded meanwhile.
+        sqlx::query(
+            "INSERT INTO mesh_actions (kind, node_ip, requested_at, state, reboot_sent) \
+             VALUES ('reboot', ?, ?, 'ok', 1)",
+        )
+        .bind(&m.sat_a.addr)
+        .bind(crate::mesh_manage::ts(Utc::now()))
+        .execute(&m.db)
+        .await
+        .unwrap();
+        wait_idle(&m).await;
+        assert_eq!(m.sat_a.reboots(), 0);
+    }
+
+    /// r2 B11: a pre-read missing the drifted band is not "already fixed".
+    #[tokio::test]
+    async fn fix_needs_evidence_for_the_drifted_band() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        m.sat_b.remove_iface("wl0");
+        let ids = start_fix(&m.db, &m.manager, None)
+            .await
+            .expect("fix starts");
+        let row = wait_finished(&m, ids[0]).await;
+        assert_eq!(row.state, "failed", "{:?}", row.note);
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+    }
+
+    /// r2 non-blocking: a slow first login after the reboot does not hide a
+    /// recovery for the rest of the deadline.
+    #[tokio::test]
+    async fn verification_gets_a_fresh_latency_sample() {
+        let db_m = mesh(true).await;
+        poll(&db_m).await;
+        let timing = Timing {
+            reboot_first_check: Duration::from_millis(10),
+            reboot_step: Duration::from_millis(20),
+            reboot_deadline: Duration::from_secs(3),
+            fix_band_gap: Duration::from_millis(1),
+            fix_settle: Duration::from_millis(1),
+            before_write: Duration::ZERO,
+            verify_login_s: 0.1,
+        };
+        let manager = Arc::new(
+            MeshManager::with_timing(db_m.manager.clients.clone(), timing)
+                .with_mac_lookup(Arc::new(db_m.macs.clone())),
+        );
+        manager.set_snapshot(db_m.manager.snapshot());
+        db_m.sat_a.slow_logins_after_reboot(1, 250);
+        let id = start_reboot(&db_m.db, &manager, &db_m.sat_a.addr)
+            .await
+            .expect("reboot starts");
+        let mut row = None;
+        for _ in 0..250 {
+            let a = store::action(&db_m.db, id).await.unwrap();
+            if a.state != "running" {
+                row = Some(a);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let row = row.expect("finished");
+        assert_eq!(row.state, "ok", "{:?}", row.note);
     }
 }

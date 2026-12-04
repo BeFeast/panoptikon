@@ -202,6 +202,8 @@ pub struct Timing {
     pub fix_settle: Duration,
     /// Pause right before each router write (tests only; 0 in production).
     pub before_write: Duration,
+    /// A login faster than this confirms a recovered node.
+    pub verify_login_s: f64,
 }
 
 impl Default for Timing {
@@ -215,6 +217,7 @@ impl Default for Timing {
             fix_band_gap: Duration::from_secs(5),
             fix_settle: Duration::from_secs(10),
             before_write: Duration::ZERO,
+            verify_login_s: guards::VERIFY_LOGIN_S,
         }
     }
 }
