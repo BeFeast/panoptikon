@@ -229,7 +229,13 @@ export interface AgentReport {
 
 export interface Alert {
   id: string;
-  type: "device_online" | "device_offline" | "new_device" | "high_bandwidth" | "agent_offline";
+  type:
+    | "device_online"
+    | "device_offline"
+    | "new_device"
+    | "high_bandwidth"
+    | "agent_offline"
+    | "certificate_expiring";
   device_id: string | null;
   agent_id: string | null;
   message: string;
@@ -1855,6 +1861,10 @@ export interface CaddySettings {
   caddy_dns_propagation_delay: string;
   caddy_dns_propagation_timeout: string;
   caddy_lane_zone: string;
+  caddy_cert_probe_host: string;
+  caddy_cert_probe_port: string;
+  caddy_cert_probe_interval_secs: string;
+  caddy_cert_expiry_threshold_days: string;
 }
 
 export type CaddySettingsUpdate = Partial<
@@ -1863,6 +1873,35 @@ export type CaddySettingsUpdate = Partial<
     "caddy_admin_password_set" | "caddy_admin_password_rotation_pending"
   >
 > & { caddy_admin_password?: string };
+
+export interface CaddyCertificate {
+  domain: string;
+  via: "caddy" | "dns" | string;
+  endpoint: string | null;
+  proxy_host_id: string | null;
+  issuer: string | null;
+  subject: string | null;
+  sans: string[];
+  not_before: string | null;
+  not_after: string | null;
+  serial: string | null;
+  fingerprint_sha256: string | null;
+  chain_valid: boolean | null;
+  days_remaining: number | null;
+  status: "ok" | "expiring" | "expired" | "error";
+  error: string | null;
+  probed_at: string;
+}
+
+export interface CaddyCertificatesResponse {
+  probe_running: boolean;
+  last_probe_at: string | null;
+  interval_secs: number;
+  probe_host: string;
+  probe_port: number;
+  threshold_days: number;
+  certificates: CaddyCertificate[];
+}
 
 export interface CaddySyncReport {
   ok: boolean;

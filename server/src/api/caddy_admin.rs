@@ -120,6 +120,10 @@ pub struct CaddySettings {
     pub dns_propagation_timeout: String,
     pub lane_zone: String,
     pub gate_fingerprint: String,
+    pub cert_probe_host: String,
+    pub cert_probe_port: String,
+    pub cert_probe_interval_secs: String,
+    pub cert_expiry_threshold_days: String,
 }
 
 impl CaddySettings {
@@ -178,6 +182,14 @@ impl CaddySettings {
                 .unwrap_or_else(|| DEFAULT_PROPAGATION_TIMEOUT.to_string()),
             lane_zone: g("caddy_lane_zone").await.unwrap_or_default(),
             gate_fingerprint: g("caddy_gate_fingerprint").await.unwrap_or_default(),
+            cert_probe_host: g("caddy_cert_probe_host").await.unwrap_or_default(),
+            cert_probe_port: g("caddy_cert_probe_port").await.unwrap_or_default(),
+            cert_probe_interval_secs: g("caddy_cert_probe_interval_secs")
+                .await
+                .unwrap_or_default(),
+            cert_expiry_threshold_days: g("caddy_cert_expiry_threshold_days")
+                .await
+                .unwrap_or_default(),
             admin_url,
         }
     }
@@ -1037,6 +1049,10 @@ pub struct CaddySettingsView {
     pub caddy_dns_propagation_delay: String,
     pub caddy_dns_propagation_timeout: String,
     pub caddy_lane_zone: String,
+    pub caddy_cert_probe_host: String,
+    pub caddy_cert_probe_port: String,
+    pub caddy_cert_probe_interval_secs: String,
+    pub caddy_cert_expiry_threshold_days: String,
 }
 
 impl From<&CaddySettings> for CaddySettingsView {
@@ -1063,6 +1079,10 @@ impl From<&CaddySettings> for CaddySettingsView {
             caddy_dns_propagation_delay: s.dns_propagation_delay.clone(),
             caddy_dns_propagation_timeout: s.dns_propagation_timeout.clone(),
             caddy_lane_zone: s.lane_zone.clone(),
+            caddy_cert_probe_host: s.cert_probe_host.clone(),
+            caddy_cert_probe_port: s.cert_probe_port.clone(),
+            caddy_cert_probe_interval_secs: s.cert_probe_interval_secs.clone(),
+            caddy_cert_expiry_threshold_days: s.cert_expiry_threshold_days.clone(),
         }
     }
 }
@@ -1093,6 +1113,10 @@ pub struct UpdateCaddySettings {
     pub caddy_dns_propagation_delay: Option<String>,
     pub caddy_dns_propagation_timeout: Option<String>,
     pub caddy_lane_zone: Option<String>,
+    pub caddy_cert_probe_host: Option<String>,
+    pub caddy_cert_probe_port: Option<String>,
+    pub caddy_cert_probe_interval_secs: Option<String>,
+    pub caddy_cert_expiry_threshold_days: Option<String>,
 }
 
 fn validate_update(b: &UpdateCaddySettings) -> Result<(), AppError> {
@@ -1166,6 +1190,41 @@ fn validate_update(b: &UpdateCaddySettings) -> Result<(), AppError> {
             );
         }
     }
+    let num = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::parse::<u64>)
+    };
+    if let Some(r) = num(&b.caddy_cert_probe_port) {
+        if !matches!(r, Ok(1..=65535)) {
+            return bad("caddy_cert_probe_port must be 1-65535".into());
+        }
+    }
+    if let Some(r) = num(&b.caddy_cert_probe_interval_secs) {
+        match r {
+            Ok(0) => {}
+            Ok(n) if n >= crate::caddy_probe::MIN_INTERVAL_SECS => {}
+            _ => {
+                return bad("caddy_cert_probe_interval_secs must be 0 (off) or at least 300".into())
+            }
+        }
+    }
+    if let Some(r) = num(&b.caddy_cert_expiry_threshold_days) {
+        if !matches!(r, Ok(0..=3650)) {
+            return bad("caddy_cert_expiry_threshold_days must be 0-3650".into());
+        }
+    }
+    if let Some(h) = b
+        .caddy_cert_probe_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if h.parse::<std::net::IpAddr>().is_err() && !valid_hostname(h) {
+            return bad("caddy_cert_probe_host must be an IP or hostname".into());
+        }
+    }
     if let Some(l) = b.caddy_admin_listen.as_deref() {
         if l.trim().is_empty() {
             return bad("caddy_admin_listen must not be empty".into());
@@ -1188,7 +1247,7 @@ pub async fn update_settings(
         set_setting(&state, "caddy_managed", if m { "true" } else { "false" }).await?;
         info!(caddy_managed = m, "Caddy managed toggle updated");
     }
-    let strings: [(&str, &Option<String>); 16] = [
+    let strings: [(&str, &Option<String>); 20] = [
         ("caddy_admin_url", &b.caddy_admin_url),
         ("caddy_admin_resolve_ip", &b.caddy_admin_resolve_ip),
         ("caddy_admin_user", &b.caddy_admin_user),
@@ -1214,6 +1273,16 @@ pub async fn update_settings(
             &b.caddy_dns_propagation_timeout,
         ),
         ("caddy_lane_zone", &b.caddy_lane_zone),
+        ("caddy_cert_probe_host", &b.caddy_cert_probe_host),
+        ("caddy_cert_probe_port", &b.caddy_cert_probe_port),
+        (
+            "caddy_cert_probe_interval_secs",
+            &b.caddy_cert_probe_interval_secs,
+        ),
+        (
+            "caddy_cert_expiry_threshold_days",
+            &b.caddy_cert_expiry_threshold_days,
+        ),
     ];
     for (key, value) in strings {
         if let Some(v) = value {

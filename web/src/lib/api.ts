@@ -24,6 +24,7 @@ import type {
   CaddySyncReport,
   CaddyPlan,
   CaddyAdoptResponse,
+  CaddyCertificatesResponse,
   CaddyAccessList,
   CaddyHostRevision,
   CaddyNpmImportReport,
@@ -1580,6 +1581,14 @@ export function importCaddyHostsFromNpm(
     body: JSON.stringify({ dry_run: dryRun }),
     timeoutMs: 60_000,
   });
+}
+
+export function fetchCaddyCertificates(): Promise<CaddyCertificatesResponse> {
+  return apiGet<CaddyCertificatesResponse>("/api/v1/caddy/certificates");
+}
+
+export function probeCaddyCertificates(): Promise<{ started: boolean }> {
+  return apiPost<{ started: boolean }>("/api/v1/caddy/certificates/probe");
 }
 
 export function fetchCaddySettings(): Promise<CaddySettings> {

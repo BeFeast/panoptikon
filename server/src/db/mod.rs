@@ -105,6 +105,7 @@ const FASTFETCH_DATA_MIGRATION: &str = include_str!("migrations/031_fastfetch_da
 
 /// Migration 032: RBAC multi-user, SMTP email notifications, SNMP management.
 const RBAC_SMTP_SNMP_MIGRATION: &str = include_str!("migrations/032_rbac_smtp_snmp.sql");
+const CADDY_CERTIFICATES_MIGRATION: &str = include_str!("migrations/034_caddy_certificates.sql");
 const CADDY_PROXY_HOSTS_V2_MIGRATION: &str =
     include_str!("migrations/033_caddy_proxy_hosts_v2.sql");
 
@@ -849,6 +850,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     }
 
     apply_versioned(pool, 33, CADDY_PROXY_HOSTS_V2_MIGRATION).await?;
+    apply_versioned(pool, 34, CADDY_CERTIFICATES_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
@@ -885,6 +887,7 @@ mod tests {
             "caddy_access_lists",
             "caddy_npm_import_seen",
             "caddy_host_revisions",
+            "caddy_certificates",
             "settings",
             "devices",
             "device_ips",
