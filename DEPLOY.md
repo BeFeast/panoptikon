@@ -31,7 +31,7 @@ cd panoptikon
 
 # 2. (Optional) Create a .env file to override defaults
 cp .env.example .env
-# edit .env: VYOS_URL, VYOS_API_KEY, MIKROTIK_*, CLOUDFLARE_TUNNEL_TOKEN, ...
+# edit .env: MIKROTIK_*, CLOUDFLARE_TUNNEL_TOKEN, ...
 
 # 3. Build the image and start all services
 docker compose up -d --build
@@ -58,8 +58,6 @@ All variables are optional. MikroTik, Caddy, and Unbound settings can also be co
 | Variable | Default | Description |
 |---|---|---|
 | `DATABASE_PATH` | `/data/panoptikon.db` | Path to the SQLite database inside the container. Stored on the `panoptikon-data` volume. |
-| `VYOS_URL` | *(empty)* | VyOS router HTTP API URL (e.g. `https://192.168.1.1`). |
-| `VYOS_API_KEY` | *(empty)* | API key for VyOS authentication. |
 | `MIKROTIK_URL` | *(empty)* | MikroTik RouterOS REST API URL. Can also be set via the web UI. |
 | `MIKROTIK_USER` | *(empty)* | MikroTik username. Can also be set via the web UI. |
 | `MIKROTIK_PASSWORD` | *(empty)* | MikroTik password. Can also be set via the web UI. |

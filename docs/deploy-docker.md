@@ -109,8 +109,6 @@ All variables are optional. Copy `.env.example` to `.env` and fill in the values
 
 | Variable | Default | Description |
 |---|---|---|
-| `VYOS_URL` | *(empty)* | VyOS router HTTP API URL |
-| `VYOS_API_KEY` | *(empty)* | VyOS API key |
 | `MIKROTIK_URL` | *(empty)* | MikroTik REST API URL |
 | `MIKROTIK_USER` | *(empty)* | MikroTik username |
 | `MIKROTIK_PASSWORD` | *(empty)* | MikroTik password |

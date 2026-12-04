@@ -132,10 +132,26 @@ jobs:
             | sh -s -- -y --no-modify-path --profile minimal \
                 --default-toolchain "$RUST_TOOLCHAIN" -c clippy -c rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustc" --version | tee /tmp/rustc-version.txt
-          "$HOME/.cargo/bin/cargo" --version
-          grep -q "^rustc $RUST_TOOLCHAIN " /tmp/rustc-version.txt \
+          "$HOME/.cargo/bin/rustc" --version --verbose | tee /tmp/rustc-version.txt
+          "$HOME/.cargo/bin/cargo" --version --verbose | tee /tmp/cargo-version.txt
+          grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/rustc-version.txt \
             || { echo "expected rustc $RUST_TOOLCHAIN" >&2; exit 1; }
+          grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/cargo-version.txt \
+            || { echo "expected cargo $RUST_TOOLCHAIN" >&2; exit 1; }
+
+      - name: Check Docker Rust toolchain pin
+        run: |
+          set -euo pipefail
+          mapfile -t docker_toolchains < <(
+            sed -nE 's/^[[:space:]]*ARG[[:space:]]+RUST_TOOLCHAIN=([^[:space:]#]+)([[:space:]]*#.*)?$/\1/p' Dockerfile
+          )
+          if (( ${#docker_toolchains[@]} != 1 )); then
+            echo "expected exactly one defaulted RUST_TOOLCHAIN ARG in Dockerfile; found ${#docker_toolchains[@]}" >&2
+            exit 1
+          fi
+          docker_toolchain=${docker_toolchains[0]}
+          test "$docker_toolchain" = "$RUST_TOOLCHAIN" \
+            || { echo "Dockerfile uses Rust $docker_toolchain; CI uses $RUST_TOOLCHAIN" >&2; exit 1; }
 
       # ~/.cargo/bin is intentionally NOT cached: rustup just installed the
       # proxies there and a restored copy would clobber them. The cache is
