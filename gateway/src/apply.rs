@@ -831,7 +831,10 @@ mod named_decision_tests {
         std::fs::write(tree.join("x.conf"), "x\n").unwrap();
         std::fs::write(
             tree.join("MANIFEST.json"),
-            r#"{"files":[{"path":"x.conf","mode":"0644"}]}"#,
+            format!(
+                r#"{{"files":[{{"path":"x.conf","mode":"0644","sha256":"{}"}}]}}"#,
+                crate::import::sha256_hex(b"x\n")
+            ),
         )
         .unwrap();
         let opts = ApplyOptions {
