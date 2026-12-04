@@ -291,13 +291,21 @@ fn actor(h: &HeaderMap) -> Option<String> {
     (!v.trim().is_empty()).then(|| v.trim().to_string())
 }
 
-/// Positional edits (outbound NAT by index) need the client's snapshot.
+/// Positional edits (outbound NAT by index) need the client's snapshot:
+/// exactly one strong ETag (no `*`, no weak tag, no list).
 fn need_if_match(h: &HeaderMap) -> ApiResult<()> {
-    if if_match(h).is_none() {
+    let concrete = if_match(h).is_some_and(|v| {
+        let v = v.trim();
+        v.len() >= 2
+            && v.starts_with('"')
+            && v.ends_with('"')
+            && !v[1..v.len() - 1].contains(['"', ','])
+    });
+    if !concrete {
         return Err(StoreError::new(
             428,
             "if_match_required",
-            "outbound NAT rules are addressed by position: send If-Match with the ETag of the list you edited",
+            "outbound NAT rules are addressed by position: send If-Match with the one strong ETag of the list you edited (no wildcard)",
         )
         .into());
     }
@@ -1023,8 +1031,14 @@ async fn fwd_delete(
 }
 
 async fn out_get(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
-    Ok(Json(edit::outbound(&s.nat)).into_response())
+    let (n, s) = current(&st).await?;
+    // The ETag of the very snapshot the mappings come from: positional
+    // edits send it back as If-Match.
+    let headers = [
+        header("etag", &store::etag(&s)),
+        header(GENERATION_HEADER, &n.to_string()),
+    ];
+    Ok((headers, Json(edit::outbound(&s.nat))).into_response())
 }
 
 async fn out_put(

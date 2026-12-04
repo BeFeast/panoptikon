@@ -1261,3 +1261,139 @@ fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
     let (tx, st) = panoptikon_gw::apply::latest(&root).unwrap();
     assert_eq!(st, panoptikon_gw::apply::TxState::RolledBack, "{}", tx.id);
 }
+
+/// Review r2 of #945, finding 1: a raw CLI `apply` starts only under the
+/// store lock, so it never interleaves with a store decision.
+#[test]
+fn r2_raw_apply_waits_for_the_store_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let tree = tmp.path().join("tree");
+    panoptikon_gw::render::write_tree(
+        &panoptikon_gw::render::render(&merged_fixture(), None).unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let dir = root.join(store::STORE_REL);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_panoptikon-gw"))
+        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&tree)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let installed = root.join("etc/dnsmasq.d/panoptikon-dhcp.conf").exists();
+    if installed {
+        let _ = child.kill();
+    }
+    assert!(
+        !installed,
+        "raw apply installed while the store lock was held"
+    );
+    drop(lock);
+    for _ in 0..100 {
+        if root.join("etc/dnsmasq.d/panoptikon-dhcp.conf").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let st = std::process::Command::new(env!("CARGO_BIN_EXE_panoptikon-gw"))
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(child.wait().unwrap().success());
+}
+
+/// Review r2 of #945, finding 2: outbound edits need a concrete strong ETag
+/// (no wildcard), and the outbound list carries the ETag of its snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_outbound_needs_a_concrete_etag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let r = c.get(format!("{b}/nat/outbound")).send().await.unwrap();
+    let tag = r
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string())
+        .expect("outbound list has an ETag");
+    let state_tag = c
+        .get(format!("{b}/desired-state"))
+        .send()
+        .await
+        .unwrap()
+        .headers()["etag"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(tag, state_tag);
+    let out: Value = r.json().await.unwrap();
+    let m = out["mappings"][0].clone();
+    for bad in ["*", &format!("W/{tag}"), &format!("{tag}, *")] {
+        let (code, v) = json_of(
+            c.put(format!("{b}/nat/outbound/0"))
+                .header("If-Match", bad)
+                .json(&m)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 428, "If-Match {bad}: {v}");
+    }
+    assert!(Store::new(&root).pending().is_none());
+    let (code, v) = json_of(
+        c.put(format!("{b}/nat/outbound/0"))
+            .header("If-Match", &tag)
+            .json(&m)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(code == 200 || code == 202, "{v}");
+}
+
+/// UI-B (#948): `Status.wan.mtu` and `Status.wan.connected_since`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reports_wan_mtu_and_session_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let net = root.join("sys/class/net/ppp0");
+    std::fs::create_dir_all(net.join("statistics")).unwrap();
+    std::fs::write(net.join("operstate"), "unknown\n").unwrap();
+    std::fs::write(net.join("mtu"), "1492\n").unwrap();
+    std::fs::create_dir_all(root.join("run/panoptikon-gw")).unwrap();
+    std::fs::write(root.join("run/panoptikon-gw/wan-up"), "1796299200\n").unwrap();
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let (_, v) = json_of(c.get(format!("{}/status", srv.base)).send().await.unwrap()).await;
+    assert_eq!(v["wan"]["link_up"], true, "{v}");
+    assert_eq!(v["wan"]["mtu"], 1492);
+    assert_eq!(v["wan"]["connected_since"], 1796299200u64);
+    // Link down: no session start, MTU still read.
+    std::fs::write(net.join("operstate"), "down\n").unwrap();
+    let (_, v) = json_of(c.get(format!("{}/status", srv.base)).send().await.unwrap()).await;
+    assert_eq!(v["wan"]["connected_since"], Value::Null);
+    assert_eq!(v["wan"]["mtu"], 1492);
+}

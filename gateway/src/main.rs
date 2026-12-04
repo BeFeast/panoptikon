@@ -433,6 +433,18 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 foreground,
                 no_guards: false,
             };
+            // Start under the store lock: a raw apply never interleaves with
+            // a store apply or decision, and never starts while a store
+            // transaction is pending (its decision must reach that one).
+            let st = store::Store::new(&opts.root);
+            let _lock = st.writer_lock()?;
+            if let Some(p) = st.pending() {
+                bail!(
+                    "store transaction {} (generation {}) is pending; confirm or roll it back first",
+                    p.id,
+                    p.generation
+                );
+            }
             Ok(match apply::apply(&rendered, &opts)? {
                 apply::ApplyResult::NothingToDo => {
                     eprintln!("apply: nothing changed");

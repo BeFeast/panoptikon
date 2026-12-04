@@ -28,7 +28,9 @@ info:
     of the current state server-side under the writer lock; `If-Match` is
     optional there and checked when sent, except on `/nat/outbound`, whose
     rules are addressed by position: every outbound write needs `If-Match`
-    (`428` without it).
+    with exactly one strong ETag (`428` without it, or for `*`, a weak tag
+    or a list). `GET /nat/outbound` returns the ETag of the snapshot its
+    mappings come from.
 
     **Decisions.** `POST /confirm` and `POST /rollback` take
     `{"transaction_id": ...}`: the transaction the operator reviewed. Another
@@ -70,7 +72,11 @@ info:
     time, client CN (`by`), optional `X-Panoptikon-Actor` (the Controller
     user), operation, result (`ok`, `pending`, or the error code), message
     and state diff. CLI `confirm`/`rollback`/`apply-state` are logged too
-    (`by` = `cli:<user>`).
+    (`by` = `cli:<user>`). `by` is the authenticated identity (client
+    certificate CN); `actor` is an unverified assertion made by that client.
+    Audit writes are best effort: if appending to the log fails, the
+    gateway reports it on stderr (its journal) and the request outcome is
+    unchanged.
 
     Times are Unix epoch seconds unless stated otherwise. All error bodies
     are `Error`.
@@ -746,7 +752,10 @@ paths:
       operationId: getOutboundNat
       responses:
         '200':
-          description: Outbound NAT mode and mappings (in rule order).
+          description: Outbound NAT mode and mappings (in rule order), with the ETag of that snapshot.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Panoptikon-Generation: { $ref: '#/components/headers/Generation' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OutboundNat' }
@@ -1089,7 +1098,7 @@ components:
       name: X-Panoptikon-Actor
       in: header
       required: false
-      description: Controller user on whose behalf the call is made, percent-encoded UTF-8; recorded (decoded) in the audit log next to the client CN. Informational only.
+      description: Controller user on whose behalf the call is made, percent-encoded UTF-8; recorded (decoded, control characters dropped, at most 128 characters) in the audit log next to the client CN. An unverified assertion of the client; `by` (the CN) is the authenticated identity.
       schema: { type: string, maxLength: 128 }
     GenerationPath:
       name: generation
@@ -1292,11 +1301,18 @@ components:
             link_up: { type: boolean }
             ipv4: { type: [string, 'null'] }
             peer: { type: [string, 'null'] }
+            mtu:
+              type: [integer, 'null']
+              description: Current MTU of `ifname` (`/sys/class/net/<ifname>/mtu`); null without the interface.
+            connected_since:
+              type: [integer, 'null']
+              description: Epoch seconds the current PPP session came up (`ppp@wan` ActiveEnterTimestamp, or the `ip-up` time); null while down.
             rx_bytes: { type: [integer, 'null'] }
             tx_bytes: { type: [integer, 'null'] }
             monitor:
-              type: [object, 'null']
-              description: Content of `/var/lib/panoptikon-gw/wan-monitor.json` (state, loss, rtt, targets, changed).
+              oneOf:
+                - $ref: '#/components/schemas/WanMonitor'
+                - type: 'null'
         services:
           type: array
           items:
@@ -1324,6 +1340,27 @@ components:
           oneOf:
             - $ref: '#/components/schemas/PendingTransaction'
             - type: 'null'
+
+    WanMonitor:
+      type: object
+      description: |
+        Content of `/var/lib/panoptikon-gw/wan-monitor.json`, written by the
+        WAN monitor each round (only the latest round; the web UI keeps its
+        own short history for sparklines).
+      properties:
+        state: { type: string, enum: [up, degraded, down, unknown] }
+        since: { type: integer, description: Epoch seconds of the last state change. }
+        checked_at: { type: integer, description: Epoch seconds of the last round. }
+        interface: { type: string }
+        monitor_ip: { type: string, description: Monitored address (default the PPPoE peer); empty when none. }
+        secondary_ip: { type: string, description: Second target beyond the ISP; empty when not set. }
+        loss_percent: { type: integer }
+        rtt_avg_ms: { type: integer }
+        failed_targets: { type: string, description: 'Comma separated `peer=<ip>` / `secondary=<ip>` that failed the last round; empty when none.' }
+        previous_state: { type: string }
+        pending_state: { type: string, description: State the hysteresis is counting towards; empty when stable. }
+        pending_count: { type: integer }
+        consecutive: { type: integer, description: Rounds in a row needed to change state. }
 
     # ---------------------------------------------------- live
     Lease:

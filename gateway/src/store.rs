@@ -559,6 +559,13 @@ impl Store {
         Ok(())
     }
 
+    /// The store's writer lock, for a raw CLI `apply`: a transaction is
+    /// only started while no store operation (apply, decision,
+    /// reconciliation) runs.
+    pub fn writer_lock(&self) -> Result<std::fs::File> {
+        self.lock()
+    }
+
     /// Exclusive writer lock (one apply/confirm/rollback at a time, across
     /// helper processes and the CLI).
     fn lock(&self) -> Result<std::fs::File> {
@@ -1116,7 +1123,8 @@ impl Store {
                 if let Err(e) = record {
                     // Without its record the API could neither show nor
                     // decide this transaction: undo it now.
-                    let undo = apply::request_rollback(&self.root, Duration::from_secs(60));
+                    let undo =
+                        apply::request_rollback_id(&self.root, Some(&id), Duration::from_secs(60));
                     meta.status = GenStatus::Failed;
                     meta.transaction_id = Some(id.clone());
                     let _ = self.save_meta(&meta);
@@ -1236,9 +1244,15 @@ impl Store {
             );
         }
         let (result, status) = match what {
-            Decision::Confirm => (apply::confirm(&self.root).map(|_| ()), "confirmed"),
+            // The validated id goes down to the apply layer, which refuses
+            // if another transaction became current in the meantime.
+            Decision::Confirm => (
+                apply::confirm_id(&self.root, Some(&p.id)).map(|_| ()),
+                "confirmed",
+            ),
             Decision::Rollback => (
-                apply::request_rollback(&self.root, Duration::from_secs(60)).map(|_| ()),
+                apply::request_rollback_id(&self.root, Some(&p.id), Duration::from_secs(60))
+                    .map(|_| ()),
                 "rolled_back",
             ),
         };

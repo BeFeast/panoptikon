@@ -1957,3 +1957,102 @@ fn management_api_zones_and_drop_logging() {
         .listen = Some("10.99.0.2".parse().unwrap());
     refused(&bad, "management.api.listen");
 }
+
+/// Review r2 of #945, finding 4: whatever the alert command prints never
+/// reaches the WAN monitor's stdout/stderr (the remotely readable journal).
+#[test]
+fn r2_alert_output_never_reaches_the_monitor_journal() {
+    if !["sh", "sed", "awk", "mktemp", "timeout", "date"]
+        .iter()
+        .all(|t| have(t))
+    {
+        eprintln!("SKIPPED: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let state = dir.join("state/wan-monitor.json");
+    let conf = dir.join("wan-monitor.conf");
+    let marker = dir.join("alert-ran");
+    let rendered_conf = content(&files, "etc/panoptikon-gw/wan-monitor.conf")
+        .replace(
+            "ALERT_CMD='logger -t gw-alert'",
+            &format!(
+                "ALERT_CMD='echo LEAK-STDOUT-T0K3N; echo LEAK-STDERR-T0K3N >&2; touch {}'",
+                marker.display()
+            ),
+        )
+        .replace("\nCONSECUTIVE=3\n", "\nCONSECUTIVE=1\n");
+    std::fs::write(&conf, rendered_conf).unwrap();
+    let script = content(&files, "usr/local/lib/panoptikon-gw/wan-monitor")
+        .replace(
+            "CONF=\"/etc/panoptikon-gw/wan-monitor.conf\"",
+            &format!("CONF=\"{}\"", conf.display()),
+        )
+        .replace(
+            "STATE_FILE=\"/var/lib/panoptikon-gw/wan-monitor.json\"",
+            &format!("STATE_FILE=\"{}\"", state.display()),
+        );
+    let script_path = dir.join("wan-monitor");
+    std::fs::write(&script_path, script).unwrap();
+    let mode = dir.join("mode");
+    let path = stub_bin(
+        dir,
+        &[
+            (
+                "ping",
+                format!(
+                    "#!/bin/sh\ncase \"$(cat {})\" in\n ok) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 9.1/12.7/20.3/2.0 ms' ;;\n *) echo '10 packets transmitted, 0 received, 100% packet loss, time 4504ms'; exit 1 ;;\nesac\n",
+                    mode.display()
+                ),
+            ),
+            ("ip", "#!/bin/sh\nexit 0\n".to_string()),
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let run = |m: &str| {
+        std::fs::write(&mode, m).unwrap();
+        let out = Command::new("sh")
+            .arg(&script_path)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    run("ok");
+    let out = run("dead");
+    assert!(marker.exists(), "the alert command ran");
+    assert!(
+        !out.contains("T0K3N"),
+        "alert output reached the journal: {out}"
+    );
+}
+
+/// UI-B (#948): pppd hooks record the PPP session start for the API.
+#[test]
+fn wan_session_hooks() {
+    let files = rendered();
+    let up = content(&files, "etc/ppp/ip-up.d/40-panoptikon-wan-up");
+    let down = content(&files, "etc/ppp/ip-down.d/40-panoptikon-wan-up");
+    assert!(up.contains("[ \"${PPP_IFACE:-}\" = \"ppp0\" ] || exit 0"));
+    assert!(up.contains("mv -f \"$tmp\" /run/panoptikon-gw/wan-up"));
+    assert!(down.contains("rm -f /run/panoptikon-gw/wan-up"));
+    if have("sh") {
+        for f in [
+            "etc/ppp/ip-up.d/40-panoptikon-wan-up",
+            "etc/ppp/ip-down.d/40-panoptikon-wan-up",
+        ] {
+            let st = Command::new("sh")
+                .args(["-n", "-c", content(&files, f)])
+                .status()
+                .unwrap();
+            assert!(st.success(), "{f}");
+        }
+    }
+}

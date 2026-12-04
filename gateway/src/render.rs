@@ -177,6 +177,16 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
             timer,
         ));
     }
+    files.push(file(
+        "etc/ppp/ip-up.d/40-panoptikon-wan-up",
+        0o755,
+        wan_up_hook(state, true),
+    ));
+    files.push(file(
+        "etc/ppp/ip-down.d/40-panoptikon-wan-up",
+        0o755,
+        wan_up_hook(state, false),
+    ));
     if !state.ddns.is_empty() {
         files.push(file("etc/ppp/ip-up.d/50-ddns", 0o755, ddns_hook(state)));
         files.push(file(
@@ -1093,6 +1103,26 @@ exit 0
 // ---------------------------------------------------------------- DDNS
 
 /// pppd ip-up hook: hand the update to systemd so pppd is never blocked.
+/// When the current PPP session came up (epoch seconds), for the API's
+/// `wan.connected_since`. On tmpfs: gone after a reboot.
+pub const WAN_UP_STAMP: &str = "/run/panoptikon-gw/wan-up";
+
+/// ip-up writes the session start, ip-down removes it.
+fn wan_up_hook(s: &DesiredState, up: bool) -> String {
+    let wan = &s.wan.ppp_ifname;
+    let body = if up {
+        format!(
+            "mkdir -p -m 0755 /run/panoptikon-gw\ntmp=$(mktemp /run/panoptikon-gw/.wan-up.XXXXXX) || exit 0\ndate +%s > \"$tmp\" && chmod 0644 \"$tmp\" && mv -f \"$tmp\" {WAN_UP_STAMP}\n"
+        )
+    } else {
+        format!("rm -f {WAN_UP_STAMP}\n")
+    };
+    format!(
+        "#!/bin/sh\n# {HEADER}\n# Run by pppd ({}): session start time of {wan} for Panoptikon.\n[ \"${{PPP_IFACE:-}}\" = \"{wan}\" ] || exit 0\n{body}exit 0\n",
+        if up { "ip-up" } else { "ip-down" }
+    )
+}
+
 fn ddns_hook(s: &DesiredState) -> String {
     format!(
         "#!/bin/sh\n# {HEADER}\n# Run by pppd (ip-up) when a link comes up: queue a DDNS update for {wan}.\n[ \"${{PPP_IFACE:-}}\" = \"{wan}\" ] || exit 0\nsystemctl start --no-block panoptikon-gw-ddns.service || logger -t panoptikon-ddns -- \"could not queue DDNS update\"\nexit 0\n",
@@ -1434,7 +1464,10 @@ mv -f "$tmp" "$STATE_FILE"
 if [ "$old" != "$new" ]; then
 	log "WAN $old -> $new (loss ${loss}% rtt ${rtt}ms; failed: ${failed:-none})"
 	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
-		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" ||
+		# The command may carry a credential (e.g. a webhook token); its output
+		# never reaches this unit's journal, which the gateway API can read.
+		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" \
+			</dev/null >/dev/null 2>&1 ||
 			log "alert command failed"
 	fi
 fi

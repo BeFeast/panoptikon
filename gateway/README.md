@@ -119,9 +119,14 @@ change it):
   (`apply-state`). On the gateway a `lan` address/prefix that is not
   configured on the LAN NIC is refused on every path.
 - **Self-restart:** an apply that changes the API's own unit restarts it
-  3 s later from a transient timer, never inside the request, so the client
-  always gets its transaction id; helper instances are
-  `CollectMode=inactive-or-failed`.
+  3 s later from a transient timer, never inside the request; helper
+  instances are `CollectMode=inactive-or-failed`. The delay is not a
+  delivery guarantee: a slow client can still lose the response. Then
+  `GET /transactions` shows the pending transaction and its id; without a
+  decision it is rolled back at its deadline.
+- **Raw `apply`:** the CLI `apply` starts under the store lock and refuses
+  while a store transaction is pending; decisions name their transaction
+  down to the apply layer, so a decision never lands on another one.
 - **Decisions:** `POST /confirm` and `/rollback` name the reviewed
   transaction (`{"transaction_id": ...}`); another pending transaction is
   `409 transaction_mismatch`. A transaction started with the CLI is decided
@@ -133,7 +138,10 @@ change it):
   remote state, generation, diff and audit view (its rendered file is
   withheld from rendered diffs); sending `<redacted>` back keeps it.
 - **Outbound NAT** rules are addressed by position, so every outbound write
-  needs `If-Match`.
+  needs `If-Match` with the one strong ETag of the list that was edited
+  (`GET /nat/outbound` returns it); `*` is refused.
+- **Alert command output** goes to `/dev/null`: the WAN monitor journal,
+  which the API can read, never sees what the command prints.
 - **LAN check:** on the gateway the LAN address check fails closed: if
   `ip -j -4 addr` cannot verify the address, the change is refused.
 - **Generations:** every accepted change is a numbered generation in
