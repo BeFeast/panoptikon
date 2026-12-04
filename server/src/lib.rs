@@ -3,6 +3,7 @@
 #![allow(clippy::result_large_err)]
 pub mod api;
 pub mod caddy;
+pub mod caddy_logs;
 pub mod caddy_probe;
 pub mod config;
 pub mod db;

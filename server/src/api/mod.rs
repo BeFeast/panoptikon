@@ -30,6 +30,7 @@ pub mod caddy_admin;
 pub mod caddy_certificates;
 pub mod caddy_history;
 pub mod caddy_import;
+pub mod caddy_ops;
 pub mod cloudflare_tunnel;
 pub mod config_backups;
 pub mod dashboard;
@@ -88,6 +89,10 @@ pub struct AppState {
     pub caddy_sync: caddy_admin::SharedSyncState,
     /// TLS certificate probe state (one cycle at a time).
     pub caddy_probe: Arc<crate::caddy_probe::ProbeState>,
+    /// Upstream health, served-by and last per-host checks.
+    pub caddy_ops: caddy_ops::SharedOps,
+    /// Caddy access logs received over UDP.
+    pub caddy_logs: crate::caddy_logs::SharedAccessLogs,
     /// Long-lived Xiaomi MiWiFi clients, shared with the scanner so that the
     /// router sees one login per token lifetime rather than one per request.
     pub xiaomi_clients: Arc<crate::xiaomi::client::XiaomiClients>,
@@ -118,6 +123,8 @@ impl AppState {
                 .expect("caddy HTTP client"),
             caddy_sync: Default::default(),
             caddy_probe: Default::default(),
+            caddy_ops: Default::default(),
+            caddy_logs: Default::default(),
             xiaomi_clients: scan_ctx.xiaomi_clients.clone(),
             scan_ctx,
             xiaomi_mesh_http: reqwest::Client::builder()
