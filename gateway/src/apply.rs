@@ -408,7 +408,25 @@ pub fn latest(root: &Path) -> Option<(Tx, TxState)> {
 /// performs the restore (it polls the decision); this waits up to `wait`
 /// for it. On a scratch root (no watcher) the restore runs here.
 pub fn request_rollback(root: &Path, wait: Duration) -> Result<String> {
-    let id = current_tx(root).ok_or_else(|| anyhow!("no apply transaction to roll back"))?;
+    request_rollback_id(root, None, wait)
+}
+
+/// The current transaction, which must be `want` when given. A decision is
+/// then made on that transaction's own decision file (`O_EXCL`), so it can
+/// never land on another transaction.
+fn current_named(root: &Path, want: Option<&str>, what: &str) -> Result<String> {
+    let id = current_tx(root).ok_or_else(|| anyhow!("no apply transaction to {what}"))?;
+    if let Some(w) = want {
+        if w != id {
+            bail!("transaction {w} is not the current one ({id}); nothing was decided");
+        }
+    }
+    Ok(id)
+}
+
+/// [`request_rollback`] of the named transaction only.
+pub fn request_rollback_id(root: &Path, want: Option<&str>, wait: Duration) -> Result<String> {
+    let id = current_named(root, want, "roll back")?;
     match decision(root, &id).as_deref() {
         Some("confirm") => bail!("transaction {id} was already confirmed"),
         Some(_) if tx_dir(root, &id).join(ROLLED_BACK).exists() => {
@@ -693,7 +711,12 @@ pub fn rollback(root: &Path, id: &str) -> Result<()> {
 
 /// Keep the pending transaction.
 pub fn confirm(root: &Path) -> Result<String> {
-    let id = current_tx(root).ok_or_else(|| anyhow!("no apply transaction to confirm"))?;
+    confirm_id(root, None)
+}
+
+/// [`confirm`] of the named transaction only.
+pub fn confirm_id(root: &Path, want: Option<&str>) -> Result<String> {
+    let id = current_named(root, want, "confirm")?;
     match decision(root, &id).as_deref() {
         Some("confirm") => return Ok(format!("transaction {id} was already confirmed")),
         Some(_) => bail!("transaction {id} was rolled back; it cannot be confirmed"),
