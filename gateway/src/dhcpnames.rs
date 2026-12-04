@@ -61,7 +61,7 @@ pub fn parse_policy(script: &str) -> Result<Policy> {
     Ok(Policy {
         domain: need("DOMAIN")?,
         names_file: need("NAMES_FILE")?,
-        lock: get("LOCK").unwrap_or_else(|| "/run/panoptikon-gw-dhcp-names.lock".into()),
+        lock: get("LOCK").unwrap_or_else(|| DEFAULT_LOCK.into()),
         leases: get("LEASES").unwrap_or_else(|| "/var/lib/misc/dnsmasq.leases".into()),
         register: need("REGISTER_DYNAMIC")? == "1",
         protected_names: words(&get("PROTECTED_NAMES").unwrap_or_default()),
@@ -108,6 +108,8 @@ fn ipv4_num(s: &str) -> Option<u64> {
 const HEADER: &str = "# runtime DHCP registrations, written by dhcp-event only\nserver:\n";
 /// Default runtime file when no hook is rendered (DHCP removed).
 pub const DEFAULT_NAMES_FILE: &str = "/var/lib/unbound/panoptikon/dhcp-dynamic.conf";
+/// DHCP lock of every hook version; also taken when no hook is rendered.
+pub const DEFAULT_LOCK: &str = "/run/panoptikon-gw-dhcp-names.lock";
 
 /// (name, ip) of the A records of a runtime file.
 fn existing_records(text: &str, domain: &str) -> Vec<(String, String)> {
@@ -268,13 +270,21 @@ pub enum Rebuild {
 }
 
 /// Regenerate the runtime file from the lease file under the active policy.
+/// A change leaves an unbound reload owed (`RELOAD_PENDING`), so the next
+/// settle loads it even when unbound itself was not restarted.
 pub fn rebuild(root: &Path, now: u64) -> Result<Rebuild> {
     let hook = root.join(HOOK);
     let Ok(script) = std::fs::read_to_string(&hook) else {
-        // No DHCP rendered (removed): no dynamic names may stay served.
+        // No DHCP rendered (removed): an empty policy, no dynamic names may
+        // stay served. Under the DHCP lock: an event of the previous
+        // generation may still be running.
+        let Some(_lock) = lock_with_timeout(&under(root, DEFAULT_LOCK))? else {
+            return Ok(Rebuild::Busy);
+        };
         let file = under(root, DEFAULT_NAMES_FILE);
         return match std::fs::read_to_string(&file) {
             Ok(t) if t != HEADER => {
+                write_atomic(&root.join(RELOAD_PENDING), b"1\n")?;
                 write_atomic(&file, HEADER.as_bytes())?;
                 Ok(Rebuild::Changed)
             }
@@ -292,6 +302,7 @@ pub fn rebuild(root: &Path, now: u64) -> Result<Rebuild> {
     if current == new {
         return Ok(Rebuild::Unchanged);
     }
+    write_atomic(&root.join(RELOAD_PENDING), b"1\n")?;
     write_atomic(&file, new.as_bytes())?;
     Ok(Rebuild::Changed)
 }
@@ -303,8 +314,8 @@ fn reload_unbound() -> Result<bool> {
     )
 }
 
-/// Ask for one follow-up settle in 30 s. The unit name is fixed, so a
-/// follow-up that is already scheduled absorbs the request.
+/// Ask for one follow-up settle in 30 s, at most `MAX_SETTLE_FOLLOWUPS` per
+/// chain (a chain starts at `settle --first`).
 fn schedule_followup(root: &Path) {
     let counter = root.join(SETTLE_ATTEMPTS);
     let n: u32 = std::fs::read_to_string(&counter)
@@ -319,14 +330,20 @@ fn schedule_followup(root: &Path) {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "panoptikon-gw".into());
-    // A distinct unit per attempt: a follow-up can arm the next one while its
-    // own transient units are still loaded. The counter bounds the chain.
+    // A unit name used once: a follow-up can arm the next one while its own
+    // transient units are still loaded, and a new chain (the next apply or a
+    // rollback) never collides with units of the previous one. The counter
+    // only bounds the chain.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
     let ok = run_bounded(
         Command::new("systemd-run")
             .args([
                 "--quiet",
                 "--collect",
-                &format!("--unit={SETTLE_UNIT}-{}", n + 1),
+                &format!("--unit={SETTLE_UNIT}-{}-{stamp}", n + 1),
                 "--on-active=30",
                 &exe,
                 "dhcp-names",
