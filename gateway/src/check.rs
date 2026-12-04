@@ -123,6 +123,7 @@ pub fn validate_state(s: &DesiredState) -> Issues {
     }
     validate_interfaces(s, &mut i);
     validate_wan(s, &mut i);
+    validate_lan_monitor(s, &mut i);
     validate_lan(s, &mut i);
     if let Some(d) = &s.dhcp {
         validate_dhcp(s, d, &mut i);
@@ -235,6 +236,41 @@ fn validate_interfaces(s: &DesiredState, i: &mut Issues) {
                     "host.wan_monitor.secondary_ip {ip} must be an address beyond the WAN"
                 ));
             }
+        }
+    }
+}
+
+fn validate_lan_monitor(s: &DesiredState, i: &mut Issues) {
+    let Some(m) = s.host.as_ref().map(|h| &h.lan_monitor) else {
+        return;
+    };
+    if m.targets.len() > LAN_MONITOR_MAX_TARGETS {
+        i.error(format!(
+            "host.lan_monitor.targets: at most {LAN_MONITOR_MAX_TARGETS} targets ({} given)",
+            m.targets.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for ip in &m.targets {
+        if !s.lan.contains(*ip)
+            || *ip == s.lan.network()
+            || *ip == s.lan.broadcast()
+            || *ip == s.lan.address
+        {
+            i.error(format!(
+                "host.lan_monitor.targets: {ip} must be a LAN host other than the gateway ({}/{})",
+                s.lan.address, s.lan.prefix
+            ));
+        }
+        if !seen.insert(*ip) {
+            i.error(format!("host.lan_monitor.targets: {ip} is listed twice"));
+        }
+    }
+    if let Some(n) = m.consecutive {
+        if !(1..=10).contains(&n) {
+            i.error(format!(
+                "host.lan_monitor.consecutive {n} out of range (1..10)"
+            ));
         }
     }
 }

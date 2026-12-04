@@ -8,6 +8,9 @@
     "wan_monitor": {
       "alert_command": "logger -t gw-alert",
       "secondary_ip": "198.51.100.53"
+    },
+    "lan_monitor": {
+      "targets": ["10.99.0.21", "10.99.0.22", "10.99.0.23"]
     }
   },
   "dhcp": {

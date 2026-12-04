@@ -61,7 +61,33 @@ pub struct Host {
     pub interfaces: HostInterfaces,
     #[serde(default)]
     pub wan_monitor: WanMonitorSettings,
+    #[serde(default, skip_serializing_if = "LanMonitorSettings::is_empty")]
+    pub lan_monitor: LanMonitorSettings,
 }
+
+/// LAN-side probe: wired LAN hosts pinged through the LAN NIC, to tell a
+/// sick gateway from a sick LAN segment. Rendered only when targets are set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanMonitorSettings {
+    /// LAN addresses to ping (at most 8), e.g. always-on hosts behind the
+    /// core switch.
+    #[serde(default)]
+    pub targets: Vec<std::net::Ipv4Addr>,
+    /// Consecutive rounds that must disagree with the current state before it
+    /// changes (and alerts). Default 3; 1 disables the hysteresis.
+    #[serde(default)]
+    pub consecutive: Option<u8>,
+}
+
+impl LanMonitorSettings {
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.consecutive.is_none()
+    }
+}
+
+/// Most LAN monitor targets (probed in parallel each round).
+pub const LAN_MONITOR_MAX_TARGETS: usize = 8;
 
 /// WAN monitor (dpinger replacement) settings that pfSense does not hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

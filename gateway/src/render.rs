@@ -182,6 +182,29 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
             timer,
         ));
     }
+    if let Some(m) = lan_monitor(state) {
+        let (service, timer) = lan_monitor_units();
+        files.push(file(
+            LAN_MONITOR_PATH.trim_start_matches('/'),
+            0o755,
+            lan_monitor_script(),
+        ));
+        files.push(file(
+            LAN_MONITOR_CONF.trim_start_matches('/'),
+            0o644,
+            lan_monitor_conf(state, m),
+        ));
+        files.push(file(
+            "etc/systemd/system/panoptikon-gw-lan-monitor.service",
+            0o644,
+            service,
+        ));
+        files.push(file(
+            "etc/systemd/system/panoptikon-gw-lan-monitor.timer",
+            0o644,
+            timer,
+        ));
+    }
     if !state.ddns.is_empty() {
         files.push(file("etc/ppp/ip-up.d/50-ddns", 0o755, ddns_hook(state)));
         files.push(file(
@@ -1407,6 +1430,192 @@ fn wan_monitor_units() -> (String, String) {
     (service, timer)
 }
 
+// ---------------------------------------------------------------- LAN monitor
+
+pub const LAN_MONITOR_PATH: &str = "/usr/local/lib/panoptikon-gw/lan-monitor";
+pub const LAN_MONITOR_CONF: &str = "/etc/panoptikon-gw/lan-monitor.conf";
+/// State file read by Panoptikon (JSON).
+pub const LAN_MONITOR_STATE: &str = "/var/lib/panoptikon-gw/lan-monitor.json";
+
+/// The LAN monitor settings when it is configured (targets set).
+fn lan_monitor(s: &DesiredState) -> Option<&LanMonitorSettings> {
+    s.host
+        .as_ref()
+        .map(|h| &h.lan_monitor)
+        .filter(|m| !m.targets.is_empty())
+}
+
+/// Settings sourced by the LAN monitor script. A healthy switched LAN answers
+/// in well under a millisecond, so the latency thresholds are far below the
+/// WAN's: degraded at 50 ms average, down at 300 ms or 20 % loss.
+fn lan_monitor_conf(s: &DesiredState, m: &LanMonitorSettings) -> String {
+    let alert = s
+        .host
+        .as_ref()
+        .and_then(|h| h.wan_monitor.alert_command.clone())
+        .unwrap_or_default();
+    let targets: Vec<String> = m.targets.iter().map(|t| t.to_string()).collect();
+    let mut o = String::new();
+    let _ = writeln!(o, "# {HEADER}");
+    o.push_str("# LAN monitor settings. Sourced by the script.\n");
+    let _ = writeln!(o, "IFACE=\"{}\"", s.interfaces().lan_nic);
+    let _ = writeln!(
+        o,
+        "# Wired LAN hosts, pinged in parallel through IFACE.\nTARGETS=\"{}\"",
+        targets.join(" ")
+    );
+    o.push_str("PROBES=10\nINTERVAL=0.5\n");
+    o.push_str("LOSS_WARN=10\nLOSS_DOWN=20\nRTT_WARN_MS=50\nRTT_DOWN_MS=300\n");
+    let _ = writeln!(
+        o,
+        "# Rounds in a row that must disagree with the current state before it changes.\nCONSECUTIVE={}",
+        m.consecutive.unwrap_or(WAN_MONITOR_CONSECUTIVE)
+    );
+    o.push_str("# The WAN monitor's alert command, run on every state change as:\n#   sh -c \"$ALERT_CMD\" lan-monitor OLD NEW LOSS% RTT_MS FAILED_TARGETS MESSAGE\n# MESSAGE starts with \"Home LAN\".\n");
+    let _ = writeln!(o, "ALERT_CMD='{alert}'");
+    o
+}
+
+fn lan_monitor_script() -> String {
+    let mut o = String::new();
+    o.push_str("#!/bin/sh\n");
+    let _ = writeln!(o, "# {HEADER}");
+    let _ = writeln!(o, "CONF=\"{LAN_MONITOR_CONF}\"");
+    let _ = writeln!(o, "STATE_FILE=\"{LAN_MONITOR_STATE}\"");
+    o.push_str(
+        r#"# LAN monitor, run by panoptikon-gw-lan-monitor.timer. Pings wired LAN hosts
+# through the LAN NIC, all in parallel, and classifies each as up / degraded /
+# down by loss and average latency; the worst target sets the LAN state. With
+# the WAN monitor it tells a sick gateway from a sick LAN segment. The state
+# changes only after CONSECUTIVE rounds in a row disagree with it. Writes
+# STATE_FILE (JSON for Panoptikon, atomically) and runs ALERT_CMD on a change
+# with a "Home LAN ..." message naming the targets that are not up.
+set -u
+IFACE=""
+TARGETS=""
+PROBES=10
+INTERVAL=0.5
+LOSS_WARN=10
+LOSS_DOWN=20
+RTT_WARN_MS=50
+RTT_DOWN_MS=300
+CONSECUTIVE=3
+ALERT_CMD=""
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+[ -n "$TARGETS" ] || exit 0
+
+log() { logger -t panoptikon-lan-monitor -- "$*"; }
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+rank() { case "$1" in up) echo 0 ;; degraded) echo 1 ;; *) echo 2 ;; esac; }
+classify() {
+	if [ "$1" -ge "$LOSS_DOWN" ] || [ "$2" -ge "$RTT_DOWN_MS" ]; then echo down
+	elif [ "$1" -ge "$LOSS_WARN" ] || [ "$2" -ge "$RTT_WARN_MS" ]; then echo degraded
+	else echo up
+	fi
+}
+CONSECUTIVE=$(num "$CONSECUTIVE" 3)
+[ "$CONSECUTIVE" -ge 1 ] || CONSECUTIVE=1
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/panoptikon-lan-monitor.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+now=$(date +%s)
+n=0
+for t in $TARGETS; do
+	n=$((n + 1))
+	ping -n -q -I "$IFACE" -c "$PROBES" -i "$INTERVAL" -W 2 "$t" > "$work/$n" 2>&1 &
+done
+wait
+
+# Per target: state, loss, rtt. The worst target (then the higher loss, then
+# the higher latency) sets the LAN state and the reported loss/latency.
+raw=up
+loss=0
+rtt=0
+failed=""
+json=""
+i=0
+for t in $TARGETS; do
+	i=$((i + 1))
+	out=$(cat "$work/$i" 2>/dev/null)
+	p_loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n 1)
+	p_rtt=$(printf '%s\n' "$out" | sed -n 's/^rtt [^=]*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p' | head -n 1)
+	p_loss=$(num "${p_loss%%.*}" 100)
+	p_rtt=$(num "${p_rtt%%.*}" 0)
+	p_state=$(classify "$p_loss" "$p_rtt")
+	json="${json:+$json, }{\"ip\": \"$t\", \"state\": \"$p_state\", \"loss_percent\": $p_loss, \"rtt_avg_ms\": $p_rtt}"
+	if [ "$p_state" != up ]; then
+		failed="${failed:+$failed, }$t ($p_state, ${p_loss}% loss, $p_rtt ms)"
+	fi
+	r=$(rank "$p_state"); w=$(rank "$raw")
+	if [ "$r" -gt "$w" ] ||
+		{ [ "$r" -eq "$w" ] && { [ "$p_loss" -gt "$loss" ] ||
+			{ [ "$p_loss" -eq "$loss" ] && [ "$p_rtt" -gt "$rtt" ]; }; }; }; then
+		raw=$p_state; loss=$p_loss; rtt=$p_rtt
+	fi
+done
+
+# Previous state and hysteresis counter ("state" is the first key).
+old=unknown
+since=$now
+pending=""
+count=0
+if [ -r "$STATE_FILE" ]; then
+	prev=$(sed -n 's/^{"state": *"\([a-z]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
+	prev_since=$(sed -n 's/.*"since": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
+	prev_count=$(sed -n 's/.*"pending_count": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
+	[ -n "$prev" ] && old=$prev
+	[ -n "$prev_since" ] && since=$prev_since
+	count=$(num "$prev_count" 0)
+fi
+if [ "$old" = unknown ]; then
+	new=$raw; since=$now; count=0
+elif [ "$raw" = "$old" ]; then
+	new=$old; count=0
+else
+	count=$((count + 1))
+	if [ "$count" -ge "$CONSECUTIVE" ]; then
+		new=$raw; since=$now; count=0
+	else
+		new=$old; pending=$raw
+	fi
+fi
+
+mkdir -p "${STATE_FILE%/*}" || exit 1
+tmp=$(mktemp "$STATE_FILE.XXXXXX") || exit 1
+printf '{"state": "%s", "since": %s, "checked_at": %s, "interface": "%s", "loss_percent": %s, "rtt_avg_ms": %s, "failed_targets": "%s", "previous_state": "%s", "pending_state": "%s", "pending_count": %s, "consecutive": %s, "targets": [%s]}\n' \
+	"$new" "$since" "$now" "$IFACE" "$loss" "$rtt" "$failed" "$old" "$pending" "$count" "$CONSECUTIVE" "$json" > "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$STATE_FILE"
+
+if [ "$old" != "$new" ]; then
+	if [ "$new" = up ]; then
+		msg="Home LAN up (was $old): all $n targets answer"
+	else
+		msg="Home LAN $new (was $old): $failed"
+	fi
+	log "$msg"
+	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
+		timeout 30 sh -c "$ALERT_CMD" lan-monitor "$old" "$new" "$loss" "$rtt" "$failed" "$msg" ||
+			log "alert command failed"
+	fi
+fi
+exit 0
+"#,
+    );
+    o
+}
+
+fn lan_monitor_units() -> (String, String) {
+    let service = format!(
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway LAN monitor (one probe round)\nAfter=network.target\n\n[Service]\nType=oneshot\nExecStart={LAN_MONITOR_PATH}\nTimeoutStartSec=60\n"
+    );
+    let timer = format!(
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway LAN monitor, every 30 seconds\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=30s\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"
+    );
+    (service, timer)
+}
+
 // ---------------------------------------------------------------- systemd ordering
 
 /// The WAN never runs without the firewall: ppp@wan is bound to nftables.
@@ -1451,6 +1660,9 @@ pub fn units_to_enable(s: &DesiredState) -> Vec<String> {
     }
     if !s.wan.monitor.disabled {
         u.push("panoptikon-gw-wan-monitor.timer".into());
+    }
+    if lan_monitor(s).is_some() {
+        u.push("panoptikon-gw-lan-monitor.timer".into());
     }
     u.sort();
     u
