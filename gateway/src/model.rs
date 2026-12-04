@@ -57,6 +57,9 @@ impl DesiredState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
+    /// Gateway host name; replaces `system.hostname` (also its DNS name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
     #[serde(default)]
     pub interfaces: HostInterfaces,
     #[serde(default)]

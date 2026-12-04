@@ -573,6 +573,7 @@ fn every_configured_item_is_rendered() {
     let names = content(&files, "etc/unbound/panoptikon/dhcp-static.conf");
     let custom = content(&files, "etc/unbound/panoptikon/custom-options.conf");
     let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
+    let hosts = content(&files, "etc/panoptikon-gw/dhcp-hosts");
     let nft = content(&files, "etc/nftables.conf");
     let all_dns = format!("{unbound}{names}{custom}");
 
@@ -593,7 +594,7 @@ fn every_configured_item_is_rendered() {
     let dhcp = state.dhcp.as_ref().unwrap();
     for r in &dhcp.reservations {
         assert!(
-            dnsmasq.contains(&format!("dhcp-host={},{}", r.mac, r.ip)),
+            hosts.contains(&format!("\n{},{}", r.mac, r.ip)),
             "reservation {} missing",
             r.mac
         );
@@ -605,7 +606,9 @@ fn every_configured_item_is_rendered() {
             );
         }
     }
-    assert!(dnsmasq.contains("dhcp-host=aa:bb:cc:00:00:03,10.99.0.12,tv,3600"));
+    assert!(hosts.contains("\naa:bb:cc:00:00:03,10.99.0.12,tv,3600\n"));
+    assert!(dnsmasq.contains("\ndhcp-hostsfile=/etc/panoptikon-gw/dhcp-hosts\n"));
+    assert!(!dnsmasq.contains("dhcp-host="));
     for p in &state.nat.port_forwards {
         assert!(
             nft.contains(&format!(
@@ -896,12 +899,11 @@ fn overlay_reservations() {
     assert!(!canonical_json(&import_fixture()).contains("from_overlay"));
 
     let files = rendered();
-    let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
+    let dnsmasq = content(&files, "etc/panoptikon-gw/dhcp-hosts");
     assert!(dnsmasq.contains(
-        "# overlay (not in pfSense): Doorbell camera (inside the dynamic range)\ndhcp-host=aa:bb:cc:00:02:01,10.99.0.160,camera-1\n"
+        "# overlay (not in pfSense): Doorbell camera (inside the dynamic range)\naa:bb:cc:00:02:01,10.99.0.160,camera-1\n"
     ), "{dnsmasq}");
-    assert!(dnsmasq
-        .contains("# overlay (not in pfSense)\ndhcp-host=aa:bb:cc:00:02:02,10.99.0.14,sensor-1\n"));
+    assert!(dnsmasq.contains("# overlay (not in pfSense)\naa:bb:cc:00:02:02,10.99.0.14,sensor-1\n"));
     let names = content(&files, "etc/unbound/panoptikon/dhcp-static.conf");
     assert!(names.contains(
         "\t# overlay (not in pfSense)\n\tlocal-data: \"camera-1.home.example.test. A 10.99.0.160\""
@@ -1650,7 +1652,7 @@ fn apply_confirm_rollback_and_crash() {
     let b = tmp.path().join("b");
     render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
     render::write_tree(&rendered(), &b).unwrap();
-    let dns = "etc/dnsmasq.d/panoptikon-dhcp.conf";
+    let dns = "etc/panoptikon-gw/dhcp-hosts";
     let a_dns = std::fs::read_to_string(a.join(dns)).unwrap();
     let b_dns = std::fs::read_to_string(b.join(dns)).unwrap();
     assert_ne!(a_dns, b_dns);
@@ -1806,5 +1808,133 @@ fn validate_catches_unbound_runtime_include_problems() {
     match unbound_status(&tree2) {
         Status::Fail(e) => assert!(e.contains("AppArmor"), "{e}"),
         other => panic!("expected FAIL, got {other:?}"),
+    }
+}
+
+/// Production finding: an apply that changes only DNS data (a host override)
+/// must reload unbound in place, keeping its cache, never restart it (port 53
+/// would go away and the cache would be cold). Reservation-only changes reload
+/// dnsmasq. Checked on the action plan of a scratch-root apply; the lab check
+/// is a continuous `dig` loop during `apply` on the gateway VM.
+#[test]
+fn apply_reloads_unbound_and_dnsmasq_without_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let render_to = |state: &DesiredState, o: Option<&Overlay>, name: &str| {
+        let dir = tmp.path().join(name);
+        render::write_tree(&render::render(state, o).unwrap(), &dir).unwrap();
+        dir
+    };
+    let apply = |tree: &Path| -> String {
+        let child = gw()
+            .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+            .arg(&root)
+            .arg("--rendered")
+            .arg(tree)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Confirm once the transaction is installed.
+        let cur = root.join("var/lib/panoptikon-gw/apply/current");
+        let before = std::fs::read_to_string(&cur).unwrap_or_default();
+        wait_for(
+            || std::fs::read_to_string(&cur).unwrap_or_default() != before,
+            "transaction",
+        );
+        let ok = gw()
+            .args(["confirm", "--root"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let base = import_fixture();
+    let first = apply(&render_to(&base, None, "a"));
+    // First install: unbound's listening config appears, so it restarts.
+    assert!(
+        first.contains("would run: systemctl try-restart unbound.service"),
+        "{first}"
+    );
+
+    // A host override change: reload with cache, no restart.
+    let mut more = base.clone();
+    more.dns
+        .host_overrides
+        .push(panoptikon_gw::model::HostOverride {
+            host: "newhost".into(),
+            domain: "home.example.test".into(),
+            ips: vec!["10.99.0.77".parse().unwrap()],
+            description: None,
+            aliases: vec![],
+        });
+    more.dns.host_overrides.sort_by_key(|h| h.fqdn());
+    let second = apply(&render_to(&more, None, "b"));
+    assert!(
+        second.contains("unbound-control reload_keep_cache"),
+        "{second}"
+    );
+    assert!(!second.contains("try-restart unbound"), "{second}");
+    assert!(!second.contains("dnsmasq"), "{second}");
+    assert!(
+        std::fs::read_to_string(root.join("etc/unbound/unbound.conf.d/panoptikon.conf"))
+            .unwrap()
+            .contains("newhost.home.example.test. A 10.99.0.77")
+    );
+
+    // Reservation-only change: dnsmasq reload (SIGHUP), unbound reload.
+    let o: Overlay = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "dhcp": {"extra_reservations": [
+            {"mac": "aa:bb:cc:00:03:01", "ip": "10.99.0.15", "hostname": "pinned"}
+        ]}
+    }))
+    .unwrap();
+    let third = apply(&render_to(&more, Some(&o), "c"));
+    assert!(
+        third.contains("would run: systemctl try-reload-or-restart dnsmasq.service"),
+        "{third}"
+    );
+    assert!(!third.contains("try-restart dnsmasq"), "{third}");
+    assert!(!third.contains("try-restart unbound"), "{third}");
+}
+
+#[test]
+fn hostname_hosts_and_socket_buffers() {
+    let files = rendered();
+    assert!(content(&files, "etc/hostname").ends_with("do not edit\ngw\n"));
+    let hosts = content(&files, "etc/hosts");
+    assert!(hosts.contains("\n127.0.0.1\tlocalhost\n"));
+    assert!(hosts.contains("\n10.99.0.1\tgw.home.example.test\tgw\n"));
+    assert!(
+        content(&files, "etc/cloud/cloud.cfg.d/99-panoptikon-gw.cfg")
+            .contains("preserve_hostname: true")
+    );
+    // Overlay host name replaces the pfSense one, DNS name included.
+    let o: Overlay = serde_json::from_value(serde_json::json!({
+        "schema_version": 1, "host": {"hostname": "Panoptikon-GW"}
+    }))
+    .unwrap();
+    let f2 = render::render(&import_fixture(), Some(&o)).unwrap();
+    assert!(content(&f2, "etc/hostname").ends_with("\npanoptikon-gw\n"));
+    assert!(content(&f2, "etc/unbound/unbound.conf.d/panoptikon.conf")
+        .contains("local-data: \"panoptikon-gw.home.example.test. A 10.99.0.1\""));
+    let bad: Overlay = serde_json::from_value(serde_json::json!({
+        "schema_version": 1, "host": {"hostname": "bad_name"}
+    }))
+    .unwrap();
+    assert!(render::render(&import_fixture(), Some(&bad)).is_err());
+    // unbound socket buffers fit the sysctl limits (no "not granted" warning).
+    let unbound = content(&files, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    let sysctl = content(&files, "etc/sysctl.d/90-panoptikon-gw.conf");
+    for (opt, key) in [
+        ("so-rcvbuf", "net.core.rmem_max"),
+        ("so-sndbuf", "net.core.wmem_max"),
+    ] {
+        assert!(unbound.contains(&format!("\t{opt}: 4194304\n")), "{opt}");
+        assert!(sysctl.contains(&format!("\n{key} = 4194304\n")), "{key}");
     }
 }

@@ -21,9 +21,24 @@
       "sha256": "cd7f192d801a41cb28e25c90ff8151b741677f12aa5f154bd8f6b43960dbb04e"
     },
     {
+      "path": "etc/cloud/cloud.cfg.d/99-panoptikon-gw.cfg",
+      "mode": "0644",
+      "sha256": "ef679eb22ab14dc03e2875bdb634a4b3dadba1ff08570c8facbaf2ddde74e625"
+    },
+    {
       "path": "etc/dnsmasq.d/panoptikon-dhcp.conf",
       "mode": "0644",
-      "sha256": "9bbe6d19a4d6103abec1766d120d53bced24f1706ecf9e34f0e139dba90a89ca"
+      "sha256": "1a84fcdbd614e852a319220e78ec1d60cebe262585bc5f8305a123cffd96c083"
+    },
+    {
+      "path": "etc/hostname",
+      "mode": "0644",
+      "sha256": "3cdc47852b686047fe6d51d386c6e427c6259ae56c77a883524697edbb4ca715"
+    },
+    {
+      "path": "etc/hosts",
+      "mode": "0644",
+      "sha256": "2c6e77abf42fdd7ee1cd3a1915387e9f48560823c8726ac11bf7a342dbd40b2b"
     },
     {
       "path": "etc/modules-load.d/panoptikon-gw.conf",
@@ -39,6 +54,11 @@
       "path": "etc/panoptikon-gw/cloudflare-ddns.token.template",
       "mode": "0600",
       "sha256": "3ed2f1e626b4910b8f121a1c4033c35450de9af0ed4a9f8a455addbc2ba0eb71"
+    },
+    {
+      "path": "etc/panoptikon-gw/dhcp-hosts",
+      "mode": "0644",
+      "sha256": "1c3e1c66296f1bf6481b349310b2326e1ff97d6579842fbaf6b6e57de26b25ec"
     },
     {
       "path": "etc/panoptikon-gw/wan-monitor.conf",
@@ -78,7 +98,7 @@
     {
       "path": "etc/sysctl.d/90-panoptikon-gw.conf",
       "mode": "0644",
-      "sha256": "1ec04210cf122576984ff71f438fb52322fdd3cd2784497fb958edb6a65a38da"
+      "sha256": "1f82054a23aff6d0c5679abe841c66d1d80a4603b5112c4d063b45993b5c8994"
     },
     {
       "path": "etc/systemd/resolved.conf.d/panoptikon.conf",
@@ -143,7 +163,7 @@
     {
       "path": "etc/unbound/unbound.conf.d/panoptikon.conf",
       "mode": "0644",
-      "sha256": "6f44a95a32a38d762c83eec00d439c04f35410547c6fb339e4d37fe1189dc800"
+      "sha256": "9c43ecc4b270127a55e175f13a1c668ddfe6372fedf77f2b92e55bd021ac5dac"
     },
     {
       "path": "usr/local/lib/panoptikon-gw/ddns-update",

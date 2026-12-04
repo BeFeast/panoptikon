@@ -412,10 +412,46 @@ fn dnsmasq(root: &Path) -> Result<Status> {
     let Some(tool) = find_tool("dnsmasq") else {
         return Ok(Status::SkippedMissingTool("dnsmasq".into()));
     };
+    // `--test` does not read dhcp-hostsfile, so the reservations are inlined
+    // as dhcp-host= lines into a scratch copy and checked with the config.
+    let scratch = Scratch::new()?;
+    let mut conf = String::new();
+    for line in std::fs::read_to_string(&file)?.lines() {
+        match line.strip_prefix("dhcp-hostsfile=") {
+            Some(path) => {
+                let hosts = root.join(path.trim().trim_start_matches('/'));
+                let text = match std::fs::read_to_string(&hosts) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return Ok(Status::Fail(format!(
+                            "dhcp-hostsfile {}: not rendered ({e})",
+                            path.trim()
+                        )))
+                    }
+                };
+                for h in text.lines().map(str::trim) {
+                    if !h.is_empty() && !h.starts_with('#') {
+                        conf.push_str(&format!("dhcp-host={h}\n"));
+                    }
+                }
+            }
+            None => {
+                conf.push_str(line);
+                conf.push('\n');
+            }
+        }
+    }
+    let inlined = scratch.0.join("panoptikon-dhcp.conf");
+    std::fs::write(&inlined, conf)?;
     let (ok, out) = run(Command::new(tool)
         .arg("--test")
-        .arg(format!("--conf-file={}", file.display())))?;
-    Ok(if ok { Status::Pass } else { Status::Fail(out) })
+        .arg(format!("--conf-file={}", inlined.display())))?;
+    let dir = scratch.0.to_string_lossy().into_owned();
+    Ok(if ok {
+        Status::Pass
+    } else {
+        Status::Fail(out.replace(&dir, "<rendered>"))
+    })
 }
 
 #[cfg(test)]

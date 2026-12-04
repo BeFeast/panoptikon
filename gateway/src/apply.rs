@@ -240,7 +240,56 @@ fn unresolved(root: &Path, id: &str) -> bool {
 /// Service actions for a set of changed paths, in a safe order: the firewall
 /// first, the WAN last. Services are only restarted if they run
 /// (`try-restart`); enabling units is the deploy step's job.
-pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
+/// Main unbound config of the render.
+pub const UNBOUND_MAIN: &str = "etc/unbound/unbound.conf.d/panoptikon.conf";
+
+/// Settings that `unbound-control reload` cannot apply (sockets are bound
+/// once, before privileges are dropped) or that affect the control channel.
+const UNBOUND_RESTART_KEYS: &[&str] = &[
+    "interface:",
+    "interface-automatic:",
+    "port:",
+    "do-ip4:",
+    "do-ip6:",
+    "do-udp:",
+    "do-tcp:",
+    "ip-freebind:",
+    "so-rcvbuf:",
+    "so-sndbuf:",
+    "so-reuseport:",
+    "num-threads:",
+    "outgoing-interface:",
+    "username:",
+    "chroot:",
+    "tls-port:",
+    "https-port:",
+    "control-",
+    "remote-control:",
+];
+
+fn unbound_listen_signature(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| UNBOUND_RESTART_KEYS.iter().any(|k| l.starts_with(k)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// unbound needs a restart (not a reload) when the main config appears,
+/// disappears, or changes a listening/control setting.
+pub fn unbound_needs_restart(before: Option<&str>, after: Option<&str>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => unbound_listen_signature(a) != unbound_listen_signature(b),
+        _ => true,
+    }
+}
+
+/// Reload unbound in place, keeping its cache, so DNS never stops
+/// answering: `reload_keep_cache` (unbound >= 1.18), then `reload`, and a
+/// restart only if both fail. Does nothing when unbound is not running.
+pub const UNBOUND_RELOAD: &str = "systemctl is-active -q unbound.service || exit 0; unbound-control reload_keep_cache || unbound-control reload || systemctl restart unbound.service";
+
+pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<String>> {
     let any = |pred: &dyn Fn(&str) -> bool| paths.iter().any(|p| pred(p));
     let cmd = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut a = Vec::new();
@@ -269,10 +318,26 @@ pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
         ]));
     }
     if any(&|p| p.starts_with("etc/unbound/")) {
-        a.push(cmd(&["systemctl", "try-restart", "unbound.service"]));
+        if unbound_restart {
+            a.push(cmd(&["systemctl", "try-restart", "unbound.service"]));
+        } else {
+            a.push(cmd(&["sh", "-c", UNBOUND_RELOAD]));
+        }
     }
-    if any(&|p| p.starts_with("etc/dnsmasq.d/") || p.ends_with("/dhcp-event")) {
+    // dnsmasq: its config needs a restart; the reservations file only a
+    // SIGHUP (the unit's ExecReload). dhcp-event needs nothing: dnsmasq
+    // executes the script file afresh for every event.
+    if any(&|p| p.starts_with("etc/dnsmasq.d/")) {
         a.push(cmd(&["systemctl", "try-restart", "dnsmasq.service"]));
+    } else if any(&|p| p == "etc/panoptikon-gw/dhcp-hosts") {
+        a.push(cmd(&[
+            "systemctl",
+            "try-reload-or-restart",
+            "dnsmasq.service",
+        ]));
+    }
+    if any(&|p| p == "etc/hostname") {
+        a.push(cmd(&["hostname", "-F", "/etc/hostname"]));
     }
     if any(&|p| p.starts_with("etc/chrony/")) {
         a.push(cmd(&["systemctl", "try-restart", "chrony.service"]));
@@ -283,8 +348,8 @@ pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     a
 }
 
-fn run_actions(root: &Path, paths: &BTreeSet<String>) -> Result<()> {
-    for a in actions_for(paths) {
+fn run_actions(root: &Path, paths: &BTreeSet<String>, unbound_restart: bool) -> Result<()> {
+    for a in actions_for(paths, unbound_restart) {
         if !is_live(root) {
             eprintln!(
                 "apply: (root {}) would run: {}",
@@ -402,6 +467,14 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     }
 
     // 5. Install and reload; any failure rolls back at once.
+    let unbound_restart = unbound_needs_restart(
+        std::fs::read_to_string(root.join(UNBOUND_MAIN))
+            .ok()
+            .as_deref(),
+        std::fs::read_to_string(rendered.join(UNBOUND_MAIN))
+            .ok()
+            .as_deref(),
+    );
     let install = || -> Result<()> {
         for (p, mode) in &new_files {
             if changed.contains(p) {
@@ -414,7 +487,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
                 std::fs::remove_file(root.join(p)).with_context(|| format!("removing {p}"))?;
             }
         }
-        run_actions(root, &changed)
+        run_actions(root, &changed, unbound_restart)
     };
     if let Err(e) = install() {
         eprintln!("apply: {e:#}; rolling back");
@@ -532,6 +605,19 @@ pub fn rollback(root: &Path, id: &str) -> Result<()> {
         return Ok(());
     }
     let tx = load_tx(root, id)?;
+    let unbound_restart = unbound_needs_restart(
+        std::fs::read_to_string(root.join(UNBOUND_MAIN))
+            .ok()
+            .as_deref(),
+        match tx.files.iter().find(|b| b.path == UNBOUND_MAIN) {
+            Some(b) if b.existed => {
+                std::fs::read_to_string(dir.join("backup").join(UNBOUND_MAIN)).ok()
+            }
+            Some(_) => None,
+            None => std::fs::read_to_string(root.join(UNBOUND_MAIN)).ok(),
+        }
+        .as_deref(),
+    );
     let mut paths = BTreeSet::new();
     for b in &tx.files {
         let dst = root.join(safe_rel(&b.path)?);
@@ -546,7 +632,7 @@ pub fn rollback(root: &Path, id: &str) -> Result<()> {
     }
     // Restore files first, then reload; a failing reload still leaves the
     // previous files in place and is reported.
-    let reload = run_actions(root, &paths);
+    let reload = run_actions(root, &paths, unbound_restart);
     std::fs::write(dir.join(ROLLED_BACK), format!("{}\n", now()))?;
     if is_live(root) {
         let _ = Command::new("systemctl")
@@ -587,6 +673,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unbound_reload_unless_listening_changes() {
+        let base = "server:\n\tinterface: 10.0.0.1\n\tport: 53\n\tlocal-data: \"a. A 10.0.0.2\"\n";
+        let more_data = format!("{base}\tlocal-data: \"b. A 10.0.0.3\"\n");
+        assert!(!unbound_needs_restart(Some(base), Some(&more_data)));
+        let new_if = base.replace("10.0.0.1", "10.0.0.9");
+        assert!(unbound_needs_restart(Some(base), Some(&new_if)));
+        assert!(unbound_needs_restart(None, Some(base)));
+        let paths: BTreeSet<String> = [UNBOUND_MAIN.to_string()].into();
+        let a: Vec<String> = actions_for(&paths, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert!(a
+            .iter()
+            .any(|c| c.contains("unbound-control reload_keep_cache")));
+        assert!(!a.iter().any(|c| c.contains("try-restart unbound")));
+        // Reservation-only DHCP change: reload (SIGHUP), not restart.
+        let paths: BTreeSet<String> = [
+            "etc/panoptikon-gw/dhcp-hosts".to_string(),
+            "usr/local/lib/panoptikon-gw/dhcp-event".to_string(),
+        ]
+        .into();
+        let a: Vec<String> = actions_for(&paths, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert_eq!(a, vec!["systemctl try-reload-or-restart dnsmasq.service"]);
+    }
+
+    #[test]
     fn templates_are_not_installable() {
         assert!(is_template("etc/ppp/chap-secrets.template"));
         assert!(!is_template("etc/ppp/peers/wan"));
@@ -612,7 +728,10 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let a: Vec<String> = actions_for(&paths).iter().map(|v| v.join(" ")).collect();
+        let a: Vec<String> = actions_for(&paths, true)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
         assert_eq!(
             a,
             vec![

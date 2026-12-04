@@ -63,8 +63,15 @@ waits for `confirm` (its `ExecStopPost` rolls back if the watcher dies for
 any reason) and a transient timer at the deadline + 60 s that rolls back if
 both are gone. Files are installed atomically; affected services are
 reloaded in a fixed order (daemon-reload, systemd-tmpfiles, `nft -f`,
-sysctl, resolved, unbound, dnsmasq, chrony, `ppp@wan` last; services are
-only restarted when running). Secret templates (`*.template`) are never
+sysctl, resolved, unbound, dnsmasq, chrony, host name, `ppp@wan` last).
+Nothing is restarted that does not need it, and only when running:
+unbound is reloaded in place with its cache (`unbound-control
+reload_keep_cache`, then `reload`, a restart only if both fail; the
+Debian package's `remote-control.conf` provides the control socket) and is
+restarted only when a listening or control setting changes; dnsmasq gets a
+SIGHUP (`systemctl reload`) when only reservations change and a restart when
+its config changes; `dhcp-event` changes need nothing (dnsmasq runs the
+script afresh for every event). Secret templates (`*.template`) are never
 installed: filling secrets is the deploy step's job, so a credential change
 still goes through the deploy tooling. Without `confirm` before the deadline the previous files are
 restored and reloaded. The decision file is created with `O_EXCL`, so a late
@@ -126,6 +133,7 @@ confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
  "dhcp": {"extra_reservations": [{"mac": "...", "ip": "...", "hostname": "...", "description": "..."}]}}
 ```
 
+`host.hostname` replaces `system.hostname` (the host name and its DNS name).
 `host.interfaces` names the gateway VM's NICs (defaults `ens18`/`ens19`, the
 predictable names on the Debian 13 VM); they must be untagged and distinct.
 `host.wan_monitor.alert_command` runs on every WAN state change as
@@ -147,12 +155,13 @@ and `MANIFEST.json` records the overlay hash.
 |---|---|
 | `etc/ppp/peers/wan`, `etc/ppp/panoptikon/wan-user.template`, `etc/ppp/{chap,pap}-secrets.template` | pppd PPPoE (credentials only as `{{infisical://...}}` placeholders) |
 | `etc/nftables.conf` | one atomic ruleset: input (LAN services only, WAN dropped), forward (LAN→WAN, DNAT'ed WAN→LAN, IPv6 dropped, MSS 1452), NAT |
-| `etc/sysctl.d/90-panoptikon-gw.conf`, `etc/modules-load.d/panoptikon-gw.conf` | forwarding on, IPv6 off, conntrack sizing, LAN rp_filter |
+| `etc/sysctl.d/90-panoptikon-gw.conf`, `etc/modules-load.d/panoptikon-gw.conf` | forwarding on, IPv6 off, conntrack sizing, LAN rp_filter, `net.core.{r,w}mem_max` = unbound's `so-rcvbuf`/`so-sndbuf` (4 MiB; its AppArmor profile denies CAP_NET_ADMIN, so the limits must allow them) |
 | `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-static}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, DNS rebinding protection (`private-address` for RFC 1918, link-local, loopback, IPv4-mapped, ULA, IPv6 link-local; `private-domain` only for domain overrides, as pfSense), domain override forward zones, host overrides, one PTR per address (gateway, then overrides by FQDN, then static DHCP names, like pfSense), pfSense custom options verbatim |
-| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script owns the runtime file `/var/lib/unbound/panoptikon/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. The directory sits below `/var/lib/unbound`, which Debian's stock AppArmor profile of unbound already reads, and is created at boot by `etc/tmpfiles.d/panoptikon-gw.conf` (a missing directory fails unbound's include glob; `validate` checks both). dnsmasq pings only before an OFFER, so import the active leases at cutover; pfSense's max lease time has no dnsmasq equivalent |
+| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `etc/panoptikon-gw/dhcp-hosts`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); reservations in a `dhcp-hostsfile` (re-read on SIGHUP; `validate` checks them by inlining); the script owns the runtime file `/var/lib/unbound/panoptikon/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. The directory sits below `/var/lib/unbound`, which Debian's stock AppArmor profile of unbound already reads, and is created at boot by `etc/tmpfiles.d/panoptikon-gw.conf` (a missing directory fails unbound's include glob; `validate` checks both). dnsmasq pings only before an OFFER, so import the active leases at cutover; pfSense's max lease time has no dnsmasq equivalent |
 | `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily; `ddns-update --dry-run` only reads |
 | `usr/local/lib/panoptikon-gw/wan-monitor`, `etc/panoptikon-gw/wan-monitor.conf`, `etc/systemd/system/panoptikon-gw-wan-monitor.{service,timer}` | dpinger replacement: every 30 s, 10 pings via `ppp0` to the monitor IP (default the PPPoE peer) and an optional second target; up / degraded (loss ≥ 10 % or RTT ≥ 200 ms) / down (≥ 20 % or ≥ 500 ms), the worse target wins; a change needs `consecutive` rounds in a row (default 3); state in `/var/lib/panoptikon-gw/wan-monitor.json`; alert command on change, naming the failed target |
 | `etc/systemd/system/ppp@wan.service.d/`, `etc/systemd/system/nftables.service.d/` | the WAN never runs without the firewall (`BindsTo=`/`After=nftables.service`: no start without it, stops with it); nftables before networking, and starting nftables starts `ppp@wan` again (`Wants=`) |
+| `etc/hostname`, `etc/hosts`, `etc/cloud/cloud.cfg.d/99-panoptikon-gw.cfg` | host name from the desired state (overlay `host.hostname` wins), its FQDN on the LAN address; cloud-init keeps its hands off both |
 | `etc/tmpfiles.d/panoptikon-gw.conf` | directories that must exist before the daemons start (unbound runtime include, monitor state, apply transactions) |
 | `etc/chrony/conf.d/panoptikon.conf` | NTP for the LAN |
 | `etc/systemd/resolved.conf.d/panoptikon.conf`, `etc/resolv.conf` | systemd-resolved gives up port 53 (no stub, LLMNR, mDNS) and asks unbound; the gateway's own resolver is `127.0.0.1` |

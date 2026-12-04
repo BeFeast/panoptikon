@@ -35,6 +35,13 @@ pub const DHCP_DYNAMIC_PATH: &str = "/var/lib/unbound/panoptikon/dhcp-dynamic.co
 /// Directory of the unbound package (exists whenever unbound is installed).
 pub const UNBOUND_PACKAGE_DIR: &str = "/var/lib/unbound";
 pub const TMPFILES_PATH: &str = "/etc/tmpfiles.d/panoptikon-gw.conf";
+/// DHCP reservations, read by dnsmasq at start and on SIGHUP (reload), so a
+/// reservation change needs no restart. Outside /etc/dnsmasq.d, which Debian
+/// parses as config.
+pub const DHCP_HOSTSFILE: &str = "/etc/panoptikon-gw/dhcp-hosts";
+/// Socket buffers unbound asks for (its 4m default) and the sysctl limits
+/// that let it get them without CAP_NET_ADMIN (denied by its AppArmor profile).
+pub const UNBOUND_SOCKET_BUFFER: u32 = 4 * 1024 * 1024;
 pub const CUSTOM_OPTIONS_PATH: &str = "/etc/unbound/panoptikon/custom-options.conf";
 pub const DDNS_TOKEN_PATH: &str = "/etc/panoptikon-gw/cloudflare-ddns.token";
 pub const DDNS_UPDATE_PATH: &str = "/usr/local/lib/panoptikon-gw/ddns-update";
@@ -114,6 +121,17 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         file("etc/sysctl.d/90-panoptikon-gw.conf", 0o644, sysctl(state)),
         file(TMPFILES_PATH.trim_start_matches('/'), 0o644, tmpfiles()),
         file(
+            "etc/hostname",
+            0o644,
+            format!("# {HEADER}\n{}\n", state.system.hostname),
+        ),
+        file("etc/hosts", 0o644, etc_hosts(state)),
+        file(
+            "etc/cloud/cloud.cfg.d/99-panoptikon-gw.cfg",
+            0o644,
+            format!("# {HEADER}\n# The host name and /etc/hosts come from panoptikon-gw, not cloud-init.\npreserve_hostname: true\nmanage_etc_hosts: false\n"),
+        ),
+        file(
             "etc/systemd/resolved.conf.d/panoptikon.conf",
             0o644,
             resolved_dropin(state),
@@ -147,6 +165,11 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
             "etc/dnsmasq.d/panoptikon-dhcp.conf",
             0o644,
             dnsmasq(state, d),
+        ));
+        files.push(file(
+            DHCP_HOSTSFILE.trim_start_matches('/'),
+            0o644,
+            dhcp_hosts(d),
         ));
         files.push(file(
             DHCP_EVENT_PATH.trim_start_matches('/'),
@@ -637,6 +660,9 @@ fn unbound(s: &DesiredState) -> String {
     o.push_str("\tip-freebind: yes\n");
     o.push_str("\tport: 53\n");
     o.push_str("\tdo-ip4: yes\n\tdo-ip6: no\n\tdo-udp: yes\n\tdo-tcp: yes\n");
+    o.push_str("\t# Matches net.core.{r,w}mem_max in sysctl.d/90-panoptikon-gw.conf.\n");
+    let _ = writeln!(o, "\tso-rcvbuf: {UNBOUND_SOCKET_BUFFER}");
+    let _ = writeln!(o, "\tso-sndbuf: {UNBOUND_SOCKET_BUFFER}");
     o.push_str("\t# Listen on LAN and localhost only; refuse everyone else.\n");
     o.push_str("\taccess-control: 0.0.0.0/0 refuse\n");
     o.push_str("\taccess-control: ::0/0 refuse\n");
@@ -853,9 +879,16 @@ fn dnsmasq(s: &DesiredState, d: &Dhcp) -> String {
     let dns: Vec<String> = d.dns_servers.iter().map(|i| i.to_string()).collect();
     let _ = writeln!(o, "dhcp-option=option:dns-server,{}", dns.join(","));
     let _ = writeln!(o, "dhcp-option=option:domain-name,{}", d.domain);
-    if !d.reservations.is_empty() {
-        o.push_str("\n# Reservations\n");
-    }
+    o.push_str("\n# Reservations: re-read on SIGHUP (systemctl reload dnsmasq), no restart.\n");
+    let _ = writeln!(o, "dhcp-hostsfile={DHCP_HOSTSFILE}");
+    o
+}
+
+/// One `dhcp-host` argument per line (dnsmasq dhcp-hostsfile format).
+fn dhcp_hosts(d: &Dhcp) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "# {HEADER}");
+    o.push_str("# dnsmasq dhcp-hostsfile: MAC,IP[,hostname][,lease time] per line.\n");
     for r in &d.reservations {
         match (&r.description, r.from_overlay) {
             (Some(desc), true) => {
@@ -867,7 +900,7 @@ fn dnsmasq(s: &DesiredState, d: &Dhcp) -> String {
             }
             (None, false) => {}
         }
-        let mut line = format!("dhcp-host={},{}", r.mac, r.ip);
+        let mut line = format!("{},{}", r.mac, r.ip);
         if let Some(h) = &r.hostname {
             let _ = write!(line, ",{h}");
         }
@@ -1208,6 +1241,10 @@ fn sysctl(s: &DesiredState) -> String {
     o.push_str("# Tailscale) keep their mapping for 180 s of silence.\n");
     o.push_str("net.netfilter.nf_conntrack_max = 65536\n");
     o.push_str("net.netfilter.nf_conntrack_udp_timeout_stream = 180\n\n");
+    o.push_str("# unbound socket buffers (so-rcvbuf/so-sndbuf); its AppArmor profile denies\n");
+    o.push_str("# CAP_NET_ADMIN, so the limits must allow them.\n");
+    let _ = writeln!(o, "net.core.rmem_max = {UNBOUND_SOCKET_BUFFER}");
+    let _ = writeln!(o, "net.core.wmem_max = {UNBOUND_SOCKET_BUFFER}\n");
     o.push_str("# Strict reverse-path filter on the LAN. The kernel uses the max of\n");
     o.push_str("# conf.all and conf.<if>, so conf.all must not stay at systemd's loose 2.\n");
     o.push_str("net.ipv4.conf.all.rp_filter = 1\n");
@@ -1413,6 +1450,15 @@ fn ppp_wan_dropin() -> String {
 fn nftables_dropin() -> String {
     format!(
         "# {HEADER}\n# Load the ruleset before networking and before the WAN. Starting nftables also\n# starts ppp@wan (Wants=), so `systemctl stop nftables; systemctl start nftables`\n# restores the WAN; ppp@wan stays bound to nftables (its BindsTo=), so the\n# WAN still never runs without the firewall.\n[Unit]\nDefaultDependencies=no\nWants=network-pre.target ppp@wan.service\nBefore=network-pre.target ppp@wan.service\n"
+    )
+}
+
+/// /etc/hosts: the gateway's own name on its LAN address.
+fn etc_hosts(s: &DesiredState) -> String {
+    let h = &s.system.hostname;
+    format!(
+        "# {HEADER}\n127.0.0.1\tlocalhost\n{}\t{h}.{}\t{h}\n\n::1\tlocalhost ip6-localhost ip6-loopback\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n",
+        s.lan.address, s.system.domain
     )
 }
 
