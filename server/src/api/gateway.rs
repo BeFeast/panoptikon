@@ -675,4 +675,43 @@ mod tests {
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["error"], "gateway_unreachable");
     }
+
+    /// UI-A (#951): `GET /api/v1/gateway/access` reports what the session
+    /// may do, without asking the gateway (works while it is unconfigured).
+    #[tokio::test]
+    async fn access_reports_the_session_role() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        session(&pool, "ro-tok", Some("read-only")).await;
+        session(&pool, "op-tok", Some("operator")).await;
+        let http = reqwest::Client::new();
+        let get = |tok: Option<&'static str>| {
+            let mut r = http.get(format!("{base}/api/v1/gateway/access"));
+            if let Some(t) = tok {
+                r = r.header("cookie", cookie(t));
+            }
+            r.send()
+        };
+        assert_eq!(get(None).await.unwrap().status(), 401);
+        for (tok, role, actor, can_write) in [
+            ("ro-tok", "read-only", "name-ro-tok", false),
+            ("op-tok", "operator", "name-op-tok", true),
+            ("admin-tok", "admin", "admin", true),
+        ] {
+            let r = get(Some(tok)).await.unwrap();
+            assert_eq!(r.status(), 200, "{tok}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["can_write"], can_write, "{tok}: {v}");
+            assert_eq!(v["role"], role, "{tok}: {v}");
+            assert_eq!(v["actor"], actor, "{tok}: {v}");
+        }
+        // Any other method is not a gateway route.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/access"))
+            .header("cookie", cookie("admin-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 405);
+    }
 }
