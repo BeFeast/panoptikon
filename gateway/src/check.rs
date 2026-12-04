@@ -129,7 +129,9 @@ pub fn validate_state(s: &DesiredState) -> Issues {
         validate_dhcp(s, d, &mut i);
     }
     validate_dns(s, &mut i);
+    validate_zones(s, &mut i);
     validate_nat(s, &mut i);
+    validate_management(s, &mut i);
     for (n, d) in s.ddns.iter().enumerate() {
         if d.provider != "cloudflare" {
             i.error(format!(
@@ -505,6 +507,130 @@ fn validate_dns(s: &DesiredState, i: &mut Issues) {
             i.error(format!(
                 "unbound custom_options redefines local-zone {sys_zone}, which is generated from the system domain"
             ));
+        }
+    }
+}
+
+/// A client certificate CN as accepted in `management.api.allowed_client_cns`
+/// (it ends up in a systemd ExecStart line).
+pub fn is_client_cn(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_@".contains(c))
+}
+
+fn validate_management(s: &DesiredState, i: &mut Issues) {
+    let Some(api) = s.api() else { return };
+    if let Some(l) = api.listen {
+        if l != s.lan.address {
+            i.error(format!(
+                "management.api.listen {l}: the API listens on the LAN address {} only",
+                s.lan.address
+            ));
+        }
+    }
+    if api.port == 0 || [22, 53, 67, 123].contains(&api.port) {
+        i.error(format!(
+            "management.api.port {}: not usable (0 or a LAN service port)",
+            api.port
+        ));
+    }
+    if api.controller_ips.is_empty() {
+        i.error("management.api.controller_ips: at least one Controller address is required");
+    }
+    let mut seen = BTreeSet::new();
+    for ip in &api.controller_ips {
+        if !s.lan.contains(*ip)
+            || *ip == s.lan.address
+            || *ip == s.lan.network()
+            || *ip == s.lan.broadcast()
+        {
+            i.error(format!(
+                "management.api.controller_ips {ip}: must be a host inside the LAN {} other than the gateway",
+                s.lan.cidr()
+            ));
+        }
+        if !seen.insert(*ip) {
+            i.error(format!("management.api.controller_ips {ip}: listed twice"));
+        }
+    }
+    if api.allowed_client_cns.is_empty() {
+        i.error("management.api.allowed_client_cns: at least one client CN is required");
+    }
+    for cn in &api.allowed_client_cns {
+        if !is_client_cn(cn) {
+            i.error(format!(
+                "management.api.allowed_client_cns {cn:?}: 1..64 of letters, digits, . - _ @"
+            ));
+        }
+    }
+}
+
+fn validate_zones(s: &DesiredState, i: &mut Issues) {
+    let d = &s.dns;
+    let sys_zone = custom_options::normalize_name(&s.system.domain);
+    let custom: BTreeMap<String, String> = d
+        .custom_options
+        .as_ref()
+        .map(|c| {
+            c.parsed
+                .local_zones
+                .iter()
+                .map(|z| (z.name.clone(), z.zone_type.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut redirects: BTreeSet<String> = custom
+        .iter()
+        .filter(|(_, t)| t.as_str() == "redirect")
+        .map(|(n, _)| n.clone())
+        .collect();
+    for z in &d.zones {
+        if z.kind == ZoneKind::Redirect {
+            redirects.insert(custom_options::normalize_name(&z.name));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for z in &d.zones {
+        let who = format!("dns zone {:?}", z.name);
+        if !is_dns_name(&z.name) {
+            i.error(format!(
+                "{who}: not a lowercase DNS name without trailing dot"
+            ));
+            continue;
+        }
+        let n = custom_options::normalize_name(&z.name);
+        if !seen.insert(n.clone()) {
+            i.error(format!("{who}: listed twice"));
+        }
+        if n == sys_zone {
+            i.error(format!("{who}: the system domain zone is generated"));
+        }
+        if custom.contains_key(&n) {
+            i.error(format!(
+                "{who}: also defined in the unbound custom options; remove one"
+            ));
+        }
+        match z.kind {
+            ZoneKind::Redirect | ZoneKind::SingleName if z.ips.is_empty() => {
+                i.error(format!("{who}: needs at least one IP address"));
+            }
+            ZoneKind::CarveOut => {
+                let below = redirects
+                    .iter()
+                    .any(|r| n.len() > r.len() && n.ends_with(&format!(".{r}")));
+                if !below {
+                    i.error(format!("{who}: a carve-out must be below a redirect zone"));
+                }
+            }
+            _ => {}
+        }
+        let mut ips = BTreeSet::new();
+        for ip in &z.ips {
+            if !ips.insert(*ip) {
+                i.error(format!("{who}: IP {ip} listed twice"));
+            }
         }
     }
 }

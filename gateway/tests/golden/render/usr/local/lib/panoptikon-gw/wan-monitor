@@ -108,7 +108,10 @@ mv -f "$tmp" "$STATE_FILE"
 if [ "$old" != "$new" ]; then
 	log "WAN $old -> $new (loss ${loss}% rtt ${rtt}ms; failed: ${failed:-none})"
 	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
-		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" ||
+		# The command may carry a credential (e.g. a webhook token); its output
+		# never reaches this unit's journal, which the gateway API can read.
+		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" \
+			</dev/null >/dev/null 2>&1 ||
 			log "alert command failed"
 	fi
 fi

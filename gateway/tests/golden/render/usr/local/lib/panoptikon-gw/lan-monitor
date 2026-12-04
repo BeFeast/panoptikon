@@ -115,7 +115,7 @@ if [ "$old" != "$new" ]; then
 	fi
 	log "$msg"
 	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
-		timeout 30 sh -c "$ALERT_CMD" lan-monitor "$old" "$new" "$loss" "$rtt" "$failed" "$msg" ||
+		timeout 30 sh -c "$ALERT_CMD" lan-monitor "$old" "$new" "$loss" "$rtt" "$failed" "$msg" >/dev/null 2>&1 ||
 			log "alert command failed"
 	fi
 fi

@@ -28,5 +28,16 @@
         "description": null
       }
     ]
+  },
+  "management": {
+    "api": {
+      "port": 8443,
+      "controller_ips": [
+        "10.99.0.10"
+      ],
+      "allowed_client_cns": [
+        "panoptikon-controller"
+      ]
+    }
   }
 }

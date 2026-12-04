@@ -11,7 +11,11 @@ deterministic config files from it. Tracking issue:
 
 - **Current (this crate):** importer, renderer, lease converter, validators
   and state diff. `apply`/`confirm` (timed automatic rollback, see below) is
-  implemented and tested against a scratch root; on a host it is unverified.
+  implemented and tested against a scratch root. The management API
+  (`serve`, contract [`api/openapi.yaml`](api/openapi.yaml)), its root
+  helper, the generation store and `pki` are implemented and tested over
+  mTLS on loopback against a scratch root; on a gateway host they are
+  unverified.
 - **Planned:** verifying `apply` on the lab Gateway VM; deploy tooling that
   fills the `*.template` secrets from Infisical and enables the units;
   cutover tooling; UI.
@@ -194,6 +198,115 @@ starting at each apply or rollback).
 unbound's `ExecStartPre` runs `rebuild` (5 s DHCP lock wait, never blocks
 startup).
 
+## Management API
+
+`panoptikon-gw serve` is the HTTPS API the Panoptikon Controller uses to
+read and change the gateway (contract: [`api/openapi.yaml`](api/openapi.yaml),
+`/api/v1`). It is rendered and enabled only when the desired state has a
+`management.api` section (set it in the overlay; the API itself can never
+change it):
+
+```json
+{"management": {"api": {"port": 8443,
+                        "controller_ips": ["192.0.2.10"],
+                        "allowed_client_cns": ["panoptikon-controller"]}}}
+```
+
+- **Listener:** the LAN address only (`listen` may be omitted; any other
+  address is refused), default port 8443. nftables accepts the port only on
+  the LAN NIC, only from `controller_ips`, only to that address.
+- **mTLS:** rustls (ring). A client without a certificate, or with one not
+  signed by the API CA, fails the handshake; a certificate CN outside
+  `allowed_client_cns` gets `403`. The gateway holds `ca.crt`,
+  `server.crt`, `server.key` in `/etc/panoptikon-gw/api/`; the CA key never
+  lives on the gateway.
+- **Privilege split (why not root):** the API process faces the network, so
+  it runs as the system user `panoptikon-gw-api` with no capabilities,
+  `NoNewPrivileges`, `ProtectSystem=strict`, private `/tmp` and a syscall
+  filter. Whatever needs root (apply, confirm, rollback, `nft -j list
+  ruleset`, conntrack, allow-listed journal queries, service restarts, the forced DDNS run) is one JSON
+  request to `panoptikon-gw _priv` over `/run/panoptikon-gw/priv.sock`
+  (`panoptikon-gw-priv.socket`, mode 0660, group `panoptikon-gw-api`, one
+  root process per connection). The helper accepts a closed set of
+  operations, allow-listed service names and re-runs every check itself, so
+  a compromised API process can do no more than an authenticated client.
+  sudo was rejected because it needs `NoNewPrivileges=no` on the
+  network-facing process; polkit adds D-Bus policy for the same effect.
+- **Writes:** validate → render → `apply` with a confirm deadline
+  (`confirm_timeout`, default 300 s, 10..1800). One pending transaction at
+  a time (`409`). `PUT /desired-state` and restores need `If-Match` with the
+  current ETag; the `/dns`, `/dhcp` and `/nat` endpoints edit the current
+  state server-side and never rename (`422 key_mismatch`). Protected
+  sections (`schema_version`, `source`, `host` (its `alert_command` runs as
+  root), `management`, `lan`, `wan.pfsense_nic`, `wan.ppp_ifname`,
+  `wan.pppoe`, `ddns`, `dns.custom_options`) change only through the CLI
+  (`apply-state`). On the gateway a `lan` address/prefix that is not
+  configured on the LAN NIC is refused on every path.
+- **Self-restart:** an apply that changes the API's own unit restarts it
+  3 s later from a transient timer, never inside the request; helper
+  instances are `CollectMode=inactive-or-failed`. The delay is not a
+  delivery guarantee: a slow client can still lose the response. Then
+  `GET /transactions` shows the pending transaction and its id; without a
+  decision it is rolled back at its deadline.
+- **Raw `apply`:** the CLI `apply` starts under the store lock and refuses
+  while a store transaction is pending. After a raw apply changes the
+  active generation, use `apply-state` to register it before remote writes.
+  Decisions name the apply generation they act on.
+- **Decisions:** `POST /confirm` and `/rollback` name the reviewed
+  transaction (`{"transaction_id": ...}`); another pending transaction is
+  `409 transaction_mismatch`. A transaction started with the CLI is decided
+  on the gateway only (`409 local_transaction` over the API). Every
+  decision and the reader reconciliation run under the store lock. If the
+  pending record cannot be written after an install, that transaction is
+  rolled back at once (`502 store_write_failed`).
+- **Redaction:** the WAN monitor alert command is `<redacted>` in every
+  remote state, generation, diff and audit view (the WAN and LAN monitor configuration files are
+  withheld from rendered diffs); sending `<redacted>` back keeps it.
+- **Outbound NAT** rules are addressed by position, so every outbound write
+  needs `If-Match` with the one strong ETag of the list that was edited
+  (`GET /nat/outbound` returns it); `*` is refused.
+- **Alert command output** goes to `/dev/null`: both monitor scripts discard the command’s output before it can reach the journal.
+- **LAN check:** on the gateway the LAN address check fails closed: if
+  `ip -j -4 addr` cannot verify the address, the change is refused.
+- **Pending reads:** while a transaction is pending, the `/dns`, `/dhcp`
+  and `/nat` GETs show the pending (installed) generation with
+  `X-Panoptikon-Pending: <tx id>`; `GET /desired-state` stays on the
+  confirmed state. The pending transaction carries its `state_diff` and
+  `rendered_diff`, and every rolled-back or failed generation a `reason`.
+- **Generations:** every accepted change is a numbered generation in
+  `/var/lib/panoptikon-gw/store/`; it becomes current on confirm, including changes that leave the rendered files identical. `GET /transactions` lists them;
+  `POST /generations/{n}/restore` applies an old one again.
+- **Audit:** `/var/lib/panoptikon-gw/audit.jsonl`, one JSON line per write
+  attempt, accepted or refused for any reason (including If-Match, unknown
+  route or method, CN not allowed), and per CLI `apply-state`, `confirm`,
+  `rollback`: time, client CN, `X-Panoptikon-Actor` (the Controller user),
+  operation, result, message, state diff.
+- **Firewall drop log:** `firewall.log_drops` (default on) adds a
+  rate-limited `log prefix "pgw-drop "` before the WAN input and forward
+  drops; `GET /logs?unit=firewall` reads them from the kernel journal.
+- **DNS zones:** `dns.zones` holds API-managed local zones (`redirect`,
+  `carve_out` below a redirect zone, `single_name`), rendered into unbound;
+  zones in the pfSense custom options stay read-only.
+
+```sh
+# PKI, on the Controller host or an operator machine (never on the gateway)
+panoptikon-gw pki init --dir CA_DIR
+panoptikon-gw pki issue-server --ca-dir CA_DIR --out-dir SRV_DIR --cn GW_NAME --ip GW_LAN_IP [--dns GW_FQDN]
+panoptikon-gw pki issue-client --ca-dir CA_DIR --out-dir CLIENT_DIR --cn panoptikon-controller
+
+# on the gateway: record and apply a state (CLI path; may change protected sections)
+panoptikon-gw apply-state --state desired-state.json --overlay overlay.json [--confirm-timeout 300]
+panoptikon-gw confirm          # or: panoptikon-gw rollback
+```
+
+Deploy prerequisites of the API: the binary at `/usr/local/sbin/panoptikon-gw`
+(the units call it there); `iputils-ping` and `traceroute` for the
+diagnostics; after the first `apply-state` with `management.api` (which
+creates the user via sysusers.d), install the TLS files
+(`/etc/panoptikon-gw/api/`, directory 0750 `root:panoptikon-gw-api`,
+`server.key` 0640 `root:panoptikon-gw-api`, certificates 0644) and
+`systemctl enable --now panoptikon-gw-priv.socket panoptikon-gw-api.service`.
+
 ## Import rules
 
 - `config.xml` is the only source. REST API v2 dumps in `--api-dir` (named
@@ -301,6 +414,7 @@ and `MANIFEST.json` records the overlay hash.
 | `usr/local/lib/panoptikon-gw/lan-monitor`, `etc/panoptikon-gw/lan-monitor.conf`, `etc/systemd/system/panoptikon-gw-lan-monitor.{service,timer}` | only with `host.lan_monitor.targets`: every 30 s, 10 pings via the LAN NIC to each target, all targets in parallel; per target up / degraded (loss ≥ 10 % or RTT ≥ 50 ms) / down (≥ 20 % or ≥ 300 ms), the worst target sets the LAN state; same hysteresis as the WAN monitor; state with per-target results in `/var/lib/panoptikon-gw/lan-monitor.json`; the WAN alert command on change, with a `Home LAN ...` message |
 | `etc/tmpfiles.d/panoptikon-gw.conf` | directories that must exist before the daemons start (unbound runtime include, monitor state, apply transactions) |
 | `etc/chrony/conf.d/panoptikon.conf` | NTP for the LAN |
+| `etc/systemd/system/panoptikon-gw-api.service`, `etc/systemd/system/panoptikon-gw-priv{.socket,@.service}`, `etc/sysusers.d/panoptikon-gw.conf` | only with `management.api`: the mTLS API (unprivileged user) and its root helper socket; see [Management API](#management-api) |
 | `etc/systemd/resolved.conf.d/panoptikon.conf`, `etc/resolv.conf` | systemd-resolved gives up port 53 (no stub, LLMNR, mDNS) and asks unbound; the gateway's own resolver is `127.0.0.1` |
 | `MANIFEST.json` | every file with mode and sha256, the state and overlay hashes, and `units_to_enable` |
 
@@ -320,8 +434,8 @@ trust anchor); fill each `*.template` into the file without the suffix, mode 060
 
 ## Tests
 
-`cargo test -p panoptikon-gw` runs golden, semantic, secret-leak, script and
-CLI tests on synthetic fixtures in `tests/fixtures/` (documentation address
+`cargo test -p panoptikon-gw` runs golden, semantic, secret-leak, script,
+CLI and API tests (`tests/api.rs`: real mTLS on loopback, apply into a scratch root) on synthetic fixtures in `tests/fixtures/` (documentation address
 ranges, `example.test`, made-up MACs and secrets; never real data). Golden
 output lives in `tests/golden/`; after an intended change regenerate it with
 `UPDATE_GOLDEN=1 cargo test -p panoptikon-gw` and review the diff. CI also runs

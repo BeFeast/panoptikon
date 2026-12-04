@@ -24,6 +24,8 @@ pub enum AppError {
     NotFound,
     /// Authentication required (401).
     Unauthorized,
+    /// Authenticated, but the role may not do this (403).
+    Forbidden(String),
     /// Input validation failed (400).
     Validation(String),
     /// Resource conflict (409).
@@ -55,6 +57,7 @@ impl IntoResponse for AppError {
                 "unauthorized",
                 "Authentication required".to_string(),
             ),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
             AppError::Validation(msg) => (StatusCode::BAD_REQUEST, "validation_error", msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
             AppError::UnprocessableEntity(msg) => (

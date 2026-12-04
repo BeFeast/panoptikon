@@ -440,12 +440,127 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
+    // These routes expose gateway management or control who can use it.
+    // The general API CORS layer mirrors Origin, including sibling domains.
+    let path = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1")
+        .unwrap_or(req.uri().path());
+    if (path == "/gateway"
+        || path.starts_with("/gateway/")
+        || path == "/settings"
+        || path == "/users"
+        || path.starts_with("/users/"))
+        && !same_origin_browser_request(&req)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden_origin", "message": "Use the Controller origin for this request"})),
+        ).into_response();
+    }
+
     next.run(req).await
+}
+
+fn same_origin_browser_request(req: &Request) -> bool {
+    let headers = req.headers();
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return false;
+    }
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        // CLI callers and same-origin browser GETs may send neither header.
+        return true;
+    };
+    let authority = headers
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let origin = origin
+        .to_str()
+        .ok()
+        .and_then(|s| s.parse::<axum::http::Uri>().ok());
+    origin.is_some_and(|origin| {
+        matches!(origin.scheme_str(), Some("http" | "https"))
+            && origin.path_and_query().is_none_or(|pq| pq.as_str() == "/")
+            && origin
+                .authority()
+                .zip(authority)
+                .is_some_and(|(a, host)| a.as_str().eq_ignore_ascii_case(host))
+    })
+}
+
+/// User behind a valid session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionUser {
+    /// `None` for the legacy single-admin session.
+    pub user_id: Option<String>,
+    pub username: String,
+    /// `admin`, `operator` or `read-only`.
+    pub role: String,
+}
+
+impl SessionUser {
+    /// May change configuration (everything but the `read-only` role).
+    pub fn can_write(&self) -> bool {
+        matches!(self.role.as_str(), "admin" | "operator")
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+}
+
+/// Resolve the user of the request's session. A legacy single-admin session
+/// (no `user_id`) is the `admin` user with the `admin` role. `None` when the
+/// session is missing, expired, or its user no longer exists.
+pub async fn session_user(
+    db: &sqlx::SqlitePool,
+    headers: &HeaderMap,
+) -> Result<Option<SessionUser>, sqlx::Error> {
+    let Some(token) = session_token_from_headers(headers) else {
+        return Ok(None);
+    };
+    let row = sqlx::query(
+        "SELECT s.user_id AS user_id, u.username AS username, u.role AS role \
+         FROM sessions s LEFT JOIN users u ON u.id = s.user_id \
+         WHERE s.token = ? AND s.expires_at > datetime('now')",
+    )
+    .bind(&token)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let user_id: Option<String> = row.try_get("user_id")?;
+    if user_id.is_none() {
+        return Ok(Some(SessionUser {
+            user_id: None,
+            username: "admin".into(),
+            role: "admin".into(),
+        }));
+    }
+    let username: Option<String> = row.try_get("username")?;
+    let role: Option<String> = row.try_get("role")?;
+    Ok(match (username, role) {
+        (Some(username), Some(role)) => Some(SessionUser {
+            user_id,
+            username,
+            role,
+        }),
+        _ => None,
+    })
 }
 
 /// Extract the session token from the Cookie header.
 fn extract_session_token(req: &Request) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?.to_str().ok()?;
+    session_token_from_headers(req.headers())
+}
+
+/// Extract the session token from request headers (Cookie).
+pub(crate) fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie_header.split(';') {
         let trimmed = part.trim();
         if let Some(value) = trimmed.strip_prefix("panoptikon_session=") {

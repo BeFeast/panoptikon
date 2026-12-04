@@ -1,0 +1,833 @@
+//! `/api/v1/gateway/*`: Controller proxy to the Panoptikon Gateway API.
+//!
+//! The web UI calls these routes; the Controller forwards allow-listed
+//! paths and methods of the gateway contract (`gateway/api/openapi.yaml`) to
+//! the gateway over mutual TLS (`crate::gateway_api`).
+//!
+//! - A Controller session is required (auth middleware).
+//! - `GET` is open to every role; any other method (writes, confirm,
+//!   rollback, dry-run, diagnostics, DDNS update, service restarts) needs a
+//!   role that may change configuration (`admin` or `operator`); the
+//!   `read-only` role gets `403`.
+//! - Status code, JSON body, `ETag` and `X-Panoptikon-Generation` are passed
+//!   through; `If-Match` is forwarded; `X-Panoptikon-Actor` is set to the
+//!   session user so the gateway audit log names who acted.
+//! - Only the query parameters of the contract are forwarded.
+//!
+//! Errors produced by the Controller itself use the gateway's error shape
+//! `{error, message}` so the UI handles one shape for all gateway routes.
+
+use axum::{
+    body::Bytes,
+    extract::{OriginalUri, Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+use super::auth::{session_user, SessionUser};
+use super::AppState;
+use crate::gateway_api::{GatewayError, GatewayRequest, GENERATION_HEADER, PENDING_HEADER};
+
+/// Prefix of the proxy routes below `/api/v1`.
+const PREFIX: &str = "/api/v1/gateway";
+
+/// Query parameters the contract defines (all others are dropped).
+pub const FORWARDED_QUERY: &[&str] = &["confirm_timeout", "limit", "lines", "top", "unit", "since"];
+
+/// Segment kinds in [`ROUTES`] patterns: `{n}` = positive integer, `{s}` = one
+/// path segment of a name (FQDN, MAC, zone, `tcp-443`, `ppp@wan`).
+const ROUTES: &[(&str, &[&str])] = &[
+    ("status", &["GET"]),
+    ("desired-state", &["GET", "PUT"]),
+    ("dry-run", &["POST"]),
+    ("confirm", &["POST"]),
+    ("rollback", &["POST"]),
+    ("transactions", &["GET"]),
+    ("generations/{n}", &["GET"]),
+    ("generations/{n}/restore", &["POST"]),
+    ("audit", &["GET"]),
+    ("dns/hosts", &["GET", "POST"]),
+    ("dns/hosts/{s}", &["GET", "PUT", "DELETE"]),
+    ("dns/zones", &["GET", "POST"]),
+    ("dns/zones/{s}", &["PUT", "DELETE"]),
+    ("dns/domain-overrides", &["GET", "POST"]),
+    ("dns/domain-overrides/{s}", &["PUT", "DELETE"]),
+    ("dns/settings", &["GET", "PUT"]),
+    ("dhcp/scope", &["GET", "PUT"]),
+    ("dhcp/reservations", &["GET", "POST"]),
+    ("dhcp/reservations/{s}", &["PUT", "DELETE"]),
+    ("dhcp/leases", &["GET"]),
+    ("nat/forwards", &["GET", "POST"]),
+    ("nat/forwards/{s}", &["PUT", "DELETE"]),
+    ("nat/outbound", &["GET", "PUT", "POST"]),
+    ("nat/outbound/{n0}", &["PUT", "DELETE"]),
+    ("firewall/ruleset", &["GET"]),
+    ("conntrack", &["GET"]),
+    ("arp", &["GET"]),
+    ("ddns", &["GET"]),
+    ("ddns/update", &["POST"]),
+    ("logs", &["GET"]),
+    ("diag/ping", &["POST"]),
+    ("diag/traceroute", &["POST"]),
+    ("diag/dns", &["POST"]),
+    ("services/{s}/restart", &["POST"]),
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouteError {
+    NotFound,
+    MethodNotAllowed,
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode one path segment; `None` on malformed escapes or non-UTF-8.
+fn decode_segment(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hi = hex(*b.get(i + 1)?)?;
+            let lo = hex(*b.get(i + 2)?)?;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A name segment: letters, digits and `. - _ : @`, not `.`/`..`, ≤ 253.
+fn is_name_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_:@".contains(&c))
+}
+
+fn segment_matches(kind: &str, seg: &str) -> bool {
+    match kind {
+        "{n}" => {
+            !seg.is_empty()
+                && seg.len() <= 18
+                && seg.bytes().all(|c| c.is_ascii_digit())
+                && seg.parse::<u64>().map(|n| n >= 1).unwrap_or(false)
+        }
+        "{n0}" => !seg.is_empty() && seg.len() <= 18 && seg.bytes().all(|c| c.is_ascii_digit()),
+        "{s}" => is_name_segment(seg),
+        lit => lit == seg,
+    }
+}
+
+/// Map a path below `/api/v1/gateway` to the gateway path below `/api/v1`.
+/// Segments are percent-decoded and checked against the allow-list; the
+/// returned path contains only allowed characters.
+pub fn resolve(method: &Method, rest: &str) -> Result<String, RouteError> {
+    let rest = rest.strip_prefix('/').ok_or(RouteError::NotFound)?;
+    if rest.is_empty() || rest.ends_with('/') {
+        return Err(RouteError::NotFound);
+    }
+    let mut segs = Vec::new();
+    for raw in rest.split('/') {
+        let seg = decode_segment(raw).ok_or(RouteError::NotFound)?;
+        if seg.is_empty() || seg.contains('/') || seg.contains('\\') {
+            return Err(RouteError::NotFound);
+        }
+        segs.push(seg);
+    }
+    let mut path_found = false;
+    for (pattern, methods) in ROUTES {
+        let parts: Vec<&str> = pattern.split('/').collect();
+        if parts.len() != segs.len() || !parts.iter().zip(&segs).all(|(p, s)| segment_matches(p, s))
+        {
+            continue;
+        }
+        path_found = true;
+        if methods.contains(&method.as_str()) {
+            return Ok(format!("/{}", segs.join("/")));
+        }
+    }
+    Err(if path_found {
+        RouteError::MethodNotAllowed
+    } else {
+        RouteError::NotFound
+    })
+}
+
+/// Keep only the contract's query parameters (bounded length, no control chars).
+pub fn filter_query(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    pairs
+        .into_iter()
+        .filter(|(k, v)| {
+            FORWARDED_QUERY.contains(&k.as_str())
+                && v.len() <= 64
+                && !v.chars().any(|c| c.is_control())
+        })
+        .collect()
+}
+
+/// Methods that change something on the gateway (or run commands there).
+pub fn needs_write_role(method: &Method) -> bool {
+    method != Method::GET
+}
+
+fn err(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "error": code, "message": message.into() })),
+    )
+        .into_response()
+}
+
+/// Map a transport error of the gateway client to a Controller response.
+pub fn gateway_error_response(e: &GatewayError) -> Response {
+    match e {
+        GatewayError::NotConfigured => err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_not_configured",
+            "The gateway API is not configured (Settings: gateway API URL and certificate paths).",
+        ),
+        GatewayError::Config(m) => {
+            tracing::warn!(error = %m, "gateway API misconfigured");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_misconfigured",
+                "The gateway API connection is misconfigured. Check the Controller settings.",
+            )
+        }
+        GatewayError::Unreachable(m) => {
+            tracing::warn!(error = %m, "gateway API unreachable");
+            err(
+                StatusCode::BAD_GATEWAY,
+                "gateway_unreachable",
+                "The Controller could not reach the gateway API.",
+            )
+        }
+        GatewayError::Timeout => err(
+            StatusCode::GATEWAY_TIMEOUT,
+            "gateway_timeout",
+            "The gateway did not answer in time.",
+        ),
+    }
+}
+
+/// `GET /api/v1/gateway/access`: what the signed-in user may do on the
+/// gateway pages. Answered by the Controller from the session alone (no
+/// gateway call), so it works while the gateway is unconfigured or down.
+/// `actor` is the name sent to the gateway as `X-Panoptikon-Actor`.
+pub async fn access(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match session_user(&state.db, &headers).await {
+        Ok(Some(u)) => Json(json!({
+            "can_write": u.can_write(),
+            "role": u.role,
+            "actor": u.username,
+        }))
+        .into_response(),
+        Ok(None) => err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authentication required",
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, "gateway access: session lookup failed");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "session lookup failed",
+            )
+        }
+    }
+}
+
+/// `ANY /api/v1/gateway/{*rest}`.
+pub async fn proxy(
+    State(state): State<AppState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let user: SessionUser = match session_user(&state.db, &headers).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Authentication required",
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "gateway proxy: session lookup failed");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "session lookup failed",
+            );
+        }
+    };
+    let rest = uri.path().strip_prefix(PREFIX).unwrap_or_default();
+    let path = match resolve(&method, rest) {
+        Ok(p) => p,
+        Err(RouteError::NotFound) => {
+            return err(StatusCode::NOT_FOUND, "not_found", "Unknown gateway route")
+        }
+        Err(RouteError::MethodNotAllowed) => {
+            return err(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                format!("{method} is not allowed on this gateway route"),
+            )
+        }
+    };
+    if needs_write_role(&method) && !user.can_write() {
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!(
+                "role {} may only read gateway data; changes need the operator or admin role",
+                user.role
+            ),
+        );
+    }
+    // Older browsers may send neither Origin nor Fetch Metadata for a
+    // form POST. Require the JSON media type when those signals are absent.
+    if needs_write_role(&method)
+        && !headers.contains_key(header::ORIGIN)
+        && !headers.contains_key("sec-fetch-site")
+        && !headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "json_required",
+            "Send Content-Type: application/json when request origin headers are absent.",
+        );
+    }
+    let client = match state.gateway_clients.get(&state.db).await {
+        Ok(c) => c,
+        Err(e) => return gateway_error_response(&e),
+    };
+    let query = Query::<Vec<(String, String)>>::try_from_uri(&uri)
+        .map(|q| filter_query(q.0))
+        .unwrap_or_default();
+    let if_match = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut req = GatewayRequest::new(method.clone(), path.clone())
+        .if_match(if_match)
+        .actor(Some(user.username.clone()));
+    req.query = query;
+    if !body.is_empty() && method != Method::GET {
+        req.body = Some(body);
+    }
+    let resp = match client.request(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, %method, %path, "gateway proxy call failed");
+            return gateway_error_response(&e);
+        }
+    };
+    if needs_write_role(&method) {
+        tracing::info!(
+            user = %user.username,
+            %method,
+            %path,
+            status = resp.status.as_u16(),
+            "gateway change via Controller"
+        );
+    }
+    let mut out = Response::builder()
+        .status(resp.status.as_u16())
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    for (name, value) in [
+        (header::ETAG.as_str(), resp.etag),
+        (GENERATION_HEADER, resp.generation),
+        (PENDING_HEADER, resp.pending),
+        (header::DATE.as_str(), resp.date),
+    ] {
+        if let Some(v) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
+            out = out.header(name, v);
+        }
+    }
+    out.body(axum::body::Body::from(resp.body))
+        .unwrap_or_else(|_| {
+            err(
+                StatusCode::BAD_GATEWAY,
+                "gateway_unreachable",
+                "invalid gateway response",
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Uri;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn allow_list_matches_contract_paths() {
+        let ok = |m: Method, p: &str| resolve(&m, p);
+        assert_eq!(ok(Method::GET, "/status"), Ok("/status".into()));
+        assert_eq!(
+            ok(Method::PUT, "/desired-state"),
+            Ok("/desired-state".into())
+        );
+        assert_eq!(
+            ok(Method::POST, "/generations/12/restore"),
+            Ok("/generations/12/restore".into())
+        );
+        assert_eq!(
+            ok(Method::DELETE, "/dhcp/reservations/aa:bb:cc:00:00:01"),
+            Ok("/dhcp/reservations/aa:bb:cc:00:00:01".into())
+        );
+        assert_eq!(
+            ok(Method::POST, "/services/ppp%40wan/restart"),
+            Ok("/services/ppp@wan/restart".into())
+        );
+        assert_eq!(
+            ok(Method::PUT, "/nat/forwards/tcp-443"),
+            Ok("/nat/forwards/tcp-443".into())
+        );
+        assert_eq!(
+            ok(Method::DELETE, "/nat/outbound/0"),
+            Ok("/nat/outbound/0".into())
+        );
+        assert_eq!(
+            ok(Method::GET, "/dns/hosts/nas.example.test"),
+            Ok("/dns/hosts/nas.example.test".into())
+        );
+    }
+
+    #[test]
+    fn allow_list_refuses_everything_else() {
+        let r = |m: Method, p: &str| resolve(&m, p);
+        assert_eq!(r(Method::GET, "/"), Err(RouteError::NotFound));
+        assert_eq!(r(Method::GET, ""), Err(RouteError::NotFound));
+        assert_eq!(r(Method::GET, "/unknown"), Err(RouteError::NotFound));
+        assert_eq!(r(Method::GET, "/status/"), Err(RouteError::NotFound));
+        assert_eq!(r(Method::GET, "/dns/hosts/.."), Err(RouteError::NotFound));
+        assert_eq!(
+            r(Method::GET, "/dns/hosts/%2e%2e"),
+            Err(RouteError::NotFound)
+        );
+        assert_eq!(
+            r(Method::GET, "/dns/hosts/a%2fb"),
+            Err(RouteError::NotFound)
+        );
+        assert_eq!(r(Method::GET, "/dns/hosts/a%zz"), Err(RouteError::NotFound));
+        assert_eq!(
+            r(Method::GET, "/dns/hosts/x/../../status"),
+            Err(RouteError::NotFound)
+        );
+        assert_eq!(r(Method::GET, "/generations/0"), Err(RouteError::NotFound));
+        assert_eq!(
+            r(Method::GET, "/generations/abc"),
+            Err(RouteError::NotFound)
+        );
+        assert_eq!(
+            r(Method::DELETE, "/status"),
+            Err(RouteError::MethodNotAllowed)
+        );
+        assert_eq!(
+            r(Method::GET, "/confirm"),
+            Err(RouteError::MethodNotAllowed)
+        );
+        assert_eq!(
+            r(Method::PATCH, "/desired-state"),
+            Err(RouteError::MethodNotAllowed)
+        );
+    }
+
+    #[test]
+    fn only_contract_query_params_are_forwarded() {
+        let q = filter_query(vec![
+            ("confirm_timeout".into(), "120".into()),
+            ("unit".into(), "dnsmasq".into()),
+            ("evil".into(), "1".into()),
+            ("lines".into(), "x".repeat(65)),
+            ("since".into(), "1h\n".into()),
+        ]);
+        assert_eq!(
+            q,
+            vec![
+                ("confirm_timeout".to_string(), "120".to_string()),
+                ("unit".to_string(), "dnsmasq".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn roles() {
+        let u = |role: &str| SessionUser {
+            user_id: Some("u".into()),
+            username: "u".into(),
+            role: role.into(),
+        };
+        assert!(u("admin").can_write());
+        assert!(u("operator").can_write());
+        assert!(!u("read-only").can_write());
+        assert!(!u("something-else").can_write());
+        assert!(!needs_write_role(&Method::GET));
+        for m in [Method::POST, Method::PUT, Method::DELETE] {
+            assert!(needs_write_role(&m));
+        }
+    }
+
+    // ---------------------------------------------------------- proxy end to end
+
+    /// Mock gateway (plain HTTP; only unit tests may use http://). Echoes the
+    /// request it got and answers like the contract.
+    async fn spawn_mock_gateway() -> String {
+        use axum::routing::any;
+        async fn echo(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+            let h = |n: &str| {
+                headers
+                    .get(n)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            let status = if uri.path() == "/api/v1/confirm" {
+                StatusCode::CONFLICT
+            } else if method == Method::PUT {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            let body = json!({
+                "method": method.as_str(),
+                "path": uri.path(),
+                "query": uri.query(),
+                "if_match": h("if-match"),
+                "actor": h("x-panoptikon-actor"),
+                "cookie": h("cookie"),
+                "body": String::from_utf8_lossy(&body),
+                "error": if status == StatusCode::CONFLICT { Some("no_pending_transaction") } else { None },
+            });
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .header("etag", "\"abc123\"")
+                .header("x-panoptikon-generation", "7")
+                .header("x-panoptikon-pending", "8")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/{*rest}", any(echo));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn spawn_controller() -> (String, sqlx::SqlitePool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let state = AppState::new(pool.clone(), crate::config::AppConfig::default());
+        let app = super::super::router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{addr}"), pool)
+    }
+
+    async fn session(pool: &sqlx::SqlitePool, token: &str, role: Option<&str>) {
+        let user_id = match role {
+            None => None,
+            Some(role) => {
+                let id = format!("user-{token}");
+                sqlx::query(
+                    "INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, 'x', ?)",
+                )
+                .bind(&id)
+                .bind(format!("name-{token}"))
+                .bind(role)
+                .execute(pool)
+                .await
+                .unwrap();
+                Some(id)
+            }
+        };
+        sqlx::query(
+            "INSERT INTO sessions (token, expires_at, user_id) VALUES (?, datetime('now', '+3600 seconds'), ?)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn cookie(token: &str) -> String {
+        format!("panoptikon_session={token}")
+    }
+
+    #[tokio::test]
+    async fn proxy_passes_through_and_enforces_roles() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        session(&pool, "ro-tok", Some("read-only")).await;
+        session(&pool, "op-tok", Some("operator")).await;
+        let http = reqwest::Client::new();
+
+        // No session: the auth middleware refuses.
+        let r = http
+            .get(format!("{base}/api/v1/gateway/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // Not configured yet.
+        let r = http
+            .get(format!("{base}/api/v1/gateway/status"))
+            .header("cookie", cookie("admin-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "gateway_not_configured");
+
+        let gw = spawn_mock_gateway().await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('gateway_api_url', ?)")
+            .bind(&gw)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Read by the read-only role: passed through with ETag and generation;
+        // the session cookie never reaches the gateway; unknown params dropped.
+        let r = http
+            .get(format!(
+                "{base}/api/v1/gateway/logs?unit=dnsmasq&lines=50&evil=1"
+            ))
+            .header("cookie", cookie("ro-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["etag"], "\"abc123\"");
+        assert_eq!(r.headers()["x-panoptikon-generation"], "7");
+        assert_eq!(r.headers()["x-panoptikon-pending"], "8");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["path"], "/api/v1/logs");
+        assert_eq!(v["query"], "unit=dnsmasq&lines=50");
+        assert_eq!(v["actor"], "name-ro-tok");
+        assert!(v["cookie"].is_null());
+
+        // Write by the read-only role: refused before the gateway is called.
+        let r = http
+            .put(format!("{base}/api/v1/gateway/desired-state"))
+            .header("cookie", cookie("ro-tok"))
+            .header("if-match", "\"abc123\"")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "forbidden");
+
+        // Write by an operator: If-Match, body, actor and the status pass through.
+        let r = http
+            .put(format!(
+                "{base}/api/v1/gateway/desired-state?confirm_timeout=120"
+            ))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("content-type", "application/json")
+            .body(r#"{"schema_version":1}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["method"], "PUT");
+        assert_eq!(v["if_match"], "\"abc123\"");
+        assert_eq!(v["body"], r#"{"schema_version":1}"#);
+        assert_eq!(v["query"], "confirm_timeout=120");
+        assert_eq!(v["actor"], "name-op-tok");
+
+        // Gateway errors keep their status and body.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/confirm"))
+            .header("cookie", cookie("admin-tok"))
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "no_pending_transaction");
+        assert_eq!(v["actor"], "admin");
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/ddns/update"))
+            .header("cookie", cookie("admin-tok"))
+            .header("content-type", "text/plain")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 415, "originless form writes must be refused");
+
+        // Paths outside the allow-list never reach the gateway.
+        let r = http
+            .get(format!("{base}/api/v1/gateway/internal/secret"))
+            .header("cookie", cookie("admin-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        let r = http
+            .delete(format!("{base}/api/v1/gateway/status"))
+            .header("cookie", cookie("admin-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 405);
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_cross_origin_browser_sessions() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        let client = reqwest::Client::new();
+        for (method, path) in [
+            (Method::GET, "/gateway/access"),
+            (Method::POST, "/gateway/confirm"),
+            (Method::PATCH, "/settings"),
+            (Method::POST, "/users"),
+        ] {
+            let response = client
+                .request(method, format!("{base}/api/v1{path}"))
+                .header("cookie", cookie("admin-tok"))
+                .header("origin", "https://other.example")
+                .header("content-type", "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403, "{path}");
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"], "forbidden_origin", "{path}");
+        }
+        let request = || {
+            client
+                .get(format!("{base}/api/v1/gateway/access"))
+                .header("cookie", cookie("admin-tok"))
+                .header("origin", &base)
+        };
+        assert_eq!(
+            request()
+                .header("sec-fetch-site", "same-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            request()
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_gateway_is_502() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        // Bind and drop a listener to get a closed local port.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('gateway_api_url', ?)")
+            .bind(format!("http://127.0.0.1:{port}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = reqwest::Client::new()
+            .get(format!("{base}/api/v1/gateway/status"))
+            .header("cookie", cookie("admin-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "gateway_unreachable");
+    }
+
+    /// UI-A (#951): `GET /api/v1/gateway/access` reports what the session
+    /// may do, without asking the gateway (works while it is unconfigured).
+    #[tokio::test]
+    async fn access_reports_the_session_role() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        session(&pool, "ro-tok", Some("read-only")).await;
+        session(&pool, "op-tok", Some("operator")).await;
+        let http = reqwest::Client::new();
+        let get = |tok: Option<&'static str>| {
+            let mut r = http.get(format!("{base}/api/v1/gateway/access"));
+            if let Some(t) = tok {
+                r = r.header("cookie", cookie(t));
+            }
+            r.send()
+        };
+        assert_eq!(get(None).await.unwrap().status(), 401);
+        for (tok, role, actor, can_write) in [
+            ("ro-tok", "read-only", "name-ro-tok", false),
+            ("op-tok", "operator", "name-op-tok", true),
+            ("admin-tok", "admin", "admin", true),
+        ] {
+            let r = get(Some(tok)).await.unwrap();
+            assert_eq!(r.status(), 200, "{tok}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["can_write"], can_write, "{tok}: {v}");
+            assert_eq!(v["role"], role, "{tok}: {v}");
+            assert_eq!(v["actor"], actor, "{tok}: {v}");
+        }
+        // Any other method is not a gateway route.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/access"))
+            .header("cookie", cookie("admin-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 405);
+    }
+}
