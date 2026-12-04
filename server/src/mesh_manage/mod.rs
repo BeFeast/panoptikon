@@ -89,9 +89,13 @@ impl MeshConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_POLL_MINUTES)
             .clamp(MIN_POLL_MINUTES, MAX_POLL_MINUTES);
+        // Same reading as the reservation SQL: a missing, unparsable or
+        // non-positive value means the default.
         let login_budget_per_day = setting(db, KEY_LOGIN_BUDGET)
             .await
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .map(|v| v.min(i64::from(MAX_LOGIN_BUDGET)) as u32)
             .unwrap_or(DEFAULT_DAILY_LOGIN_BUDGET)
             .clamp(MIN_LOGIN_BUDGET, MAX_LOGIN_BUDGET);
         let desired = setting(db, KEY_DESIRED_STATE)
@@ -183,16 +187,22 @@ pub struct ArpTable;
 impl MacLookup for ArpTable {
     fn mac_of(&self, ip: &str) -> Option<String> {
         let table = std::fs::read_to_string("/proc/net/arp").ok()?;
-        table.lines().skip(1).find_map(|line| {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            // IP address, HW type, Flags, HW address, Mask, Device
-            if cols.len() >= 4 && cols[0] == ip && cols[2] != "0x0" {
-                normalize_mac(cols[3])
-            } else {
-                None
-            }
-        })
+        parse_arp_table(&table, ip)
     }
+}
+
+/// MAC of `ip` in the text of `/proc/net/arp`; incomplete entries (flags
+/// `0x0`) and zero addresses do not count.
+fn parse_arp_table(table: &str, ip: &str) -> Option<String> {
+    table.lines().skip(1).find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // IP address, HW type, Flags, HW address, Mask, Device
+        if cols.len() >= 4 && cols[0] == ip && cols[2] != "0x0" {
+            normalize_mac(cols[3])
+        } else {
+            None
+        }
+    })
 }
 
 /// Lowercase `aa:bb:cc:dd:ee:ff`, or `None` for an empty/zero address.
@@ -294,7 +304,30 @@ pub fn redact(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{parse_arp_table, redact};
+
+    #[test]
+    fn parses_proc_net_arp() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device
+192.0.2.52       0x1         0x2         02:00:00:00:00:52     *        eth0
+192.0.2.53       0x1         0x0         00:00:00:00:00:00     *        eth0
+192.0.2.54       0x1         0x2         02:00:00:00:00:5A     *        eth0
+";
+        assert_eq!(
+            parse_arp_table(table, "192.0.2.52").as_deref(),
+            Some("02:00:00:00:00:52")
+        );
+        // Incomplete entry: not usable as identity.
+        assert_eq!(parse_arp_table(table, "192.0.2.53"), None);
+        // Normalized to lowercase.
+        assert_eq!(
+            parse_arp_table(table, "192.0.2.54").as_deref(),
+            Some("02:00:00:00:00:5a")
+        );
+        // Prefix of another address does not match.
+        assert_eq!(parse_arp_table(table, "192.0.2.5"), None);
+        assert_eq!(parse_arp_table(table, "192.0.2.99"), None);
+    }
 
     #[test]
     fn redact_strips_urls_and_session_tokens() {

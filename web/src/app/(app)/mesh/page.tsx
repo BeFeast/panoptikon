@@ -506,7 +506,7 @@ export default function MeshPage() {
             <Link
               href="/mesh/health"
               className="btn btn-ghost btn-sm"
-              title="Mesh health: desired vs actual, drift, reboot"
+              title="Mesh health: desired vs actual, drift, login budget"
               data-testid="mesh-health-link"
             >
               <Activity className="mr-1 h-3.5 w-3.5" />

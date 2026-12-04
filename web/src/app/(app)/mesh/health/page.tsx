@@ -375,7 +375,7 @@ export default function MeshHealthPage() {
                         <ActualVsWant
                           testId={`backhaul-${n.ip}`}
                           actual={n.backhaul ?? "—"}
-                          want="wired"
+                          want={want.require_wired_backhaul ? "wired" : "any"}
                           drifted={!!driftFor(n, "backhaul")}
                         />
                       )}
@@ -396,7 +396,7 @@ export default function MeshHealthPage() {
                         <ActualVsWant
                           testId={`mlo-${n.ip}`}
                           actual={n.mlo === null ? "—" : n.mlo === "0" ? "off" : `on (${n.mlo})`}
-                          want="off"
+                          want={want.mlo_off_on_primary ? "off" : "any"}
                           drifted={!!driftFor(n, "mlo")}
                         />
                       ) : (

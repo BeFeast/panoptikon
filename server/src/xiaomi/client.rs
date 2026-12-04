@@ -73,6 +73,18 @@ fn transport_err(e: reqwest::Error, what: &str) -> anyhow::Error {
     anyhow::Error::new(e.without_url()).context(format!("MiWiFi {what}: {kind}"))
 }
 
+/// The login endpoint answered with a redirect, which is never followed.
+#[derive(Debug)]
+pub struct LoginRedirected(pub u16);
+
+impl std::fmt::Display for LoginRedirected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MiWiFi login: redirect refused (HTTP {})", self.0)
+    }
+}
+
+impl std::error::Error for LoginRedirected {}
+
 /// Result of one authenticated request.
 enum Sent {
     Answer(Value),
@@ -282,7 +294,7 @@ impl XiaomiClient {
 
         let status = resp.status();
         if status.is_redirection() {
-            anyhow::bail!("MiWiFi login: redirect refused (HTTP {})", status.as_u16());
+            return Err(LoginRedirected(status.as_u16()).into());
         }
         let body: Value = resp.json().await.map_err(|e| transport_err(e, "login"))?;
 
@@ -352,8 +364,16 @@ impl XiaomiClient {
                 tracing::debug!("MiWiFi SHA256 login succeeded");
                 Ok(token)
             }
-            // No permit: no fallback POST either.
-            Err(e) if e.downcast_ref::<BudgetExhausted>().is_some() => Err(e),
+            // No permit, a redirect or a transport failure: no fallback POST
+            // either (the plain form carries the password in clear and would
+            // go to the same endpoint).
+            Err(e)
+                if e.downcast_ref::<BudgetExhausted>().is_some()
+                    || e.downcast_ref::<LoginRedirected>().is_some()
+                    || e.chain().any(|c| c.is::<reqwest::Error>()) =>
+            {
+                Err(e)
+            }
             Err(sha256_err) => {
                 tracing::info!(
                     error = %sha256_err,
@@ -1117,6 +1137,22 @@ mod tests {
             clients.ledger().usage(&mock.addr).attempts,
             "every POST that reached the router was reserved"
         );
+    }
+
+    /// r3 note: a redirected SHA256 login is not followed by a plain-password
+    /// POST to the same endpoint.
+    #[tokio::test]
+    async fn no_plain_fallback_after_a_redirected_login() {
+        let mock = MockMiwifi::start().await;
+        let elsewhere = MockMiwifi::start().await;
+        mock.redirect_logins_to(&format!(
+            "http://{}/cgi-bin/luci/api/xqsystem/login",
+            elsewhere.addr
+        ));
+        let client = XiaomiClients::new().client_for(&mock.addr, "pw", None);
+        let err = client.device_list().await.expect_err("redirected");
+        assert!(err.downcast_ref::<LoginRedirected>().is_some(), "{err}");
+        assert_eq!(mock.login_attempts(), 1, "no plain-password fallback");
     }
 
     /// r1 non-blocking: on a BE3600 only the first login sends two POSTs;

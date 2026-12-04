@@ -173,7 +173,7 @@ impl LoginLedger {
             self.set_limit(limit.max(0) as u32);
         }
         let now = Utc::now();
-        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        let rows: Result<Vec<(String, i64, i64)>, _> = sqlx::query_as(
             "SELECT node_ip, \
                     SUM(CASE WHEN outcome != 'refused' THEN 1 ELSE 0 END), \
                     SUM(CASE WHEN outcome = 'refused' THEN 1 ELSE 0 END) \
@@ -181,8 +181,12 @@ impl LoginLedger {
         )
         .bind(day_start(now))
         .fetch_all(db)
-        .await
-        .unwrap_or_default();
+        .await;
+        // Keep the last known numbers when the store cannot be read (display
+        // only: reservations always count in SQLite).
+        let Ok(rows) = rows else {
+            return;
+        };
         let mut inner = self.lock();
         Self::roll_day(&mut inner, now);
         inner.usage.clear();

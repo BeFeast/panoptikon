@@ -91,7 +91,7 @@ pub struct AppState {
     pub xiaomi_mesh_http: reqwest::Client,
     /// TTL cache for pfSense read operations.
     pub pfsense_cache: Arc<crate::pfsense::client::PfsenseCache>,
-    /// Xiaomi mesh management (latest poll, action lock).
+    /// Xiaomi mesh health (latest poll, alert state).
     pub mesh_manager: Arc<crate::mesh_manage::MeshManager>,
 }
 

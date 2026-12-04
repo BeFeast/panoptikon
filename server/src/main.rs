@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
     // Start the MikroTik interface traffic poller (polls every 60s when enabled).
     mikrotik_traffic::start_mikrotik_traffic_poller(state.db.clone(), state.mikrotik_http.clone());
 
-    // Xiaomi mesh health poller (read-only unless management is enabled).
+    // Xiaomi mesh health poller (read-only).
     panoptikon_server::mesh_manage::start(state.db.clone(), state.mesh_manager.clone());
 
     // Sync proxy host config to Caddy on startup.
