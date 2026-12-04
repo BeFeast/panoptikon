@@ -6,35 +6,10 @@
 # skipped because checking out untrusted Dockerfiles on a host runner is unsafe.
 name: Docker build
 
+# Manual only: the arm64 leg runs under QEMU emulation on the shared heavy
+# runner and saturated the build host for hours on every push. Run it on
+# demand (or from a weekly job on a native arm64 runner) instead.
 on:
-  push:
-    branches: [main]
-    paths:
-      - .dockerignore
-      - .forgejo/workflows/ci.yml
-      - .forgejo/workflows/docker.yml
-      - Cargo.lock
-      - Cargo.toml
-      - Dockerfile
-      - agent/**
-      - docker-compose.yml
-      - docker-entrypoint.sh
-      - server/**
-      - web/**
-  pull_request:
-    branches: [main]
-    paths:
-      - .dockerignore
-      - .forgejo/workflows/ci.yml
-      - .forgejo/workflows/docker.yml
-      - Cargo.lock
-      - Cargo.toml
-      - Dockerfile
-      - agent/**
-      - docker-compose.yml
-      - docker-entrypoint.sh
-      - server/**
-      - web/**
   workflow_dispatch:
 
 concurrency:
