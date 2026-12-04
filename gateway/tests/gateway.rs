@@ -1929,13 +1929,14 @@ fn trees(tmp: &Path) -> (PathBuf, PathBuf) {
 const NFT: &str = "etc/nftables.conf";
 const DDNS: &str = "usr/local/lib/panoptikon-gw/ddns-update";
 
+/// r5 #3: nothing is adopted. A rendered path that exists and is not our
+/// link (r1, gw-deploy, a distro file) is refused; a clean host is linked.
 #[cfg(unix)]
 #[test]
-fn apply_adopts_live_files_and_switches_atomically() {
+fn apply_refuses_unmanaged_paths_and_switches_atomically() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let (a, _) = trees(tmp.path());
-    // What gw-deploy / r1 left: real files and a foreign symlink.
     std::fs::create_dir_all(root.join("etc")).unwrap();
     std::fs::write(root.join(NFT), "OLD RULESET\n").unwrap();
     std::os::unix::fs::symlink(
@@ -1943,11 +1944,31 @@ fn apply_adopts_live_files_and_switches_atomically() {
         root.join("etc/resolv.conf"),
     )
     .unwrap();
+    let out = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&a)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("etc/nftables.conf") && err.contains("etc/resolv.conf"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(NFT)).unwrap(),
+        "OLD RULESET\n",
+        "untouched"
+    );
+    assert!(!root.join(gwapply::STATE).exists());
 
+    std::fs::remove_file(root.join(NFT)).unwrap();
+    std::fs::remove_file(root.join("etc/resolv.conf")).unwrap();
     let n = apply_confirmed(&root, &a);
     assert_eq!(state_of(&root).confirmed, Some(n));
     assert_eq!(gwapply::active_gen(&root), Some(n));
-    // Every rendered path is a link through `active`, never a copy.
     for rel in [NFT, DDNS, "etc/resolv.conf"] {
         assert_eq!(
             std::fs::read_link(root.join(rel)).unwrap(),
@@ -1959,27 +1980,16 @@ fn apply_adopts_live_files_and_switches_atomically() {
         std::fs::read(root.join(NFT)).unwrap(),
         std::fs::read(a.join(NFT)).unwrap()
     );
-    // The adopted live state is the previous generation.
-    let adopted = gwapply::gen_path(&root, n - 1);
-    assert_eq!(
-        std::fs::read_to_string(adopted.join(NFT)).unwrap(),
-        "OLD RULESET\n"
-    );
-    assert_eq!(
-        std::fs::read_link(adopted.join("etc/resolv.conf")).unwrap(),
-        PathBuf::from("/etc/../run/systemd/resolve/stub-resolv.conf")
-    );
-    // Secret templates are never installed.
+    // The first previous generation is empty.
+    assert!(std::fs::read_dir(gwapply::gen_path(&root, n - 1))
+        .unwrap()
+        .next()
+        .is_none());
     assert!(!root.join("etc/ppp/chap-secrets.template").exists());
-    assert!(!gwapply::gen_path(&root, n)
-        .join("etc/ppp/chap-secrets.template")
-        .exists());
-    // Same tree again: nothing to do, no new generation.
     let st = start_apply(&root, &a, "30").wait().unwrap();
     assert!(st.success());
     assert_eq!(state_of(&root).confirmed, Some(n));
 }
-
 #[test]
 fn unconfirmed_generation_rolls_back_and_prunes_links() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2035,6 +2045,35 @@ fn pending_generation_of_an_earlier_boot_is_switched_back_at_boot() {
     assert_eq!((s.confirmed, s.pending), (Some(na), None));
     assert_eq!(gwapply::active_gen(&root), Some(na));
     assert!(root.join(DDNS).exists());
+    assert!(
+        root.join(gwapply::BOOT_OK).exists(),
+        "gated services may start"
+    );
+
+    // r5 #2: the switch back fails at boot: no marker, the gated services
+    // stay down (fail closed) instead of starting on the candidate.
+    let mut child = start_apply(&root, &b, "300");
+    let nb2 = wait_pending(&root);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let act_dir = root.join("etc/panoptikon-gw");
+    let saved = tmp.path().join("saved-panoptikon-gw");
+    std::fs::rename(&act_dir, &saved).unwrap();
+    std::fs::write(&act_dir, "not a directory").unwrap(); // the switch cannot happen
+    let st = gw()
+        .args(["_boot", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "yet-another-boot")
+        .status()
+        .unwrap();
+    assert!(!st.success());
+    assert!(
+        !root.join(gwapply::BOOT_OK).exists(),
+        "no marker after a failed boot unit"
+    );
+    assert_eq!(state_of(&root).pending, Some(nb2));
+    std::fs::remove_file(&act_dir).unwrap();
+    std::fs::rename(&saved, &act_dir).unwrap();
 }
 
 #[test]
@@ -2158,38 +2197,108 @@ fn failed_service_restore_is_retried() {
     assert!(state_of(&root).restore.is_none());
 }
 
+/// r5 #4: links the active generation does not serve are reconciled by the
+/// next CLI command, even when the command that should have removed them
+/// died (crash between the decision and the cleanup).
+#[cfg(unix)]
 #[test]
-fn legacy_r1_journals_are_final_once_decided() {
+fn stale_links_are_reconciled_after_a_crash() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
-    let (a, _) = trees(tmp.path());
-    let legacy = root.join(gwapply::LEGACY_DIR);
-    let tx = legacy.join("tx/1700000000-42");
-    std::fs::create_dir_all(tx.join("backup/etc")).unwrap();
-    std::fs::write(tx.join("tx.json"), r#"{"id":"1700000000-42","created":1700000000,"deadline":1700000300,"files":[{"path":"etc/nftables.conf","existed":true,"mode":420}],"installed":["etc/nftables.conf"]}"#).unwrap();
-    std::fs::write(tx.join("backup/etc/nftables.conf"), "OLD\n").unwrap();
-    std::fs::write(legacy.join("current"), "1700000000-42").unwrap();
-    std::fs::create_dir_all(root.join("etc")).unwrap();
-    std::fs::write(root.join(NFT), "CONFIRMED BY R1\n").unwrap();
-    // Undecided: apply refuses.
-    let out = gw()
-        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
-        .arg(&root)
-        .arg("--rendered")
-        .arg(&a)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("still undecided"));
-    // Decided (confirm): apply proceeds, adopting the live file, never the backup.
-    std::fs::write(tx.join("decision"), "confirm").unwrap();
-    let n = apply_confirmed(&root, &a);
+    let (a, b) = trees(tmp.path());
+    apply_confirmed(&root, &a);
+    apply_confirmed(&root, &b);
+    assert!(std::fs::symlink_metadata(root.join(DDNS)).is_err());
+    // The cleanup did not happen (crash): the stale link is back.
+    std::os::unix::fs::symlink(link_target(DDNS), root.join(DDNS)).unwrap();
+    // An administrator's own file at a managed path is never removed.
+    let other = "etc/ppp/ip-up.d/50-ddns";
+    std::fs::write(root.join(other), "admin\n").unwrap();
+    let st = start_apply(&root, &b, "30").wait().unwrap();
+    assert!(st.success(), "no-op apply");
+    assert!(
+        std::fs::symlink_metadata(root.join(DDNS)).is_err(),
+        "reconciled"
+    );
     assert_eq!(
-        std::fs::read_to_string(gwapply::gen_path(&root, n - 1).join(NFT)).unwrap(),
-        "CONFIRMED BY R1\n"
+        std::fs::read_to_string(root.join(other)).unwrap(),
+        "admin\n"
     );
 }
 
+/// r5 #1: confirm only a generation that is active and fully applied, and
+/// only the one named, all under the lock.
+#[test]
+fn confirm_requires_an_applied_active_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let na = apply_confirmed(&root, &a);
+    let mut child = start_apply(&root, &b, "300");
+    let nb = wait_for_applied(&root);
+    let wrong = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .args(["--gen", &(nb + 7).to_string()])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success(), "another generation named");
+    // Crash after recording pending, before the switch / the actions.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut st = state_of(&root);
+    st.applied = false;
+    std::fs::write(
+        root.join(gwapply::STATE),
+        serde_json::to_string(&st).unwrap(),
+    )
+    .unwrap();
+    let out = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not (fully) active"));
+    st.applied = true;
+    std::fs::write(
+        root.join(gwapply::STATE),
+        serde_json::to_string(&st).unwrap(),
+    )
+    .unwrap();
+    // `active` still on the previous generation: refused too.
+    #[cfg(unix)]
+    {
+        let act = root.join(gwapply::ACTIVE);
+        std::fs::remove_file(&act).unwrap();
+        std::os::unix::fs::symlink(format!("../../var/lib/panoptikon-gw/gen/{na}"), &act).unwrap();
+        let out = gw()
+            .args(["confirm", "--root"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+    let ok = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    assert_eq!(state_of(&root).confirmed, Some(na));
+}
+
+fn wait_for_applied(root: &Path) -> u64 {
+    wait_for(
+        || {
+            gwapply::read_state(root)
+                .map(|s| s.pending.is_some() && s.applied)
+                .unwrap_or(false)
+        },
+        "applied",
+    );
+    state_of(root).pending.unwrap()
+}
 // ------------------------------------------------------------------ dhcp-names
 
 fn dhcp_root(files: &[RenderedFile], hook: Option<&str>) -> tempfile::TempDir {
@@ -2239,7 +2348,7 @@ fn dhcp_names_rebuild_follows_leases_and_the_active_policy() {
     .unwrap();
     std::fs::write(
         root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
-        "server:\n\tlocal-data: \"oldie.home.example.test. A 10.99.0.140\"\n",
+        "server:\n\tlocal-data: \"tablet.home.example.test. A 10.99.0.130\"\n\tlocal-data: \"nas.home.example.test. A 10.99.0.131\"\n",
     )
     .unwrap();
     let st = gw()
@@ -2253,6 +2362,9 @@ fn dhcp_names_rebuild_follows_leases_and_the_active_policy() {
         t.contains("local-data: \"laptop.home.example.test. A 10.99.0.120\""),
         "{t}"
     );
+    // r5 #9: a registered record is kept although the lease file lacks it
+    // (an empty or partial snapshot can only add); dnsmasq's del removes it.
+    assert!(t.contains("tablet.home.example.test. A 10.99.0.130"), "{t}");
     for gone in ["oldie", "nas.home", "thief"] {
         assert!(!t.contains(gone), "{gone}:\n{t}");
     }
@@ -2270,6 +2382,16 @@ fn dhcp_names_rebuild_follows_leases_and_the_active_policy() {
         t.contains("nas.home.example.test. A 10.99.0.141"),
         "r1 did not protect nas:\n{t}"
     );
+    // r5 #10: DHCP removed (no hook in the active generation): the runtime
+    // names are emptied, not left resolving.
+    std::fs::remove_file(root.join("usr/local/lib/panoptikon-gw/dhcp-event")).unwrap();
+    let st = gw()
+        .args(["dhcp-names", "rebuild", "--root"])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(!names_of(root).contains("local-data"), "{}", names_of(root));
     assert!(
         t.contains("local-data-ptr: \"10.99.0.120 laptop.home.example.test.\""),
         "{t}"
@@ -2393,4 +2515,67 @@ fn dhcp_names_settle_is_bounded_and_retries_reloads() {
         log.contains("systemd-run") && log.contains("--unit=panoptikon-gw-dhcp-settle"),
         "{log}"
     );
+}
+
+/// r5 #7: the hook's unbound-control calls are bounded, so a hung event
+/// cannot hold the DHCP lock indefinitely.
+#[test]
+fn dhcp_event_control_calls_are_bounded() {
+    let files = rendered();
+    let hook = content(&files, "usr/local/lib/panoptikon-gw/dhcp-event");
+    let calls = hook
+        .lines()
+        .filter(|l| l.contains("unbound-control"))
+        .count();
+    let bounded = hook
+        .lines()
+        .filter(|l| l.contains("timeout 10 unbound-control"))
+        .count();
+    assert!(
+        calls > 0 && calls == bounded,
+        "{calls} calls, {bounded} bounded"
+    );
+}
+
+/// r5 #8: every follow-up uses its own transient unit name, so a running
+/// follow-up can arm the next one.
+#[test]
+fn dhcp_names_follow_ups_use_distinct_units() {
+    let files = rendered();
+    let tmp = dhcp_root(&files, None);
+    let root = tmp.path();
+    std::fs::write(root.join("var/lib/misc/dnsmasq.leases"), "").unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let calls = bin.path().join("calls.log");
+    let path = stub_bin(
+        bin.path(),
+        &[
+            ("unbound-control", "#!/bin/sh\nexit 1\n".to_string()),
+            (
+                "systemd-run",
+                format!("#!/bin/sh\necho \"$*\" >> {}\n", calls.display()),
+            ),
+        ],
+    );
+    for _ in 0..3 {
+        std::fs::write(
+            root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+            "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.150\"\n",
+        )
+        .unwrap();
+        let st = gw()
+            .args(["dhcp-names", "settle", "--root"])
+            .arg(root)
+            .env("PATH", &path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let log = std::fs::read_to_string(&calls).unwrap();
+    for n in 1..=3 {
+        assert!(
+            log.contains(&format!("--unit=panoptikon-gw-dhcp-settle-{n} ")),
+            "{log}"
+        );
+    }
 }
