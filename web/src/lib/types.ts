@@ -1668,6 +1668,90 @@ export interface CaddyProxyHostRequest {
 export interface CaddyStatus {
   configured: boolean;
   reachable: boolean;
+  managed: boolean;
+  auth_enabled: boolean;
+  gate_change_pending: boolean;
+  last_sync_ok: boolean | null;
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  last_sync_route_count: number | null;
+  last_sync_locked_out: boolean;
+}
+
+/** Caddy ownership settings (GET/PUT /api/v1/caddy/settings). Secrets are write-only. */
+export interface CaddySettings {
+  caddy_managed: boolean;
+  caddy_admin_url: string;
+  caddy_admin_resolve_ip: string;
+  caddy_admin_user: string;
+  caddy_admin_password_set: boolean;
+  caddy_admin_password_rotation_pending: boolean;
+  caddy_admin_listen: string;
+  caddy_lan_ip: string;
+  caddy_admin_gate_port: number;
+  caddy_admin_gate_host: string;
+  caddy_admin_allowed_ranges: string;
+  caddy_acme_email: string;
+  caddy_acme_ca: string;
+  caddy_acme_zones: string;
+  caddy_dns_provider: string;
+  caddy_dns_token_placeholder: string;
+  caddy_dns_resolvers: string;
+  caddy_dns_propagation_delay: string;
+  caddy_dns_propagation_timeout: string;
+  caddy_lane_zone: string;
+}
+
+export type CaddySettingsUpdate = Partial<
+  Omit<
+    CaddySettings,
+    "caddy_admin_password_set" | "caddy_admin_password_rotation_pending"
+  >
+> & { caddy_admin_password?: string };
+
+export interface CaddySyncReport {
+  ok: boolean;
+  skipped: boolean;
+  route_count: number;
+  error: string | null;
+  gate_change_pending: boolean;
+  removes_live_routes: string[];
+  locked_out: boolean;
+  http_status: number | null;
+}
+
+export interface CaddyPlanChanges {
+  admin_changed: boolean;
+  gate_changed: boolean;
+  tls_changed: boolean;
+  added_hosts: string[];
+  removed_hosts: string[];
+  changed_hosts: string[];
+  unchanged: boolean;
+}
+
+export interface CaddyHostDiff {
+  host: string;
+  change: "added" | "changed" | "removed";
+  diff: string;
+}
+
+/** GET /api/v1/caddy/plan — what a push would change (hashes redacted). */
+export interface CaddyPlan {
+  managed: boolean;
+  config_error: string | null;
+  live_error: string | null;
+  generated: unknown | null;
+  live: unknown | null;
+  changes: CaddyPlanChanges | null;
+  diff: string | null;
+  host_diffs: CaddyHostDiff[];
+}
+
+export interface CaddyAdoptResponse {
+  adopted: string[];
+  skipped: string[];
+  message: string;
 }
 
 export interface CaddyTestConnectionResponse {

@@ -19,6 +19,11 @@ import type {
   CaddyProxyHost,
   CaddyProxyHostRequest,
   CaddyStatus,
+  CaddySettings,
+  CaddySettingsUpdate,
+  CaddySyncReport,
+  CaddyPlan,
+  CaddyAdoptResponse,
   ConfigActionResponse,
   ConfigBackup,
   ConfigBackupListResponse,
@@ -1530,8 +1535,34 @@ export function toggleCaddyProxyHost(
   });
 }
 
-export function syncCaddyConfig(): Promise<void> {
-  return apiPost<void>("/api/v1/caddy/sync");
+export function syncCaddyConfig(body?: {
+  confirm?: boolean;
+  confirm_gate_change?: boolean;
+}): Promise<CaddySyncReport> {
+  return request<CaddySyncReport>("/api/v1/caddy/sync", {
+    method: "POST",
+    body: JSON.stringify(body ?? {}),
+    // Reads the live config, loads the new one and probes the gate.
+    timeoutMs: 60_000,
+  });
+}
+
+export function fetchCaddySettings(): Promise<CaddySettings> {
+  return apiGet<CaddySettings>("/api/v1/caddy/settings");
+}
+
+export function updateCaddySettings(
+  body: CaddySettingsUpdate,
+): Promise<CaddySettings> {
+  return apiPut<CaddySettings>("/api/v1/caddy/settings", body);
+}
+
+export function fetchCaddyPlan(): Promise<CaddyPlan> {
+  return apiGet<CaddyPlan>("/api/v1/caddy/plan", { timeoutMs: 30_000 });
+}
+
+export function adoptLiveCaddySettings(): Promise<CaddyAdoptResponse> {
+  return apiPost<CaddyAdoptResponse>("/api/v1/caddy/adopt-live");
 }
 
 export function testCaddyConnection(): Promise<
