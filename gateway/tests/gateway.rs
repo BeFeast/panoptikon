@@ -1860,7 +1860,9 @@ fn associated_pass_rule_must_match_the_redirect_exactly() {
 use panoptikon_gw::apply::{self as gwapply, link_target};
 
 fn wait_for(cond: impl Fn() -> bool, what: &str) {
-    for _ in 0..300 {
+    // 60 s: the shared CI runner is often loaded; 15 s timed out there while
+    // the same tests pass in seconds on an idle build host.
+    for _ in 0..1200 {
         if cond() {
             return;
         }
