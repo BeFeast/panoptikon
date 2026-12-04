@@ -128,12 +128,12 @@
     {
       "path": "etc/systemd/system/unbound.service.d/10-panoptikon-gw.conf",
       "mode": "0644",
-      "sha256": "8ee679a84546f7e1f4945c1afff35e3e66f3bc9f9668b8b629b842cc0917f0b2"
+      "sha256": "9378ea14d091d8cf82154408d61249dcd32c8c6ab2bdd8efa42a44f897ae1526"
     },
     {
       "path": "etc/tmpfiles.d/panoptikon-gw.conf",
       "mode": "0644",
-      "sha256": "cd6a3b284260e222937f6d72a0a7729de36d0c7bb1dc57cea2d03f9e40530862"
+      "sha256": "5381680b5a4df6fb9cc038c8415f934b30b7e92c319985753cd213e9155efd06"
     },
     {
       "path": "etc/unbound/panoptikon/custom-options.conf",
@@ -158,7 +158,7 @@
     {
       "path": "usr/local/lib/panoptikon-gw/dhcp-event",
       "mode": "0755",
-      "sha256": "767f1c12cddbb6d54b25d777e47343400904ae9de5070f72d439fbf029580bb1"
+      "sha256": "d3d3cd4164c1ef2bff625835fc6b982b031f0ac4859d0fd41e769db5938241fb"
     },
     {
       "path": "usr/local/lib/panoptikon-gw/wan-monitor",

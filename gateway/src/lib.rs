@@ -6,6 +6,7 @@ pub mod api_check;
 pub mod apply;
 pub mod check;
 pub mod custom_options;
+pub mod dhcpnames;
 pub mod diff;
 pub mod import;
 pub mod leases;

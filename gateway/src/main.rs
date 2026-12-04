@@ -86,35 +86,45 @@ enum Cmd {
         #[arg(long)]
         foreground: bool,
     },
-    /// Keep the pending `apply` transaction.
+    /// Keep the pending generation.
     Confirm {
         #[arg(long, default_value = "/")]
         root: PathBuf,
-        /// Transaction id printed by `apply`; refused if it is not the current one.
-        #[arg(long)]
-        tx: Option<String>,
+        /// Generation printed by `apply`; refused if it is not the pending one.
+        #[arg(long = "gen")]
+        generation: Option<u64>,
     },
-    /// Boot recovery: roll back an unconfirmed transaction (run by systemd).
-    #[command(name = "_recover", hide = true)]
-    Recover {
+    /// Roll back the pending generation now.
+    Rollback {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Runtime DHCP names from the lease file (run by apply, rollback and unbound).
+    DhcpNames {
+        #[command(subcommand)]
+        action: DhcpNamesCmd,
+    },
+    /// Boot: switch back a generation left pending by an earlier boot (run by systemd).
+    #[command(name = "_boot", hide = true, alias = "_recover")]
+    Boot {
         #[arg(long)]
         root: PathBuf,
     },
-    /// Watcher of a transaction (run by systemd).
+    /// Watcher of a pending generation (run by systemd).
     #[command(name = "_watch", hide = true)]
     Watch {
         #[arg(long)]
         root: PathBuf,
-        #[arg(long)]
-        tx: String,
+        #[arg(long = "gen")]
+        generation: u64,
     },
     /// Rollback guard: watcher ExecStopPost and backstop timer (run by systemd).
     #[command(name = "_post", hide = true, alias = "_deadline")]
     Guard {
         #[arg(long)]
         root: PathBuf,
-        #[arg(long)]
-        tx: String,
+        #[arg(long = "gen")]
+        generation: u64,
     },
     /// Human-readable diff of two desired states.
     Diff {
@@ -129,6 +139,30 @@ enum Cmd {
         #[arg(long = "overlay-b")]
         overlay_b: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum DhcpNamesCmd {
+    /// Regenerate the runtime names (DHCP lock wait at most 5 s).
+    Rebuild {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Rebuild, reload unbound if needed; never blocks long, retries later.
+    Settle {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// Called by apply/rollback: reset the follow-up budget.
+        #[arg(long)]
+        first: bool,
+    },
+}
+
+fn epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
@@ -346,29 +380,56 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     ExitCode::SUCCESS
                 }
                 apply::ApplyResult::Confirmed(id) => {
-                    eprintln!("apply: transaction {id} confirmed");
+                    eprintln!("apply: generation {id} confirmed");
                     ExitCode::SUCCESS
                 }
                 apply::ApplyResult::RolledBack(id) => {
-                    eprintln!("apply: transaction {id} rolled back");
+                    eprintln!("apply: generation {id} rolled back");
                     ExitCode::from(1)
                 }
             })
         }
-        Cmd::Confirm { root, tx } => {
-            println!("{}", apply::confirm(&root, tx.as_deref())?);
+        Cmd::Confirm { root, generation } => {
+            if let Some(g) = generation {
+                let st = apply::read_state(&root)?;
+                if st.pending != Some(g) {
+                    bail!("generation {g} is not the pending one ({:?})", st.pending);
+                }
+            }
+            println!("{}", apply::confirm(&root)?);
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Recover { root } => {
-            apply::recover(&root)?;
+        Cmd::Rollback { root } => {
+            println!("{}", apply::rollback(&root)?);
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Watch { root, tx } => {
-            apply::watch(&root, &tx)?;
+        Cmd::DhcpNames { action } => {
+            match action {
+                DhcpNamesCmd::Rebuild { root } => {
+                    match panoptikon_gw::dhcpnames::rebuild(&root, epoch())? {
+                        panoptikon_gw::dhcpnames::Rebuild::Busy => {
+                            eprintln!("dhcp-names: DHCP lock busy for 5 s");
+                            return Ok(ExitCode::from(75));
+                        }
+                        r => eprintln!("dhcp-names: {r:?}"),
+                    }
+                }
+                DhcpNamesCmd::Settle { root, first } => {
+                    panoptikon_gw::dhcpnames::settle(&root, epoch(), first)?
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Guard { root, tx } => {
-            apply::guard(&root, &tx)?;
+        Cmd::Boot { root } => {
+            apply::boot(&root)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Watch { root, generation } => {
+            apply::watch(&root, generation)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Guard { root, generation } => {
+            apply::guard(&root, generation)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Diff {

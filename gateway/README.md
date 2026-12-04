@@ -56,82 +56,56 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
 
 ## apply and confirm
 
-A transaction moves `installing` -> `installed` -> `confirmed`, or
-`rolling-back` -> `rolled-back`. The state is written durably (fsync of the
-file and its directory) under `/var/lib/panoptikon-gw/apply/`. Every
-operation (apply, confirm, the watcher, the guards, boot recovery) runs under
-one exclusive `flock` on `/var/lib/panoptikon-gw/apply/lock`, so none of them
-overlap.
+`apply` uses generations and one atomic switch:
 
-`apply`:
-1. Validates the tree.
-2. On the live root, installs and enables the boot recovery unit
-   `panoptikon-gw-apply-recover.service` with a copy of its own binary in
-   `/var/lib/panoptikon-gw/bin/`. The unit runs before nftables, unbound,
-   dnsmasq, chrony, resolved and `ppp@wan`, and rolls back any undecided
-   transaction after a crash or power loss.
-3. Backs up every file it will change (symlinks as symlinks) and records
-   whether each affected service is active.
-4. Arms two guards before touching anything, `--foreground` included: a
-   transient watcher unit whose `ExecStopPost` rolls back if the watcher
-   dies, and a backstop timer at the deadline + 60 s.
-5. Installs the files atomically and reloads in a fixed order:
-   daemon-reload, systemd-tmpfiles, `nft -f`, sysctl, `dhcp-event
-   reconcile`, then resolved, unbound, dnsmasq, chrony, and `ppp@wan` last.
-   Services are only restarted when they are running.
+- `/var/lib/panoptikon-gw/gen/<N>/` holds the complete rendered tree of one
+  apply (secret templates excluded), written once and fsynced.
+- `/etc/panoptikon-gw/active` is a relative symlink to the active
+  generation. Every rendered path (for example
+  `/etc/unbound/unbound.conf.d/panoptikon.conf`) is a relative symlink to
+  `/etc/panoptikon-gw/active/<path>`. These links are created once and are
+  the inventory: a link whose path the active generation lacks is pruned on
+  confirm or rollback.
+- `/var/lib/panoptikon-gw/state.json` is the only state, replaced atomically:
+  `{"confirmed": N}` or `{"pending": N, "prev": M, "deadline": <uptime>,
+  "boot_id": .., "services": {..}}`.
 
-Only after all of that is the transaction `installed`. Only then does
-`confirm [--tx ID]` accept it, and only for the current transaction.
+`apply` takes one `flock` (shared with `confirm`, `rollback`, the watcher
+and the guards; boot code and service units never take it). It writes
+`gen/N`; on the first apply (or for a newly rendered path) it adopts what
+the paths hold today into a copy of the active generation and turns them
+into links; it records `pending`, arms a transient watcher (its
+`ExecStopPost` rolls back) and a backstop timer, renames a new `active`
+symlink into place and reloads the affected services (firewall first, WAN
+last, only running services). `confirm` keeps the pending generation in the
+same boot before its deadline (boot-scoped monotonic seconds, so a
+wall-clock step cannot reopen it). Without it, the watcher, the backstop or
+the next apply switches `active` back, then returns every affected service
+to its recorded state; a failed service restore is recorded and retried by
+the next guard or CLI call.
 
-Rollback (deadline, a dead watcher, boot, or a failed install) restores the
-files. It then restarts every affected service that was active before and
-stops the ones that were not; at boot it only restores the files and loads
-the configuration before the services start. The transaction is marked
-`rolled-back` only when every step succeeded. Otherwise it stays
-`rolling-back` and the next guard, boot or apply retries it.
+`panoptikon-gw-boot.service` (oneshot, `DefaultDependencies=no`, ordered
+before systemd-sysctl, nftables, unbound, dnsmasq, chrony, resolved and
+`ppp@wan`, required by nothing) switches a generation left pending by an
+earlier boot back to its predecessor. If it fails, the services still start
+with whatever `active` points to; both generations are complete trees.
 
-Boot recovery gates startup: `apply` also installs drop-ins
-(`Requires=`/`After=` the recovery unit) for systemd-sysctl, nftables,
-unbound, dnsmasq, chrony and `ppp@wan`. If recovery fails, none of them
-start with candidate files: no candidate sysctls, the WAN stays down (fail
-closed), no ruleset is loaded, DHCP is down (static-address clients only),
-and the gateway stays reachable over SSH on the LAN from a host with a
-static address, and on the hypervisor console.
+Bootstrap (first live apply): a copy of the binary in
+`/var/lib/panoptikon-gw/bin/`, the boot unit, and AppArmor local includes for
+unbound and chronyd that allow reading the generations (their profiles check
+the resolved path). The r2–r4 recovery unit and drop-ins are removed. A
+journal of the earlier per-file design (`/var/lib/panoptikon-gw/apply/`) is
+final once decided and then ignored; an undecided one blocks `apply` until it
+is resolved with the binary that started it.
 
-Recovery never waits for the apply lock: it uses a non-blocking `flock`,
-and when the lock is held (an apply, confirm or guard is running and owns
-the transaction) it exits successfully at once. It only rolls back a
-transaction of an earlier boot (the kernel boot id is recorded in the
-transaction); within the same boot the watcher, the backstop and the next
-apply own it. `apply` starts the recovery unit (oneshot, `RemainAfterExit`)
-before it takes the lock, so restarts it issues while holding the lock
-never activate recovery. Every
-directory the journal creates and every removal is made durable (fsync of
-the parent, in dependency order). The confirmed inventory is the
-transaction's own `installed` list; `installed.json` only caches it.
-`confirm` after the deadline is refused under the lock, so a confirm queued
-behind a slow install never overrides the rollback. The runtime DHCP names
-are never restored from a snapshot: apply and rollback run `dhcp-event
-rebuild` (regenerate them from dnsmasq's live lease file under the
-configuration on disk) before restarting unbound, and `dhcp-event settle`
-after it (rebuild again and reload unbound if a DHCP event that was already
-running wrote a stale record). `rebuild` waits at most 5 s for the DHCP
-lock and fails the apply otherwise; `settle` (also unbound's
-`ExecStartPre`) never blocks: with the lock busy it schedules itself again
-15 s later. A failed publish fails the script.
-
-The confirmed inventory is the last confirmed transaction (`committed`,
-written by confirm and repaired before `current` moves on), so it survives a
-crash followed by a rolled-back candidate.
-
-Journals written by the first apply (up to 1fd0b13: a `decision` file, a
-`rolled-back` marker, `installed.json` as a bare array) are read as-is and
-migrated: a confirmed one stays confirmed and is never rolled back.
-
-A transaction left undecided after its deadline + 60 s (guards gone) is
-rolled back by the next `apply` instead of blocking it. Transaction ids are
-`<seconds>-<pid>-<nanos>-<n>`, and the directory is created exclusively, so
-an id is never reused. Secret templates (`*.template`) are never installed.
+Runtime DHCP names stay outside generations: `panoptikon-gw dhcp-names
+rebuild` regenerates them from dnsmasq's lease file under the policy of the
+active `dhcp-event` hook (any version), accepting the lease file only when
+two reads 300 ms apart match and end in a complete line. `settle` (after the
+service reloads) also reloads unbound (10 s timeout), keeps a reload owed
+after a failure, and leaves late writers and retries to one coalesced
+transient unit (`panoptikon-gw-dhcp-settle`, at most 10 runs). unbound's
+`ExecStartPre` runs `rebuild` (5 s DHCP lock wait, never blocks startup).
 
 ## Import rules
 
