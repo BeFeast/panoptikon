@@ -453,10 +453,15 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             })
         }
         Cmd::Confirm { root } => {
-            println!("{}", apply::confirm(&root)?);
-            // Record the outcome in the generation store, if one exists.
-            if let Err(e) = store::Store::new(&root).sync() {
-                eprintln!("panoptikon-gw: store sync: {e:#}");
+            let st = store::Store::new(&root);
+            if st.pending().is_some() {
+                // A store transaction: confirm, record and audit it there.
+                let out = st.confirm(&cli_caller("confirm"))?;
+                println!("transaction {} confirmed", out.transaction_id);
+            } else {
+                let r = apply::confirm(&root);
+                st.audit_cli(&cli_caller("confirm"), None, &r);
+                println!("{}", r?);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -466,8 +471,9 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 let out = st.rollback(&cli_caller("rollback"))?;
                 println!("transaction {} rolled back", out.transaction_id);
             } else {
-                let id = apply::request_rollback(&root, std::time::Duration::from_secs(60))?;
-                println!("transaction {id} rolled back");
+                let r = apply::request_rollback(&root, std::time::Duration::from_secs(60));
+                st.audit_cli(&cli_caller("rollback"), None, &r);
+                println!("transaction {} rolled back", r?);
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -112,16 +112,39 @@ change it):
   (`confirm_timeout`, default 300 s, 10..1800). One pending transaction at
   a time (`409`). `PUT /desired-state` and restores need `If-Match` with the
   current ETag; the `/dns`, `/dhcp` and `/nat` endpoints edit the current
-  state server-side. Protected sections (`schema_version`, `source`, `host`
-  (its `alert_command` runs as root), `management`, `wan.pppoe`, `ddns`,
-  `dns.custom_options`) change only through the CLI (`apply-state`).
+  state server-side and never rename (`422 key_mismatch`). Protected
+  sections (`schema_version`, `source`, `host` (its `alert_command` runs as
+  root), `management`, `lan`, `wan.pfsense_nic`, `wan.ppp_ifname`,
+  `wan.pppoe`, `ddns`, `dns.custom_options`) change only through the CLI
+  (`apply-state`). On the gateway a `lan` address/prefix that is not
+  configured on the LAN NIC is refused on every path.
+- **Self-restart:** an apply that changes the API's own unit restarts it
+  3 s later from a transient timer, never inside the request, so the client
+  always gets its transaction id; helper instances are
+  `CollectMode=inactive-or-failed`.
+- **Decisions:** `POST /confirm` and `/rollback` name the reviewed
+  transaction (`{"transaction_id": ...}`); another pending transaction is
+  `409 transaction_mismatch`. A transaction started with the CLI is decided
+  on the gateway only (`409 local_transaction` over the API). Every
+  decision and the reader reconciliation run under the store lock. If the
+  pending record cannot be written after an install, that transaction is
+  rolled back at once (`502 store_write_failed`).
+- **Redaction:** the WAN monitor alert command is `<redacted>` in every
+  remote state, generation, diff and audit view (its rendered file is
+  withheld from rendered diffs); sending `<redacted>` back keeps it.
+- **Outbound NAT** rules are addressed by position, so every outbound write
+  needs `If-Match`.
+- **LAN check:** on the gateway the LAN address check fails closed: if
+  `ip -j -4 addr` cannot verify the address, the change is refused.
 - **Generations:** every accepted change is a numbered generation in
   `/var/lib/panoptikon-gw/store/`; it becomes current on confirm (or at once
   when the rendered files do not change). `GET /transactions` lists them;
   `POST /generations/{n}/restore` applies an old one again.
 - **Audit:** `/var/lib/panoptikon-gw/audit.jsonl`, one JSON line per write
-  or refused write: time, client CN, `X-Panoptikon-Actor` (the Controller
-  user), operation, result, state diff.
+  attempt, accepted or refused for any reason (including If-Match, unknown
+  route or method, CN not allowed), and per CLI `apply-state`, `confirm`,
+  `rollback`: time, client CN, `X-Panoptikon-Actor` (the Controller user),
+  operation, result, message, state diff.
 - **Firewall drop log:** `firewall.log_drops` (default on) adds a
   rate-limited `log prefix "pgw-drop "` before the WAN input and forward
   drops; `GET /logs?unit=firewall` reads them from the kernel journal.

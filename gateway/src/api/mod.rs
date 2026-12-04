@@ -58,8 +58,82 @@ impl IntoResponse for ApiError {
         if !self.0.details.is_empty() {
             body["details"] = json!(self.0.details);
         }
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if self.0.audited {
+            // Internal marker for `audit_refusals`; removed before sending.
+            resp.headers_mut()
+                .insert(AUDITED_HEADER, HeaderValue::from_static("1"));
+        }
+        resp
     }
+}
+
+/// Internal response marker: the refusal is already in the audit log.
+const AUDITED_HEADER: &str = "x-panoptikon-audited";
+
+/// A request that changes something (or tries to). Dry-runs and
+/// diagnostics change nothing.
+fn is_write(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    // Exactly the routes that change nothing; a miss next to them is audited.
+    let exempt = *method == Method::POST
+        && matches!(
+            path,
+            "/api/v1/dry-run"
+                | "/api/v1/diag/ping"
+                | "/api/v1/diag/traceroute"
+                | "/api/v1/diag/dns"
+        );
+    !exempt
+}
+
+/// Every write attempt ends in the audit log. Accepted writes and refusals
+/// decided by the store or the helper are logged there; this layer logs
+/// everything else the API refuses itself (bad body, missing or stale
+/// If-Match, unknown key, CN not allowed, unknown route or method).
+async fn audit_refusals(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let write = is_write(&method, &path);
+    let cn = req.extensions().get::<Peer>().and_then(|p| p.cn.clone());
+    let actor = actor(req.headers());
+    let mut resp = next.run(req).await;
+    let audited = resp.headers_mut().remove(AUDITED_HEADER).is_some();
+    let status = resp.status();
+    if !write || audited || !(status.is_client_error() || status.is_server_error()) {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .unwrap_or_default();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let result = v["error"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| status.as_u16().to_string());
+    let caller = Caller {
+        by: cn.unwrap_or_else(|| "(no client CN)".into()),
+        actor,
+        op: format!("{method} {path}"),
+        target: None,
+    };
+    let message = v["message"].as_str().unwrap_or_default().to_string();
+    if let Err(e) = st
+        .helper
+        .call(Request::Audit {
+            caller,
+            result,
+            message,
+        })
+        .await
+    {
+        eprintln!("panoptikon-gw serve: audit failed: {e}");
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
 type ApiResult<T = Response> = Result<T, ApiError>;
@@ -186,14 +260,48 @@ async fn require_allowed_cn(
     }
 }
 
+/// `X-Panoptikon-Actor`: the Controller user, percent-encoded UTF-8 (header
+/// values are ASCII), decoded losslessly. Control characters are dropped.
 fn actor(h: &HeaderMap) -> Option<String> {
-    let v = h.get(ACTOR_HEADER)?.to_str().ok()?;
-    let v: String = v
+    let raw = h.get(ACTOR_HEADER)?.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            raw[i],
+            raw.get(i + 1).and_then(|b| hex(*b)),
+            raw.get(i + 2).and_then(|b| hex(*b)),
+        ) {
+            (b'%', Some(hi), Some(lo)) => {
+                bytes.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                bytes.push(b);
+                i += 1;
+            }
+        }
+    }
+    let v: String = String::from_utf8_lossy(&bytes)
         .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .filter(|c| !c.is_control())
         .take(128)
         .collect();
     (!v.trim().is_empty()).then(|| v.trim().to_string())
+}
+
+/// Positional edits (outbound NAT by index) need the client's snapshot.
+fn need_if_match(h: &HeaderMap) -> ApiResult<()> {
+    if if_match(h).is_none() {
+        return Err(StoreError::new(
+            428,
+            "if_match_required",
+            "outbound NAT rules are addressed by position: send If-Match with the ETag of the list you edited",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn caller(peer: &Peer, h: &HeaderMap, op: &str, target: Option<String>) -> Caller {
@@ -353,7 +461,15 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/diag/ping", post(diag_ping))
         .route("/diag/traceroute", post(diag_traceroute))
         .route("/diag/dns", post(diag_dns))
-        .route("/services/{name}/restart", post(service_restart));
+        .route("/services/{name}/restart", post(service_restart))
+        .method_not_allowed_fallback(|| async {
+            ApiError(StoreError::new(
+                405,
+                "method_not_allowed",
+                "this method is not allowed on this endpoint",
+            ))
+            .into_response()
+        });
     Router::new()
         .nest("/api/v1", v1)
         .fallback(|| async { ApiError(StoreError::not_found("no such endpoint")).into_response() })
@@ -361,6 +477,8 @@ pub fn router(st: Arc<AppState>) -> Router {
             st.clone(),
             require_allowed_cn,
         ))
+        // Outermost: sees the CN refusals too.
+        .layer(middleware::from_fn_with_state(st.clone(), audit_refusals))
         .with_state(st)
 }
 
@@ -410,7 +528,7 @@ async fn get_state(State(st): S) -> ApiResult {
         header("etag", &store::etag(&s)),
         header(GENERATION_HEADER, &n.to_string()),
     ];
-    Ok((headers, Json(s)).into_response())
+    Ok((headers, Json(store::redact(&s))).into_response())
 }
 
 async fn put_state(
@@ -446,23 +564,45 @@ async fn dry_run(State(st): S, body: Bytes) -> ApiResult {
     Ok(Json(v).into_response())
 }
 
-async fn confirm(State(st): S, Extension(peer): P, h: HeaderMap) -> ApiResult {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionReq {
+    transaction_id: String,
+}
+
+/// The transaction id from the body (required: the operator decides the
+/// transaction they reviewed, never whichever one is pending now).
+fn decision_tx(b: &Bytes) -> ApiResult<String> {
+    if b.is_empty() {
+        return Err(StoreError::bad_request(
+            "body {\"transaction_id\": ...} is required: name the transaction you reviewed",
+        )
+        .into());
+    }
+    Ok(parse::<DecisionReq>(b)?.transaction_id)
+}
+
+async fn confirm(State(st): S, Extension(peer): P, h: HeaderMap, b: Bytes) -> ApiResult {
+    let id = decision_tx(&b)?;
     let _w = st.writer.lock().await;
     let v = st
         .helper
         .call(Request::Confirm {
-            caller: caller(&peer, &h, "confirm", None),
+            transaction_id: Some(id.clone()),
+            caller: caller(&peer, &h, "confirm", Some(id)),
         })
         .await?;
     Ok(Json(v).into_response())
 }
 
-async fn rollback(State(st): S, Extension(peer): P, h: HeaderMap) -> ApiResult {
+async fn rollback(State(st): S, Extension(peer): P, h: HeaderMap, b: Bytes) -> ApiResult {
+    let id = decision_tx(&b)?;
     let _w = st.writer.lock().await;
     let v = st
         .helper
         .call(Request::Rollback {
-            caller: caller(&peer, &h, "rollback", None),
+            transaction_id: Some(id.clone()),
+            caller: caller(&peer, &h, "rollback", Some(id)),
         })
         .await?;
     Ok(Json(v).into_response())
@@ -488,7 +628,7 @@ async fn generation(State(st): S, UrlPath(n): UrlPath<u64>) -> ApiResult {
     let meta = store
         .load_meta(n)
         .map_err(|_| StoreError::not_found(format!("generation {n} does not exist")))?;
-    let state = store.load_generation(n)?;
+    let state = store::redact(&store.load_generation(n)?);
     let view = store::GenerationView {
         current: store.current_generation() == Some(n),
         meta,
@@ -894,6 +1034,7 @@ async fn out_put(
     Query(q): Query<TimeoutQ>,
     b: Bytes,
 ) -> ApiResult {
+    need_if_match(&h)?;
     let x = parse(&b)?;
     edit(&st, &p, &h, &q, "nat_outbound.put", None, |s| {
         edit::set_outbound(s, x)
@@ -908,6 +1049,7 @@ async fn out_append(
     Query(q): Query<TimeoutQ>,
     b: Bytes,
 ) -> ApiResult {
+    need_if_match(&h)?;
     let x = parse(&b)?;
     edit(&st, &p, &h, &q, "nat_outbound.append", None, |s| {
         edit::outbound_append(s, x)
@@ -923,6 +1065,7 @@ async fn out_replace(
     Query(q): Query<TimeoutQ>,
     b: Bytes,
 ) -> ApiResult {
+    need_if_match(&h)?;
     let x = parse(&b)?;
     edit(
         &st,
@@ -943,6 +1086,7 @@ async fn out_delete(
     UrlPath(i): UrlPath<usize>,
     Query(q): Query<TimeoutQ>,
 ) -> ApiResult {
+    need_if_match(&h)?;
     edit(
         &st,
         &p,

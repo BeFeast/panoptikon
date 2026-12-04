@@ -446,6 +446,8 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
 /// User behind a valid session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionUser {
+    /// `None` for the legacy single-admin session.
+    pub user_id: Option<String>,
     pub username: String,
     /// `admin`, `operator` or `read-only`.
     pub role: String,
@@ -484,6 +486,7 @@ pub async fn session_user(
     let user_id: Option<String> = row.try_get("user_id")?;
     if user_id.is_none() {
         return Ok(Some(SessionUser {
+            user_id: None,
             username: "admin".into(),
             role: "admin".into(),
         }));
@@ -491,7 +494,11 @@ pub async fn session_user(
     let username: Option<String> = row.try_get("username")?;
     let role: Option<String> = row.try_get("role")?;
     Ok(match (username, role) {
-        (Some(username), Some(role)) => Some(SessionUser { username, role }),
+        (Some(username), Some(role)) => Some(SessionUser {
+            user_id,
+            username,
+            role,
+        }),
         _ => None,
     })
 }

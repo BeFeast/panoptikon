@@ -26,18 +26,51 @@ info:
     `If-Match` with the current ETag (`428` without, `412` on mismatch). The
     fine-grained endpoints (`/dns/...`, `/dhcp/...`, `/nat/...`) edit one part
     of the current state server-side under the writer lock; `If-Match` is
-    optional there and checked when sent.
+    optional there and checked when sent, except on `/nat/outbound`, whose
+    rules are addressed by position: every outbound write needs `If-Match`
+    (`428` without it).
+
+    **Decisions.** `POST /confirm` and `POST /rollback` take
+    `{"transaction_id": ...}`: the transaction the operator reviewed. Another
+    pending transaction gets `409 transaction_mismatch`. A transaction
+    started with the CLI on the gateway (`source: cli`, may change protected
+    sections) is decided on the gateway only (`409 local_transaction`).
+    If a write's response is lost (connection dropped, API restarted after
+    an apply that changed its own unit), `GET /transactions` shows the
+    pending transaction and its id; decide it from there. Without a decision
+    it is rolled back at its deadline.
+
+    **Redaction.** The WAN monitor alert command (`host.wan_monitor.alert_command`,
+    a root shell command that may hold a credential) is returned as
+    `<redacted>` in every state, generation, diff and audit view, and the
+    rendered file that carries it is withheld from rendered diffs. Sending
+    `<redacted>` back keeps the stored value.
 
     **Protected fields.** The API never changes `schema_version`, `source`,
-    `host` (NIC names, WAN monitor alert command), `management`, `wan.pppoe`,
-    `ddns` and `dns.custom_options` (unbound text rendered verbatim). A
+    `host` (NIC names, WAN monitor alert command), `management`, `lan`
+    (address, prefix, NIC), `wan.pfsense_nic`, `wan.ppp_ifname`,
+    `wan.pppoe`, `ddns` and `dns.custom_options` (unbound text rendered
+    verbatim). A
     write that changes one of them is refused with `422 protected_field`;
     change them with the `panoptikon-gw apply-state` CLI on the gateway.
+    On the gateway, a state whose `lan` address/prefix is not configured on
+    the LAN NIC is refused (`422 invalid_state`, also reported by
+    `/dry-run`), whichever path it comes from.
 
-    **Audit.** Every write (accepted or refused after authentication) is one
-    JSON line in `/var/lib/panoptikon-gw/audit.jsonl`: time, client CN
-    (`by`), optional `X-Panoptikon-Actor` (the Controller user), operation,
-    result and state diff.
+    **Replace never renames.** A `PUT` on `/dns/hosts/{fqdn}`,
+    `/dns/zones/{name}`, `/dns/domain-overrides/{domain}`,
+    `/dhcp/reservations/{mac}` or `/nat/forwards/{id}` whose body has a
+    different key gets `422 key_mismatch`; delete and create to rename.
+
+    **Audit.** Every write attempt (any method but GET/HEAD, except
+    `POST /dry-run` and `POST /diag/{ping,traceroute,dns}`; route misses and
+    unsupported methods count), accepted or refused for any reason (bad body,
+    If-Match, CN not allowed, unknown route or method, pending transaction,
+    validation), is one JSON line in `/var/lib/panoptikon-gw/audit.jsonl`:
+    time, client CN (`by`), optional `X-Panoptikon-Actor` (the Controller
+    user), operation, result (`ok`, `pending`, or the error code), message
+    and state diff. CLI `confirm`/`rollback`/`apply-state` are logged too
+    (`by` = `cli:<user>`).
 
     Times are Unix epoch seconds unless stated otherwise. All error bodies
     are `Error`.
@@ -139,9 +172,15 @@ paths:
     post:
       tags: [transactions]
       operationId: confirm
-      summary: Keep the pending transaction.
+      summary: Keep the pending transaction (named by id).
       parameters:
         - $ref: '#/components/parameters/Actor'
+      requestBody:
+        required: true
+        description: The transaction the operator reviewed (`transaction.id` of the write, or `pending.id` of `GET /transactions`).
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DecisionRequest' }
       responses:
         '200':
           description: Confirmed; its generation is now current.
@@ -149,7 +188,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/TransactionOutcome' }
         '409':
-          description: No pending transaction, or it was already rolled back.
+          description: '`no_pending_transaction`, `transaction_mismatch` (another transaction is pending), `local_transaction` (started with the CLI on the gateway; decided there only) or `transaction_decided`.' 
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -159,9 +198,15 @@ paths:
     post:
       tags: [transactions]
       operationId: rollback
-      summary: Roll the pending transaction back now.
+      summary: Roll the pending transaction (named by id) back now.
       parameters:
         - $ref: '#/components/parameters/Actor'
+      requestBody:
+        required: true
+        description: The transaction the operator reviewed (`transaction.id` of the write, or `pending.id` of `GET /transactions`).
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DecisionRequest' }
       responses:
         '200':
           description: Previous files restored and services reloaded.
@@ -169,7 +214,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/TransactionOutcome' }
         '409':
-          description: No pending transaction, or it was already confirmed.
+          description: '`no_pending_transaction`, `transaction_mismatch`, `local_transaction` or `transaction_decided`.' 
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -710,7 +755,7 @@ paths:
       tags: [nat]
       operationId: putOutboundNat
       summary: Replace mode and all mappings.
-      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      parameters: [ { $ref: '#/components/parameters/IfMatchRequired' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
       requestBody:
         required: true
         content:
@@ -728,7 +773,7 @@ paths:
       tags: [nat]
       operationId: appendOutboundMapping
       summary: Append one mapping (evaluated after the existing ones).
-      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      parameters: [ { $ref: '#/components/parameters/IfMatchRequired' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
       requestBody:
         required: true
         content:
@@ -752,7 +797,7 @@ paths:
     put:
       tags: [nat]
       operationId: replaceOutboundMapping
-      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      parameters: [ { $ref: '#/components/parameters/IfMatchRequired' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
       requestBody:
         required: true
         content:
@@ -769,7 +814,7 @@ paths:
     delete:
       tags: [nat]
       operationId: deleteOutboundMapping
-      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      parameters: [ { $ref: '#/components/parameters/IfMatchRequired' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
       responses:
         '200': { $ref: '#/components/responses/NoChange' }
         '202': { $ref: '#/components/responses/Applied' }
@@ -1044,7 +1089,7 @@ components:
       name: X-Panoptikon-Actor
       in: header
       required: false
-      description: Controller user on whose behalf the call is made; recorded in the audit log next to the client CN. Informational only.
+      description: Controller user on whose behalf the call is made, percent-encoded UTF-8; recorded (decoded) in the audit log next to the client CN. Informational only.
       schema: { type: string, maxLength: 128 }
     GenerationPath:
       name: generation
@@ -1092,9 +1137,10 @@ components:
       description: |
         Error. Codes: `bad_request` 400, `client_not_allowed` 403,
         `not_found` 404, `transaction_pending` / `no_pending_transaction` /
-        `transaction_decided` / `already_exists` 409, `etag_mismatch` 412,
-        `invalid_state` / `protected_field` 422, `if_match_required` 428,
-        `internal` 500, `helper_failed` / `apply_failed` / `rollback_failed`
+        `method_not_allowed` 405, `transaction_decided` / `already_exists` /
+        `transaction_mismatch` / `local_transaction` 409, `etag_mismatch` 412, `invalid_state` / `protected_field` /
+        `key_mismatch` 422, `if_match_required` 428,
+        `internal` 500, `helper_failed` / `apply_failed` / `rollback_failed` / `store_write_failed`
         502, `unavailable` 503, `timeout` 504.
       content:
         application/json:
@@ -1166,6 +1212,12 @@ components:
         state_diff: { type: string }
         files_changed: { type: array, items: { type: string } }
         rendered_diff: { type: string }
+    DecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [transaction_id]
+      properties:
+        transaction_id: { type: string }
     TransactionOutcome:
       type: object
       required: [transaction_id, generation, status]

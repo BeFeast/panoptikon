@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::cmd::{self, CommandResult};
 use crate::model::DesiredState;
-use crate::store::{ApplyRequest, Caller, ChangeSource, SResult, Store, StoreError};
+use crate::store::{ApplyRequest, Caller, ChangeSource, Decision, SResult, Store, StoreError};
 
 /// Largest request accepted on the socket.
 pub const MAX_REQUEST: u64 = 8 * 1024 * 1024;
@@ -51,10 +51,15 @@ pub enum Request {
     DryRun {
         state: DesiredState,
     },
+    /// `transaction_id`: the transaction the client reviewed (required).
     Confirm {
+        #[serde(default)]
+        transaction_id: Option<String>,
         caller: Caller,
     },
     Rollback {
+        #[serde(default)]
+        transaction_id: Option<String>,
         caller: Caller,
     },
     Restore {
@@ -74,6 +79,13 @@ pub enum Request {
     },
     DdnsUpdate {
         caller: Caller,
+    },
+    /// Record a write the API refused itself (bad request, If-Match, CN, ...).
+    Audit {
+        caller: Caller,
+        result: String,
+        #[serde(default)]
+        message: String,
     },
 }
 
@@ -128,7 +140,7 @@ pub fn handle(root: &Path, req: Request) -> Response {
     let store = Store::new(root);
     Response::from(match req {
         Request::Sync => store
-            .sync()
+            .sync_locked()
             .map_err(StoreError::internal)
             .and_then(to_value),
         Request::ApplyState {
@@ -154,8 +166,20 @@ pub fn handle(root: &Path, req: Request) -> Response {
             .dry_run(state, true)
             .map_err(StoreError::internal)
             .and_then(to_value),
-        Request::Confirm { caller } => store.confirm(&caller).and_then(to_value),
-        Request::Rollback { caller } => store.rollback(&caller).and_then(to_value),
+        // Remote decisions: the transaction id is required, and a local
+        // (CLI) transaction is never decided over the socket.
+        Request::Confirm {
+            transaction_id,
+            caller,
+        } => store
+            .decide(Decision::Confirm, transaction_id.as_deref(), true, &caller)
+            .and_then(to_value),
+        Request::Rollback {
+            transaction_id,
+            caller,
+        } => store
+            .decide(Decision::Rollback, transaction_id.as_deref(), true, &caller)
+            .and_then(to_value),
         Request::Restore {
             generation,
             if_match,
@@ -168,6 +192,16 @@ pub fn handle(root: &Path, req: Request) -> Response {
         Request::Conntrack { top } => conntrack(root, top.clamp(1, 100)).and_then(to_value),
         Request::RestartService { name, caller } => restart(&store, &name, &caller),
         Request::DdnsUpdate { caller } => ddns_update(&store, &caller),
+        Request::Audit {
+            caller,
+            result,
+            message,
+        } => {
+            let result: String = result.chars().take(64).collect();
+            let message: String = message.chars().take(1024).collect();
+            store.audit_refusal(&caller, &result, &message);
+            Ok(Value::Null)
+        }
     })
 }
 
@@ -297,14 +331,31 @@ fn audit_cmd(store: &Store, caller: &Caller, r: &CommandResult) {
     let _ = store.audit(&rec);
 }
 
+/// Audit a refusal of a helper-side write and mark it audited.
+fn refused(store: &Store, caller: &Caller, mut e: StoreError) -> StoreError {
+    store.audit_refusal(caller, &e.error, &e.message);
+    e.audited = true;
+    e
+}
+
 fn restart(store: &Store, name: &str, caller: &Caller) -> SResult<Value> {
+    restart_inner(store, name, caller).map_err(|e| {
+        if e.audited {
+            e
+        } else {
+            refused(store, caller, e)
+        }
+    })
+}
+
+fn restart_inner(store: &Store, name: &str, caller: &Caller) -> SResult<Value> {
     if !RESTARTABLE.contains(&name) {
         return Err(StoreError::bad_request(format!(
             "service {name:?} is not restartable (allowed: {})",
             RESTARTABLE.join(", ")
         )));
     }
-    if let Some(p) = store.sync()? {
+    if let Some(p) = store.sync_locked()? {
         return Err(StoreError::new(
             409,
             "transaction_pending",
@@ -323,6 +374,10 @@ fn restart(store: &Store, name: &str, caller: &Caller) -> SResult<Value> {
 pub const DDNS_FORCE_UNIT: &str = "panoptikon-gw-ddns-force.service";
 
 fn ddns_update(store: &Store, caller: &Caller) -> SResult<Value> {
+    ddns_update_inner(store, caller).map_err(|e| refused(store, caller, e))
+}
+
+fn ddns_update_inner(store: &Store, caller: &Caller) -> SResult<Value> {
     if !store
         .root()
         .join("etc/systemd/system")
@@ -356,9 +411,15 @@ pub fn serve_stdio(root: PathBuf) -> anyhow::Result<()> {
             )))),
         }
     };
+    // The client may be gone (API restarted mid-request): the work is done
+    // and audited, so a broken pipe is not a failure of this instance.
     let mut out = std::io::stdout().lock();
-    serde_json::to_writer(&mut out, &resp)?;
-    out.flush()?;
+    if let Err(e) = serde_json::to_writer(&mut out, &resp)
+        .map_err(std::io::Error::from)
+        .and_then(|_| out.flush())
+    {
+        eprintln!("panoptikon-gw _priv: could not send the answer: {e}");
+    }
     Ok(())
 }
 

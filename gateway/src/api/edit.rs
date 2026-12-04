@@ -29,6 +29,19 @@ fn norm(s: &str) -> String {
     s.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// A replace must not rename: the key in the body equals the key in the path.
+fn same_key(what: &str, path: &str, body: &str) -> EResult {
+    if path == body {
+        Ok(())
+    } else {
+        Err(StoreError::new(
+            422,
+            "key_mismatch",
+            format!("{what} {body} in the body does not match {path} in the path; delete and create to rename"),
+        ))
+    }
+}
+
 // ---------------------------------------------------------------- dns hosts
 
 pub fn host_create(s: &mut DesiredState, h: HostOverride) -> EResult {
@@ -42,6 +55,11 @@ pub fn host_create(s: &mut DesiredState, h: HostOverride) -> EResult {
 
 pub fn host_replace(s: &mut DesiredState, key: &str, h: HostOverride) -> EResult {
     let key = norm(key);
+    same_key(
+        "host override",
+        &key,
+        &fqdn(&norm(&h.host), &norm(&h.domain)),
+    )?;
     let i = s
         .dns
         .host_overrides
@@ -75,6 +93,7 @@ pub fn zone_create(s: &mut DesiredState, z: DnsZone) -> EResult {
 
 pub fn zone_replace(s: &mut DesiredState, key: &str, z: DnsZone) -> EResult {
     let key = norm(key);
+    same_key("zone", &key, &norm(&z.name))?;
     let i = s
         .dns
         .zones
@@ -112,6 +131,7 @@ pub fn domain_create(s: &mut DesiredState, d: DomainOverride) -> EResult {
 
 pub fn domain_replace(s: &mut DesiredState, key: &str, d: DomainOverride) -> EResult {
     let key = norm(key);
+    same_key("domain override", &key, &norm(&d.domain))?;
     let i = s
         .dns
         .domain_overrides
@@ -247,6 +267,7 @@ pub fn reservation_create(s: &mut DesiredState, r: Reservation) -> EResult {
 
 pub fn reservation_replace(s: &mut DesiredState, mac: &str, r: Reservation) -> EResult {
     let key = mac_key(mac)?;
+    same_key("reservation", &key, &mac_key(&r.mac)?)?;
     let d = dhcp_mut(s)?;
     let i = d
         .reservations
@@ -290,6 +311,7 @@ pub fn forward_create(s: &mut DesiredState, p: PortForward) -> EResult {
 }
 
 pub fn forward_replace(s: &mut DesiredState, id: &str, p: PortForward) -> EResult {
+    same_key("port forward", id, &forward_id(&p))?;
     let i = s
         .nat
         .port_forwards
@@ -350,4 +372,69 @@ pub fn outbound_delete(s: &mut DesiredState, i: usize) -> EResult {
     }
     s.nat.outbound_mappings.remove(i);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> DesiredState {
+        let mut s: DesiredState =
+            serde_json::from_str(include_str!("../../tests/golden/desired-state.json")).unwrap();
+        s.dns.zones.push(DnsZone {
+            name: "apps.example.test".into(),
+            kind: ZoneKind::Redirect,
+            ips: vec!["10.99.0.40".parse().unwrap()],
+            description: None,
+        });
+        s
+    }
+
+    #[test]
+    fn replace_never_renames() {
+        let mut s = state();
+        let h = s.dns.host_overrides[0].clone();
+        let mut renamed = h.clone();
+        renamed.host = "other-name".into();
+        let e = host_replace(&mut s, &h.fqdn(), renamed).unwrap_err();
+        assert_eq!((e.status, e.error.as_str()), (422, "key_mismatch"));
+        host_replace(&mut s, &h.fqdn().to_uppercase(), h.clone()).unwrap();
+
+        let mut z = s.dns.zones[0].clone();
+        z.name = "elsewhere.example.test".into();
+        assert_eq!(
+            zone_replace(&mut s, "apps.example.test", z)
+                .unwrap_err()
+                .error,
+            "key_mismatch"
+        );
+
+        let r = s.dhcp.as_ref().unwrap().reservations[0].clone();
+        let mut r2 = r.clone();
+        r2.mac = "aa:bb:cc:99:99:99".into();
+        assert_eq!(
+            reservation_replace(&mut s, &r.mac.to_uppercase(), r2)
+                .unwrap_err()
+                .error,
+            "key_mismatch"
+        );
+        reservation_replace(&mut s, &r.mac.replace(':', "-"), r).unwrap();
+
+        let f = s.nat.port_forwards[0].clone();
+        let id = forward_id(&f);
+        let mut f2 = f.clone();
+        f2.external_port = f.external_port.wrapping_add(1).max(1);
+        assert_eq!(
+            forward_replace(&mut s, &id, f2).unwrap_err().error,
+            "key_mismatch"
+        );
+        if let Some(o) = s.dns.domain_overrides.first().cloned() {
+            let mut o2 = o.clone();
+            o2.domain = "renamed.example.test".into();
+            assert_eq!(
+                domain_replace(&mut s, &o.domain, o2).unwrap_err().error,
+                "key_mismatch"
+            );
+        }
+    }
 }

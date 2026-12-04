@@ -284,17 +284,35 @@ pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     if any(&|p| p.starts_with("etc/chrony/")) {
         a.push(cmd(&["systemctl", "try-restart", "chrony.service"]));
     }
-    if any(&|p| p == "etc/systemd/system/panoptikon-gw-api.service") {
-        a.push(cmd(&[
-            "systemctl",
-            "try-restart",
-            "panoptikon-gw-api.service",
-        ]));
-    }
     if any(&|p| p.starts_with("etc/ppp/peers/") || p.starts_with("etc/systemd/system/ppp@")) {
         a.push(cmd(&["systemctl", "try-restart", "ppp@wan.service"]));
     }
+    a.extend(api_restart(paths));
     a
+}
+
+/// The management API's own unit changed: restart it a few seconds later
+/// from a transient timer, never synchronously. A synchronous restart would
+/// kill the API process (and the helper connection) in the middle of the
+/// request that caused the apply, so the client would never get its
+/// transaction id. Failed helper instances are cleared on the way.
+pub fn api_restart(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
+    if !paths
+        .iter()
+        .any(|p| p == "etc/systemd/system/panoptikon-gw-api.service")
+    {
+        return Vec::new();
+    }
+    let cmd = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    vec![cmd(&[
+        "systemd-run",
+        "--on-active=3",
+        "--collect",
+        "--quiet",
+        "/bin/sh",
+        "-c",
+        "systemctl try-restart panoptikon-gw-api.service; systemctl reset-failed 'panoptikon-gw-priv@*.service' || true",
+    ])]
 }
 
 fn run_actions(root: &Path, paths: &BTreeSet<String>) -> Result<()> {
@@ -702,6 +720,37 @@ pub fn confirm(root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_unit_change_restarts_the_api_later_never_inline() {
+        let paths: BTreeSet<String> = [
+            "etc/systemd/system/panoptikon-gw-api.service".to_string(),
+            "etc/sysusers.d/panoptikon-gw.conf".to_string(),
+            "etc/tmpfiles.d/panoptikon-gw.conf".to_string(),
+        ]
+        .into();
+        let lines: Vec<String> = actions_for(&paths).iter().map(|v| v.join(" ")).collect();
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with("systemctl") && l.contains("panoptikon-gw-api")),
+            "{lines:?}"
+        );
+        let deferred = lines
+            .iter()
+            .find(|l| l.starts_with("systemd-run --on-active="))
+            .expect("deferred restart");
+        assert!(deferred.contains("try-restart panoptikon-gw-api.service"));
+        assert!(deferred.contains("reset-failed"));
+        let sysusers = lines.iter().position(|l| l == "systemd-sysusers").unwrap();
+        let tmpfiles = lines
+            .iter()
+            .position(|l| l.contains("systemd-tmpfiles"))
+            .unwrap();
+        assert!(sysusers < tmpfiles, "users before tmpfiles: {lines:?}");
+        let other: BTreeSet<String> = ["etc/nftables.conf".to_string()].into();
+        assert!(api_restart(&other).is_empty());
+    }
 
     #[test]
     fn templates_are_not_installable() {
