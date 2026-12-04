@@ -283,7 +283,7 @@ export async function gatewayRequest<T>(
       cache: "no-store",
       signal: controller.signal,
       headers: {
-        ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(init.method && init.method !== "GET" ? { "Content-Type": "application/json" } : {}),
         ...(init.headers ?? {}),
       },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
