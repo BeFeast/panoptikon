@@ -135,16 +135,30 @@ fn lock(store: &Store) -> SResult<File> {
         .write(true)
         .open(store.dir().join("protocol.lock"))
         .map_err(|e| StoreError::internal(e.into()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::new(
-            409,
-            "change_in_progress",
-            "A gateway write is already in progress.",
-        )),
-        Err(std::fs::TryLockError::Error(e)) => Err(StoreError::internal(e.into())),
+    // Writes are short; the previous request often still holds the lock for
+    // its receipt and export steps when the next one (e.g. a confirm right
+    // after a submit) arrives. Wait briefly before reporting a conflict.
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(StoreError::new(
+                    409,
+                    "change_in_progress",
+                    "A gateway write is already in progress.",
+                ))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(StoreError::internal(e.into())),
+        }
     }
 }
+
+/// How long a write waits for the protocol lock before answering 409.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn key_id(caller: &store::Caller, key: &str) -> SResult<String> {
     if !(16..=128).contains(&key.len())
