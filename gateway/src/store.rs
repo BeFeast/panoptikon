@@ -393,13 +393,15 @@ pub fn redacted_diff(a: &DesiredState, b: &DesiredState) -> String {
     crate::diff::diff(&redact(a), &redact(b))
 }
 
+/// IPv4 addresses of the host: `(nic, address, prefix)`.
+pub type HostAddrs = Vec<(String, std::net::Ipv4Addr, u8)>;
+/// Result of reading them; `Err` = verification failed.
+pub type AddrCheck = std::result::Result<HostAddrs, String>;
+
 /// Verdict of the LAN check. `addrs`: `None` = check skipped (scratch root
 /// without addresses); `Some(Err)` = live verification failed, which refuses
 /// (fail closed); `Some(Ok(list))` = the configured IPv4 addresses.
-pub fn lan_verdict(
-    addrs: Option<std::result::Result<Vec<(String, std::net::Ipv4Addr, u8)>, String>>,
-    s: &DesiredState,
-) -> Option<String> {
+pub fn lan_verdict(addrs: Option<AddrCheck>, s: &DesiredState) -> Option<String> {
     let nic = s.interfaces().lan_nic;
     match addrs? {
         Err(e) => Some(format!(
@@ -846,9 +848,7 @@ impl Store {
     /// `<root>/.panoptikon-gw-lan-addrs` with lines `nic address/prefix`, or
     /// one line `!fail` to simulate a failed verification; without that file
     /// the check is skipped (`None`).
-    fn host_addrs(
-        &self,
-    ) -> Option<std::result::Result<Vec<(String, std::net::Ipv4Addr, u8)>, String>> {
+    fn host_addrs(&self) -> Option<AddrCheck> {
         if self.live() {
             let r = cmd::run(
                 &cmd::argv(&["ip", "-j", "-4", "addr", "show"]),

@@ -259,7 +259,7 @@ async fn writes_go_through_apply_confirm_and_rollback() {
     assert_eq!(r.headers()["x-panoptikon-generation"], "1");
     assert_eq!(etag1, store::etag(&base_state));
     let state: DesiredState = r.json().await.unwrap();
-    assert_eq!(state, base_state);
+    assert_eq!(state, store::redact(&base_state));
 
     // PUT without If-Match: 428; with a stale one: 412.
     let mut changed = state.clone();
