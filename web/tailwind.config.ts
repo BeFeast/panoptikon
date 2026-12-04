@@ -72,6 +72,10 @@ const config: Config = {
           "primary-hover": "#3672f0",
           "primary-press": "#1d4fd7",
           "primary-soft": "var(--mesh-primary-soft)",
+          // Status colours (health, diffs, verdicts), darker in the light theme.
+          ok: "rgb(var(--mesh-ok) / <alpha-value>)",
+          warn: "rgb(var(--mesh-warn) / <alpha-value>)",
+          bad: "rgb(var(--mesh-bad) / <alpha-value>)",
         },
       },
       borderRadius: {

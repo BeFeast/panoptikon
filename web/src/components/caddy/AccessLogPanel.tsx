@@ -47,7 +47,17 @@ function RequestChart({ minutes }: { minutes: CaddyMinuteStats[] }) {
   );
 }
 
-export function AccessLogPanel({ hostId }: { hostId: string }) {
+export function AccessLogPanel({
+  hostId,
+  lineLimit = 50,
+  detailed = false,
+}: {
+  hostId: string;
+  /** Most recent lines to list. */
+  lineLimit?: number;
+  /** Full-width view: client IP and size columns, taller list. */
+  detailed?: boolean;
+}) {
   const [logs, setLogs] = useState<CaddyHostLogs | null>(null);
 
   const load = useCallback(async () => {
@@ -94,15 +104,18 @@ export function AccessLogPanel({ hostId }: { hostId: string }) {
             <p className="text-xs text-mesh-text-dim tabular-nums">
               {totals?.count} requests · {totals?.s4xx} 4xx · {totals?.s5xx} 5xx
             </p>
-            <div className="max-h-56 overflow-auto font-mono text-[11px]">
-              {logs.lines.slice(0, 50).map((l, i) => (
-                <div key={i} className="flex gap-2 whitespace-nowrap text-mesh-text-dim">
+            <div className={`${detailed ? "max-h-[32rem]" : "max-h-56"} overflow-auto font-mono text-[11px]`} data-testid="access-log-lines">
+              {logs.lines.slice(0, lineLimit).map((l, i) => (
+                <div key={i} className="flex gap-2 whitespace-nowrap text-mesh-text-dim" data-testid="access-log-line">
                   <span className="text-mesh-text-mute">{new Date(l.ts * 1000).toLocaleTimeString()}</span>
                   <span style={{ color: l.status >= 500 ? SERVER : l.status >= 400 ? CLIENT : l.status >= 300 ? REDIRECT : OK }}>
                     {l.status}
                   </span>
                   <span>{l.method}</span>
+                  {detailed && <span className="w-28 shrink-0 truncate text-mesh-text-mute">{l.remote_ip}</span>}
+                  {detailed && l.host && <span className="shrink-0 text-mesh-text-mute">{l.host}</span>}
                   <span className="truncate text-mesh-text">{l.uri}</span>
+                  {detailed && <span className="tabular-nums text-mesh-text-mute">{l.size} B</span>}
                   <span className="ml-auto tabular-nums">{l.duration_ms.toFixed(0)} ms</span>
                 </div>
               ))}

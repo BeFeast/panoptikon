@@ -1796,6 +1796,8 @@ export interface CaddyHostRevision {
   diff: string;
   created_at: string;
   restorable: boolean;
+  /** Definition before this change (null on create). */
+  before?: CaddyProxyHost | null;
 }
 
 export interface CaddyImportCoverageRow {

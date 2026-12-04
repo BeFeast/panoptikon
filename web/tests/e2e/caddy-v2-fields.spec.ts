@@ -22,6 +22,7 @@ test.describe("Caddy proxy host v2 fields", () => {
     });
     await page.reload();
     await expect(page.getByTestId("host-title")).toHaveText(domain, { timeout: 15000 });
+    await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.locator("#aliases")).toHaveValue(alias);
     await expect(page.locator("#hsts")).toBeChecked();
     await expect(page.locator("#hsts-subdomains")).toBeChecked();

@@ -155,21 +155,15 @@ test.describe("Import from NPM", () => {
 
   test("mark an imported host reviewed", async ({ page }) => {
     let reviewed = false;
-    const putBodies: Record<string, unknown>[] = [];
+    const applied: Record<string, unknown>[] = [];
     await page.route("**/api/v1/caddy/proxy-hosts", (route: Route) =>
       route.request().method() === "GET"
         ? route.fulfill({ json: [importedHost(!reviewed)] })
         : route.fallback(),
     );
-    await page.route("**/api/v1/caddy/proxy-hosts/npm-row-1", async (route: Route) => {
-      if (route.request().method() === "PUT") {
-        putBodies.push(route.request().postDataJSON());
-        reviewed = true;
-        await route.fulfill({ json: importedHost(false) });
-      } else {
-        await route.fulfill({ json: importedHost(!reviewed) });
-      }
-    });
+    await page.route("**/api/v1/caddy/proxy-hosts/npm-row-1", (route: Route) =>
+      route.fulfill({ json: importedHost(!reviewed) }),
+    );
     await page.route("**/api/v1/caddy/test", (route: Route) =>
       route.fulfill({
         json: {
@@ -179,20 +173,49 @@ test.describe("Import from NPM", () => {
         },
       }),
     );
+    // Edits go through the shared change workflow: dry run (plan), then apply.
+    await page.route("**/api/v1/ingress/changes", async (route: Route) => {
+      const body = route.request().postDataJSON();
+      const plan = {
+        title: "Edit x.example.com", summary: "1 field", host_ids: ["npm-row-1"],
+        fields: [{ host: "x.example.com", field: "needs_review", before: true, after: false }],
+        diff: "", routes_changed: 0, confirm_timeout_secs: 120,
+      };
+      if (body.dry_run) return route.fulfill({ json: { plan, change: null } });
+      applied.push(body);
+      reviewed = true;
+      const now = new Date().toISOString();
+      await route.fulfill({
+        json: {
+          plan,
+          change: {
+            id: "chg-e2e", module: "ingress", target: "x.example.com", op: "update", title: plan.title,
+            summary: plan.summary, status: "confirmed", resolved_by: "operator", result: "confirmed",
+            host_ids: plan.host_ids, steps: [], fields: plan.fields, diff: "", confirm_timeout_secs: 120,
+            created_at: now, deadline: null, resolved_at: now, remaining_ms: null, server_time: now,
+          },
+        },
+      });
+    });
     await openCaddy(page);
     const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
     await expect(row.getByTestId("badge-needs-review")).toBeVisible({ timeout: 15000 });
     await row.getByRole("button", { name: "Edit x.example.com" }).click();
+    await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.getByTestId("npm-advanced-config")).toContainText("proxy_read_timeout 3600s;", { timeout: 15000 });
     await page.locator("#needs-review").click();
-    await page.getByRole("button", { name: "Update" }).click();
-    await page.getByRole("button", { name: "Save & push" }).click();
-    await expect.poll(() => putBodies.length).toBe(1);
-    expect(putBodies[0].needs_review).toBe(false);
-    // The full definition is sent (PUT replaces), not just the edited fields.
-    expect(putBodies[0].tags).toEqual(["npm"]);
-    expect(putBodies[0].upstream_read_timeout_ms).toBe(3600000);
-    expect(putBodies[0].upstream_write_timeout_ms).toBe(3600000);
+    await page.getByTestId("apply-open").click();
+    const dialog = page.getByTestId("apply-change-dialog");
+    await expect(dialog).toBeVisible({ timeout: 15000 });
+    await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect.poll(() => applied.length).toBe(1);
+    const host = applied[0].host as Record<string, unknown>;
+    expect(applied[0].op).toBe("update");
+    expect(host.needs_review).toBe(false);
+    // The full definition is sent (update replaces), not just the edited fields.
+    expect(host.tags).toEqual(["npm"]);
+    expect(host.upstream_read_timeout_ms).toBe(3600000);
+    expect(host.upstream_write_timeout_ms).toBe(3600000);
     await openCaddy(page);
     await expect(
       page.getByTestId("host-row").filter({ hasText: "x.example.com" }).getByTestId("badge-needs-review"),

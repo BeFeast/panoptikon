@@ -89,6 +89,9 @@
     --mesh-text-mute: 93 119 153;
     --mesh-text-faint: 58 82 120;
     --mesh-accent: 56 189 248;
+    --mesh-ok: 74 222 128;
+    --mesh-warn: 251 191 36;
+    --mesh-bad: 251 113 133;
     --mesh-primary: 37 99 235;
     --mesh-primary-soft: rgba(37, 99, 235, 0.16);
     --page-grid: rgba(96, 144, 212, 0.06);
@@ -157,6 +160,9 @@
     --mesh-text-mute: 95 113 144;
     --mesh-text-faint: 138 154 179;
     --mesh-accent: 2 132 199;
+    --mesh-ok: 21 128 61;
+    --mesh-warn: 161 98 7;
+    --mesh-bad: 190 18 60;
     --mesh-primary: 37 99 235;
     --mesh-primary-soft: rgba(37, 99, 235, 0.10);
     --page-grid: rgba(40, 70, 120, 0.05);
