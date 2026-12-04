@@ -116,4 +116,21 @@ test.describe("Gateway DHCP", () => {
     await expect(page.getByTestId("reservation-row-02:00:00:00:00:10")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("reservation-row-02:00:00:00:0a:0d")).toHaveCount(0);
   });
+
+  test("changing the MAC of a reservation is one desired-state change (replace never renames)", async ({ page }) => {
+    const mock = await openGateway(page, "/gateway/dhcp");
+    await page.getByRole("button", { name: "Edit printer" }).click();
+    const sheet = page.getByTestId("reservation-sheet");
+    await sheet.locator("#res-mac").fill("02:00:00:00:00:12");
+    await sheet.getByRole("button", { name: "Save & apply" }).click();
+    await expectPending(page);
+    const writes = mock.writes();
+    expect(writes.map((w) => `${w.method} ${w.path}`)).toEqual(["PUT /desired-state"]);
+    expect(writes[0].ifMatch).toBeTruthy();
+    await confirmPending(page);
+    await page.reload();
+    await expect(page.getByTestId("reservation-row-02:00:00:00:00:12")).toContainText("192.0.2.11", { timeout: 15_000 });
+    await expect(page.getByTestId("reservation-row-02:00:00:00:00:11")).toHaveCount(0);
+  });
 });
+

@@ -312,6 +312,10 @@ export function describeError(e: unknown): { message: string; details: string[] 
           ? "The gateway state changed since this page loaded. Reload and try again."
           : e.code === "protected_field"
             ? "This field can only be changed with the gateway CLI."
+            : e.code === "store_write_failed"
+              ? `${e.message} The gateway already rolled the change back.`
+              : e.code === "already_exists"
+                ? `${e.message} Edit the existing entry instead.`
             : e.status === 403
               ? "Your role may not change the gateway."
               : e.message;
@@ -477,7 +481,7 @@ export interface ResourceEditor<T> {
 }
 
 export function useResourceEditor<T>(resource: GatewayResource, keyOf: (item: T) => string): ResourceEditor<T> {
-  const { write, stage } = useGatewayTx();
+  const { write, writeOps, stage } = useGatewayTx();
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<"create" | "edit">("create");
   const [original, setOriginal] = useState<T | null>(null);
@@ -521,7 +525,14 @@ export function useResourceEditor<T>(resource: GatewayResource, keyOf: (item: T)
       setSaving(true);
       setError(null);
       try {
-        await write({ resource, action, key, value }, `${mode === "create" ? "Add" : "Edit"} ${noun.toLowerCase()} ${label}`);
+        const what = `${mode === "create" ? "Add" : "Edit"} ${noun.toLowerCase()} ${label}`;
+        if (action === "replace" && key && key.toLowerCase() !== label.toLowerCase()) {
+          // The key changed (rename): a fine-grained PUT never renames
+          // (`422 key_mismatch`), so send it as one desired-state change.
+          await writeOps([{ resource, action, key, value, label }], `${what} (was ${key})`);
+        } else {
+          await write({ resource, action, key, value }, what);
+        }
         setOpen(false);
       } catch (e) {
         setError(describeError(e));

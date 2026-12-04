@@ -15,7 +15,7 @@ test.describe("Gateway transactions", () => {
   });
 
   test("pending banner survives reload and navigation; confirm from another page", async ({ page }) => {
-    await openGateway(page, "/gateway/port-forwards");
+    const mock = await openGateway(page, "/gateway/port-forwards");
     await page.getByTestId("add-port-forward").click();
     const sheet = page.getByTestId("port-forward-sheet");
     await sheet.locator("#pf-ext").fill("8080");
@@ -33,6 +33,9 @@ test.describe("Gateway transactions", () => {
     await shot(page, "gateway-banner-on-dashboard");
 
     await confirmPending(page);
+    // The decision names the transaction the banner showed.
+    const confirmReq = mock.requests.find((r) => r.path === "/confirm")!;
+    expect(confirmReq.body).toEqual({ transaction_id: mock.generations[mock.generations.length - 1].transaction_id });
     await page.goto("/gateway/port-forwards");
     await expect(page.getByTestId("forward-row-tcp-8080")).toBeVisible({ timeout: 15_000 });
   });
@@ -66,6 +69,9 @@ test.describe("Gateway transactions", () => {
     expect(writes[0].method).toBe("PUT");
     expect(writes[0].path).toBe("/desired-state");
     expect(writes[0].ifMatch).toMatch(/^".+"$/);
+    // Redacted fields go back as `<redacted>` (keeps the stored value); protected parts unchanged.
+    expect(writes[0].body.host.wan_monitor.alert_command).toBe("<redacted>");
+    expect(writes[0].body.lan).toEqual({ pfsense_nic: "lan0", address: "192.0.2.1", prefix: 24 });
     await expect(page.getByTestId("gw-staged-panel")).toHaveCount(0);
 
     await confirmPending(page);
@@ -85,5 +91,60 @@ test.describe("Gateway transactions", () => {
     await expect(page.getByRole("tooltip")).toContainText("read-only");
     await shot(page, "gateway-read-only");
     await expect(banner(page)).toHaveCount(0);
+  });
+
+  test("a change started with the gateway CLI is decided there: no buttons, edits locked", async ({ page }) => {
+    const mock = await openGateway(page, "/gateway/dns");
+    await expect(page.getByTestId("host-row-nas.home.example")).toBeVisible({ timeout: 15_000 });
+    mock.startCliTransaction();
+    await page.reload();
+    const b = banner(page);
+    await expect(b).toHaveAttribute("data-state", "pending-local", { timeout: 15_000 });
+    await expect(b).toContainText("Change started on the gateway itself");
+    await expect(b.getByRole("button", { name: "Confirm" })).toHaveCount(0);
+    await expect(b.getByRole("button", { name: "Roll back" })).toHaveCount(0);
+    await expect(page.getByTestId("add-host-override")).toBeDisabled();
+    await shot(page, "gateway-cli-transaction");
+    expect(mock.writes()).toHaveLength(0);
+  });
+
+  test("transaction_mismatch: the banner switches to the transaction that is really pending", async ({ page }) => {
+    const mock = await openGateway(page, "/gateway/port-forwards");
+    await page.getByTestId("add-port-forward").click();
+    const sheet = page.getByTestId("port-forward-sheet");
+    await sheet.locator("#pf-ext").fill("8081");
+    await sheet.locator("#pf-target").fill("192.0.2.26");
+    await sheet.getByRole("button", { name: "Save & apply" }).click();
+    await expectPending(page);
+    const otherId = mock.replacePendingId();
+
+    await banner(page).getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByText("Another change is pending now")).toBeVisible();
+    await expect(banner(page)).toContainText("by other-user", { timeout: 15_000 });
+    await expect(banner(page)).toHaveAttribute("data-state", "pending");
+    await confirmPending(page);
+    const confirms = mock.requests.filter((r) => r.path === "/confirm").map((r) => r.body.transaction_id);
+    expect(confirms).toHaveLength(2);
+    expect(confirms[0]).not.toBe(otherId);
+    expect(confirms[1]).toBe(otherId);
+  });
+
+  test("store_write_failed: shown as failed and already rolled back", async ({ page }) => {
+    const mock = await openGateway(page, "/gateway/port-forwards");
+    await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible({ timeout: 15_000 });
+    mock.failNextWriteWithStoreError();
+    await page.getByTestId("add-port-forward").click();
+    const sheet = page.getByTestId("port-forward-sheet");
+    await sheet.locator("#pf-ext").fill("9000");
+    await sheet.locator("#pf-target").fill("192.0.2.27");
+    await sheet.getByRole("button", { name: "Save & apply" }).click();
+    await expect(sheet.getByTestId("gw-form-error")).toContainText("already rolled the change back");
+    const b = banner(page);
+    await expect(b).toHaveAttribute("data-state", "failed");
+    await expect(b).toContainText("could not record the new generation");
+    await shot(page, "gateway-store-write-failed");
+    await page.reload();
+    await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("forward-row-tcp-9000")).toHaveCount(0);
   });
 });

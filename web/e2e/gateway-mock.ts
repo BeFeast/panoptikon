@@ -37,7 +37,7 @@ interface Pending {
   deadline: number;
   by: string;
   actor: string | null;
-  source: "api";
+  source: "api" | "cli";
   state_diff: string;
   rendered_diff: string;
 }
@@ -61,6 +61,8 @@ interface Gen {
 export function seedState(): any {
   return {
     schema_version: 1,
+    // The gateway always returns the alert command redacted; sending `<redacted>` back keeps it.
+    host: { interfaces: { wan_nic: "wan0", lan_nic: "lan0" }, wan_monitor: { alert_command: "<redacted>", secondary_ip: null, consecutive: 3 } },
     source: { kind: "pfsense", pfsense_config_version: "23.3", config_sha256: "0".repeat(64), api_cross_checked: [], warnings: [] },
     system: { hostname: "gw", domain: "home.example" },
     wan: {
@@ -245,6 +247,50 @@ export class GatewayMock {
   generations: Gen[] = [];
   requests: MockRequest[] = [];
   private txSeq = 0;
+  private failNext: string | null = null;
+
+  /** Make the next accepted write fail with `502 store_write_failed` (state unchanged). */
+  failNextWriteWithStoreError() {
+    this.failNext = "store_write_failed";
+  }
+
+  /** A transaction started with the CLI on the gateway (decided there only). */
+  startCliTransaction(): string {
+    const created = now();
+    const generation = Math.max(...this.generations.map((g) => g.generation)) + 1;
+    this.pending = {
+      id: `cli-${++this.txSeq}-${created}`,
+      generation,
+      created,
+      deadline: created + 300,
+      by: "cli:root",
+      actor: null,
+      source: "cli",
+      state_diff: "~ wan.mtu: 1492 -> 1480",
+      rendered_diff: "",
+    };
+    this.generations.push({
+      generation, created, by: "cli:root", actor: null, source: "cli", restored_from: null,
+      transaction_id: this.pending.id, deadline: this.pending.deadline, status: "pending",
+      current: false, etag: this.etag(this.state), summary: "~ wan.mtu: 1492 -> 1480", reason: null,
+    });
+    this.before = clone(this.state);
+    return this.pending.id;
+  }
+
+  /** `/transactions` answer frozen until the next decision (makes a stale id deterministic). */
+  private frozenList: any = null;
+
+  /** Another client replaced the pending transaction (the UI still shows the old id). */
+  replacePendingId(): string {
+    this.frozenList = this.transactionList();
+    const p = this.pending!;
+    const gen = this.generations.find((g) => g.transaction_id === p.id)!;
+    p.id = `tx-${++this.txSeq}-other`;
+    p.actor = "other-user";
+    gen.transaction_id = p.id;
+    return p.id;
+  }
 
   constructor(private opts: MockOptions = {}) {
     this.state = seedState();
@@ -297,6 +343,10 @@ export class GatewayMock {
 
   private apply(next: any, query: URLSearchParams, op: string): { status: number; body: any } {
     if (this.pending) return { status: 409, body: { error: "transaction_pending", message: "Another transaction waits for confirm or rollback." } };
+    if (this.failNext) {
+      this.failNext = null;
+      return { status: 502, body: { error: "store_write_failed", message: "The gateway could not record the new generation." } };
+    }
     for (const key of Object.keys(COLLECTIONS)) {
       const c = COLLECTIONS[key];
       c.set(next, [...c.get(next)].sort(c.sort));
@@ -360,6 +410,15 @@ export class GatewayMock {
     };
   }
 
+  private transactionList() {
+    return clone({
+      current_generation: this.generations.find((g) => g.current)?.generation ?? null,
+      etag: this.etag(this.confirmedState()),
+      pending: this.pending,
+      generations: [...this.generations].reverse(),
+    });
+  }
+
   handle(method: string, path: string, query: URLSearchParams, ifMatch: string | null, body: any): { status: number; body: any; headers?: Record<string, string> } {
     this.tick();
     const nf = { status: 404, body: { error: "not_found", message: `No such item: ${path}` } };
@@ -386,15 +445,7 @@ export class GatewayMock {
             },
           };
         case "/transactions":
-          return {
-            status: 200,
-            body: {
-              current_generation: this.generations.find((g) => g.current)?.generation ?? null,
-              etag: this.etag(this.confirmedState()),
-              pending: this.pending,
-              generations: [...this.generations].reverse(),
-            },
-          };
+          return { status: 200, body: this.frozenList ?? this.transactionList() };
         case "/desired-state": {
           const s = this.confirmedState();
           return { status: 200, body: s, headers: { ETag: this.etag(s) } };
@@ -428,15 +479,23 @@ export class GatewayMock {
       return nf;
     }
 
+    if (method === "POST" && (path === "/confirm" || path === "/rollback")) {
+      this.frozenList = null;
+      if (!body || typeof body.transaction_id !== "string")
+        return { status: 400, body: { error: "bad_request", message: "transaction_id is required" } };
+      if (!this.pending) return { status: 409, body: { error: "no_pending_transaction", message: "Nothing pending." } };
+      if (this.pending.source === "cli")
+        return { status: 409, body: { error: "local_transaction", message: "Started with the CLI on the gateway; decide it there." } };
+      if (body.transaction_id !== this.pending.id)
+        return { status: 409, body: { error: "transaction_mismatch", message: `Pending transaction is ${this.pending.id}.` } };
+    }
     if (method === "POST" && path === "/confirm") {
-      if (!this.pending) return { status: 409, body: { error: "no_pending_transaction", message: "Nothing to confirm." } };
-      const p = this.pending;
+      const p = this.pending!;
       this.finish("confirmed", null);
       return { status: 200, body: { transaction_id: p.id, generation: p.generation, status: "confirmed" } };
     }
     if (method === "POST" && path === "/rollback") {
-      if (!this.pending) return { status: 409, body: { error: "no_pending_transaction", message: "Nothing to roll back." } };
-      const p = this.pending;
+      const p = this.pending!;
       this.finish("rolled_back", "Rolled back by admin.");
       return { status: 200, body: { transaction_id: p.id, generation: p.generation, status: "rolled_back", message: "Rolled back by admin." } };
     }
@@ -444,7 +503,15 @@ export class GatewayMock {
       if (!ifMatch) return { status: 428, body: { error: "if_match_required", message: "If-Match is required." } };
       if (this.pending) return { status: 409, body: { error: "transaction_pending", message: "Another transaction waits for confirm or rollback." } };
       if (ifMatch !== this.etag(this.state)) return { status: 412, body: { error: "etag_mismatch", message: "The state changed." } };
+      const prot: string[] = [];
+      if (body?.host?.wan_monitor?.alert_command !== "<redacted>") prot.push("host.wan_monitor.alert_command");
+      if (JSON.stringify(body?.lan) !== JSON.stringify(this.state.lan)) prot.push("lan");
+      if (prot.length) return { status: 422, body: { error: "protected_field", message: "Protected fields changed.", details: prot } };
       return this.apply(clone(body), query, "desired-state");
+    }
+    if (path === "/nat/outbound" || path.startsWith("/nat/outbound/")) {
+      if (!ifMatch) return { status: 428, body: { error: "if_match_required", message: "Outbound writes need If-Match." } };
+      return { status: 400, body: { error: "bad_request", message: "outbound writes are not mocked" } };
     }
 
     // Fine-grained collection writes.
@@ -457,7 +524,7 @@ export class GatewayMock {
     const op = base.slice(1).replace(/\//g, "-");
     if (path === base && method === "POST") {
       if (list.some((i) => c.key(i).toLowerCase() === c.key(body).toLowerCase()))
-        return { status: 422, body: { error: "invalid_state", message: "The desired state is invalid.", details: [`${c.key(body)} already exists`] } };
+        return { status: 409, body: { error: "already_exists", message: `${c.key(body)} already exists.` } };
       c.set(next, [...list, body]);
       return this.apply(next, query, op);
     }
@@ -470,9 +537,8 @@ export class GatewayMock {
       return this.apply(next, query, op);
     }
     if (method === "PUT") {
-      const newKey = c.key(body).toLowerCase();
-      if (newKey !== key && list.some((i) => c.key(i).toLowerCase() === newKey))
-        return { status: 422, body: { error: "invalid_state", message: "The desired state is invalid.", details: [`${c.key(body)} already exists`] } };
+      if (c.key(body).toLowerCase() !== key)
+        return { status: 422, body: { error: "key_mismatch", message: "Replace never renames: delete and create." } };
       c.set(next, list.map((item, i) => (i === idx ? body : item)));
       return this.apply(next, query, op);
     }

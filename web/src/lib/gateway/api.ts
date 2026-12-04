@@ -164,12 +164,14 @@ export async function fetchDesiredState(): Promise<GatewayResponse<DesiredState>
 
 // ─── Transactions ──────────────────────────────────────
 
-export async function confirmTransaction(): Promise<TransactionOutcome> {
-  return (await gwRequest<TransactionOutcome>("/confirm", { method: "POST" })).data;
+/** Keep the pending transaction the operator reviewed (`DecisionRequest`). */
+export async function confirmTransaction(transactionId: string): Promise<TransactionOutcome> {
+  return (await gwRequest<TransactionOutcome>("/confirm", { method: "POST", body: { transaction_id: transactionId } })).data;
 }
 
-export async function rollbackTransaction(): Promise<TransactionOutcome> {
-  return (await gwRequest<TransactionOutcome>("/rollback", { method: "POST" })).data;
+/** Roll back the pending transaction the operator reviewed (`DecisionRequest`). */
+export async function rollbackTransaction(transactionId: string): Promise<TransactionOutcome> {
+  return (await gwRequest<TransactionOutcome>("/rollback", { method: "POST", body: { transaction_id: transactionId } })).data;
 }
 
 export async function putDesiredState(

@@ -39,6 +39,8 @@ export interface TrackedTx {
   warnings: string[];
   by?: string;
   actor?: string | null;
+  /** `cli` = started on the gateway itself: decided there only (`409 local_transaction`). */
+  source?: "api" | "cli" | "restore";
 }
 
 export interface TxOutcome {
@@ -62,6 +64,8 @@ interface GatewayTxContextValue {
   editLock: string | null;
   setConfirmTimeout: (secs: number) => void;
   write: (w: ResourceWrite, label: string) => Promise<ApplyResult>;
+  /** Apply ops in one `PUT /desired-state` with If-Match (renames; replace never renames). */
+  writeOps: (ops: Omit<StagedOp, "id">[], label: string) => Promise<ApplyResult>;
   stage: (op: Omit<StagedOp, "id">) => void;
   unstage: (id: string) => void;
   clearStaged: () => void;
@@ -197,6 +201,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
             warnings: [],
             by: pending.by,
             actor: pending.actor,
+            source: pending.source,
           });
           setOutcome(null);
         } else if (current.deadline !== pending.deadline) {
@@ -268,6 +273,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
           warnings: res.warnings ?? [],
           by: res.transaction.by,
           actor: res.transaction.actor,
+          source: res.transaction.source,
         });
       } else if (res.status === "no_change") {
         toast.success("Saved — the rendered config did not change, nothing to confirm.");
@@ -280,13 +286,23 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
   );
 
   const handleWriteError = useCallback(
-    (e: unknown) => {
+    (e: unknown, label: string) => {
       if (e instanceof GatewayApiError) {
         if (e.status === 403) setForbidden(true);
         if (e.code === "transaction_pending") void refresh();
+        if (e.code === "store_write_failed") {
+          // The gateway could not record the change and already rolled it back.
+          settle({
+            status: "failed",
+            generation: trackedRef.current?.generation ?? 0,
+            label,
+            reason: `${e.message} The gateway already rolled the change back.`,
+            at: Math.floor(Date.now() / 1000),
+          });
+        }
       }
     },
-    [refresh],
+    [refresh, settle],
   );
 
   const write = useCallback(
@@ -297,7 +313,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
         onApplyResult(res, label);
         return res;
       } catch (e) {
-        handleWriteError(e);
+        handleWriteError(e, label);
         throw e;
       } finally {
         setBusy(null);
@@ -312,19 +328,44 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
   const unstage = useCallback((id: string) => setStaged((prev) => prev.filter((o) => o.id !== id)), []);
   const clearStaged = useCallback(() => setStaged([]), []);
 
+  // Read the current state (redacted fields stay `<redacted>`, which keeps
+  // them), apply the ops and send one PUT with If-Match.
+  const putOps = useCallback(
+    async (ops: Omit<StagedOp, "id">[], label: string) => {
+      const cur = await fetchDesiredState();
+      if (!cur.etag) throw new Error("The gateway did not return an ETag for the desired state.");
+      const next = applyOps(cur.data, ops.map((o, i) => ({ ...o, id: String(i) })));
+      const res = await putDesiredState(next, cur.etag, confirmTimeout);
+      onApplyResult(res, label);
+      return res;
+    },
+    [confirmTimeout, onApplyResult],
+  );
+
+  const writeOps = useCallback(
+    async (ops: Omit<StagedOp, "id">[], label: string) => {
+      setBusy("write");
+      try {
+        return await putOps(ops, label);
+      } catch (e) {
+        handleWriteError(e, label);
+        throw e;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [putOps, handleWriteError],
+  );
+
   const applyStaged = useCallback(async () => {
     if (staged.length === 0) return;
     setBusy("apply");
+    const label = staged.length === 1 ? staged[0].label : `${staged.length} staged changes`;
     try {
-      const cur = await fetchDesiredState();
-      if (!cur.etag) throw new Error("The gateway did not return an ETag for the desired state.");
-      const next = applyOps(cur.data, staged);
-      const label = staged.length === 1 ? staged[0].label : `${staged.length} staged changes`;
-      const res = await putDesiredState(next, cur.etag, confirmTimeout);
+      await putOps(staged, label);
       setStaged([]);
-      onApplyResult(res, label);
     } catch (e) {
-      handleWriteError(e);
+      handleWriteError(e, label);
       if (e instanceof GatewayApiError && e.status === 412) {
         toast.error("The gateway state changed while applying. Press Apply again to re-apply the staged edits on the new state.");
       } else {
@@ -334,47 +375,49 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setBusy(null);
     }
-  }, [staged, confirmTimeout, onApplyResult, handleWriteError]);
+  }, [staged, putOps, handleWriteError]);
 
-  const confirm = useCallback(async () => {
-    const cur = trackedRef.current;
-    setBusy("confirm");
-    try {
-      const out = await confirmTransaction();
-      settle({
-        status: out.status === "confirmed" ? "confirmed" : "rolled_back",
-        generation: out.generation,
-        label: cur?.label ?? "Gateway change",
-        reason: out.message ?? (out.status === "rolled_back" ? "Rolled back before the confirm arrived." : null),
-        at: Math.floor(Date.now() / 1000),
-      });
-    } catch (e) {
-      toast.error(`Confirm failed: ${e instanceof Error ? e.message : String(e)}`);
-      await refresh();
-    } finally {
-      setBusy(null);
-    }
-  }, [settle, refresh]);
-
-  const rollback = useCallback(async () => {
-    const cur = trackedRef.current;
-    setBusy("rollback");
-    try {
-      const out = await rollbackTransaction();
-      settle({
-        status: out.status === "confirmed" ? "confirmed" : "rolled_back",
-        generation: out.generation,
-        label: cur?.label ?? "Gateway change",
-        reason: out.message ?? "Rolled back on request.",
-        at: Math.floor(Date.now() / 1000),
-      });
-    } catch (e) {
-      toast.error(`Rollback failed: ${e instanceof Error ? e.message : String(e)}`);
-      await refresh();
-    } finally {
-      setBusy(null);
-    }
-  }, [settle, refresh]);
+  const decide = useCallback(
+    async (kind: "confirm" | "rollback") => {
+      const cur = trackedRef.current;
+      if (!cur) return;
+      setBusy(kind);
+      try {
+        const out = kind === "confirm" ? await confirmTransaction(cur.id) : await rollbackTransaction(cur.id);
+        settle({
+          status: out.status === "confirmed" ? "confirmed" : "rolled_back",
+          generation: out.generation,
+          label: cur.label,
+          reason:
+            out.message ??
+            (out.status === "rolled_back"
+              ? kind === "confirm"
+                ? "Rolled back before the confirm arrived."
+                : "Rolled back on request."
+              : null),
+          at: Math.floor(Date.now() / 1000),
+        });
+      } catch (e) {
+        const code = e instanceof GatewayApiError ? e.code : "";
+        if (code === "local_transaction") {
+          setTracked({ ...cur, source: "cli" });
+          toast.error("This change was started on the gateway itself; confirm or roll it back there.");
+        } else if (code === "transaction_mismatch") {
+          toast.error("Another change is pending now; the banner shows it.");
+        } else if (code === "store_write_failed") {
+          handleWriteError(e, cur.label);
+        } else {
+          toast.error(`${kind === "confirm" ? "Confirm" : "Rollback"} failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        await refresh();
+      } finally {
+        setBusy(null);
+      }
+    },
+    [settle, refresh, setTracked, handleWriteError],
+  );
+  const confirm = useCallback(() => decide("confirm"), [decide]);
+  const rollback = useCallback(() => decide("rollback"), [decide]);
 
   const setConfirmTimeout = useCallback((secs: number) => {
     setConfirmTimeoutState(secs);
@@ -397,6 +440,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
       editLock,
       setConfirmTimeout,
       write,
+      writeOps,
       stage,
       unstage,
       clearStaged,
@@ -406,7 +450,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
       dismissOutcome: () => setOutcome(null),
       refresh,
     }),
-    [access, canWrite, tracked, outcome, staged, confirmTimeout, clockOffset, busy, editLock, setConfirmTimeout, write, stage, unstage, clearStaged, applyStaged, confirm, rollback, refresh],
+    [access, canWrite, tracked, outcome, staged, confirmTimeout, clockOffset, busy, editLock, setConfirmTimeout, write, writeOps, stage, unstage, clearStaged, applyStaged, confirm, rollback, refresh],
   );
 
   return <GatewayTxContext.Provider value={value}>{children}</GatewayTxContext.Provider>;

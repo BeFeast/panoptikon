@@ -71,12 +71,13 @@ export function GatewayTxBanner() {
   if (tracked) {
     const remaining = tracked.deadline - (now / 1000 + clockOffset);
     const expired = remaining <= 0;
+    const local = tracked.source === "cli";
     return (
       <div
         role="status"
         aria-live="polite"
         data-testid="gateway-tx-banner"
-        data-state="pending"
+        data-state={local ? "pending-local" : "pending"}
         className="relative z-20 border-b border-status-warning/40 bg-mesh-surface-2 px-3 py-2.5 md:px-6"
       >
         <div className="mx-auto flex w-full max-w-[1700px] flex-col gap-2">
@@ -87,6 +88,14 @@ export function GatewayTxBanner() {
                 <p className="text-sm font-medium text-mesh-text">
                   {expired ? (
                     <>Confirm deadline passed — the gateway is rolling the change back…</>
+                  ) : local ? (
+                    <>
+                      Change started on the gateway itself — decide there (
+                      <span className="mono">panoptikon-gw confirm</span> or <span className="mono">rollback</span>) within{" "}
+                      <span data-testid="gateway-tx-countdown" className="mono tabular text-status-warning">
+                        {formatCountdown(remaining)}
+                      </span>
+                    </>
                   ) : (
                     <>
                       Change applied — confirm within{" "}
@@ -113,6 +122,8 @@ export function GatewayTxBanner() {
                 {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                 {open ? "Hide diff" : "Show diff"}
               </button>
+              {!local && (
+              <>
               <button
                 type="button"
                 className="btn btn-sm disabled:cursor-not-allowed disabled:opacity-50"
@@ -131,6 +142,8 @@ export function GatewayTxBanner() {
                 {busy === "confirm" ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
                 Confirm
               </button>
+              </>
+              )}
             </div>
           </div>
           {tracked.warnings.length > 0 && (
