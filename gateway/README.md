@@ -99,20 +99,38 @@ the configuration before the services start. The transaction is marked
 `rolling-back` and the next guard, boot or apply retries it.
 
 Boot recovery gates startup: `apply` also installs drop-ins
-(`Requires=`/`After=` the recovery unit) for nftables, unbound, dnsmasq,
-chrony and `ppp@wan`, and the recovery unit runs before `systemd-sysctl`.
-If recovery fails, those units do not start with candidate files: the WAN
-stays down (fail closed), no ruleset is loaded, and the gateway stays
-reachable over SSH on the LAN and on the hypervisor console. Every
+(`Requires=`/`After=` the recovery unit) for systemd-sysctl, nftables,
+unbound, dnsmasq, chrony and `ppp@wan`. If recovery fails, none of them
+start with candidate files: no candidate sysctls, the WAN stays down (fail
+closed), no ruleset is loaded, DHCP is down (static-address clients only),
+and the gateway stays reachable over SSH on the LAN from a host with a
+static address, and on the hypervisor console.
+
+Recovery never waits for the apply lock: it uses a non-blocking `flock`,
+and when the lock is held (an apply, confirm or guard is running and owns
+the transaction) it exits successfully at once. It only rolls back a
+transaction of an earlier boot (the kernel boot id is recorded in the
+transaction); within the same boot the watcher, the backstop and the next
+apply own it. `apply` starts the recovery unit (oneshot, `RemainAfterExit`)
+before it takes the lock, so restarts it issues while holding the lock
+never activate recovery. Every
 directory the journal creates and every removal is made durable (fsync of
 the parent, in dependency order). The confirmed inventory is the
 transaction's own `installed` list; `installed.json` only caches it.
 `confirm` after the deadline is refused under the lock, so a confirm queued
 behind a slow install never overrides the rollback. The runtime DHCP names
-file is snapshotted with every transaction that touches DNS and restored on
-rollback, then reconciled. `dhcp-event reconcile` waits at most 5 s for its
-lock (unbound's `ExecStartPre` ignores a failure; `apply` treats it as one),
-and a failed publish fails the script.
+are never restored from a snapshot: apply and rollback run `dhcp-event
+rebuild` (regenerate them from dnsmasq's live lease file under the
+configuration on disk) before restarting unbound, and `dhcp-event settle`
+after it (rebuild again and reload unbound if a DHCP event that was already
+running wrote a stale record). `rebuild` waits at most 5 s for the DHCP
+lock and fails the apply otherwise; `settle` (also unbound's
+`ExecStartPre`) never blocks: with the lock busy it schedules itself again
+15 s later. A failed publish fails the script.
+
+The confirmed inventory is the last confirmed transaction (`committed`,
+written by confirm and repaired before `current` moves on), so it survives a
+crash followed by a rolled-back candidate.
 
 Journals written by the first apply (up to 1fd0b13: a `decision` file, a
 `rolled-back` marker, `installed.json` as a bare array) are read as-is and

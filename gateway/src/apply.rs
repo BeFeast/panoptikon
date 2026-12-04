@@ -76,6 +76,20 @@ pub struct Tx {
     /// Was each affected unit active before the change (live root only)?
     #[serde(default)]
     pub services: BTreeMap<String, bool>,
+    /// Kernel boot id when the transaction started. Boot recovery only rolls
+    /// back transactions of an earlier boot; within the same boot the
+    /// watcher, the backstop and the next apply are responsible.
+    #[serde(default)]
+    pub boot_id: Option<String>,
+}
+
+/// Current kernel boot id (`PANOPTIKON_GW_BOOT_ID` overrides it for tests).
+pub fn boot_id() -> Option<String> {
+    std::env::var("PANOPTIKON_GW_BOOT_ID")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,16 +249,36 @@ fn write_inventory(root: &Path, tx: Option<&str>, paths: &BTreeSet<String>) -> R
 /// Paths installed by the last confirmed transaction. The commit record is
 /// the transaction itself (`state` = confirmed + `tx.json` `installed`);
 /// `installed.json` is a cache that may lag it after a crash.
+///
+/// `committed` names the last confirmed transaction and is written durably
+/// by confirm and repaired before `current` is replaced, so the inventory
+/// survives a crash after a confirm followed by a rolled-back candidate.
 fn installed_list(root: &Path) -> Vec<String> {
-    let inv = read_inventory(root);
-    if let Some(cur) = current_tx(root) {
-        if tx_state(root, &cur) == CONFIRMED && inv.tx.as_deref() != Some(cur.as_str()) {
-            if let Ok(t) = load_tx(root, &cur) {
-                return t.installed;
-            }
+    if let Some(id) = last_committed(root) {
+        if let Ok(t) = load_tx(root, &id) {
+            return t.installed;
         }
     }
-    inv.paths
+    read_inventory(root).paths
+}
+
+/// The last confirmed transaction: `current` if it is confirmed (covers a
+/// crash before `committed` was written), otherwise `committed`.
+fn last_committed(root: &Path) -> Option<String> {
+    if let Some(cur) = current_tx(root) {
+        if tx_state(root, &cur) == CONFIRMED {
+            return Some(cur);
+        }
+    }
+    std::fs::read_to_string(state_dir(root).join("committed"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && tx_state(root, s) == CONFIRMED)
+}
+
+/// Record the last confirmed transaction durably (caller holds the lock).
+fn write_committed(root: &Path, id: &str) -> Result<()> {
+    write_atomic(&state_dir(root).join("committed"), id.as_bytes(), 0o644)
 }
 
 fn fsync_dir(dir: &Path) -> Result<()> {
@@ -427,6 +461,23 @@ pub fn lock(root: &Path) -> Result<File> {
     Ok(f)
 }
 
+/// The apply lock if it is free right now; `None` if another process holds it.
+pub fn try_lock(root: &Path) -> Result<Option<File>> {
+    let dir = state_dir(root);
+    ensure_dir(&dir)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .context("opening the apply lock")?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("taking the apply lock"),
+    }
+}
+
 // ------------------------------------------------------------------ actions
 
 /// Units whose state an apply can change, with the paths that affect them.
@@ -531,14 +582,14 @@ fn change_kind(unit: &str, paths: &BTreeSet<String>, unbound_restart: bool) -> C
     }
 }
 
-/// Runtime DHCP registrations (outside the manifest). Snapshotted with every
-/// transaction that touches DNS, restored on rollback, then reconciled.
+/// Runtime DHCP registrations (outside the manifest). Never snapshotted:
+/// apply and rollback rebuild them from the live lease file.
 pub const RUNTIME_NAMES: &str = "var/lib/unbound/panoptikon/dhcp-dynamic.conf";
 
 fn touches_dns(paths: &BTreeSet<String>) -> bool {
     paths
         .iter()
-        .any(|p| p.starts_with("etc/unbound/") || p.ends_with("/dhcp-event"))
+        .any(|p| p.starts_with("etc/unbound/") || p.ends_with("/dhcp-event") || p == RUNTIME_NAMES)
 }
 
 fn cmd(v: &[&str]) -> Vec<String> {
@@ -569,16 +620,29 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     if any(&|p| p == "etc/hostname") {
         a.push(cmd(&["hostname", "-F", "/etc/hostname"]));
     }
-    // Runtime DHCP names that collide with configured ones go before unbound
-    // loads them again.
-    if any(&|p| p.starts_with("etc/unbound/") || p.ends_with("/dhcp-event") || p == RUNTIME_NAMES) {
-        a.push(cmd(&[
-            "sh",
-            "-c",
-            "[ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event reconcile",
-        ]));
+    // Runtime DHCP names are rebuilt from the live lease file against the
+    // configuration now on disk, before unbound loads them again.
+    if touches_dns(paths) {
+        a.push(cmd(&["sh", "-c", DHCP_REBUILD]));
     }
     a
+}
+
+/// Rebuild the runtime DHCP names (bounded lock wait; a failure fails apply).
+pub const DHCP_REBUILD: &str =
+    "[ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event rebuild";
+/// After unbound is back: rebuild again and reload unbound if a DHCP event
+/// that was already running wrote a stale record meanwhile; if the DHCP lock
+/// is busy, a deferred retry is scheduled (never blocks).
+pub const DHCP_SETTLE: &str =
+    "[ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event settle";
+
+fn settle_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
+    if touches_dns(paths) {
+        vec![cmd(&["sh", "-c", DHCP_SETTLE])]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Service actions for a set of changed paths, in a safe order: the firewall
@@ -595,6 +659,7 @@ pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<S
             (_, Change::Restart) => a.push(cmd(&["systemctl", "try-restart", u])),
         }
     }
+    a.extend(settle_actions(paths));
     a
 }
 
@@ -621,6 +686,7 @@ pub fn restore_actions(
             (None, _) => a.push(cmd(&["systemctl", "try-restart", u])),
         }
     }
+    a.extend(settle_actions(paths));
     a
 }
 
@@ -688,6 +754,12 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
             bail!("rendered tree fails validator {}:\n{e}", o.name);
         }
     }
+    // Boot recovery must be installed and active before the lock is taken
+    // (see ensure_recovery): restarts issued under the lock then never wait
+    // on it.
+    if arms_guards(opts) {
+        ensure_recovery().context("installing the boot recovery unit; nothing was changed")?;
+    }
     let lock = lock(root)?;
     if let Some(id) = current_tx(root) {
         migrate_legacy(root, &id)?;
@@ -735,23 +807,16 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         return Ok(ApplyResult::NothingToDo);
     }
 
-    // 3. Boot recovery must be in place before anything else happens.
-    if arms_guards(opts) {
-        ensure_recovery().context("installing the boot recovery unit; nothing was changed")?;
-    }
-
     // 4. Durable backup and service states.
     let created = now();
     let id = new_tx_id(root, created)?;
     let dir = tx_dir(root, &id);
     ensure_dir(&dir.join("backup"))?;
     let mut files = Vec::new();
-    let mut snapshot: Vec<&String> = changed.iter().collect();
-    let runtime = RUNTIME_NAMES.to_string();
-    if touches_dns(&changed) {
-        snapshot.push(&runtime);
-    }
-    for p in snapshot {
+    // The runtime DHCP names are not snapshotted: a rollback rebuilds them
+    // from dnsmasq's live lease file instead (see dhcp-event rebuild), so
+    // leases that changed during the pending window are kept as they are.
+    for p in &changed {
         let dst = root.join(p);
         let (link, link_bytes) = match read_link_exact(&dst) {
             Some((s, b)) => (s, b),
@@ -791,6 +856,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         files,
         installed: new_paths.iter().cloned().collect(),
         services,
+        boot_id: boot_id(),
     };
     write_atomic(
         &dir.join("tx.json"),
@@ -798,6 +864,11 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         0o600,
     )?;
     set_state(root, &id, INSTALLING)?;
+    // Before `current` moves on, the last confirmed transaction must be
+    // reachable through `committed` (repairs a crash after a confirm).
+    if let Some(prev) = last_committed(root) {
+        write_committed(root, &prev)?;
+    }
     write_atomic(&state_dir(root).join("current"), id.as_bytes(), 0o644)?;
 
     // 5. Arm the guards before touching anything.
@@ -882,6 +953,8 @@ fn recovery_unit_text() -> String {
 
 /// Units that must not start with candidate files when boot recovery fails.
 pub const GATED_UNITS: &[&str] = &[
+    // Candidate sysctls (ip_forward=1) must not load either.
+    "systemd-sysctl.service",
     "nftables.service",
     "unbound.service",
     "dnsmasq.service",
@@ -931,6 +1004,13 @@ fn ensure_recovery() -> Result<()> {
     if reload {
         run_actions(Path::new("/"), &[cmd(&["systemctl", "daemon-reload"])])?;
     }
+    // Activate it now, before the lock is taken (it stays active,
+    // RemainAfterExit), so later restarts of the gated units find their
+    // dependency satisfied and never start it while apply holds the lock.
+    run_actions(
+        Path::new("/"),
+        &[cmd(&["systemctl", "start", RECOVERY_UNIT])],
+    )?;
     let enabled = Command::new("systemctl")
         .args(["is-enabled", "--quiet", RECOVERY_UNIT])
         .status()
@@ -1042,13 +1122,28 @@ pub fn guard(root: &Path, id: &str) -> Result<()> {
 /// Boot recovery, before the gateway services start: roll back the current
 /// transaction if it was never confirmed.
 pub fn recover(root: &Path) -> Result<()> {
-    let _lock = lock(root)?;
+    // Never wait for the apply lock: at boot nobody holds it (flocks do not
+    // survive a reboot). If it is held, an apply, confirm, watcher or guard
+    // is running and owns the transaction; recovery is started then only as a
+    // dependency of a service restart that holder issued, and waiting would
+    // deadlock it. So: nothing to recover, succeed at once.
+    let Some(_lock) = try_lock(root)? else {
+        eprintln!("apply: recovery skipped: the apply lock is held by a running transaction");
+        return Ok(());
+    };
     let Some(id) = current_tx(root) else {
         return Ok(());
     };
     migrate_legacy(root, &id)?;
     let state = tx_state(root, &id);
     if !tx_dir(root, &id).exists() || !unresolved(&state) {
+        return Ok(());
+    }
+    // Started during the same boot (e.g. activated by apply itself): the
+    // transaction's guards own it.
+    let tx_boot = load_tx(root, &id).ok().and_then(|t| t.boot_id);
+    if tx_boot.is_some() && tx_boot == boot_id() {
+        eprintln!("apply: transaction {id} is {state} in this boot; its guards own it");
         return Ok(());
     }
     eprintln!("apply: transaction {id} was {state} at boot; rolling back");
@@ -1148,6 +1243,7 @@ pub fn confirm(root: &Path, tx: Option<&str>) -> Result<String> {
     // Commit record: the state file. The inventory is the transaction's own
     // `installed` list; installed.json only caches it (see installed_list).
     set_state(root, &id, CONFIRMED)?;
+    write_committed(root, &id)?;
     write_inventory(root, Some(&id), &t.installed.iter().cloned().collect())?;
     if is_live(root) {
         let _ = Command::new("systemctl")
@@ -1232,6 +1328,7 @@ mod tests {
         assert!(d.contains(&format!("\nRequires={RECOVERY_UNIT}\n")));
         assert!(d.contains(&format!("\nAfter={RECOVERY_UNIT}\n")));
         for u in [
+            "systemd-sysctl.service",
             "nftables.service",
             "ppp@wan.service",
             "unbound.service",
@@ -1248,6 +1345,33 @@ mod tests {
             boot_actions(&paths).is_empty(),
             "systemd-sysctl and nftables start after recovery"
         );
+    }
+
+    /// r3 F4: a rollback rebuilds the runtime DHCP names from the live lease
+    /// file (rebuild before the restart, settle after it); it does not
+    /// restore a snapshot.
+    #[test]
+    fn rollback_rebuilds_runtime_names_from_leases() {
+        let paths: BTreeSet<String> =
+            ["etc/unbound/unbound.conf.d/panoptikon.conf".to_string()].into();
+        let services: BTreeMap<String, bool> = [("unbound.service".to_string(), true)].into();
+        let a: Vec<String> = restore_actions(&paths, &services, true)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        let rebuild = a
+            .iter()
+            .position(|c| c.ends_with("dhcp-event rebuild"))
+            .unwrap();
+        let restart = a
+            .iter()
+            .position(|c| c == "systemctl restart unbound.service")
+            .unwrap();
+        let settle = a
+            .iter()
+            .position(|c| c.ends_with("dhcp-event settle"))
+            .unwrap();
+        assert!(rebuild < restart && restart < settle, "{a:?}");
     }
 
     #[test]
@@ -1297,9 +1421,10 @@ mod tests {
                 "systemctl daemon-reload",
                 "sh -c [ ! -f /etc/tmpfiles.d/panoptikon-gw.conf ] || systemd-tmpfiles --create /etc/tmpfiles.d/panoptikon-gw.conf",
                 "nft -f /etc/nftables.conf",
-                "sh -c [ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event reconcile",
+                "sh -c [ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event rebuild",
                 "systemctl try-restart unbound.service",
                 "systemctl try-restart ppp@wan.service",
+                "sh -c [ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event settle",
             ]
         );
     }
