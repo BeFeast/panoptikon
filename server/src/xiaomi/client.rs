@@ -16,10 +16,12 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 
+use super::ledger::LoginLedger;
 use super::types::*;
 
 /// Build the shared `reqwest::Client` for Xiaomi MiWiFi API calls.
@@ -99,11 +101,18 @@ impl LoginBackoff {
 #[derive(Clone)]
 pub struct XiaomiClient {
     base_url: String,
+    /// Router address the client was built for (budget and history key).
+    node_key: String,
     password: String,
     http: reqwest::Client,
     stok: Arc<RwLock<Option<StokToken>>>,
     /// Serializes logins (single-flight) and holds the failure backoff.
     login_gate: Arc<Mutex<LoginBackoff>>,
+    /// Daily login budget shared by every client of the registry.
+    ledger: Option<Arc<LoginLedger>>,
+    /// Set once plain-password login worked, so later logins skip the SHA256
+    /// attempt that this router rejects anyway (one POST per login, not two).
+    prefer_plain: Arc<AtomicBool>,
 }
 
 impl XiaomiClient {
@@ -124,11 +133,25 @@ impl XiaomiClient {
         let base_url = format!("http://{}", target.trim_end_matches('/'));
         Self {
             base_url,
+            node_key: router_ip.to_string(),
             password: password.to_string(),
             http,
             stok: Arc::new(RwLock::new(None)),
             login_gate: Arc::new(Mutex::new(LoginBackoff::default())),
+            ledger: None,
+            prefer_plain: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Enforce and record logins through a shared daily budget.
+    pub fn with_ledger(mut self, ledger: Arc<LoginLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Router address this client talks to (the router IP, not the proxy).
+    pub fn node_key(&self) -> &str {
+        &self.node_key
     }
 
     // ── Auth helpers ────────────────────────────────────────
@@ -253,6 +276,13 @@ impl XiaomiClient {
     /// (returns code 401 — common on BE3600 and similar models), falls back
     /// to plain password auth.
     async fn login(&self) -> Result<String> {
+        if self.prefer_plain.load(Ordering::Relaxed) {
+            // One POST only. On failure the next login (after backoff) runs
+            // the full SHA256 + plain sequence again.
+            return self.login_plain().await.inspect_err(|_| {
+                self.prefer_plain.store(false, Ordering::Relaxed);
+            });
+        }
         match self.login_sha256().await {
             Ok(token) => {
                 tracing::debug!("MiWiFi SHA256 login succeeded");
@@ -266,6 +296,7 @@ impl XiaomiClient {
                 match self.login_plain().await {
                     Ok(token) => {
                         tracing::debug!("MiWiFi plain password login succeeded");
+                        self.prefer_plain.store(true, Ordering::Relaxed);
                         Ok(token)
                     }
                     Err(plain_err) => {
@@ -315,7 +346,20 @@ impl XiaomiClient {
             );
         }
 
-        match self.login().await {
+        if let Some(ledger) = &self.ledger {
+            if let Err(exhausted) = ledger.try_acquire(&self.node_key) {
+                tracing::warn!(node = %self.node_key, "{exhausted}");
+                return Err(exhausted.into());
+            }
+        }
+
+        let started = Instant::now();
+        let result = self.login().await;
+        if let Some(ledger) = &self.ledger {
+            ledger.record(&self.node_key, result.is_ok(), started.elapsed());
+        }
+
+        match result {
             Ok(token) => {
                 backoff.reset();
                 *self.stok.write().await = Some(StokToken {
@@ -340,6 +384,12 @@ impl XiaomiClient {
         if cached.as_ref().is_some_and(|tok| tok.token == rejected) {
             *cached = None;
         }
+    }
+
+    /// Drop the cached token, e.g. after a reboot, so the next call logs in
+    /// again. The login backoff is kept.
+    pub async fn invalidate_session(&self) {
+        *self.stok.write().await = None;
     }
 
     /// Make the cached token look older than it is (tests only).
@@ -392,12 +442,29 @@ impl XiaomiClient {
     }
 
     /// GET an authenticated endpoint (uses stok token in URL path).
+    async fn get_authed(&self, api_path: &str) -> Result<Value> {
+        self.request_authed(reqwest::Method::GET, api_path, None)
+            .await
+    }
+
+    /// POST a form to an authenticated endpoint.
+    async fn post_authed(&self, api_path: &str, form: &[(&str, &str)]) -> Result<Value> {
+        self.request_authed(reqwest::Method::POST, api_path, Some(form))
+            .await
+    }
+
+    /// Call an authenticated endpoint (uses stok token in URL path).
     ///
     /// Retries once with a fresh token when the router rejects the current one
     /// (HTTP 401/403 or body `code` 401). Other error codes are returned to the
     /// caller as-is: they do not indicate an expired session, so logging in
     /// again would not help.
-    async fn get_authed(&self, api_path: &str) -> Result<Value> {
+    async fn request_authed(
+        &self,
+        method: reqwest::Method,
+        api_path: &str,
+        form: Option<&[(&str, &str)]>,
+    ) -> Result<Value> {
         for attempt in 0..2 {
             let stok = self.get_stok().await?;
             let url = format!(
@@ -406,12 +473,11 @@ impl XiaomiClient {
             );
 
             let start = Instant::now();
-            let resp = self
-                .http
-                .get(&url)
-                .send()
-                .await
-                .context("MiWiFi API request failed")?;
+            let mut req = self.http.request(method.clone(), &url);
+            if let Some(form) = form {
+                req = req.form(form);
+            }
+            let resp = req.send().await.context("MiWiFi API request failed")?;
 
             let status = resp.status();
             let body = resp
@@ -422,6 +488,7 @@ impl XiaomiClient {
 
             tracing::info!(
                 path = api_path,
+                method = %method,
                 http_status = %status,
                 elapsed_ms = elapsed.as_millis() as u64,
                 attempt,
@@ -559,6 +626,69 @@ impl XiaomiClient {
         let res: UptimeResponse = serde_json::from_value(val).context("failed to parse uptime")?;
         Ok(res.uptime)
     }
+
+    /// Fetch raw per-interface radio state (`wl0` = 5 GHz, `wl1` = 2.4 GHz).
+    ///
+    /// The result carries the Wi-Fi password, which `set_wifi` must send back
+    /// unchanged; it is never serialized or logged.
+    pub async fn wifi_radios(&self) -> Result<Vec<WifiRadioIface>> {
+        let val = self.get_authed("xqnetwork/wifi_detail_all").await?;
+        let res: WifiRadiosResponse =
+            serde_json::from_value(val).context("failed to parse wifi_detail_all")?;
+        Ok(res.info)
+    }
+
+    /// Read the hostap MLO flag (`mlo_enable`), as a string ("0" = off).
+    pub async fn hostap_mlo(&self) -> Result<Option<String>> {
+        let val = self.get_authed("xqnetwork/get_hostap_mlo").await?;
+        let res: HostapMloResponse =
+            serde_json::from_value(val).context("failed to parse get_hostap_mlo")?;
+        Ok(res.mlo_enable)
+    }
+
+    /// Apply radio settings to one band (`xqnetwork/set_wifi`).
+    pub async fn set_wifi(&self, req: &SetWifiRequest<'_>) -> Result<()> {
+        let index = req.wifi_index.to_string();
+        let on = if req.on { "1" } else { "0" };
+        let form = [
+            ("wifiIndex", index.as_str()),
+            ("on", on),
+            ("ssid", req.ssid),
+            ("pwd", req.password),
+            ("encryption", req.encryption),
+            ("channel", req.channel),
+            ("bandwidth", req.bandwidth),
+            ("txpwr", req.txpwr),
+        ];
+        let val = self.post_authed("xqnetwork/set_wifi", &form).await?;
+        let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        if code != 0 {
+            anyhow::bail!("set_wifi answered code {code}");
+        }
+        Ok(())
+    }
+
+    /// Ask the router to reboot (`xqsystem/reboot`, `client=web`).
+    ///
+    /// The router may drop the connection before answering; callers verify
+    /// the reboot separately (uptime reset).
+    pub async fn reboot(&self) -> Result<Value> {
+        self.post_authed("xqsystem/reboot", &[("client", "web")])
+            .await
+    }
+}
+
+/// Parameters for [`XiaomiClient::set_wifi`].
+pub struct SetWifiRequest<'a> {
+    /// 1 = 2.4 GHz, 2 = 5 GHz.
+    pub wifi_index: u8,
+    pub on: bool,
+    pub ssid: &'a str,
+    pub password: &'a str,
+    pub encryption: &'a str,
+    pub channel: &'a str,
+    pub bandwidth: &'a str,
+    pub txpwr: &'a str,
 }
 
 /// Registry key: router IP and optional proxy host.
@@ -571,6 +701,8 @@ type RouterKey = (String, Option<String>);
 /// call performs a fresh login on the router.
 pub struct XiaomiClients {
     http: reqwest::Client,
+    /// Daily login budget shared by every router client.
+    ledger: Arc<LoginLedger>,
     /// Client per router, with the password it was built for.
     clients: std::sync::Mutex<HashMap<RouterKey, (String, XiaomiClient)>>,
 }
@@ -585,8 +717,14 @@ impl XiaomiClients {
     pub fn new() -> Self {
         Self {
             http: shared_http_client(),
+            ledger: Arc::new(LoginLedger::default()),
             clients: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The login budget enforced for every client of this registry.
+    pub fn ledger(&self) -> Arc<LoginLedger> {
+        self.ledger.clone()
     }
 
     /// Return the shared client for this router, creating it on first use.
@@ -605,7 +743,8 @@ impl XiaomiClients {
                 return client.clone();
             }
         }
-        let client = XiaomiClient::new(router_ip, password, self.http.clone(), proxy_host);
+        let client = XiaomiClient::new(router_ip, password, self.http.clone(), proxy_host)
+            .with_ledger(self.ledger.clone());
         clients.insert(key, (password.to_string(), client.clone()));
         client
     }

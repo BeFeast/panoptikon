@@ -26,6 +26,7 @@ import {
   MonitorSmartphone,
   Crown,
   Settings,
+  Activity,
 } from 'lucide-react'
 import Link from 'next/link'
 import { fetchMeshTopology } from '@/lib/api'
@@ -502,6 +503,15 @@ export default function MeshPage() {
               <span>{stats.totalDevices} device{stats.totalDevices !== 1 ? 's' : ''}</span>
             </span>
             <div className="h-3 w-px bg-mesh-border-strong" />
+            <Link
+              href="/mesh/health"
+              className="btn btn-ghost btn-sm"
+              title="Mesh health: desired vs actual, drift, reboot"
+              data-testid="mesh-health-link"
+            >
+              <Activity className="mr-1 h-3.5 w-3.5" />
+              Health
+            </Link>
             <button
               type="button"
               onClick={() => buildGraph(false)}

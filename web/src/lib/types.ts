@@ -2588,3 +2588,131 @@ export interface SnmpStatus {
   available: boolean;
   config: SnmpConfig;
 }
+
+// ─── Xiaomi mesh management (#941) ──────────────────────────
+
+export type MeshNodeClass = "ok" | "slow" | "alive" | "dead" | "unknown";
+
+export interface MeshRadioTarget {
+  band5_on: boolean;
+  band5_bandwidth: string;
+  band5_channel: string;
+  band5_txpwr: string;
+  band24_on: boolean;
+}
+
+export interface MeshRadioActual {
+  band5_on: boolean | null;
+  band5_bandwidth: string | null;
+  band5_channel: string | null;
+  band5_txpwr: string | null;
+  band24_on: boolean | null;
+}
+
+export interface MeshNodeException {
+  ignore?: boolean;
+  band5_on?: boolean | null;
+  band5_bandwidth?: string | null;
+  band5_channel?: string | null;
+  band5_txpwr?: string | null;
+  band24_on?: boolean | null;
+}
+
+export interface MeshDesiredState {
+  expected_satellites: number;
+  require_wired_backhaul: boolean;
+  mlo_off_on_primary: boolean;
+  radio: MeshRadioTarget;
+  exceptions: Record<string, MeshNodeException>;
+}
+
+export interface MeshManageConfig {
+  manage_enabled: boolean;
+  monitor_enabled: boolean;
+  poll_interval_minutes: number;
+  login_budget_per_day: number;
+  quiet_window: string;
+  desired: MeshDesiredState;
+}
+
+export interface MeshDriftItem {
+  field: string;
+  want: string;
+  got: string;
+  fixable: boolean;
+}
+
+export interface MeshGuardView {
+  allowed: boolean;
+  code: string | null;
+  reason: string | null;
+  cooldown_until: string | null;
+}
+
+export interface MeshManagedNode {
+  ip: string;
+  mac: string | null;
+  name: string | null;
+  is_primary: boolean;
+  class: MeshNodeClass;
+  prev_class: MeshNodeClass | null;
+  api_ok: boolean;
+  tcp80: boolean | null;
+  status_ms: number | null;
+  uptime_s: number | null;
+  backhaul: string | null;
+  radio: MeshRadioActual | null;
+  target: MeshRadioTarget;
+  mlo: string | null;
+  drift: MeshDriftItem[];
+  ignored: boolean;
+  last_login_s: number | null;
+  last_login_at: string | null;
+  error: string | null;
+  login_budget: { used: number; limit: number; remaining: number; refused: number };
+  reboot: MeshGuardView;
+  last_reboot_at: string | null;
+}
+
+export interface MeshAction {
+  id: number;
+  kind: "fix" | "reboot";
+  node_ip: string;
+  requested_at: string;
+  finished_at: string | null;
+  state: "running" | "ok" | "failed" | "skipped" | "refused";
+  reboot_sent: boolean;
+  note: string | null;
+}
+
+export interface MeshManageState {
+  configured: boolean;
+  config: MeshManageConfig;
+  polled_at: string | null;
+  topology_ok: boolean | null;
+  topology_error: string | null;
+  expected_satellites: number;
+  satellites_seen: number | null;
+  mesh_drift: MeshDriftItem[];
+  nodes: MeshManagedNode[];
+  fixable_nodes: string[];
+  fix: MeshGuardView;
+  running_action: { kind: string; nodes: string[]; started_at: string } | null;
+  recent_actions: MeshAction[];
+}
+
+export interface MeshLoginSample {
+  at: string;
+  ok: boolean;
+  ms: number | null;
+}
+
+export interface MeshLatencyResponse {
+  hours: number;
+  nodes: Record<string, MeshLoginSample[]>;
+}
+
+export interface MeshActionStarted {
+  action_ids: number[];
+  message: string;
+}

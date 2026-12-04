@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- **Xiaomi mesh health and management** (`/mesh/health`, #941) — every mesh
+  node is polled read-only (default every 15 min, one shared client per node):
+  health class (ok / slow login / API down / unreachable), uptime, backhaul,
+  5 GHz width/channel/tx power, 2.4 GHz, MLO on the primary, compared with a
+  desired state that has per-node exceptions. Drift and degraded nodes raise
+  alerts. "Fix" re-applies radio settings on drifted nodes only; "Reboot"
+  reboots one node behind guards (one action at a time, 12 h cooldown per
+  node, 01:55–02:15 UTC quiet window, no reboot below 30 min uptime or with
+  two nodes degraded, verification by login latency and uptime reset). Both
+  write actions are off until `xiaomi_mesh_manage_enabled=1`. Login latency
+  history per node is kept for 30 days. See
+  [docs/XIAOMI-MESH-MANAGEMENT.md](docs/XIAOMI-MESH-MANAGEMENT.md).
+- **Daily MiWiFi login budget** — every router client is held to a hard
+  per-node daily login limit (default 60, UTC day, survives restarts). Logins
+  past it are refused, counted, alerted and shown on the mesh health page.
+  After a successful plain-password login the client skips the SHA256 attempt
+  the BE3600 rejects anyway, so a login is one POST instead of two.
+
 ### Fixed
 
 - **Router admin API login on every scan cycle** — the scanner, the device

@@ -106,6 +106,9 @@ const FASTFETCH_DATA_MIGRATION: &str = include_str!("migrations/031_fastfetch_da
 /// Migration 032: RBAC multi-user, SMTP email notifications, SNMP management.
 const RBAC_SMTP_SNMP_MIGRATION: &str = include_str!("migrations/032_rbac_smtp_snmp.sql");
 
+/// Migration 033: Xiaomi mesh management (observations, login events, actions).
+const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
+
 /// Initialize the SQLite database pool and run migrations.
 pub async fn init(database_url: &str) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(database_url)?
@@ -811,6 +814,22 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             .await?;
 
         info!("Applied migration 032_rbac_smtp_snmp.sql");
+    }
+
+    // Migration 033: Xiaomi mesh management.
+    let applied_33: bool = sqlx::query("SELECT 1 FROM _migrations WHERE version = 33")
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+
+    if !applied_33 {
+        sqlx::raw_sql(MESH_MANAGEMENT_MIGRATION)
+            .execute(pool)
+            .await?;
+        sqlx::query("INSERT INTO _migrations (version) VALUES (33)")
+            .execute(pool)
+            .await?;
+        info!("Applied migration 033_mesh_management.sql");
     }
 
     // Purge expired sessions on startup.

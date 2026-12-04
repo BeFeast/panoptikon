@@ -10,7 +10,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Json, Router,
 };
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +25,26 @@ struct MockState {
     authed_calls: AtomicUsize,
     reject_logins: AtomicBool,
     valid_token: Mutex<Option<String>>,
+    /// `wifi_detail_all` interfaces (healthy desired state by default).
+    radios: Mutex<Vec<Value>>,
+    mlo_enable: Mutex<String>,
+    uptime_s: Mutex<f64>,
+    /// `topo_graph` payload (`graph` object); `None` answers 404.
+    topo: Mutex<Option<Value>>,
+    /// Decoded forms of every `set_wifi` POST.
+    set_wifi_calls: Mutex<Vec<HashMap<String, String>>>,
+    reboots: AtomicUsize,
+}
+
+fn healthy_radios() -> Vec<Value> {
+    vec![
+        json!({"ifname": "wl0", "status": "1", "bandwidth": "160", "channel": "40",
+               "channelInfo": {"channel": "40"}, "txpwr": "max", "ssid": "Mock Mesh",
+               "encryption": "psk2", "password": "mock-psk"}),
+        json!({"ifname": "wl1", "status": "1", "bandwidth": "20", "channel": "0",
+               "channelInfo": {"channel": "6"}, "txpwr": "max", "ssid": "Mock Mesh",
+               "encryption": "psk2", "password": "mock-psk"}),
+    ]
 }
 
 pub(crate) struct MockMiwifi {
@@ -35,6 +56,9 @@ pub(crate) struct MockMiwifi {
 impl MockMiwifi {
     pub async fn start() -> Self {
         let state = Arc::new(MockState::default());
+        *state.radios.lock().unwrap() = healthy_radios();
+        *state.mlo_enable.lock().unwrap() = "0".to_string();
+        *state.uptime_s.lock().unwrap() = 86_400.0;
         let handler_state = state.clone();
         let app = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
             let state = handler_state.clone();
@@ -71,10 +95,89 @@ impl MockMiwifi {
     pub fn reject_logins(&self) {
         self.state.reject_logins.store(true, Ordering::SeqCst);
     }
+
+    /// Override one field of a radio interface (`wl0` 5 GHz, `wl1` 2.4 GHz).
+    pub fn set_radio(&self, ifname: &str, field: &str, value: &str) {
+        let mut radios = self.state.radios.lock().unwrap();
+        for r in radios.iter_mut() {
+            if r["ifname"] == ifname {
+                if field == "channel" {
+                    r["channelInfo"]["channel"] = json!(value);
+                }
+                r[field] = json!(value);
+            }
+        }
+    }
+
+    pub fn radio(&self, ifname: &str, field: &str) -> Option<String> {
+        let radios = self.state.radios.lock().unwrap();
+        radios
+            .iter()
+            .find(|r| r["ifname"] == ifname)
+            .and_then(|r| r[field].as_str().map(str::to_string))
+    }
+
+    pub fn set_mlo(&self, value: &str) {
+        *self.state.mlo_enable.lock().unwrap() = value.to_string();
+    }
+
+    pub fn set_uptime(&self, seconds: f64) {
+        *self.state.uptime_s.lock().unwrap() = seconds;
+    }
+
+    /// Serve `topo_graph` with this `graph` object.
+    pub fn set_topology(&self, graph: Value) {
+        *self.state.topo.lock().unwrap() = Some(graph);
+    }
+
+    pub fn set_wifi_calls(&self) -> Vec<HashMap<String, String>> {
+        self.state.set_wifi_calls.lock().unwrap().clone()
+    }
+
+    pub fn reboots(&self) -> usize {
+        self.state.reboots.load(Ordering::SeqCst)
+    }
 }
 
-fn handle(state: &MockState, method: Method, uri: Uri, _body: Bytes) -> Response {
+/// Minimal `application/x-www-form-urlencoded` decoder for test bodies.
+fn decode_form(body: &[u8]) -> HashMap<String, String> {
+    fn unescape(s: &str) -> String {
+        let bytes = s.replace('+', " ").into_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = String::from_utf8_lossy(&bytes[i + 1..i + 3]).into_owned();
+                if let Ok(v) = u8::from_str_radix(&hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    String::from_utf8_lossy(body)
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (unescape(k), unescape(v))
+        })
+        .collect()
+}
+
+fn handle(state: &MockState, method: Method, uri: Uri, body: Bytes) -> Response {
     let path = uri.path();
+
+    if path == "/cgi-bin/luci/api/misystem/topo_graph" {
+        return match state.topo.lock().unwrap().clone() {
+            Some(graph) => Json(json!({"code": 0, "graph": graph})).into_response(),
+            None => (axum::http::StatusCode::NOT_FOUND, "not found").into_response(),
+        };
+    }
 
     if path == "/cgi-bin/luci/web/home" {
         return Html(
@@ -111,6 +214,51 @@ fn handle(state: &MockState, method: Method, uri: Uri, _body: Bytes) -> Response
                 ]
             }))
             .into_response(),
+            "misystem/status" => Json(json!({
+                "code": 0,
+                "upTime": format!("{:.2}", *state.uptime_s.lock().unwrap()),
+                "mem": {"usage": 0.5},
+                "cpu": {"load": 0.1}
+            }))
+            .into_response(),
+            "xqnetwork/wifi_detail_all" => {
+                Json(json!({"code": 0, "info": *state.radios.lock().unwrap()})).into_response()
+            }
+            "xqnetwork/get_hostap_mlo" => Json(json!({
+                "code": 0,
+                "mlo_enable": *state.mlo_enable.lock().unwrap()
+            }))
+            .into_response(),
+            "xqnetwork/set_wifi" if method == Method::POST => {
+                let form = decode_form(&body);
+                let ifname = match form.get("wifiIndex").map(String::as_str) {
+                    Some("2") => "wl0",
+                    Some("1") => "wl1",
+                    _ => "",
+                };
+                {
+                    let mut radios = state.radios.lock().unwrap();
+                    for r in radios.iter_mut() {
+                        if r["ifname"] == ifname {
+                            let get = |k: &str| form.get(k).cloned().unwrap_or_default();
+                            r["status"] = json!(get("on"));
+                            r["bandwidth"] = json!(get("bandwidth"));
+                            r["channel"] = json!(get("channel"));
+                            r["channelInfo"]["channel"] = json!(get("channel"));
+                            r["txpwr"] = json!(get("txpwr"));
+                        }
+                    }
+                }
+                state.set_wifi_calls.lock().unwrap().push(form);
+                Json(json!({"code": 0})).into_response()
+            }
+            "xqsystem/reboot" if method == Method::POST => {
+                state.reboots.fetch_add(1, Ordering::SeqCst);
+                *state.uptime_s.lock().unwrap() = 5.0;
+                // A rebooted router forgets its sessions.
+                *state.valid_token.lock().unwrap() = None;
+                Json(json!({"code": 0})).into_response()
+            }
             // Any other endpoint answers with a non-auth error code.
             _ => Json(json!({"code": 1523, "msg": "unsupported"})).into_response(),
         };

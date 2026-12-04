@@ -1,0 +1,294 @@
+//! Xiaomi mesh management (#941).
+//!
+//! - Desired radio state per mesh with per-node exceptions, drift detection
+//!   and alerts ([`desired`], [`poller`]).
+//! - "Fix": re-apply radio settings on drifted nodes only ([`actions`]).
+//! - Guarded node reboot from the UI ([`guards`], [`actions`]).
+//! - Login latency history and a hard per-node daily login budget
+//!   ([`crate::xiaomi::ledger`], persisted by [`store`]).
+//!
+//! Every router call goes through the shared long-lived client of
+//! [`XiaomiClients`], so the router sees at most one login per token lifetime
+//! (#934). Write actions stay off until `xiaomi_mesh_manage_enabled=1`.
+
+pub mod actions;
+pub mod desired;
+pub mod guards;
+pub mod poller;
+pub mod store;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+use crate::xiaomi::client::{XiaomiClient, XiaomiClients};
+use crate::xiaomi::ledger::DEFAULT_DAILY_LOGIN_BUDGET;
+use desired::{DesiredState, DriftItem, RadioActual, RadioTarget};
+use guards::{NodeClass, QuietWindow};
+
+// ── Settings keys ───────────────────────────────────────────
+
+pub const KEY_MANAGE_ENABLED: &str = "xiaomi_mesh_manage_enabled";
+pub const KEY_MONITOR_ENABLED: &str = "xiaomi_mesh_monitor_enabled";
+pub const KEY_POLL_MINUTES: &str = "xiaomi_mesh_health_interval_minutes";
+pub const KEY_LOGIN_BUDGET: &str = "xiaomi_mesh_login_budget_per_day";
+pub const KEY_QUIET_WINDOW: &str = "xiaomi_mesh_quiet_window";
+pub const KEY_DESIRED_STATE: &str = "xiaomi_mesh_desired_state";
+
+pub const DEFAULT_POLL_MINUTES: u32 = 15;
+pub const MIN_POLL_MINUTES: u32 = 5;
+pub const MAX_POLL_MINUTES: u32 = 120;
+pub const MIN_LOGIN_BUDGET: u32 = 10;
+pub const MAX_LOGIN_BUDGET: u32 = 500;
+
+/// Primary IP used by the rest of the Xiaomi integration when unset.
+const DEFAULT_PRIMARY_IP: &str = "10.10.0.199";
+
+/// Effective mesh-management configuration, read from `settings`.
+#[derive(Debug, Clone)]
+pub struct MeshConfig {
+    pub integration_enabled: bool,
+    pub primary_ip: String,
+    pub password: Option<String>,
+    pub proxy_host: Option<String>,
+    pub monitor_enabled: bool,
+    pub manage_enabled: bool,
+    pub poll_interval_minutes: u32,
+    pub login_budget_per_day: u32,
+    pub quiet_window: QuietWindow,
+    pub desired: DesiredState,
+}
+
+async fn setting(db: &SqlitePool, key: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn truthy(v: &str) -> bool {
+    matches!(v.trim(), "1" | "true" | "on" | "yes")
+}
+
+impl MeshConfig {
+    pub async fn load(db: &SqlitePool) -> Self {
+        let integration_enabled = setting(db, "xiaomi_mesh_enabled")
+            .await
+            .is_some_and(|v| truthy(&v));
+        let primary_ip = setting(db, "xiaomi_mesh_ip")
+            .await
+            .unwrap_or_else(|| DEFAULT_PRIMARY_IP.to_string());
+        let password = setting(db, "xiaomi_mesh_password").await;
+        let proxy_host = setting(db, "xiaomi_mesh_proxy_host").await;
+        // Read-only monitoring is on by default; write actions are not.
+        let monitor_enabled = setting(db, KEY_MONITOR_ENABLED)
+            .await
+            .map(|v| truthy(&v))
+            .unwrap_or(true);
+        let manage_enabled = setting(db, KEY_MANAGE_ENABLED)
+            .await
+            .is_some_and(|v| truthy(&v));
+        let poll_interval_minutes = setting(db, KEY_POLL_MINUTES)
+            .await
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_POLL_MINUTES)
+            .clamp(MIN_POLL_MINUTES, MAX_POLL_MINUTES);
+        let login_budget_per_day = setting(db, KEY_LOGIN_BUDGET)
+            .await
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_DAILY_LOGIN_BUDGET)
+            .clamp(MIN_LOGIN_BUDGET, MAX_LOGIN_BUDGET);
+        let quiet_window = setting(db, KEY_QUIET_WINDOW)
+            .await
+            .and_then(|v| QuietWindow::parse(&v).ok())
+            .unwrap_or_default();
+        let desired = setting(db, KEY_DESIRED_STATE)
+            .await
+            .and_then(|v| serde_json::from_str::<DesiredState>(&v).ok())
+            .unwrap_or_default();
+        Self {
+            integration_enabled,
+            primary_ip,
+            password,
+            proxy_host,
+            monitor_enabled,
+            manage_enabled,
+            poll_interval_minutes,
+            login_budget_per_day,
+            quiet_window,
+            desired,
+        }
+    }
+
+    /// Ready to talk to the routers at all.
+    pub fn can_poll(&self) -> bool {
+        self.integration_enabled && self.password.is_some()
+    }
+}
+
+// ── Snapshot of the latest poll ─────────────────────────────
+
+/// One node in the latest poll.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeSnapshot {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub name: Option<String>,
+    pub is_primary: bool,
+    pub class: NodeClass,
+    pub prev_class: Option<NodeClass>,
+    pub api_ok: bool,
+    pub tcp80: Option<bool>,
+    pub status_ms: Option<u64>,
+    pub uptime_s: Option<f64>,
+    pub backhaul: Option<String>,
+    pub radio: Option<RadioActual>,
+    pub target: RadioTarget,
+    pub mlo: Option<String>,
+    pub drift: Vec<DriftItem>,
+    pub ignored: bool,
+    pub last_login_s: Option<f64>,
+    pub last_login_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+}
+
+/// Result of one poll of the whole mesh.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshSnapshot {
+    pub polled_at: DateTime<Utc>,
+    pub primary_ip: String,
+    pub topology_ok: bool,
+    pub topology_error: Option<String>,
+    pub expected_satellites: u32,
+    pub satellites_seen: u32,
+    /// Mesh-level drift (missing satellites).
+    pub mesh_drift: Vec<DriftItem>,
+    pub nodes: Vec<NodeSnapshot>,
+}
+
+impl MeshSnapshot {
+    pub fn node(&self, ip: &str) -> Option<&NodeSnapshot> {
+        self.nodes.iter().find(|n| n.ip == ip)
+    }
+}
+
+/// Delays of the action jobs (shortened in tests).
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// Wait after the reboot request before the first check.
+    pub reboot_first_check: Duration,
+    /// Interval between checks after a reboot.
+    pub reboot_step: Duration,
+    /// Give up verifying a reboot after this long.
+    pub reboot_deadline: Duration,
+    /// Pause between two `set_wifi` calls on one node (Wi-Fi restarts).
+    pub fix_band_gap: Duration,
+    /// Wait after `set_wifi` before reading the result back.
+    pub fix_settle: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            reboot_first_check: Duration::from_secs(75),
+            reboot_step: Duration::from_secs(20),
+            // Login backoff after failed logins while the node boots can
+            // stretch the checks; 10 min still bounds it.
+            reboot_deadline: Duration::from_secs(10 * 60),
+            fix_band_gap: Duration::from_secs(5),
+            fix_settle: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Action currently running (at most one).
+#[derive(Debug, Clone, Serialize)]
+pub struct RunningAction {
+    pub kind: String,
+    pub nodes: Vec<String>,
+    pub started_at: DateTime<Utc>,
+}
+
+/// Shared runtime state of mesh management.
+pub struct MeshManager {
+    pub clients: Arc<XiaomiClients>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+    running: Mutex<Option<RunningAction>>,
+    poll_now: Notify,
+    snapshot: RwLock<Option<MeshSnapshot>>,
+    alerts: Mutex<poller::AlertTracker>,
+    timing: Timing,
+}
+
+impl MeshManager {
+    pub fn new(clients: Arc<XiaomiClients>) -> Self {
+        Self::with_timing(clients, Timing::default())
+    }
+
+    pub fn with_timing(clients: Arc<XiaomiClients>, timing: Timing) -> Self {
+        Self {
+            clients,
+            action_lock: Arc::new(tokio::sync::Mutex::new(())),
+            running: Mutex::new(None),
+            poll_now: Notify::new(),
+            snapshot: RwLock::new(None),
+            alerts: Mutex::new(poller::AlertTracker::default()),
+            timing,
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<MeshSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_snapshot(&self, snap: Option<MeshSnapshot>) {
+        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    pub fn running_action(&self) -> Option<RunningAction> {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn action_busy(&self) -> bool {
+        self.action_lock.try_lock().is_err()
+    }
+
+    /// Ask the poller for an immediate poll (after an action).
+    pub fn request_poll(&self) {
+        self.poll_now.notify_one();
+    }
+
+    /// Shared client of a mesh node. The proxy host only applies to the
+    /// primary; satellites are reached directly.
+    pub fn client_for(&self, cfg: &MeshConfig, ip: &str) -> Option<XiaomiClient> {
+        let password = cfg.password.as_deref()?;
+        let proxy = if ip == cfg.primary_ip {
+            cfg.proxy_host.as_deref()
+        } else {
+            None
+        };
+        Some(self.clients.client_for(ip, password, proxy))
+    }
+}
+
+/// RFC 3339 timestamp as stored in the mesh tables (sortable as text).
+pub fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Start the background poller and ledger persistence.
+pub fn start(db: SqlitePool, manager: Arc<MeshManager>) {
+    poller::start(db, manager);
+}
