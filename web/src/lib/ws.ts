@@ -17,7 +17,8 @@ export type WsEventType =
   | "agent_online"
   | "agent_offline"
   | "agent_report"
-  | "ssh_report";
+  | "ssh_report"
+  | "certificate_expiring";
 
 // ─── Custom DOM event for decoupled pub/sub ─────────────
 
