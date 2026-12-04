@@ -282,6 +282,18 @@ pub async fn proxy(
             );
         }
     };
+    // Authorization before route resolution: a read-only session gets 403 for
+    // every write, whatever the path, and learns nothing about valid routes.
+    if needs_write_role(&method) && !user.can_write() {
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!(
+                "role {} may only read gateway data; changes need the operator or admin role",
+                user.role
+            ),
+        );
+    }
     let rest = uri.path().strip_prefix(PREFIX).unwrap_or_default();
     let path = match resolve(&method, rest) {
         Ok(p) => p,
@@ -296,16 +308,6 @@ pub async fn proxy(
             )
         }
     };
-    if needs_write_role(&method) && !user.can_write() {
-        return err(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!(
-                "role {} may only read gateway data; changes need the operator or admin role",
-                user.role
-            ),
-        );
-    }
     // Older browsers may send neither Origin nor Fetch Metadata for a
     // form POST. Require the JSON media type when those signals are absent.
     if needs_write_role(&method)
