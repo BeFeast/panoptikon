@@ -392,6 +392,28 @@ mod tests {
         cleanup(&path);
     }
 
+    /// r2 new #1: the saved setting is the limit, not a cached copy that a
+    /// concurrent poll may have overwritten with an older value.
+    #[tokio::test]
+    async fn reservation_uses_the_saved_limit() {
+        let (db, path) = store().await;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('xiaomi_mesh_login_budget_per_day', '10')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let ledger = LoginLedger::new(60);
+        ledger.attach_store(db.clone()).await;
+        ledger.set_limit(60); // stale copy
+        for _ in 0..10 {
+            ledger.reserve("n").await.expect("within the saved limit");
+        }
+        let err = ledger.reserve("n").await.expect_err("saved limit is 10");
+        assert_eq!(err.limit, 10);
+        cleanup(&path);
+    }
+
     #[tokio::test]
     async fn unavailable_store_fails_closed() {
         let (db, path) = store().await;

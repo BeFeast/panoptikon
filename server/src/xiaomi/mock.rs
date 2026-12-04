@@ -51,6 +51,14 @@ struct MockState {
     /// empty list.
     empty_radio_reads: AtomicUsize,
     empty_radios_after_set: AtomicUsize,
+    /// Authed endpoint whose requests are held until released.
+    hold_endpoint: Mutex<Option<String>>,
+    /// Senders releasing held requests, in arrival order (`None` = released).
+    held: Mutex<Vec<Option<tokio::sync::oneshot::Sender<()>>>>,
+    /// Stop holding: release everything now and later.
+    release_all: AtomicBool,
+    /// Answer login POSTs with a 307 to this URL.
+    login_redirect: Mutex<Option<String>>,
 }
 
 fn healthy_radios() -> Vec<Value> {
@@ -80,7 +88,10 @@ impl MockMiwifi {
         let handler_state = state.clone();
         let app = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
             let state = handler_state.clone();
-            async move { handle(&state, method, uri, body) }
+            async move {
+                hold_if_requested(&state, uri.path()).await;
+                handle(&state, method, uri, body)
+            }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -189,10 +200,69 @@ impl MockMiwifi {
         self.state.stale_uptime_reads.store(n, Ordering::SeqCst);
     }
 
+    /// Hold every request to this authed endpoint until [`Self::release`].
+    pub fn hold_path(&self, endpoint: &str) {
+        *self.state.hold_endpoint.lock().unwrap() = Some(endpoint.to_string());
+    }
+
+    /// Requests held so far (released or not), in arrival order.
+    pub fn held_count(&self) -> usize {
+        self.state.held.lock().unwrap().len()
+    }
+
+    /// Let the `i`-th held request (arrival order) get its answer.
+    pub fn release(&self, i: usize) {
+        if let Some(tx) = self
+            .state
+            .held
+            .lock()
+            .unwrap()
+            .get_mut(i)
+            .and_then(Option::take)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Stop holding and release everything still waiting.
+    pub fn release_all(&self) {
+        self.state.release_all.store(true, Ordering::SeqCst);
+        for tx in self.state.held.lock().unwrap().iter_mut() {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// Answer every login POST with a 307 redirect to `url`.
+    pub fn redirect_logins_to(&self, url: &str) {
+        *self.state.login_redirect.lock().unwrap() = Some(url.to_string());
+    }
+
+    /// Stop serving `topo_graph` (404), like an unreachable primary API.
+    pub fn clear_topology(&self) {
+        *self.state.topo.lock().unwrap() = None;
+    }
+
     /// After each `set_wifi`, answer `n` radio reads with an empty list.
     pub fn empty_radios_after_set(&self, n: usize) {
         self.state.empty_radios_after_set.store(n, Ordering::SeqCst);
     }
+}
+
+async fn hold_if_requested(state: &MockState, path: &str) {
+    let held = state
+        .hold_endpoint
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|e| path.starts_with("/cgi-bin/luci/;stok=") && path.ends_with(e.as_str()));
+    if !held || state.release_all.load(Ordering::SeqCst) {
+        return;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state.held.lock().unwrap().push(Some(tx));
+    let _ = rx.await;
 }
 
 /// Minimal `application/x-www-form-urlencoded` decoder for test bodies.
@@ -254,6 +324,13 @@ fn handle(state: &MockState, method: Method, uri: Uri, body: Bytes) -> Response 
 
     if path == "/cgi-bin/luci/api/xqsystem/login" && method == Method::POST {
         state.login_attempts.fetch_add(1, Ordering::SeqCst);
+        if let Some(url) = state.login_redirect.lock().unwrap().clone() {
+            return (
+                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                [(axum::http::header::LOCATION, url)],
+            )
+                .into_response();
+        }
         if state.reject_logins.load(Ordering::SeqCst) {
             return Json(json!({"code": 401, "msg": "not auth"})).into_response();
         }

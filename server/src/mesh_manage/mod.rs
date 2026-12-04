@@ -227,6 +227,39 @@ pub struct RunningAction {
     pub started_at: DateTime<Utc>,
 }
 
+/// Resolves the link-layer address currently answering for an IP.
+pub trait MacLookup: Send + Sync {
+    /// MAC for `ip` (lowercase, `:`-separated), if known.
+    fn mac_of(&self, ip: &str) -> Option<String>;
+}
+
+/// The host's ARP table (`/proc/net/arp`).
+pub struct ArpTable;
+
+impl MacLookup for ArpTable {
+    fn mac_of(&self, ip: &str) -> Option<String> {
+        let table = std::fs::read_to_string("/proc/net/arp").ok()?;
+        table.lines().skip(1).find_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            // IP address, HW type, Flags, HW address, Mask, Device
+            if cols.len() >= 4 && cols[0] == ip && cols[2] != "0x0" {
+                normalize_mac(cols[3])
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Lowercase `aa:bb:cc:dd:ee:ff`, or `None` for an empty/zero address.
+pub fn normalize_mac(mac: &str) -> Option<String> {
+    let m = mac.trim().to_ascii_lowercase().replace('-', ":");
+    let ok = m.len() == 17
+        && m.split(':')
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+    (ok && m != "00:00:00:00:00:00").then_some(m)
+}
+
 /// Shared runtime state of mesh management.
 pub struct MeshManager {
     pub clients: Arc<XiaomiClients>,
@@ -239,6 +272,7 @@ pub struct MeshManager {
     snapshot: RwLock<Option<MeshSnapshot>>,
     alerts: Mutex<poller::AlertTracker>,
     timing: Timing,
+    mac_lookup: Arc<dyn MacLookup>,
 }
 
 impl MeshManager {
@@ -256,7 +290,14 @@ impl MeshManager {
             snapshot: RwLock::new(None),
             alerts: Mutex::new(poller::AlertTracker::default()),
             timing,
+            mac_lookup: Arc::new(ArpTable),
         }
+    }
+
+    /// Replace the MAC resolver (tests).
+    pub fn with_mac_lookup(mut self, lookup: Arc<dyn MacLookup>) -> Self {
+        self.mac_lookup = lookup;
+        self
     }
 
     pub fn snapshot(&self) -> Option<MeshSnapshot> {

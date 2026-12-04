@@ -734,6 +734,25 @@ mod tests {
     use crate::xiaomi::mock::MockMiwifi;
     use std::time::Duration;
 
+    /// MAC table for mocks (they all live on 127.0.0.1 with their own port).
+    #[derive(Clone, Default)]
+    struct FakeMacs(Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>);
+
+    impl FakeMacs {
+        fn set(&self, ip: &str, mac: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(ip.to_string(), mac.to_string());
+        }
+    }
+
+    impl crate::mesh_manage::MacLookup for FakeMacs {
+        fn mac_of(&self, ip: &str) -> Option<String> {
+            self.0.lock().unwrap().get(ip).cloned()
+        }
+    }
+
     struct Mesh {
         db: SqlitePool,
         db_path: std::path::PathBuf,
@@ -819,10 +838,13 @@ mod tests {
             fix_settle: Duration::from_millis(1),
             before_write,
         };
-        let manager = Arc::new(MeshManager::with_timing(
-            Arc::new(XiaomiClients::new()),
-            timing,
-        ));
+        let macs = FakeMacs::default();
+        macs.set(&sat_a.addr, "02:00:00:00:00:02");
+        macs.set(&sat_b.addr, "02:00:00:00:00:03");
+        let manager = Arc::new(
+            MeshManager::with_timing(Arc::new(XiaomiClients::new()), timing)
+                .with_mac_lookup(Arc::new(macs.clone())),
+        );
         crate::mesh_manage::init(&db, &manager).await;
         Mesh {
             db,
@@ -1115,8 +1137,8 @@ mod tests {
         m.primary.set_topology(serde_json::json!({
             "ip": m.primary.addr, "hardware": "RD15",
             "leafs": [
-                {"ip": m.sat_a.addr, "link_type": "wired", "hardware": "RD15"},
-                {"ip": m.sat_b.addr, "link_type": "wired"},
+                {"ip": m.sat_a.addr, "mac": "02:00:00:00:00:02", "link_type": "wired", "hardware": "RD15"},
+                {"ip": m.sat_b.addr, "mac": "02:00:00:00:00:03", "link_type": "wired"},
                 {"ip": impostor.addr, "link_type": "wired"},
                 {"ip": client_dev.addr, "name": "Laptop", "onlines": 1}
             ]
@@ -1138,8 +1160,8 @@ mod tests {
         m.primary.set_topology(serde_json::json!({
             "ip": m.primary.addr, "onlines": "8",
             "leafs": [
-                {"ip": m.sat_a.addr, "link_type": "wired", "onlines": "5"},
-                {"ip": m.sat_b.addr, "link_type": "wired", "onlines": 3}
+                {"ip": m.sat_a.addr, "mac": "02:00:00:00:00:02", "link_type": "wired", "onlines": "5"},
+                {"ip": m.sat_b.addr, "mac": "02:00:00:00:00:03", "link_type": "wired", "onlines": 3}
             ]
         }));
         let snap = poll(&m).await;
@@ -1376,5 +1398,57 @@ mod tests {
             .is_err());
         assert_eq!(audit_rows(&m.db, "mesh_fix").await, 1);
         assert_eq!(audit_rows(&m.db, "mesh_reboot").await, 1);
+    }
+
+    // ── Review r2 (read path), written before the fixes ─────
+
+    /// A second manager on the same DB, as after a restart (empty tokens).
+    fn restarted(macs: FakeMacs) -> Arc<MeshManager> {
+        Arc::new(MeshManager::new(Arc::new(XiaomiClients::new())).with_mac_lookup(Arc::new(macs)))
+    }
+
+    /// r2 B3: when the topology is unreadable, satellites remembered from
+    /// history are not sent credentials.
+    #[tokio::test]
+    async fn no_credentials_from_history_when_topology_fails() {
+        let m = mesh(false).await;
+        poll(&m).await;
+        m.primary.clear_topology();
+        let macs = FakeMacs::default();
+        macs.set(&m.sat_a.addr, "02:00:00:00:00:02");
+        macs.set(&m.sat_b.addr, "02:00:00:00:00:03");
+        let after_restart = restarted(macs);
+        crate::mesh_manage::init(&m.db, &after_restart).await;
+        let before = m.sat_a.login_attempts();
+        let cfg = MeshConfig::load(&m.db).await;
+        poller::poll_once(&m.db, &after_restart, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(
+            m.sat_a.login_attempts(),
+            before,
+            "no login to a remembered IP"
+        );
+    }
+
+    /// r2 B3: a device of the same model now answering on a satellite's IP
+    /// (different MAC than the topology entry) gets no credentials.
+    #[tokio::test]
+    async fn no_credentials_for_a_same_model_device_on_a_satellite_ip() {
+        let m = mesh(false).await;
+        let macs = FakeMacs::default();
+        macs.set(&m.sat_a.addr, "02:00:00:00:00:99"); // not the topology's MAC
+        macs.set(&m.sat_b.addr, "02:00:00:00:00:03");
+        let manager = restarted(macs);
+        crate::mesh_manage::init(&m.db, &manager).await;
+        let cfg = MeshConfig::load(&m.db).await;
+        let snap = poller::poll_once(&m.db, &manager, &cfg)
+            .await
+            .unwrap()
+            .expect("snapshot");
+        assert_eq!(m.sat_a.login_attempts(), 0);
+        assert!(snap.node(&m.sat_a.addr).is_none());
+        assert!(snap.untrusted.iter().any(|u| u.ip == m.sat_a.addr));
+        assert!(snap.node(&m.sat_b.addr).is_some());
     }
 }
