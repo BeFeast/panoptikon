@@ -358,6 +358,7 @@ export default function MeshHealthPage() {
     );
   }
 
+  const desired = data.config.desired;
   const fixDisabledReason = !data.fix.allowed
     ? data.fix.reason
     : data.fixable_nodes.length === 0
@@ -542,7 +543,7 @@ export default function MeshHealthPage() {
                         <ActualVsWant
                           testId={`backhaul-${n.ip}`}
                           actual={n.backhaul ?? "—"}
-                          want={want.require_wired_backhaul ? "wired" : "any"}
+                          want={desired.require_wired_backhaul ? "wired" : "any"}
                           drifted={!!driftFor(n, "backhaul")}
                         />
                       )}
@@ -568,7 +569,7 @@ export default function MeshHealthPage() {
                         <ActualVsWant
                           testId={`mlo-${n.ip}`}
                           actual={n.mlo === null ? "—" : n.mlo === "0" ? "off" : `on (${n.mlo})`}
-                          want={want.mlo_off_on_primary ? "off" : "any"}
+                          want={desired.mlo_off_on_primary ? "off" : "any"}
                           drifted={!!driftFor(n, "mlo")}
                         />
                       ) : (
