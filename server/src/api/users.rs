@@ -74,8 +74,18 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<User>>, AppE
 /// POST /api/v1/users — create a new user.
 pub async fn create(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<User>), AppError> {
+    // Role administration is admin-only: otherwise any account could raise
+    // its own role (and reach everything gated by roles).
+    if super::auth::session_role(&state.db, &headers)
+        .await
+        .as_deref()
+        != Some("admin")
+    {
+        return Err(AppError::Forbidden("Only admins may manage users.".into()));
+    }
     let username = body.username.trim();
     if username.is_empty() || username.len() < 2 {
         return Err(AppError::Validation(
@@ -146,9 +156,19 @@ pub async fn create(
 /// PUT /api/v1/users/:id — update a user.
 pub async fn update(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<UpdateUserRequest>,
 ) -> Result<Json<User>, AppError> {
+    // Role administration is admin-only: otherwise any account could raise
+    // its own role (and reach everything gated by roles).
+    if super::auth::session_role(&state.db, &headers)
+        .await
+        .as_deref()
+        != Some("admin")
+    {
+        return Err(AppError::Forbidden("Only admins may manage users.".into()));
+    }
     let exists: bool = sqlx::query_scalar::<_, i32>("SELECT 1 FROM users WHERE id = ?")
         .bind(&id)
         .fetch_optional(&state.db)
@@ -252,8 +272,18 @@ pub async fn update(
 /// DELETE /api/v1/users/:id — delete a user.
 pub async fn delete(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    // Role administration is admin-only: otherwise any account could raise
+    // its own role (and reach everything gated by roles).
+    if super::auth::session_role(&state.db, &headers)
+        .await
+        .as_deref()
+        != Some("admin")
+    {
+        return Err(AppError::Forbidden("Only admins may manage users.".into()));
+    }
     // Prevent deleting the last admin user.
     let admin_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
         .fetch_one(&state.db)

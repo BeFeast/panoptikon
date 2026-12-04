@@ -17,11 +17,12 @@ use super::desired::{
     WIFI_INDEX_5G,
 };
 use super::guards::{
-    check_fix, check_reboot, RebootContext, Refusal, FIX_LOGIN_RESERVE, MIN_UPTIME_S,
+    check_fix, check_reboot, QuietWindow, RebootContext, Refusal, FIX_LOGIN_RESERVE, MIN_UPTIME_S,
+    REBOOT_COOLDOWN,
 };
 use super::{redact, store, MeshConfig, MeshManager, RunningAction};
 use crate::api::audit;
-use crate::xiaomi::client::{SetWifiRequest, XiaomiClient};
+use crate::xiaomi::client::{DispatchRefused, SetWifiRequest, XiaomiClient};
 use crate::xiaomi::types::WifiRadioIface;
 
 /// Outcome of a request to start an action.
@@ -75,18 +76,35 @@ fn acquire(manager: &Arc<MeshManager>, kind: &str, nodes: Vec<String>) -> Option
 pub(crate) async fn write_permit<'a>(
     db: &SqlitePool,
     manager: &'a MeshManager,
-) -> Result<MutexGuard<'a, ()>, Refusal> {
+) -> Result<(MutexGuard<'a, ()>, QuietWindow), Refusal> {
     if !manager.timing.before_write.is_zero() {
         tokio::time::sleep(manager.timing.before_write).await;
     }
     let gate = manager.write_gate.lock().await;
     let cfg = MeshConfig::load(db).await;
     check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)?;
-    Ok(gate)
+    Ok((gate, cfg.quiet_window))
+}
+
+/// Clock check run by the client right before each write leaves (after any
+/// login it needed): the switch and window cannot change while the gate is
+/// held, but the clock can move into the window during those waits.
+fn dispatch_check(quiet: QuietWindow) -> impl Fn() -> anyhow::Result<()> + Send + Sync {
+    move || {
+        if quiet.contains(Utc::now()) {
+            return Err(DispatchRefused(format!("inside the quiet window {quiet} UTC")).into());
+        }
+        Ok(())
+    }
 }
 
 /// Keep a refused request in the action history and the audit log.
-async fn record_refusal(db: &SqlitePool, kind: &str, node: &str, refusal: &Refusal) -> Option<i64> {
+pub(crate) async fn record_refusal(
+    db: &SqlitePool,
+    kind: &str,
+    node: &str,
+    refusal: &Refusal,
+) -> Option<i64> {
     let note = refusal.to_string();
     let id = store::insert_action(db, kind, node, "refused", Some(&note))
         .await
@@ -132,6 +150,18 @@ pub async fn start_fix(
 
     // Only nodes of the latest poll are targets: they passed the identity
     // check before any credential was sent to them.
+    let drift_of = |ip: &str| -> Vec<String> {
+        snapshot
+            .node(ip)
+            .map(|n| {
+                n.drift
+                    .iter()
+                    .filter(|d| d.fixable)
+                    .map(|d| d.field.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let targets: Vec<String> = snapshot
         .nodes
         .iter()
@@ -172,7 +202,8 @@ pub async fn start_fix(
             .await
             .map_err(|e| StartError::Internal(e.to_string()))?;
         ids.push(id);
-        jobs.push((id, ip));
+        let fields = drift_of(&ip);
+        jobs.push((id, ip, fields));
     }
 
     let db = db.clone();
@@ -180,12 +211,12 @@ pub async fn start_fix(
     tokio::spawn(async move {
         let _guard = guard;
         let mut stopped: Option<Refusal> = None;
-        for (id, ip) in jobs {
+        for (id, ip, fields) in jobs {
             let result = if let Some(refusal) = &stopped {
                 Err(FixError::Stopped(refusal.clone()))
             } else {
                 match manager.client_for(&cfg, &ip) {
-                    Some(client) => fix_node(&db, &manager, &cfg, &client, &ip).await,
+                    Some(client) => fix_node(&db, &manager, &cfg, &client, &ip, &fields).await,
                     None => Err(FixError::Failed("no router password configured".into())),
                 }
             };
@@ -306,6 +337,7 @@ async fn fix_node(
     cfg: &MeshConfig,
     client: &XiaomiClient,
     ip: &str,
+    drifted_fields: &[String],
 ) -> Result<String, FixError> {
     let timing = manager.timing;
     let ifaces = client
@@ -318,6 +350,19 @@ async fn fix_node(
         return Err(FixError::Failed(
             "radio state unreadable (no 2.4/5 GHz interface reported); nothing sent".into(),
         ));
+    }
+    // Every field the poll saw drifted must be readable now: a partial
+    // answer is no evidence that it was fixed meanwhile.
+    let unreadable: Vec<&str> = drifted_fields
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !actual.reports(f))
+        .collect();
+    if !unreadable.is_empty() {
+        return Err(FixError::Failed(format!(
+            "drifted field(s) {} not reported by the node now; nothing sent",
+            unreadable.join(", ")
+        )));
     }
     let drift = radio_drift(&target, &actual);
     if drift.is_empty() {
@@ -400,22 +445,31 @@ async fn fix_node(
             // The router restarts Wi-Fi after each set_wifi.
             tokio::time::sleep(timing.fix_band_gap).await;
         }
-        let gate = write_permit(db, manager).await.map_err(FixError::Stopped)?;
+        let (gate, quiet) = write_permit(db, manager).await.map_err(FixError::Stopped)?;
+        let check = dispatch_check(quiet);
         let res = client
-            .set_wifi(&SetWifiRequest {
-                wifi_index: plan.wifi_index,
-                on: plan.on,
-                ssid: &plan.ssid,
-                password: &plan.password,
-                encryption: &plan.encryption,
-                channel: &plan.channel,
-                bandwidth: &plan.bandwidth,
-                txpwr: &plan.txpwr,
-            })
+            .set_wifi(
+                &SetWifiRequest {
+                    wifi_index: plan.wifi_index,
+                    on: plan.on,
+                    ssid: &plan.ssid,
+                    password: &plan.password,
+                    encryption: &plan.encryption,
+                    channel: &plan.channel,
+                    bandwidth: &plan.bandwidth,
+                    txpwr: &plan.txpwr,
+                },
+                &check,
+            )
             .await;
         drop(gate);
         match res {
             Ok(()) => applied.push(plan),
+            Err(e) if e.downcast_ref::<DispatchRefused>().is_some() => {
+                return Err(FixError::Stopped(Refusal::QuietWindow {
+                    window: quiet.to_string(),
+                }));
+            }
             Err(e) => errors.push(format!("set_wifi {}: {e}", plan.label)),
         }
     }
@@ -478,7 +532,7 @@ pub async fn reboot_guard(
             .flat_map(|s| s.nodes.iter())
             .filter(|n| n.ip != ip)
     };
-    let mut others_degraded: Vec<String> = others()
+    let others_degraded: Vec<String> = others()
         .filter(|n| n.class.is_degraded())
         .map(|n| n.ip.clone())
         .collect();
@@ -486,13 +540,21 @@ pub async fn reboot_guard(
         .filter(|n| n.class == super::guards::NodeClass::Unknown)
         .map(|n| n.ip.clone())
         .collect();
-    // A satellite reboot while the topology is incomplete or unreadable
-    // could hide the real problem; the primary is exempt (a sick primary is
-    // the usual cause of "missing" satellites).
-    if let (Some(s), Some(n)) = (&snapshot, node) {
-        if !n.is_primary && (!s.topology_ok || !s.mesh_drift.is_empty()) {
-            others_degraded.push("topology".to_string());
+    // Every expected peer must be present and verified, for any target
+    // (the primary included): a node that dropped out of the topology or
+    // failed the identity check is not evidence that the mesh is fine.
+    let mut missing_peers = Vec::new();
+    if let Some(s) = &snapshot {
+        if !s.topology_ok {
+            missing_peers.push("topology unreadable".to_string());
         }
+        if s.satellites_seen < s.expected_satellites {
+            missing_peers.push(format!(
+                "{} of {} satellites present",
+                s.satellites_seen, s.expected_satellites
+            ));
+        }
+        missing_peers.extend(s.untrusted.iter().map(|u| format!("{} unverified", u.ip)));
     }
     // Cooldown state must be readable: fail closed.
     let last_reboot_at = store::last_reboot_sent(db, ip)
@@ -514,6 +576,7 @@ pub async fn reboot_guard(
         target_uptime_s: node.and_then(|n| n.uptime_s),
         others_degraded,
         others_unknown,
+        missing_peers,
         login_budget_remaining: manager.clients.ledger().remaining(ip),
     };
     check_reboot(&ctx)
@@ -587,6 +650,9 @@ fn parse_uptime(v: Option<&str>) -> Option<f64> {
 
 const NO_API_REBOOT: &str = "API reboot impossible, power-cycle by hand";
 
+/// Extra logins verification may spend to get a fresh latency sample.
+const MAX_VERIFY_RELOGINS: u32 = 2;
+
 /// Every other node must answer right now: the last poll may be minutes old.
 async fn peers_answer_now(manager: &MeshManager, cfg: &MeshConfig, ip: &str) -> Result<(), String> {
     let Some(snapshot) = manager.snapshot() else {
@@ -655,10 +721,27 @@ async fn reboot_job(
     };
 
     // Writes still allowed? Hold the gate while recording and sending.
-    let gate = match write_permit(db, manager).await {
+    let (gate, quiet) = match write_permit(db, manager).await {
         Ok(g) => g,
         Err(r) => return ("refused", format!("not sent: {r}")),
     };
+    // Read the cooldown again, now that this job holds the action lock and
+    // the write gate: another reboot may have been recorded since admission.
+    match store::last_reboot_sent(db, ip).await {
+        Err(_) => {
+            return (
+                "refused",
+                format!("not sent: {}", Refusal::StateUnavailable),
+            )
+        }
+        Ok(Some(last)) if Utc::now() < last + REBOOT_COOLDOWN => {
+            let refusal = Refusal::Cooldown {
+                until: last + REBOOT_COOLDOWN,
+            };
+            return ("refused", format!("not sent: {refusal}"));
+        }
+        Ok(_) => {}
+    }
     // The cooldown must be on disk before the request leaves.
     if let Err(e) = store::mark_reboot_sent(db, id).await {
         return (
@@ -668,7 +751,8 @@ async fn reboot_job(
     }
     let sent_at = Utc::now();
     let sent = Instant::now();
-    let answer = client.reboot().await;
+    let check = dispatch_check(quiet);
+    let answer = client.reboot(&check).await;
     drop(gate);
     match answer {
         Ok(v) => {
@@ -676,6 +760,11 @@ async fn reboot_job(
             if code != 0 {
                 return ("failed", format!("reboot API answered code {code}"));
             }
+        }
+        // Stopped by the clock check: nothing reached the router. The marker
+        // stays (a cooldown without a reboot errs on the safe side).
+        Err(e) if e.downcast_ref::<DispatchRefused>().is_some() => {
+            return ("refused", e.to_string());
         }
         // The router may drop the connection while going down: verify anyway.
         Err(e) => tracing::info!(node = %ip, "reboot response lost ({e}); verifying"),
@@ -686,6 +775,10 @@ async fn reboot_job(
     // uptime reset) or the deadline passes.
     tokio::time::sleep(timing.reboot_first_check).await;
     let mut last = "no answer yet".to_string();
+    // A slow first login after boot would otherwise be the only latency
+    // sample for the whole deadline (the token is reused): renew it a few
+    // times once the uptime shows the reboot happened.
+    let mut fresh_samples = 0u32;
     while sent.elapsed() < timing.reboot_deadline {
         match client.system_status().await {
             Ok(st) => {
@@ -707,6 +800,10 @@ async fn reboot_job(
                         "ok",
                         format!("back after {} s ({last})", sent.elapsed().as_secs()),
                     );
+                }
+                if reset && !fast && fresh_samples < MAX_VERIFY_RELOGINS {
+                    fresh_samples += 1;
+                    client.invalidate_session().await;
                 }
             }
             Err(e) => last = e.to_string(),

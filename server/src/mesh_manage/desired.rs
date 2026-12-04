@@ -175,6 +175,19 @@ fn status_on(status: Option<&str>) -> Option<bool> {
 }
 
 impl RadioActual {
+    /// Whether this reading has a value for a drift field name.
+    pub fn reports(&self, field: &str) -> bool {
+        match field {
+            "band5_on" => self.band5_on.is_some(),
+            "band5_bandwidth" => self.band5_bandwidth.is_some(),
+            "band5_channel" => self.band5_channel.is_some(),
+            "band5_txpwr" => self.band5_txpwr.is_some(),
+            "band24_on" => self.band24_on.is_some(),
+            // Not a radio field (backhaul, MLO): nothing to read back here.
+            _ => true,
+        }
+    }
+
     pub fn from_ifaces(ifaces: &[WifiRadioIface]) -> Self {
         let find = |name: &str| ifaces.iter().find(|i| i.ifname.as_deref() == Some(name));
         let w5 = find(IFACE_5G);

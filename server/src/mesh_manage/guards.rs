@@ -162,6 +162,8 @@ pub enum Refusal {
     NotObserved,
     StaleObservation { age_min: i64 },
     PeerHealthUnknown { nodes: Vec<String> },
+    PeersMissing { details: Vec<String> },
+    UnknownNode,
     UptimeUnknown,
     StateUnavailable,
     LoginBudgetLow { remaining: u32, needed: u32 },
@@ -182,6 +184,8 @@ impl Refusal {
             Self::NotObserved => "not_observed",
             Self::StaleObservation { .. } => "stale_observation",
             Self::PeerHealthUnknown { .. } => "peer_health_unknown",
+            Self::PeersMissing { .. } => "peers_missing",
+            Self::UnknownNode => "unknown_node",
             Self::UptimeUnknown => "uptime_unknown",
             Self::StateUnavailable => "state_unavailable",
             Self::LoginBudgetLow { .. } => "login_budget_low",
@@ -237,6 +241,12 @@ impl std::fmt::Display for Refusal {
                 "Health of other node(s) unknown ({}); no reboot without evidence the rest of the mesh is fine.",
                 nodes.join(", ")
             ),
+            Self::PeersMissing { details } => write!(
+                f,
+                "The mesh is not complete ({}); no reboot without every expected node verified.",
+                details.join(", ")
+            ),
+            Self::UnknownNode => write!(f, "Not a verified node of this mesh."),
             Self::UptimeUnknown => write!(
                 f,
                 "Node did not report its uptime; cannot rule out that it just booted."
@@ -273,6 +283,8 @@ pub struct RebootContext {
     pub others_degraded: Vec<String>,
     /// Other nodes whose health is unknown (not polled).
     pub others_unknown: Vec<String>,
+    /// Expected peers that are missing or unverified (with a reason each).
+    pub missing_peers: Vec<String>,
     pub login_budget_remaining: u32,
 }
 
@@ -323,6 +335,11 @@ pub fn check_reboot(ctx: &RebootContext) -> Result<(), Refusal> {
         }
         return Err(Refusal::OtherNodeDegraded {
             nodes: ctx.others_degraded.clone(),
+        });
+    }
+    if !ctx.missing_peers.is_empty() {
+        return Err(Refusal::PeersMissing {
+            details: ctx.missing_peers.clone(),
         });
     }
     if !ctx.others_unknown.is_empty() {
@@ -395,6 +412,7 @@ mod tests {
             target_uptime_s: Some(3.0 * 86_400.0),
             others_degraded: vec![],
             others_unknown: vec![],
+            missing_peers: vec![],
             login_budget_remaining: 40,
         }
     }

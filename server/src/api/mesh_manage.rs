@@ -37,22 +37,7 @@ async fn require_role(
     headers: &HeaderMap,
     allowed: &[&str],
 ) -> Result<(), Response> {
-    let role = super::auth::session_role(&state.db, headers).await;
-    match role.as_deref() {
-        Some(r) if allowed.contains(&r) => Ok(()),
-        Some(r) => {
-            tracing::warn!(role = r, "mesh management request refused for role");
-            Err((
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "code": "forbidden",
-                    "message": format!("Role '{r}' may not change mesh management."),
-                })),
-            )
-                .into_response())
-        }
-        None => Err(AppError::Unauthorized.into_response()),
-    }
+    super::auth::require_role(&state.db, headers, allowed, "change mesh management").await
 }
 
 const CONFIG_ROLES: &[&str] = &["admin"];
@@ -92,19 +77,6 @@ pub struct UpdateMeshManageConfig {
     pub login_budget_per_day: Option<u32>,
     pub quiet_window: Option<String>,
     pub desired: Option<DesiredState>,
-}
-
-async fn upsert(state: &AppState, key: &str, value: &str) -> Result<(), AppError> {
-    sqlx::query(
-        "INSERT INTO settings (key, value) VALUES (?, ?) \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(key)
-    .bind(value)
-    .execute(&state.db)
-    .await
-    .map_err(AppError::Database)?;
-    Ok(())
 }
 
 fn flag(v: bool) -> &'static str {
@@ -163,34 +135,50 @@ async fn save_config(
         d.validate().map_err(AppError::Validation)?;
     }
 
-    // Changing the switch or the quiet window waits for any router write in
-    // flight, and no write starts until the new values are saved.
-    let gate = if body.manage_enabled.is_some() || window.is_some() {
-        Some(state.mesh_manager.lock_writes().await)
-    } else {
-        None
-    };
+    let mut writes: Vec<(&str, String)> = Vec::new();
     if let Some(v) = body.manage_enabled {
-        upsert(&state, KEY_MANAGE_ENABLED, flag(v)).await?;
-        tracing::info!(manage_enabled = v, "Mesh management toggled");
+        writes.push((KEY_MANAGE_ENABLED, flag(v).to_string()));
     }
     if let Some(w) = window {
-        upsert(&state, KEY_QUIET_WINDOW, &w.to_string()).await?;
+        writes.push((KEY_QUIET_WINDOW, w.to_string()));
     }
-    drop(gate);
     if let Some(v) = body.monitor_enabled {
-        upsert(&state, KEY_MONITOR_ENABLED, flag(v)).await?;
+        writes.push((KEY_MONITOR_ENABLED, flag(v).to_string()));
     }
     if let Some(m) = body.poll_interval_minutes {
-        upsert(&state, KEY_POLL_MINUTES, &m.to_string()).await?;
+        writes.push((KEY_POLL_MINUTES, m.to_string()));
     }
     if let Some(b) = body.login_budget_per_day {
-        upsert(&state, KEY_LOGIN_BUDGET, &b.to_string()).await?;
-        state.xiaomi_clients.ledger().set_limit(b);
+        writes.push((KEY_LOGIN_BUDGET, b.to_string()));
     }
     if let Some(d) = &body.desired {
         let json = serde_json::to_string(d).map_err(|e| AppError::Internal(e.to_string()))?;
-        upsert(&state, KEY_DESIRED_STATE, &json).await?;
+        writes.push((KEY_DESIRED_STATE, json));
+    }
+
+    // All values in one transaction, under the write gate: no router write
+    // runs while they change, and a failure part-way changes nothing (in
+    // particular it cannot leave writes enabled with the old desired state).
+    let gate = state.mesh_manager.lock_writes().await;
+    let mut tx = state.db.begin().await.map_err(AppError::Database)?;
+    for (key, value) in &writes {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
+    }
+    tx.commit().await.map_err(AppError::Database)?;
+    drop(gate);
+    if let Some(v) = body.manage_enabled {
+        tracing::info!(manage_enabled = v, "Mesh management toggled");
+    }
+    if let Some(b) = body.login_budget_per_day {
+        state.xiaomi_clients.ledger().set_limit(b);
     }
     Ok(MeshManageConfig::from(&MeshConfig::load(&state.db).await))
 }
@@ -449,6 +437,13 @@ pub async fn reboot(
         .snapshot()
         .is_some_and(|s| s.node(&ip).is_some());
     if !known {
+        actions::record_refusal(
+            &state.db,
+            "reboot",
+            &ip,
+            &crate::mesh_manage::guards::Refusal::UnknownNode,
+        )
+        .await;
         return AppError::NotFound.into_response();
     }
     match actions::start_reboot(&state.db, &state.mesh_manager, &ip).await {

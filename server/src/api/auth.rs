@@ -467,6 +467,32 @@ pub(crate) async fn session_role(
     }
 }
 
+/// Server-side role check: `Ok` for a session whose role is in `allowed`,
+/// 403 for any other role, 401 without a valid session. `what` names the
+/// refused operation in the response.
+pub(crate) async fn require_role(
+    db: &sqlx::SqlitePool,
+    headers: &axum::http::HeaderMap,
+    allowed: &[&str],
+    what: &str,
+) -> Result<(), Response> {
+    match session_role(db, headers).await.as_deref() {
+        Some(r) if allowed.contains(&r) => Ok(()),
+        Some(r) => {
+            warn!(role = r, what, "request refused for role");
+            Err((
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "code": "forbidden",
+                    "message": format!("Role '{r}' may not {what}."),
+                })),
+            )
+                .into_response())
+        }
+        None => Err(StatusCode::UNAUTHORIZED.into_response()),
+    }
+}
+
 /// Extract the session token from the Cookie header.
 fn extract_session_token(req: &Request) -> Option<String> {
     token_from_headers(req.headers())

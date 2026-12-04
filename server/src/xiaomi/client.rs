@@ -73,6 +73,22 @@ fn transport_err(e: reqwest::Error, what: &str) -> anyhow::Error {
     anyhow::Error::new(e.without_url()).context(format!("MiWiFi {what}: {kind}"))
 }
 
+/// Condition re-checked right before a write request is sent. Return
+/// [`DispatchRefused`] to stop it: the request is then not sent.
+pub type DispatchCheck<'a> = &'a (dyn Fn() -> Result<()> + Send + Sync);
+
+/// A write request stopped by its [`DispatchCheck`]; nothing was sent.
+#[derive(Debug)]
+pub struct DispatchRefused(pub String);
+
+impl std::fmt::Display for DispatchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not sent: {}", self.0)
+    }
+}
+
+impl std::error::Error for DispatchRefused {}
+
 /// Result of one authenticated request.
 enum Sent {
     Answer(Value),
@@ -531,13 +547,20 @@ impl XiaomiClient {
 
     /// GET an authenticated endpoint (uses stok token in URL path).
     async fn get_authed(&self, api_path: &str) -> Result<Value> {
-        self.request_authed(reqwest::Method::GET, api_path, None)
+        self.request_authed(reqwest::Method::GET, api_path, None, None)
             .await
     }
 
-    /// POST a form to an authenticated endpoint.
-    async fn post_authed(&self, api_path: &str, form: &[(&str, &str)]) -> Result<Value> {
-        self.request_authed(reqwest::Method::POST, api_path, Some(form))
+    /// POST a form to an authenticated endpoint. `check` runs right before
+    /// every send (also before the retry that follows a session renewal) and
+    /// aborts the request when it fails.
+    async fn post_authed(
+        &self,
+        api_path: &str,
+        form: &[(&str, &str)],
+        check: DispatchCheck<'_>,
+    ) -> Result<Value> {
+        self.request_authed(reqwest::Method::POST, api_path, Some(form), Some(check))
             .await
     }
 
@@ -552,8 +575,12 @@ impl XiaomiClient {
         method: reqwest::Method,
         api_path: &str,
         form: Option<&[(&str, &str)]>,
+        check: Option<DispatchCheck<'_>>,
     ) -> Result<Value> {
         let stok = self.get_stok().await?;
+        if let Some(check) = check {
+            check()?;
+        }
         if let Sent::Answer(v) = self.send_once(&method, api_path, form, &stok, 0).await? {
             self.set_path_rejects_tokens(api_path, false);
             return Ok(v);
@@ -574,6 +601,9 @@ impl XiaomiClient {
             self.invalidate_stok(&stok).await;
         }
         let fresh = self.get_stok().await?;
+        if let Some(check) = check {
+            check()?;
+        }
         match self.send_once(&method, api_path, form, &fresh, 1).await? {
             Sent::Answer(v) => {
                 self.set_path_rejects_tokens(api_path, false);
@@ -756,7 +786,8 @@ impl XiaomiClient {
     }
 
     /// Apply radio settings to one band (`xqnetwork/set_wifi`).
-    pub async fn set_wifi(&self, req: &SetWifiRequest<'_>) -> Result<()> {
+    /// `check` runs right before the request leaves (see [`DispatchCheck`]).
+    pub async fn set_wifi(&self, req: &SetWifiRequest<'_>, check: DispatchCheck<'_>) -> Result<()> {
         let index = req.wifi_index.to_string();
         let on = if req.on { "1" } else { "0" };
         let form = [
@@ -769,7 +800,7 @@ impl XiaomiClient {
             ("bandwidth", req.bandwidth),
             ("txpwr", req.txpwr),
         ];
-        let val = self.post_authed("xqnetwork/set_wifi", &form).await?;
+        let val = self.post_authed("xqnetwork/set_wifi", &form, check).await?;
         let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
         if code != 0 {
             anyhow::bail!("set_wifi answered code {code}");
@@ -781,8 +812,8 @@ impl XiaomiClient {
     ///
     /// The router may drop the connection before answering; callers verify
     /// the reboot separately (uptime reset).
-    pub async fn reboot(&self) -> Result<Value> {
-        self.post_authed("xqsystem/reboot", &[("client", "web")])
+    pub async fn reboot(&self, check: DispatchCheck<'_>) -> Result<Value> {
+        self.post_authed("xqsystem/reboot", &[("client", "web")], check)
             .await
     }
 }

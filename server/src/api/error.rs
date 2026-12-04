@@ -40,6 +40,8 @@ pub enum AppError {
     ServiceUnavailable(String),
     /// Rate limit exceeded (429).
     TooManyRequests(String),
+    /// Authenticated, but the role may not do this (403).
+    Forbidden(String),
 }
 
 impl IntoResponse for AppError {
@@ -80,6 +82,7 @@ impl IntoResponse for AppError {
             AppError::TooManyRequests(msg) => {
                 (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", msg)
             }
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
         };
         (status, Json(ApiErrorBody { code, message })).into_response()
     }
