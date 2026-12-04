@@ -443,8 +443,7 @@ async fn status(State(st): S) -> ApiResult {
     let store = st.store();
     let cur = store.current()?;
     let pending_id = changes::visible_pending(&store).map(|p| changes::pending_id(&store, &p));
-    let applied = crate::apply::active_gen(&st.root);
-    let observed = st.helper.call(Request::Observe).await?;
+    let mut observed = st.helper.call(Request::Observe).await?;
     let root = st.root.clone();
     let state = cur.as_ref().map(|(_, s)| s.clone());
     let body = blocking(move || {
@@ -462,13 +461,20 @@ async fn status(State(st): S) -> ApiResult {
     .await?;
     let mut body = body;
     let engine = crate::apply::read_state(&st.root)?;
+    let applied = crate::apply::active_gen(&st.root);
+    let ready = applied.is_some()
+        && (engine.pending.is_none() || engine.applied)
+        && engine.restore.is_none();
+    if !ready || observed["generation"].as_u64() != applied {
+        observed["matches_applied"] = Value::Null;
+    }
     body["desired"] = json!({
         "generation": engine.confirmed.or(engine.prev),
         "etag": cur.as_ref().filter(|(n, _)| engine.confirmed.or(engine.prev) == Some(*n)).map(|(_, s)| store::etag(s)),
     });
     body["applied"] = json!({
         "generation": applied,
-        "ready": applied.is_some() && (engine.pending.is_none() || engine.applied) && engine.restore.is_none(),
+        "ready": ready,
     });
     body["observed"] = observed;
     body["pending_change_id"] = json!(pending_id);
