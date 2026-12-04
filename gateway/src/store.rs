@@ -21,6 +21,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::cmd;
+
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +46,9 @@ pub const PROTECTED: &[&str] = &[
     "source",
     "host",
     "management",
+    "lan",
+    "wan.pfsense_nic",
+    "wan.ppp_ifname",
     "wan.pppoe",
     "ddns",
     "dns.custom_options",
@@ -207,6 +212,9 @@ pub struct StoreError {
     pub message: String,
     #[serde(default)]
     pub details: Vec<String>,
+    /// Already written to the audit log (so the API does not log it twice).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audited: bool,
 }
 
 impl StoreError {
@@ -216,6 +224,7 @@ impl StoreError {
             error: error.into(),
             message: message.into(),
             details: Vec::new(),
+            audited: false,
         }
     }
     pub fn with_details(mut self, d: Vec<String>) -> Self {
@@ -383,6 +392,26 @@ fn api_gid(root: &Path) -> Option<u32> {
         (f.next()? == render::API_USER).then_some(())?;
         f.nth(1)?.parse().ok()
     })
+}
+
+/// `(nic, address, prefix)` triples of the IPv4 addresses configured on the
+/// host (`ip -j -4 addr show`).
+pub fn parse_ip_addr_json(text: &str) -> Vec<(String, std::net::Ipv4Addr, u8)> {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let mut out = Vec::new();
+    for link in v.as_array().into_iter().flatten() {
+        let nic = link["ifname"].as_str().unwrap_or_default().to_string();
+        for a in link["addr_info"].as_array().into_iter().flatten() {
+            let (Some(ip), Some(pl)) = (
+                a["local"].as_str().and_then(|x| x.parse().ok()),
+                a["prefixlen"].as_u64(),
+            ) else {
+                continue;
+            };
+            out.push((nic.clone(), ip, pl as u8));
+        }
+    }
+    out
 }
 
 pub struct Store {
@@ -592,9 +621,24 @@ impl Store {
     }
 
     /// Audit a refusal and return it.
-    fn refuse<T>(&self, caller: &Caller, e: StoreError) -> SResult<T> {
-        self.audit_result(caller, &e.error, None, None, None);
+    fn refuse<T>(&self, caller: &Caller, mut e: StoreError) -> SResult<T> {
+        self.audit_result(caller, &e.error, None, None, Some(e.message.clone()));
+        e.audited = true;
         Err(e)
+    }
+
+    /// Audit a CLI transaction command that did not go through the store.
+    pub fn audit_cli<T>(&self, caller: &Caller, tx: Option<String>, r: &Result<T>) {
+        let result = match r {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("failed: {e:#}"),
+        };
+        self.audit_result(caller, &result, None, tx, None);
+    }
+
+    /// Audit a refusal decided outside the store (API layer, helper).
+    pub fn audit_refusal(&self, caller: &Caller, result: &str, message: &str) {
+        self.audit_result(caller, result, None, None, Some(message.to_string()));
     }
 
     fn save_meta(&self, m: &GenerationMeta) -> Result<()> {
@@ -701,12 +745,55 @@ impl Store {
         }
     }
 
+    /// IPv4 addresses configured on the host. Live root: `ip -j -4 addr`.
+    /// Scratch root (tests): `<root>/.panoptikon-gw-lan-addrs` with lines
+    /// `nic address/prefix`; without that file the check is skipped.
+    fn host_addrs(&self) -> Option<Vec<(String, std::net::Ipv4Addr, u8)>> {
+        if self.live() {
+            let r = cmd::run(
+                &cmd::argv(&["ip", "-j", "-4", "addr", "show"]),
+                Duration::from_secs(5),
+            );
+            return r.success().then(|| parse_ip_addr_json(&r.output));
+        }
+        let text = std::fs::read_to_string(self.root.join(".panoptikon-gw-lan-addrs")).ok()?;
+        Some(
+            text.lines()
+                .filter_map(|l| {
+                    let (nic, cidr) = l.trim().split_once(' ')?;
+                    let (ip, pl) = crate::model::parse_cidr(cidr.trim())?;
+                    Some((nic.to_string(), ip, pl))
+                })
+                .collect(),
+        )
+    }
+
+    /// The LAN address must already be configured on the LAN NIC: unbound,
+    /// chrony and the API bind it, and a wrong address takes LAN DNS and
+    /// the API down until the rollback.
+    pub fn lan_check(&self, s: &DesiredState) -> Option<String> {
+        let addrs = self.host_addrs()?;
+        let nic = s.interfaces().lan_nic;
+        let ok = addrs
+            .iter()
+            .any(|(n, ip, pl)| *n == nic && *ip == s.lan.address && *pl == s.lan.prefix);
+        (!ok).then(|| {
+            format!(
+                "lan {}/{} is not configured on the LAN NIC {nic}; the gateway would lose LAN DNS and the API",
+                s.lan.address, s.lan.prefix
+            )
+        })
+    }
+
     /// Validate and render `state` and compare with the current state and
     /// the installed files. Nothing is written.
     pub fn dry_run(&self, mut state: DesiredState, enforce_protected: bool) -> Result<DryRun> {
         normalize(&mut state);
         let current = self.current()?;
-        let issues = check::validate_state(&state);
+        let mut issues = check::validate_state(&state);
+        if let Some(e) = self.lan_check(&state) {
+            issues.error(e);
+        }
         let protected_fields = match (&current, enforce_protected) {
             (Some((_, c)), true) => protected_changes(c, &state),
             _ => Vec::new(),
@@ -807,7 +894,10 @@ impl Store {
                 }
             }
         }
-        let issues = check::validate_state(&state);
+        let mut issues = check::validate_state(&state);
+        if let Some(e) = self.lan_check(&state) {
+            issues.error(e);
+        }
         if issues.has_errors() {
             return self.refuse(
                 caller,
@@ -943,12 +1033,19 @@ impl Store {
                     (502, "apply_failed")
                 };
                 self.audit_result(caller, code.1, Some(generation), None, audit_diff);
-                Err(StoreError::new(code.0, code.1, msg))
+                let mut e = StoreError::new(code.0, code.1, msg);
+                e.audited = true;
+                Err(e)
             }
         }
     }
 
     pub fn confirm(&self, caller: &Caller) -> SResult<TxOutcome> {
+        self.confirm_tx(None, caller)
+    }
+
+    /// Confirm the pending transaction (only `tx` when given).
+    pub fn confirm_tx(&self, tx: Option<&str>, caller: &Caller) -> SResult<TxOutcome> {
         let _lock = self.lock()?;
         let Some(p) = self.sync()? else {
             return self.refuse(
@@ -956,6 +1053,16 @@ impl Store {
                 StoreError::new(409, "no_pending_transaction", "nothing to confirm"),
             );
         };
+        if let Some(want) = tx.filter(|t| *t != p.id) {
+            return self.refuse(
+                caller,
+                StoreError::new(
+                    409,
+                    "transaction_decided",
+                    format!("transaction {want} is not the pending one ({})", p.id),
+                ),
+            );
+        }
         if let Err(e) = apply::confirm(&self.root) {
             let e = StoreError::new(409, "transaction_decided", format!("{e:#}"));
             let _ = self.sync();

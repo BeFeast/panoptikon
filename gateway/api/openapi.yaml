@@ -29,15 +29,29 @@ info:
     optional there and checked when sent.
 
     **Protected fields.** The API never changes `schema_version`, `source`,
-    `host` (NIC names, WAN monitor alert command), `management`, `wan.pppoe`,
-    `ddns` and `dns.custom_options` (unbound text rendered verbatim). A
+    `host` (NIC names, WAN monitor alert command), `management`, `lan`
+    (address, prefix, NIC), `wan.pfsense_nic`, `wan.ppp_ifname`,
+    `wan.pppoe`, `ddns` and `dns.custom_options` (unbound text rendered
+    verbatim). A
     write that changes one of them is refused with `422 protected_field`;
     change them with the `panoptikon-gw apply-state` CLI on the gateway.
+    On the gateway, a state whose `lan` address/prefix is not configured on
+    the LAN NIC is refused (`422 invalid_state`, also reported by
+    `/dry-run`), whichever path it comes from.
 
-    **Audit.** Every write (accepted or refused after authentication) is one
-    JSON line in `/var/lib/panoptikon-gw/audit.jsonl`: time, client CN
-    (`by`), optional `X-Panoptikon-Actor` (the Controller user), operation,
-    result and state diff.
+    **Replace never renames.** A `PUT` on `/dns/hosts/{fqdn}`,
+    `/dns/zones/{name}`, `/dns/domain-overrides/{domain}`,
+    `/dhcp/reservations/{mac}` or `/nat/forwards/{id}` whose body has a
+    different key gets `422 key_mismatch`; delete and create to rename.
+
+    **Audit.** Every write attempt (any method but GET/HEAD, except
+    `/dry-run` and `/diag/*`), accepted or refused for any reason (bad body,
+    If-Match, CN not allowed, unknown route or method, pending transaction,
+    validation), is one JSON line in `/var/lib/panoptikon-gw/audit.jsonl`:
+    time, client CN (`by`), optional `X-Panoptikon-Actor` (the Controller
+    user), operation, result (`ok`, `pending`, or the error code), message
+    and state diff. CLI `confirm`/`rollback`/`apply-state` are logged too
+    (`by` = `cli:<user>`).
 
     Times are Unix epoch seconds unless stated otherwise. All error bodies
     are `Error`.
@@ -1092,8 +1106,9 @@ components:
       description: |
         Error. Codes: `bad_request` 400, `client_not_allowed` 403,
         `not_found` 404, `transaction_pending` / `no_pending_transaction` /
-        `transaction_decided` / `already_exists` 409, `etag_mismatch` 412,
-        `invalid_state` / `protected_field` 422, `if_match_required` 428,
+        `method_not_allowed` 405, `transaction_decided` / `already_exists`
+        409, `etag_mismatch` 412, `invalid_state` / `protected_field` /
+        `key_mismatch` 422, `if_match_required` 428,
         `internal` 500, `helper_failed` / `apply_failed` / `rollback_failed`
         502, `unavailable` 503, `timeout` 504.
       content:

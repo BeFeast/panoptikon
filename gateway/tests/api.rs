@@ -671,3 +671,253 @@ async fn read_only_endpoints_and_strict_arguments() {
     assert_eq!(code, 400);
     assert_eq!(v["error"], "bad_request");
 }
+
+/// Lab review of #945: B1 (lan protected and checked against the NIC),
+/// B3 (replace never renames), B4 (every refused write is audited),
+/// B5 (405 has the standard error body).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lab_review_fixes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
+    let etag = r.headers()["etag"].to_str().unwrap().to_string();
+
+    // B1: lan is protected over the API.
+    let mut moved = base.clone();
+    moved.lan.address = "10.99.0.2".parse().unwrap();
+    let (code, v) = json_of(
+        c.put(format!("{b}/desired-state"))
+            .header("If-Match", &etag)
+            .json(&moved)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 422, "{v}");
+    assert_eq!(v["error"], "protected_field");
+    assert!(v["details"].as_array().unwrap().iter().any(|d| d == "lan"));
+    let mut renamed_ppp = base.clone();
+    renamed_ppp.wan.ppp_ifname = "ppp9".into();
+    let (code, v) = json_of(
+        c.put(format!("{b}/desired-state"))
+            .header("If-Match", &etag)
+            .json(&renamed_ppp)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 422, "{v}");
+    // ... and checked against the LAN NIC on every path (dry-run, CLI).
+    std::fs::write(
+        root.join(".panoptikon-gw-lan-addrs"),
+        "ens19 10.99.0.1/24\nens18 198.51.100.2/30\n",
+    )
+    .unwrap();
+    let (_, v) = json_of(
+        c.post(format!("{b}/dry-run"))
+            .json(&base)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v["valid"], true, "{v}");
+    let (_, v) = json_of(
+        c.post(format!("{b}/dry-run"))
+            .json(&moved)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v["valid"], false);
+    assert!(
+        v["errors"]
+            .to_string()
+            .contains("not configured on the LAN NIC"),
+        "{v}"
+    );
+    let cli = Caller {
+        by: "cli:test".into(),
+        op: "apply_state".into(),
+        ..Default::default()
+    };
+    let unbound_before =
+        std::fs::read_to_string(root.join("etc/unbound/unbound.conf.d/panoptikon.conf")).unwrap();
+    let e = Store::new(&root)
+        .apply_state(
+            ApplyRequest {
+                state: moved.clone(),
+                if_match: None,
+                confirm_timeout: 60,
+                source: ChangeSource::Cli,
+                restored_from: None,
+                enforce_protected: false,
+            },
+            &cli,
+        )
+        .unwrap_err();
+    assert_eq!((e.status, e.error.as_str()), (422, "invalid_state"));
+    assert!(e.details.iter().any(|d| d.contains("ens19")), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("etc/unbound/unbound.conf.d/panoptikon.conf")).unwrap(),
+        unbound_before,
+        "nothing installed"
+    );
+    assert!(Store::new(&root).pending().is_none());
+
+    // B3: a replace whose body names another key is refused.
+    let (code, _) = json_of(
+        c.post(format!("{b}/dns/zones?confirm_timeout=60"))
+            .json(&json!({"name": "apps.example.test", "kind": "redirect", "ips": ["10.99.0.30"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202);
+    let (code, _) = json_of(c.post(format!("{b}/confirm")).send().await.unwrap()).await;
+    assert_eq!(code, 200);
+    let (code, v) = json_of(
+        c.put(format!("{b}/dns/zones/apps.example.test"))
+            .json(&json!({"name": "other.example.test", "kind": "redirect", "ips": ["10.99.0.30"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 422, "{v}");
+    assert_eq!(v["error"], "key_mismatch");
+    let host = &base.dns.host_overrides[0];
+    let mut h = serde_json::to_value(host).unwrap();
+    h["host"] = json!("renamed");
+    let (code, v) = json_of(
+        c.put(format!("{b}/dns/hosts/{}", host.fqdn()))
+            .json(&h)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 422, "{v}");
+    assert_eq!(v["error"], "key_mismatch");
+
+    // B5: wrong method -> 405 with the standard body.
+    let (code, v) = json_of(c.delete(format!("{b}/status")).send().await.unwrap()).await;
+    assert_eq!(code, 405);
+    assert_eq!(v["error"], "method_not_allowed");
+    assert!(v["message"].is_string());
+
+    // B4: refusals decided by the API layer are audited too.
+    let (code, _) = json_of(
+        c.post(format!("{b}/dns/hosts"))
+            .header("If-Match", "\"stale\"")
+            .header("X-Panoptikon-Actor", "bob")
+            .json(&json!({"host": "z", "domain": "example.test", "ips": ["10.99.0.81"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 412);
+    let (code, _) = json_of(
+        c.put(format!("{b}/desired-state"))
+            .json(&base)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 428);
+    let (code, _) = json_of(
+        c.post(format!("{b}/generations/1/restore"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 428);
+    let (code, _) = json_of(
+        c.delete(format!("{b}/dhcp/reservations/aa:bb:cc:99:99:99"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 404);
+    let (code, _) = json_of(
+        c.post(format!("{b}/services/nftables/restart"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 400);
+    let (code, _) = json_of(
+        c.post(format!("{b}/dns/hosts"))
+            .body("{broken")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 400);
+    let (code, _) = json_of(
+        client(&p.server, Some(&p.intruder))
+            .post(format!("{b}/confirm"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 403);
+    let (_, v) = json_of(c.get(format!("{b}/audit?lines=200")).send().await.unwrap()).await;
+    let recs = v["records"].as_array().unwrap();
+    let has = |op: &str, result: &str| {
+        recs.iter()
+            .any(|r| r["op"].as_str().unwrap_or("").contains(op) && r["result"] == result)
+    };
+    assert!(has("POST /api/v1/dns/hosts", "etag_mismatch"), "{v}");
+    assert!(recs
+        .iter()
+        .any(|r| r["result"] == "etag_mismatch" && r["actor"] == "bob"));
+    assert!(has("PUT /api/v1/desired-state", "if_match_required"));
+    assert!(has(
+        "POST /api/v1/generations/1/restore",
+        "if_match_required"
+    ));
+    assert!(has("DELETE /api/v1/dhcp/reservations/", "not_found"));
+    assert!(has("POST /api/v1/services/nftables/restart", "bad_request"));
+    assert!(has("POST /api/v1/dns/hosts", "bad_request"));
+    assert!(has(
+        "PUT /api/v1/dns/zones/apps.example.test",
+        "key_mismatch"
+    ));
+    assert!(has("DELETE /api/v1/status", "method_not_allowed"));
+    assert!(recs
+        .iter()
+        .any(|r| r["result"] == "client_not_allowed" && r["by"] == "intruder"));
+    assert!(has("put_desired_state", "protected_field"));
+    // Store refusals are logged once, not twice.
+    assert_eq!(
+        recs.iter()
+            .filter(|r| r["result"] == "protected_field")
+            .count(),
+        2
+    );
+    // Reads are not audited.
+    assert!(!recs
+        .iter()
+        .any(|r| r["op"].as_str().unwrap_or("").starts_with("GET")));
+    // CLI confirm and rollback are audited.
+    let st = Store::new(&root);
+    assert!(st.audit_tail(500).iter().any(|r| r.by == "cli:test"));
+}

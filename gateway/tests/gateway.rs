@@ -1690,6 +1690,12 @@ fn apply_confirm_rollback_and_crash() {
     );
     assert!(child.wait().unwrap().success());
     assert_eq!(tree_text(&root, dns), a_dns);
+    // CLI confirm is audited.
+    let audit = tree_text(&root, "var/lib/panoptikon-gw/audit.jsonl");
+    assert!(
+        audit.contains("\"op\":\"confirm\"") && audit.contains("\"by\":\"cli:"),
+        "{audit}"
+    );
     // Secret templates are never installed on the target.
     assert!(a.join("etc/ppp/chap-secrets.template").exists());
     assert!(!root.join("etc/ppp/chap-secrets.template").exists());

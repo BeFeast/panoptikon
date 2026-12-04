@@ -58,8 +58,72 @@ impl IntoResponse for ApiError {
         if !self.0.details.is_empty() {
             body["details"] = json!(self.0.details);
         }
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if self.0.audited {
+            // Internal marker for `audit_refusals`; removed before sending.
+            resp.headers_mut()
+                .insert(AUDITED_HEADER, HeaderValue::from_static("1"));
+        }
+        resp
     }
+}
+
+/// Internal response marker: the refusal is already in the audit log.
+const AUDITED_HEADER: &str = "x-panoptikon-audited";
+
+/// A request that changes something (or tries to). Dry-runs and
+/// diagnostics change nothing.
+fn is_write(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && !path.ends_with("/dry-run")
+        && !path.starts_with("/api/v1/diag/")
+}
+
+/// Every write attempt ends in the audit log. Accepted writes and refusals
+/// decided by the store or the helper are logged there; this layer logs
+/// everything else the API refuses itself (bad body, missing or stale
+/// If-Match, unknown key, CN not allowed, unknown route or method).
+async fn audit_refusals(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let write = is_write(&method, &path);
+    let cn = req.extensions().get::<Peer>().and_then(|p| p.cn.clone());
+    let actor = actor(req.headers());
+    let mut resp = next.run(req).await;
+    let audited = resp.headers_mut().remove(AUDITED_HEADER).is_some();
+    let status = resp.status();
+    if !write || audited || !(status.is_client_error() || status.is_server_error()) {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .unwrap_or_default();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let result = v["error"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| status.as_u16().to_string());
+    let caller = Caller {
+        by: cn.unwrap_or_else(|| "(no client CN)".into()),
+        actor,
+        op: format!("{method} {path}"),
+        target: None,
+    };
+    let message = v["message"].as_str().unwrap_or_default().to_string();
+    if let Err(e) = st
+        .helper
+        .call(Request::Audit {
+            caller,
+            result,
+            message,
+        })
+        .await
+    {
+        eprintln!("panoptikon-gw serve: audit failed: {e}");
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
 type ApiResult<T = Response> = Result<T, ApiError>;
@@ -353,7 +417,15 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/diag/ping", post(diag_ping))
         .route("/diag/traceroute", post(diag_traceroute))
         .route("/diag/dns", post(diag_dns))
-        .route("/services/{name}/restart", post(service_restart));
+        .route("/services/{name}/restart", post(service_restart))
+        .method_not_allowed_fallback(|| async {
+            ApiError(StoreError::new(
+                405,
+                "method_not_allowed",
+                "this method is not allowed on this endpoint",
+            ))
+            .into_response()
+        });
     Router::new()
         .nest("/api/v1", v1)
         .fallback(|| async { ApiError(StoreError::not_found("no such endpoint")).into_response() })
@@ -361,6 +433,8 @@ pub fn router(st: Arc<AppState>) -> Router {
             st.clone(),
             require_allowed_cn,
         ))
+        // Outermost: sees the CN refusals too.
+        .layer(middleware::from_fn_with_state(st.clone(), audit_refusals))
         .with_state(st)
 }
 

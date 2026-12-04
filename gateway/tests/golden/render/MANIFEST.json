@@ -125,7 +125,7 @@
     {
       "path": "etc/systemd/system/panoptikon-gw-priv@.service",
       "mode": "0644",
-      "sha256": "5021d208e3faa70ef96f4013d803c0a9109f83db7aee564969d5420893aa05b2"
+      "sha256": "21450c504364d5820d94d7e546593aa7a5720c23b485c25c10551bf01781da8a"
     },
     {
       "path": "etc/systemd/system/panoptikon-gw-wan-monitor.service",
