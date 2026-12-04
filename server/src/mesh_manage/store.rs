@@ -66,27 +66,6 @@ pub async fn previous_class(
     Some(NodeClass::parse(&row.get::<String, _>("class")))
 }
 
-/// Satellites seen in the last day (used when the topology is unreadable).
-pub async fn recent_satellites(
-    db: &SqlitePool,
-    primary_ip: &str,
-) -> Vec<(String, Option<String>, Option<String>)> {
-    let since = ts(Utc::now() - Duration::days(1));
-    sqlx::query(
-        "SELECT node_ip, MAX(node_mac) AS node_mac, MAX(node_name) AS node_name \
-         FROM mesh_node_observations WHERE is_primary = 0 AND observed_at >= ? AND node_ip != ? \
-         GROUP BY node_ip ORDER BY node_ip",
-    )
-    .bind(since)
-    .bind(primary_ip)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|r| (r.get("node_ip"), r.get("node_mac"), r.get("node_name")))
-    .collect()
-}
-
 /// Start an action row; returns its id.
 pub async fn insert_action(
     db: &SqlitePool,

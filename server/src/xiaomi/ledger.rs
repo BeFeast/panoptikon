@@ -24,6 +24,23 @@ use std::time::Duration;
 /// most 48 logins a day; the rest is headroom for retries and reboot checks.
 pub const DEFAULT_DAILY_LOGIN_BUDGET: u32 = 60;
 
+/// Setting that holds the daily limit; with a store attached it is read by
+/// every reservation, so a cached copy can never override it.
+pub const LIMIT_SETTING_KEY: &str = "xiaomi_mesh_login_budget_per_day";
+/// Bounds applied to the saved limit.
+pub const MIN_DAILY_LOGIN_BUDGET: u32 = 10;
+pub const MAX_DAILY_LOGIN_BUDGET: u32 = 500;
+
+/// SQL expression for the effective limit: the saved setting, clamped, or
+/// the default. Binds: none.
+fn limit_sql() -> String {
+    format!(
+        "COALESCE((SELECT MAX({MIN_DAILY_LOGIN_BUDGET}, MIN({MAX_DAILY_LOGIN_BUDGET}, CAST(value AS INTEGER))) \
+           FROM settings WHERE key = '{LIMIT_SETTING_KEY}' AND CAST(value AS INTEGER) > 0), \
+         {DEFAULT_DAILY_LOGIN_BUDGET})"
+    )
+}
+
 /// Why a login POST was not allowed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetExhausted {
@@ -144,11 +161,17 @@ impl LoginLedger {
         }
     }
 
-    /// Reload today's usage mirror from the store.
+    /// Reload today's usage mirror and the limit from the store.
     pub async fn refresh_usage(&self) {
         let Some(db) = self.store.get() else {
             return;
         };
+        if let Ok(limit) = sqlx::query_scalar::<_, i64>(&format!("SELECT {}", limit_sql()))
+            .fetch_one(db)
+            .await
+        {
+            self.set_limit(limit.max(0) as u32);
+        }
         let now = Utc::now();
         let rows: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT node_ip, \
@@ -179,7 +202,7 @@ impl LoginLedger {
         let now = Utc::now();
         let limit = self.limit();
         match self.store.get() {
-            Some(db) => self.reserve_durable(db, node, now, limit).await,
+            Some(db) => self.reserve_durable(db, node, now).await,
             None => self.reserve_in_memory(node, now, limit),
         }
     }
@@ -189,9 +212,28 @@ impl LoginLedger {
         db: &SqlitePool,
         node: &str,
         now: DateTime<Utc>,
-        limit: u32,
     ) -> Result<LoginPermit, BudgetExhausted> {
         let since = day_start(now);
+        // The saved setting is the limit (the cached copy is only for display).
+        let limit = sqlx::query_scalar::<_, i64>(&format!("SELECT {}", limit_sql()))
+            .fetch_one(db)
+            .await
+            .map(|l| l.max(0) as u32);
+        let limit = match limit {
+            Ok(l) => {
+                self.set_limit(l);
+                l
+            }
+            Err(e) => {
+                tracing::error!(node, "login budget store unavailable: {e}; refusing login");
+                return Err(BudgetExhausted {
+                    node: node.to_string(),
+                    used: 0,
+                    limit: self.limit(),
+                    store_unavailable: true,
+                });
+            }
+        };
         let refused = |used: u32, store_unavailable: bool| BudgetExhausted {
             node: node.to_string(),
             used,
@@ -199,19 +241,19 @@ impl LoginLedger {
             store_unavailable,
         };
         // One statement: count today's reservations and insert only below the
-        // limit. SQLite serializes writers, so concurrent callers cannot both
-        // take the last slot.
-        let res = sqlx::query(
+        // saved limit. SQLite serializes writers, so concurrent callers cannot
+        // both take the last slot, and a limit lowered meanwhile applies.
+        let res = sqlx::query(&format!(
             "INSERT INTO mesh_login_events (at, node_ip, outcome) \
              SELECT ?, ?, 'pending' WHERE \
                (SELECT COUNT(*) FROM mesh_login_events \
-                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < ?",
-        )
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < {}",
+            limit_sql()
+        ))
         .bind(ts(now))
         .bind(node)
         .bind(node)
         .bind(&since)
-        .bind(i64::from(limit))
         .execute(db)
         .await;
         let res = match res {
@@ -360,6 +402,15 @@ mod tests {
         }
     }
 
+    async fn save_limit(db: &SqlitePool, limit: u32) {
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
+            .bind(LIMIT_SETTING_KEY)
+            .bind(limit.to_string())
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn in_memory_refuses_after_limit_per_node() {
         let ledger = LoginLedger::new(3);
@@ -375,20 +426,24 @@ mod tests {
     #[tokio::test]
     async fn reservation_is_durable_before_the_login_completes() {
         let (db, path) = store().await;
-        let ledger = LoginLedger::new(2);
+        save_limit(&db, 10).await;
+        let ledger = LoginLedger::new(60);
         ledger.attach_store(db.clone()).await;
-        // Two POSTs reserved, the process dies before either completes.
-        let _a = ledger.reserve("n").await.unwrap();
-        let _b = ledger.reserve("n").await.unwrap();
+        // Ten POSTs reserved, the process dies before any completes.
+        let mut permits = Vec::new();
+        for _ in 0..10 {
+            permits.push(ledger.reserve("n").await.unwrap());
+        }
+        drop(permits);
         drop(ledger);
 
-        // "Restart": a fresh ledger on the same store refuses the third.
-        let restarted = LoginLedger::new(2);
+        // "Restart": a fresh ledger on the same store refuses the next one.
+        let restarted = LoginLedger::new(60);
         restarted.attach_store(db.clone()).await;
-        assert_eq!(restarted.usage("n").attempts, 2);
+        assert_eq!(restarted.usage("n").attempts, 10);
         let err = restarted.reserve("n").await.unwrap_err();
         assert!(!err.store_unavailable);
-        assert_eq!(err.used, 2);
+        assert_eq!(err.used, 10);
         cleanup(&path);
     }
 

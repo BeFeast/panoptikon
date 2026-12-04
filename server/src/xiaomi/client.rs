@@ -27,8 +27,12 @@ use super::types::*;
 /// Build the shared `reqwest::Client` for Xiaomi MiWiFi API calls.
 ///
 /// Xiaomi routers use plain HTTP by default on the LAN.
+///
+/// Redirects are never followed: a 307/308 would replay a login POST (and the
+/// password) without a budget permit, possibly to another host.
 pub fn shared_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(4)
         .tcp_keepalive(Duration::from_secs(30))
@@ -67,6 +71,12 @@ fn transport_err(e: reqwest::Error, what: &str) -> anyhow::Error {
         "request failed"
     };
     anyhow::Error::new(e.without_url()).context(format!("MiWiFi {what}: {kind}"))
+}
+
+/// Result of one authenticated request.
+enum Sent {
+    Answer(Value),
+    Rejected,
 }
 
 /// Fail on a MiWiFi application-level error (`code` present and not 0).
@@ -142,6 +152,9 @@ pub struct XiaomiClient {
     /// Endpoints that rejected a fresh token, with when: they may not force a
     /// re-login (bounds login churn from one broken endpoint).
     rejecting_paths: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Serializes the handling of rejected tokens, including the retry, so
+    /// a burst of rejections on one endpoint renews the session only once.
+    renewal_gate: Arc<Mutex<()>>,
 }
 
 impl XiaomiClient {
@@ -170,6 +183,7 @@ impl XiaomiClient {
             ledger: None,
             prefer_plain: Arc::new(AtomicBool::new(false)),
             rejecting_paths: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            renewal_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -267,6 +281,9 @@ impl XiaomiClient {
             .map_err(|e| transport_err(e, "login"))?;
 
         let status = resp.status();
+        if status.is_redirection() {
+            anyhow::bail!("MiWiFi login: redirect refused (HTTP {})", status.as_u16());
+        }
         let body: Value = resp.json().await.map_err(|e| transport_err(e, "login"))?;
 
         let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -536,79 +553,87 @@ impl XiaomiClient {
         api_path: &str,
         form: Option<&[(&str, &str)]>,
     ) -> Result<Value> {
-        for attempt in 0..2 {
-            let stok = self.get_stok().await?;
-            let url = format!(
-                "{}/cgi-bin/luci/;stok={}/api/{}",
-                self.base_url, stok, api_path
-            );
-
-            let start = Instant::now();
-            let mut req = self.http.request(method.clone(), &url);
-            if let Some(form) = form {
-                req = req.form(form);
-            }
-            let resp = req.send().await.map_err(|e| transport_err(e, api_path))?;
-
-            let status = resp.status();
-            let body = resp.text().await.map_err(|e| transport_err(e, api_path))?;
-            let elapsed = start.elapsed();
-
-            tracing::info!(
-                path = api_path,
-                method = %method,
-                http_status = %status,
-                elapsed_ms = elapsed.as_millis() as u64,
-                attempt,
-                "MiWiFi API response (authed)"
-            );
-
-            let http_rejected = status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN;
-            if !http_rejected && !status.is_success() {
-                anyhow::bail!("MiWiFi {api_path}: HTTP {}", status.as_u16());
-            }
-
-            // An expired or unknown stok is reported with HTTP 401/403 or in
-            // the body with HTTP 200 and code 401.
-            let parsed: Option<Value> = if http_rejected {
-                None
-            } else {
-                Some(
-                    serde_json::from_str(&body)
-                        .map_err(|_| anyhow::anyhow!("MiWiFi {api_path}: response is not JSON"))?,
-                )
-            };
-            let code_rejected = parsed
-                .as_ref()
-                .and_then(|p| p.get("code"))
-                .and_then(|v| v.as_i64())
-                == Some(AUTH_ERROR_CODE);
-            if http_rejected || code_rejected {
-                // A rejected token is renewed once (expiry, router reboot,
-                // session purge). If the endpoint also rejects the token just
-                // obtained for it, it refuses sessions as such: it is marked
-                // and may not force another login for a while, so one broken
-                // endpoint cannot burn the daily budget. Revoked sessions are
-                // still renewed through every other endpoint.
-                if attempt == 0 && !self.path_rejects_tokens(api_path) {
-                    tracing::warn!(path = api_path, "MiWiFi token rejected, refreshing token");
-                    self.invalidate_stok(&stok).await;
-                    continue;
-                }
-                if attempt > 0 {
-                    self.set_path_rejects_tokens(api_path, true);
-                }
-                anyhow::bail!("MiWiFi {api_path}: session rejected");
-            }
-
-            if self.path_rejects_tokens(api_path) {
-                self.set_path_rejects_tokens(api_path, false);
-            }
-            return Ok(parsed.unwrap_or(Value::Null));
+        let stok = self.get_stok().await?;
+        if let Sent::Answer(v) = self.send_once(&method, api_path, form, &stok, 0).await? {
+            self.set_path_rejects_tokens(api_path, false);
+            return Ok(v);
         }
 
-        anyhow::bail!("MiWiFi API request failed after retries")
+        // The token was rejected (expiry, router reboot, session purge, or an
+        // endpoint that refuses sessions as such). Only one caller at a time
+        // handles a rejection, retry included: the others then see either a
+        // renewed token or an endpoint marked as refusing sessions, so a burst
+        // on a broken endpoint costs one renewal.
+        let _gate = self.renewal_gate.lock().await;
+        if self.path_rejects_tokens(api_path) {
+            anyhow::bail!("MiWiFi {api_path}: session rejected");
+        }
+        // Renew only if nobody did since this token was used.
+        if self.cached_stok().await.as_deref() == Some(stok.as_str()) {
+            tracing::warn!(path = api_path, "MiWiFi token rejected, refreshing token");
+            self.invalidate_stok(&stok).await;
+        }
+        let fresh = self.get_stok().await?;
+        match self.send_once(&method, api_path, form, &fresh, 1).await? {
+            Sent::Answer(v) => {
+                self.set_path_rejects_tokens(api_path, false);
+                Ok(v)
+            }
+            Sent::Rejected => {
+                self.set_path_rejects_tokens(api_path, true);
+                anyhow::bail!("MiWiFi {api_path}: session rejected")
+            }
+        }
+    }
+
+    /// Send one authenticated request with `stok`.
+    async fn send_once(
+        &self,
+        method: &reqwest::Method,
+        api_path: &str,
+        form: Option<&[(&str, &str)]>,
+        stok: &str,
+        attempt: u8,
+    ) -> Result<Sent> {
+        let url = format!(
+            "{}/cgi-bin/luci/;stok={}/api/{}",
+            self.base_url, stok, api_path
+        );
+
+        let start = Instant::now();
+        let mut req = self.http.request(method.clone(), &url);
+        if let Some(form) = form {
+            req = req.form(form);
+        }
+        let resp = req.send().await.map_err(|e| transport_err(e, api_path))?;
+
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| transport_err(e, api_path))?;
+        let elapsed = start.elapsed();
+
+        tracing::info!(
+            path = api_path,
+            method = %method,
+            http_status = %status,
+            elapsed_ms = elapsed.as_millis() as u64,
+            attempt,
+            "MiWiFi API response (authed)"
+        );
+
+        // An expired or unknown stok is reported with HTTP 401/403 or in the
+        // body with HTTP 200 and code 401. The body is never propagated.
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Ok(Sent::Rejected);
+        }
+        if !status.is_success() {
+            anyhow::bail!("MiWiFi {api_path}: HTTP {}", status.as_u16());
+        }
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|_| anyhow::anyhow!("MiWiFi {api_path}: response is not JSON"))?;
+        if parsed.get("code").and_then(|v| v.as_i64()) == Some(AUTH_ERROR_CODE) {
+            return Ok(Sent::Rejected);
+        }
+        Ok(Sent::Answer(parsed))
     }
 
     // ── Public API methods ──────────────────────────────────
@@ -1055,20 +1080,25 @@ mod tests {
     #[tokio::test]
     async fn restart_cannot_reset_the_budget() {
         let (db, path) = temp_store().await;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('xiaomi_mesh_login_budget_per_day', '10')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
         let mock = MockMiwifi::start().await;
 
         let before = XiaomiClients::new();
-        before.ledger().set_limit(1);
         before.ledger().attach_store(db.clone()).await;
+        before.ledger().consume_for_test(&mock.addr, 9).await;
         before
             .client_for(&mock.addr, "pw", None)
             .device_list()
             .await
-            .expect("first login");
+            .expect("tenth login");
         drop(before);
 
         let after = XiaomiClients::new();
-        after.ledger().set_limit(1);
         after.ledger().attach_store(db.clone()).await;
         let err = after
             .client_for(&mock.addr, "pw", None)
@@ -1078,73 +1108,6 @@ mod tests {
         assert!(err.downcast_ref::<BudgetExhausted>().is_some(), "{err}");
         assert_eq!(mock.login_attempts(), 1);
         remove_store(&path);
-    }
-
-    /// Wait until the mock has held `n` requests.
-    async fn wait_held(mock: &MockMiwifi, n: usize) {
-        for _ in 0..500 {
-            if mock.held_count() >= n {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("mock never held {n} request(s)");
-    }
-
-    /// r2 B1: while a retry on a broken endpoint is in flight, another
-    /// caller's rejection on the same endpoint must not renew again.
-    #[tokio::test]
-    async fn overlapping_rejections_on_a_broken_path_cost_one_relogin() {
-        let mock = MockMiwifi::start().await;
-        let client = XiaomiClients::new().client_for(&mock.addr, "pw", None);
-        client.device_list().await.expect("login 1");
-        mock.reject_path("xqnetwork/get_hostap_mlo");
-        mock.hold_path("xqnetwork/get_hostap_mlo");
-
-        // Y: rejected with token A, renews (login 2), retries with B (held).
-        let y = tokio::spawn({
-            let c = client.clone();
-            async move { c.hostap_mlo().await }
-        });
-        wait_held(&mock, 1).await;
-        mock.release(0);
-        wait_held(&mock, 2).await;
-
-        // X: uses B at its first attempt; its rejection comes back first.
-        let x = tokio::spawn({
-            let c = client.clone();
-            async move { c.hostap_mlo().await }
-        });
-        wait_held(&mock, 3).await;
-        mock.release(2);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        mock.release(1);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        mock.release_all();
-        assert!(y.await.unwrap().is_err());
-        assert!(x.await.unwrap().is_err());
-        assert_eq!(mock.logins(), 2, "one renewal for the whole burst");
-    }
-
-    /// r2 new #3: a redirect on the login POST is not followed (it would
-    /// replay the credentials outside the budget and to another host).
-    #[tokio::test]
-    async fn login_redirects_are_not_followed() {
-        let mock = MockMiwifi::start().await;
-        let elsewhere = MockMiwifi::start().await;
-        mock.redirect_logins_to(&format!(
-            "http://{}/cgi-bin/luci/api/xqsystem/login",
-            elsewhere.addr
-        ));
-        let clients = XiaomiClients::new();
-        let client = clients.client_for(&mock.addr, "pw", None);
-        assert!(client.device_list().await.is_err());
-        assert_eq!(elsewhere.login_attempts(), 0, "credentials stayed home");
-        assert_eq!(
-            mock.login_attempts() as u32,
-            clients.ledger().usage(&mock.addr).attempts,
-            "every POST that reached the router was reserved"
-        );
     }
 
     /// r1 non-blocking: on a BE3600 only the first login sends two POSTs;

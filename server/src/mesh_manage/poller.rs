@@ -1,8 +1,8 @@
 //! Periodic read-only poll of every mesh node: health class, radio state,
 //! drift, alerts.
 //!
-//! Credentials go only to the configured primary and to satellites that
-//! prove to be mesh routers (see [`trusted_satellites`]).
+//! Credentials go only to the configured primary and to satellites bound to
+//! the primary's topology by their MAC address (see [`trusted_satellites`]).
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::json;
@@ -68,8 +68,6 @@ struct NodeRef {
     name: Option<String>,
     is_primary: bool,
     backhaul: Option<String>,
-    /// Hardware model the topology reports for this node.
-    hardware: Option<String>,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -210,7 +208,6 @@ pub async fn poll_once(
                 name: graph.as_ref().and_then(|g| non_empty(g.name.clone())),
                 is_primary: true,
                 backhaul: None,
-                hardware: graph.as_ref().and_then(|g| non_empty(g.hardware.clone())),
             });
             for leaf in graph.map(|g| g.leafs).unwrap_or_default() {
                 let Some(ip) = non_empty(leaf.ip.clone()) else {
@@ -227,7 +224,6 @@ pub async fn poll_once(
                     name: non_empty(leaf.name),
                     is_primary: false,
                     backhaul: normalize_backhaul(leaf.link_type),
-                    hardware: non_empty(leaf.hardware),
                 });
             }
             (true, None)
@@ -239,20 +235,10 @@ pub async fn poll_once(
                 name: None,
                 is_primary: true,
                 backhaul: None,
-                hardware: None,
             });
-            // Keep checking the satellites seen recently (they still have to
-            // pass the identity check below).
-            for (ip, mac, name) in store::recent_satellites(db, &cfg.primary_ip).await {
-                refs.push(NodeRef {
-                    ip,
-                    mac,
-                    name,
-                    is_primary: false,
-                    backhaul: None,
-                    hardware: None,
-                });
-            }
+            // Without the primary's topology there is no trusted list of
+            // satellites: none is polled (and none gets credentials) until it
+            // is readable again. Remembered addresses may have been reused.
             (false, Some(redact(&e.to_string())))
         }
     };
@@ -297,11 +283,14 @@ pub async fn poll_once(
     Ok(Some(snapshot))
 }
 
-/// Keep the primary and only those satellites that prove to be routers of
-/// this mesh before any credential is sent to them: the unauthenticated
-/// `xqsystem/init_info` of the satellite must report the same hardware model
-/// as the primary's (and as the topology says, when it says). An ordinary,
-/// stale or reassigned address does not answer that way and is skipped.
+/// Keep the primary and only those satellites bound to this mesh.
+///
+/// The primary (configured, credentialed) is the trust anchor: its topology
+/// names each satellite with an IP and a MAC. A satellite gets credentials
+/// only when the device answering on that IP right now has that MAC, so a
+/// stale entry, a reassigned address or another router of the same model is
+/// skipped. The unauthenticated `init_info` request refreshes the neighbour
+/// entry before the lookup; nothing secret is sent to an unverified address.
 async fn trusted_satellites(
     manager: &MeshManager,
     cfg: &MeshConfig,
@@ -309,29 +298,26 @@ async fn trusted_satellites(
 ) -> (Vec<NodeRef>, Vec<UntrustedNode>) {
     let mut trusted = Vec::new();
     let mut untrusted = Vec::new();
-    let hardware_of = |ip: &str| {
-        let client = manager.client_for(cfg, ip);
-        async move {
-            let info = client?.init_info_no_auth().await.ok()?;
-            non_empty(info.hardware)
-        }
-    };
-    let primary_hw = hardware_of(&cfg.primary_ip).await;
     for r in refs {
         if r.is_primary {
             trusted.push(r);
             continue;
         }
-        let reason = match (&primary_hw, hardware_of(&r.ip).await) {
-            (None, _) => Some("primary did not report its hardware model".to_string()),
-            (Some(_), None) => Some("does not identify as a mesh router".to_string()),
-            (Some(p), Some(h)) if &h != p => {
-                Some(format!("hardware {h} differs from the primary ({p})"))
+        let reason = match r.mac.as_deref().and_then(super::normalize_mac) {
+            None => Some("topology entry has no MAC address".to_string()),
+            Some(expected) => {
+                if let Some(client) = manager.client_for(cfg, &r.ip) {
+                    // No credentials: only makes the node answer (ARP entry).
+                    let _ = client.init_info_no_auth().await;
+                }
+                match manager.mac_lookup.mac_of(&r.ip) {
+                    None => Some("MAC address of this IP is unknown".to_string()),
+                    Some(actual) if actual != expected => Some(format!(
+                        "answers with MAC {actual}, topology says {expected}"
+                    )),
+                    Some(_) => None,
+                }
             }
-            (Some(_), Some(h)) if r.hardware.as_ref().is_some_and(|t| t != &h) => {
-                Some(format!("hardware {h} differs from the topology entry"))
-            }
-            _ => None,
         };
         match reason {
             None => trusted.push(r),
