@@ -79,6 +79,7 @@ test("Gateway DNS stages and persists host overrides and all split horizon zone 
   await expect(host).toHaveCount(0);
   await reviewAndApply(page, "192.0.2.60", () => screenshot(page, info, "dns-review"));
   await page.goto("/dashboard/");
+  await expect(page.getByRole("link", { name: "Gateway Available" })).toHaveAttribute("href", /\/gateway\/dns\/?$/);
   await expect(pendingBanner(page).getByRole("timer")).toBeVisible();
   await pendingBanner(page).getByText("Apply steps").click();
   await expect(pendingBanner(page).getByRole("list", { name: "Apply steps" })).toContainText("render · succeeded");
