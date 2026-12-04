@@ -38,6 +38,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Header with the Controller user on whose behalf a call is made.
 pub const ACTOR_HEADER: &str = "x-panoptikon-actor";
+
+/// Percent-encode a user name for `X-Panoptikon-Actor` (header values are
+/// ASCII; the gateway decodes it back to UTF-8 losslessly).
+pub fn encode_actor(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 /// Header with the generation number of the current desired state.
 pub const GENERATION_HEADER: &str = "x-panoptikon-generation";
 
@@ -423,7 +437,7 @@ impl GatewayClient {
             rb = rb.header(reqwest::header::IF_MATCH, etag);
         }
         if let Some(actor) = &req.actor {
-            if let Ok(v) = reqwest::header::HeaderValue::from_str(actor) {
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(&encode_actor(actor)) {
                 rb = rb.header(ACTOR_HEADER, v);
             }
         }
@@ -658,5 +672,14 @@ mod tests {
             .unwrap();
         let c = cache.get(&db).await.unwrap();
         assert_eq!(c.base_url(), "http://127.0.0.1:10");
+    }
+}
+
+#[cfg(test)]
+mod actor_tests {
+    #[test]
+    fn actor_is_percent_encoded() {
+        assert_eq!(super::encode_actor("alice"), "alice");
+        assert_eq!(super::encode_actor("Jürgen K"), "J%C3%BCrgen%20K");
     }
 }

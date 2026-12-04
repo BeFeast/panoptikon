@@ -157,7 +157,10 @@ async fn pending_tx(c: &reqwest::Client, b: &str) -> String {
         .json()
         .await
         .unwrap();
-    v["pending"]["id"].as_str().expect("a pending transaction").to_string()
+    v["pending"]["id"]
+        .as_str()
+        .expect("a pending transaction")
+        .to_string()
 }
 
 /// `POST /confirm` or `/rollback` for the pending transaction, by id.
@@ -1086,13 +1089,24 @@ async fn r1_alert_command_is_redacted_and_preserved() {
     assert!(!text.contains(&secret), "alert command leaked");
     let mut state: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(state["host"]["wan_monitor"]["alert_command"], "<redacted>");
-    let g = c.get(format!("{b}/generations/1")).send().await.unwrap().text().await.unwrap();
+    let g = c
+        .get(format!("{b}/generations/1"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(!g.contains(&secret), "alert command leaked in generations");
 
     // The redacted state round-trips: other edits go through.
     state["dns"]["host_overrides"][0]["description"] = json!("edited remotely");
     let (code, v) = json_of(
-        c.post(format!("{b}/dry-run")).json(&state).send().await.unwrap(),
+        c.post(format!("{b}/dry-run"))
+            .json(&state)
+            .send()
+            .await
+            .unwrap(),
     )
     .await;
     assert_eq!(v["valid"], true, "{code} {v}");
@@ -1123,7 +1137,14 @@ async fn r1_alert_command_is_redacted_and_preserved() {
     cli_apply(&root, local).unwrap();
     Store::new(&root).confirm(&cli()).unwrap();
     for path in ["audit?lines=200", "transactions"] {
-        let t = c.get(format!("{b}/{path}")).send().await.unwrap().text().await.unwrap();
+        let t = c
+            .get(format!("{b}/{path}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert!(!t.contains("T0K3N"), "{path} leaks the command");
         assert!(!t.contains(&secret), "{path} leaks the old command");
     }
@@ -1217,18 +1238,26 @@ fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
     let blocker = root.join(store::STORE_REL).join("pending.json");
     std::fs::create_dir_all(blocker.join("x")).unwrap();
     let mut next = base.clone();
-    next.dhcp.as_mut().unwrap().reservations.push(panoptikon_gw::model::Reservation {
-        mac: "aa:bb:cc:00:0b:01".into(),
-        ip: "10.99.0.94".parse().unwrap(),
-        hostname: None,
-        description: None,
-        default_lease_secs: None,
-        max_lease_secs: None,
-        from_overlay: false,
-    });
+    next.dhcp
+        .as_mut()
+        .unwrap()
+        .reservations
+        .push(panoptikon_gw::model::Reservation {
+            mac: "aa:bb:cc:00:0b:01".into(),
+            ip: "10.99.0.94".parse().unwrap(),
+            hostname: None,
+            description: None,
+            default_lease_secs: None,
+            max_lease_secs: None,
+            from_overlay: false,
+        });
     let e = cli_apply(&root, next).unwrap_err();
     assert_eq!(e.status, 502, "{e}");
-    assert_eq!(dnsmasq(&root), before, "the installed change was rolled back");
+    assert_eq!(
+        dnsmasq(&root),
+        before,
+        "the installed change was rolled back"
+    );
     let (tx, st) = panoptikon_gw::apply::latest(&root).unwrap();
     assert_eq!(st, panoptikon_gw::apply::TxState::RolledBack, "{}", tx.id);
 }

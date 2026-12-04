@@ -180,6 +180,13 @@ pub struct DryRun {
     pub rendered_diff: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Confirm,
+    Rollback,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxOutcome {
     pub transaction_id: String,
@@ -348,10 +355,81 @@ pub fn protected_changes(a: &DesiredState, b: &DesiredState) -> Vec<String> {
         .collect()
 }
 
+/// Stand-in for executable configuration in every remote view.
+pub const REDACTED: &str = "<redacted>";
+
+/// Rendered files that carry executable configuration (the WAN monitor
+/// alert command); their contents never appear in remote diffs.
+const WITHHELD_FILES: &[&str] = &["etc/panoptikon-gw/wan-monitor.conf"];
+
+/// The state as remote clients see it: the WAN monitor alert command (a
+/// root shell command that may hold a webhook credential) is replaced by
+/// [`REDACTED`]. Everything else is unchanged.
+pub fn redact(s: &DesiredState) -> DesiredState {
+    let mut s = s.clone();
+    if let Some(h) = s.host.as_mut() {
+        if h.wan_monitor.alert_command.is_some() {
+            h.wan_monitor.alert_command = Some(REDACTED.into());
+        }
+    }
+    s
+}
+
+/// A redacted value sent back by a client keeps the stored one.
+pub fn unredact(incoming: &mut DesiredState, current: &DesiredState) {
+    let keep = current
+        .host
+        .as_ref()
+        .and_then(|h| h.wan_monitor.alert_command.clone());
+    if let Some(h) = incoming.host.as_mut() {
+        if h.wan_monitor.alert_command.as_deref() == Some(REDACTED) {
+            h.wan_monitor.alert_command = keep;
+        }
+    }
+}
+
+/// State diff for remote views (audit, responses, generation summaries).
+pub fn redacted_diff(a: &DesiredState, b: &DesiredState) -> String {
+    crate::diff::diff(&redact(a), &redact(b))
+}
+
+/// Verdict of the LAN check. `addrs`: `None` = check skipped (scratch root
+/// without addresses); `Some(Err)` = live verification failed, which refuses
+/// (fail closed); `Some(Ok(list))` = the configured IPv4 addresses.
+pub fn lan_verdict(
+    addrs: Option<std::result::Result<Vec<(String, std::net::Ipv4Addr, u8)>, String>>,
+    s: &DesiredState,
+) -> Option<String> {
+    let nic = s.interfaces().lan_nic;
+    match addrs? {
+        Err(e) => Some(format!(
+            "could not verify that lan {}/{} is configured on the LAN NIC {nic} ({e}); refusing",
+            s.lan.address, s.lan.prefix
+        )),
+        Ok(addrs) => {
+            let ok = addrs
+                .iter()
+                .any(|(n, ip, pl)| *n == nic && *ip == s.lan.address && *pl == s.lan.prefix);
+            (!ok).then(|| {
+                format!(
+                    "lan {}/{} is not configured on the LAN NIC {nic}; the gateway would lose LAN DNS and the API",
+                    s.lan.address, s.lan.prefix
+                )
+            })
+        }
+    }
+}
+
 /// Unified diff of the changed files of `rendered` against `root`.
 fn rendered_diff(rendered: &Path, root: &Path, changed: &[String]) -> String {
     let mut out = String::new();
     for p in changed {
+        if WITHHELD_FILES.contains(&p.as_str()) {
+            out.push_str(&format!(
+                "--- a/{p}\n+++ b/{p}\n(contents withheld: executable configuration)\n"
+            ));
+            continue;
+        }
         let new = std::fs::read_to_string(rendered.join(p)).unwrap_or_default();
         let old = std::fs::read_to_string(root.join(p)).unwrap_or_default();
         let d = similar::TextDiff::from_lines(&old, &new);
@@ -652,6 +730,15 @@ impl Store {
         self.write(&self.dir().join("current"), format!("{n}\n").as_bytes())
     }
 
+    /// Remove the pending record, but only if it still names `id` (a newer
+    /// transaction's record is never dropped). Callers hold the lock.
+    fn clear_pending_if(&self, id: &str) -> Result<()> {
+        if self.pending().map(|p| p.id).as_deref() != Some(id) {
+            return Ok(());
+        }
+        self.clear_pending()
+    }
+
     fn clear_pending(&self) -> Result<()> {
         match std::fs::remove_file(self.dir().join("pending.json")) {
             Ok(()) => Ok(()),
@@ -692,9 +779,18 @@ impl Store {
     #[cfg(not(unix))]
     fn reshare(&self) {}
 
+    /// [`Store::sync`] under the store lock: for readers (the API's
+    /// `Sync` request, the helper's own checks). Reconciliation is never
+    /// interleaved with an apply, confirm or rollback.
+    pub fn sync_locked(&self) -> Result<Option<Pending>> {
+        let _lock = self.lock()?;
+        self.sync()
+    }
+
     /// Resolve the pending transaction if its outcome is decided. Needs the
-    /// apply state (root). Returns the pending transaction still open.
-    pub fn sync(&self) -> Result<Option<Pending>> {
+    /// apply state (root). Callers hold the store lock (see `sync_locked`).
+    /// Returns the pending transaction still open.
+    fn sync(&self) -> Result<Option<Pending>> {
         self.reshare();
         let Some(p) = self.pending() else {
             return Ok(None);
@@ -708,7 +804,7 @@ impl Store {
                 let mut m = self.load_meta(p.generation)?;
                 m.status = GenStatus::Failed;
                 self.save_meta(&m)?;
-                self.clear_pending()?;
+                self.clear_pending_if(&p.id)?;
                 return Ok(None);
             }
         };
@@ -732,57 +828,64 @@ impl Store {
                 m.status = GenStatus::Confirmed;
                 self.save_meta(&m)?;
                 self.set_current(p.generation)?;
-                self.clear_pending()?;
+                self.clear_pending_if(&p.id)?;
                 Ok(None)
             }
             TxState::RolledBack => {
                 let mut m = self.load_meta(p.generation)?;
                 m.status = GenStatus::RolledBack;
                 self.save_meta(&m)?;
-                self.clear_pending()?;
+                self.clear_pending_if(&p.id)?;
                 Ok(None)
             }
         }
     }
 
-    /// IPv4 addresses configured on the host. Live root: `ip -j -4 addr`.
-    /// Scratch root (tests): `<root>/.panoptikon-gw-lan-addrs` with lines
-    /// `nic address/prefix`; without that file the check is skipped.
-    fn host_addrs(&self) -> Option<Vec<(String, std::net::Ipv4Addr, u8)>> {
+    /// IPv4 addresses configured on the host. Live root: `ip -j -4 addr`
+    /// (a failure is `Some(Err)`). Scratch root (tests):
+    /// `<root>/.panoptikon-gw-lan-addrs` with lines `nic address/prefix`, or
+    /// one line `!fail` to simulate a failed verification; without that file
+    /// the check is skipped (`None`).
+    fn host_addrs(
+        &self,
+    ) -> Option<std::result::Result<Vec<(String, std::net::Ipv4Addr, u8)>, String>> {
         if self.live() {
             let r = cmd::run(
                 &cmd::argv(&["ip", "-j", "-4", "addr", "show"]),
                 Duration::from_secs(5),
             );
-            return r.success().then(|| parse_ip_addr_json(&r.output));
+            if !r.success() {
+                return Some(Err(format!(
+                    "`ip -j -4 addr show` failed: {}",
+                    r.output.trim()
+                )));
+            }
+            let v = parse_ip_addr_json(&r.output);
+            return Some(if v.is_empty() {
+                Err("`ip -j -4 addr show` returned no addresses".into())
+            } else {
+                Ok(v)
+            });
         }
         let text = std::fs::read_to_string(self.root.join(".panoptikon-gw-lan-addrs")).ok()?;
-        Some(
-            text.lines()
-                .filter_map(|l| {
-                    let (nic, cidr) = l.trim().split_once(' ')?;
-                    let (ip, pl) = crate::model::parse_cidr(cidr.trim())?;
-                    Some((nic.to_string(), ip, pl))
-                })
-                .collect(),
-        )
+        if text.lines().any(|l| l.trim() == "!fail") {
+            return Some(Err("simulated failure".into()));
+        }
+        Some(Ok(text
+            .lines()
+            .filter_map(|l| {
+                let (nic, cidr) = l.trim().split_once(' ')?;
+                let (ip, pl) = crate::model::parse_cidr(cidr.trim())?;
+                Some((nic.to_string(), ip, pl))
+            })
+            .collect()))
     }
 
     /// The LAN address must already be configured on the LAN NIC: unbound,
     /// chrony and the API bind it, and a wrong address takes LAN DNS and
-    /// the API down until the rollback.
+    /// the API down until the rollback. Fails closed on the live root.
     pub fn lan_check(&self, s: &DesiredState) -> Option<String> {
-        let addrs = self.host_addrs()?;
-        let nic = s.interfaces().lan_nic;
-        let ok = addrs
-            .iter()
-            .any(|(n, ip, pl)| *n == nic && *ip == s.lan.address && *pl == s.lan.prefix);
-        (!ok).then(|| {
-            format!(
-                "lan {}/{} is not configured on the LAN NIC {nic}; the gateway would lose LAN DNS and the API",
-                s.lan.address, s.lan.prefix
-            )
-        })
+        lan_verdict(self.host_addrs(), s)
     }
 
     /// Validate and render `state` and compare with the current state and
@@ -790,6 +893,9 @@ impl Store {
     pub fn dry_run(&self, mut state: DesiredState, enforce_protected: bool) -> Result<DryRun> {
         normalize(&mut state);
         let current = self.current()?;
+        if let (Some((_, c)), true) = (&current, enforce_protected) {
+            unredact(&mut state, c);
+        }
         let mut issues = check::validate_state(&state);
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
@@ -799,7 +905,7 @@ impl Store {
             _ => Vec::new(),
         };
         let state_diff = match &current {
-            Some((_, c)) => crate::diff::diff(c, &state),
+            Some((_, c)) => redacted_diff(c, &state),
             None => String::new(),
         };
         let mut out = DryRun {
@@ -868,6 +974,9 @@ impl Store {
         }
         let mut state = req.state;
         normalize(&mut state);
+        if let (Some((_, c)), true) = (&current, req.enforce_protected) {
+            unredact(&mut state, c);
+        }
         if req.enforce_protected {
             match &current {
                 None => {
@@ -907,7 +1016,7 @@ impl Store {
         }
         let new_etag = etag(&state);
         let state_diff = match &current {
-            Some((_, c)) => crate::diff::diff(c, &state),
+            Some((_, c)) => redacted_diff(c, &state),
             None => String::new(),
         };
         if let Some((n, c)) = &current {
@@ -1001,10 +1110,35 @@ impl Store {
                     actor: caller.actor.clone(),
                     source: req.source,
                 };
-                self.write(
-                    &self.dir().join("pending.json"),
-                    &serde_json::to_vec_pretty(&pending).map_err(anyhow::Error::from)?,
-                )?;
+                let record = serde_json::to_vec_pretty(&pending)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|b| self.write(&self.dir().join("pending.json"), &b));
+                if let Err(e) = record {
+                    // Without its record the API could neither show nor
+                    // decide this transaction: undo it now.
+                    let undo = apply::request_rollback(&self.root, Duration::from_secs(60));
+                    meta.status = GenStatus::Failed;
+                    meta.transaction_id = Some(id.clone());
+                    let _ = self.save_meta(&meta);
+                    let msg = match &undo {
+                        Ok(_) => format!(
+                            "transaction {id} was installed but its record could not be written ({e:#}); it was rolled back"
+                        ),
+                        Err(u) => format!(
+                            "transaction {id} was installed but its record could not be written ({e:#}); the rollback failed too ({u:#}); its guards roll it back at the deadline"
+                        ),
+                    };
+                    self.audit_result(
+                        caller,
+                        "store_write_failed",
+                        Some(generation),
+                        Some(id),
+                        audit_diff,
+                    );
+                    let mut err = StoreError::new(502, "store_write_failed", msg);
+                    err.audited = true;
+                    return Err(err);
+                }
                 meta.transaction_id = Some(id.clone());
                 meta.deadline = Some(tx.deadline);
                 self.save_meta(&meta)?;
@@ -1040,17 +1174,42 @@ impl Store {
         }
     }
 
+    /// Local (CLI) confirm of the pending transaction.
     pub fn confirm(&self, caller: &Caller) -> SResult<TxOutcome> {
-        self.confirm_tx(None, caller)
+        self.decide(Decision::Confirm, None, false, caller)
     }
 
-    /// Confirm the pending transaction (only `tx` when given).
-    pub fn confirm_tx(&self, tx: Option<&str>, caller: &Caller) -> SResult<TxOutcome> {
+    /// Local (CLI) rollback of the pending transaction.
+    pub fn rollback(&self, caller: &Caller) -> SResult<TxOutcome> {
+        self.decide(Decision::Rollback, None, false, caller)
+    }
+
+    /// Confirm or roll back the pending transaction, under the store lock.
+    ///
+    /// `tx`: the transaction the caller reviewed; when given it must be the
+    /// pending one. `remote` (the API): `tx` is required, and a transaction
+    /// started locally (CLI, may change protected sections) is never decided
+    /// remotely; its operator confirms or rolls it back on the gateway.
+    pub fn decide(
+        &self,
+        what: Decision,
+        tx: Option<&str>,
+        remote: bool,
+        caller: &Caller,
+    ) -> SResult<TxOutcome> {
         let _lock = self.lock()?;
+        if remote && tx.is_none() {
+            return self.refuse(
+                caller,
+                StoreError::bad_request(
+                    "transaction_id is required: name the transaction you reviewed",
+                ),
+            );
+        }
         let Some(p) = self.sync()? else {
             return self.refuse(
                 caller,
-                StoreError::new(409, "no_pending_transaction", "nothing to confirm"),
+                StoreError::new(409, "no_pending_transaction", "no transaction is pending"),
             );
         };
         if let Some(want) = tx.filter(|t| *t != p.id) {
@@ -1058,41 +1217,40 @@ impl Store {
                 caller,
                 StoreError::new(
                     409,
-                    "transaction_decided",
+                    "transaction_mismatch",
                     format!("transaction {want} is not the pending one ({})", p.id),
                 ),
             );
         }
-        if let Err(e) = apply::confirm(&self.root) {
-            let e = StoreError::new(409, "transaction_decided", format!("{e:#}"));
-            let _ = self.sync();
-            return self.refuse(caller, e);
-        }
-        self.sync()?;
-        self.audit_result(caller, "ok", Some(p.generation), Some(p.id.clone()), None);
-        Ok(TxOutcome {
-            transaction_id: p.id,
-            generation: p.generation,
-            status: "confirmed".into(),
-            message: None,
-        })
-    }
-
-    pub fn rollback(&self, caller: &Caller) -> SResult<TxOutcome> {
-        let _lock = self.lock()?;
-        let Some(p) = self.sync()? else {
+        if remote && p.source == ChangeSource::Cli {
             return self.refuse(
                 caller,
-                StoreError::new(409, "no_pending_transaction", "nothing to roll back"),
+                StoreError::new(
+                    409,
+                    "local_transaction",
+                    format!(
+                        "transaction {} was started on the gateway ({}); confirm or roll it back there",
+                        p.id, p.by
+                    ),
+                ),
             );
+        }
+        let (result, status) = match what {
+            Decision::Confirm => (apply::confirm(&self.root).map(|_| ()), "confirmed"),
+            Decision::Rollback => (
+                apply::request_rollback(&self.root, Duration::from_secs(60)).map(|_| ()),
+                "rolled_back",
+            ),
         };
-        if let Err(e) = apply::request_rollback(&self.root, Duration::from_secs(60)) {
+        if let Err(e) = result {
             let msg = format!("{e:#}");
             let _ = self.sync();
-            let e = if msg.contains("confirmed") {
-                StoreError::new(409, "transaction_decided", msg)
-            } else {
-                StoreError::new(502, "rollback_failed", msg)
+            let e = match what {
+                Decision::Confirm => StoreError::new(409, "transaction_decided", msg),
+                Decision::Rollback if msg.contains("confirmed") => {
+                    StoreError::new(409, "transaction_decided", msg)
+                }
+                Decision::Rollback => StoreError::new(502, "rollback_failed", msg),
             };
             return self.refuse(caller, e);
         }
@@ -1101,7 +1259,7 @@ impl Store {
         Ok(TxOutcome {
             transaction_id: p.id,
             generation: p.generation,
-            status: "rolled_back".into(),
+            status: status.into(),
             message: None,
         })
     }
