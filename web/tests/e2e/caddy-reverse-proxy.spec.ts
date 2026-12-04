@@ -77,7 +77,7 @@ test.describe("Reverse Proxy UI", () => {
     await page.getByRole("button", { name: "Test", exact: true }).click();
     await expect(page.getByTestId("test-valid")).toContainText("valid", { timeout: 30000 });
     await expect(page.getByTestId("test-upstream")).toContainText("reachable");
-    await page.getByText(/Caddy route/).click();
+    await page.getByTestId("test-panel").locator("summary", { hasText: "Caddy route" }).click();
     await expect(page.getByTestId("test-route-diff")).toContainText("127.0.0.1:8080");
     await page.screenshot({ path: "tests/screenshots/caddy-rp-test-before-save.png", fullPage: true });
 
