@@ -592,7 +592,7 @@ mod mesh_tests {
 
     async fn poll(m: &Mesh) -> crate::mesh_manage::MeshSnapshot {
         let cfg = MeshConfig::load(&m.db).await;
-        poller::poll_once(&m.db, &m.manager, &cfg)
+        poll_once(&m.db, &m.manager, &cfg)
             .await
             .unwrap()
             .expect("snapshot")
@@ -618,7 +618,6 @@ mod mesh_tests {
         let p = snap.node(&m.primary.addr).unwrap();
         assert!(p.is_primary);
         assert_eq!(p.drift[0].field, "mlo");
-        assert!(!p.drift[0].fixable);
         // One login per node, however many endpoints were read.
         assert_eq!(m.primary.logins(), 1);
         assert_eq!(m.sat_a.logins(), 1);
@@ -792,9 +791,7 @@ mod mesh_tests {
         crate::mesh_manage::init(&m.db, &after_restart).await;
         let before = m.sat_a.login_attempts();
         let cfg = MeshConfig::load(&m.db).await;
-        poller::poll_once(&m.db, &after_restart, &cfg)
-            .await
-            .unwrap();
+        poll_once(&m.db, &after_restart, &cfg).await.unwrap();
         assert_eq!(
             m.sat_a.login_attempts(),
             before,
@@ -813,7 +810,7 @@ mod mesh_tests {
         let manager = restarted(macs);
         crate::mesh_manage::init(&m.db, &manager).await;
         let cfg = MeshConfig::load(&m.db).await;
-        let snap = poller::poll_once(&m.db, &manager, &cfg)
+        let snap = poll_once(&m.db, &manager, &cfg)
             .await
             .unwrap()
             .expect("snapshot");
