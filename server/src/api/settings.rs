@@ -1,4 +1,8 @@
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
@@ -78,6 +82,13 @@ pub struct SettingsResponse {
     pub default_router: Option<String>,
     // --- Advanced / Legacy ---
     pub show_legacy_routers: bool,
+    // --- Panoptikon Gateway API (mTLS) ---
+    /// Base URL, e.g. `https://gw.example.test:8443`.
+    pub gateway_api_url: Option<String>,
+    /// Paths on the Controller host; the files themselves are never returned.
+    pub gateway_api_client_cert_path: Option<String>,
+    pub gateway_api_client_key_path: Option<String>,
+    pub gateway_api_ca_cert_path: Option<String>,
 }
 
 /// Request body for updating settings.
@@ -148,6 +159,11 @@ pub struct UpdateSettingsRequest {
     pub default_router: Option<String>,
     // --- Advanced / Legacy ---
     pub show_legacy_routers: Option<bool>,
+    // --- Panoptikon Gateway API (admin only; empty string clears) ---
+    pub gateway_api_url: Option<String>,
+    pub gateway_api_client_cert_path: Option<String>,
+    pub gateway_api_client_key_path: Option<String>,
+    pub gateway_api_ca_cert_path: Option<String>,
 }
 
 /// Helper: read a string setting from the settings table.
@@ -332,6 +348,14 @@ pub async fn get_settings(
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
 
+    // Panoptikon Gateway API connection.
+    let gateway_api_url = get_setting(&state, crate::gateway_api::SETTING_URL).await;
+    let gateway_api_client_cert_path =
+        get_setting(&state, crate::gateway_api::SETTING_CLIENT_CERT).await;
+    let gateway_api_client_key_path =
+        get_setting(&state, crate::gateway_api::SETTING_CLIENT_KEY).await;
+    let gateway_api_ca_cert_path = get_setting(&state, crate::gateway_api::SETTING_CA_CERT).await;
+
     Ok(Json(SettingsResponse {
         webhook_url,
         scan_interval_seconds,
@@ -384,14 +408,21 @@ pub async fn get_settings(
         snmp_retries,
         default_router,
         show_legacy_routers,
+        gateway_api_url,
+        gateway_api_client_cert_path,
+        gateway_api_client_key_path,
+        gateway_api_ca_cert_path,
     }))
 }
 
 /// PATCH /api/v1/settings — update settings.
 pub async fn update_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsResponse>, AppError> {
+    update_gateway_settings(&state, &headers, &body).await?;
+
     if let Some(ref url) = body.webhook_url {
         upsert_setting(&state, "webhook_url", url).await?;
         info!(webhook_url = %url, "Webhook URL updated");
@@ -830,6 +861,51 @@ pub async fn vacuum(State(state): State<AppState>) -> Result<StatusCode, AppErro
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Gateway API connection settings: admin only, validated before anything is saved.
+async fn update_gateway_settings(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &UpdateSettingsRequest,
+) -> Result<(), AppError> {
+    use crate::gateway_api as gw;
+    let fields = [
+        (gw::SETTING_URL, &body.gateway_api_url),
+        (gw::SETTING_CLIENT_CERT, &body.gateway_api_client_cert_path),
+        (gw::SETTING_CLIENT_KEY, &body.gateway_api_client_key_path),
+        (gw::SETTING_CA_CERT, &body.gateway_api_ca_cert_path),
+    ];
+    if fields.iter().all(|(_, v)| v.is_none()) {
+        return Ok(());
+    }
+    let user = super::auth::session_user(&state.db, headers).await?;
+    if !user.as_ref().is_some_and(|u| u.is_admin()) {
+        return Err(AppError::Forbidden(
+            "only the admin role may change the gateway API connection".into(),
+        ));
+    }
+    for (key, value) in &fields {
+        let Some(v) = value.as_deref().map(str::trim) else {
+            continue;
+        };
+        if v.is_empty() {
+            continue;
+        }
+        let check = if *key == gw::SETTING_URL {
+            gw::validate_url(v)
+        } else {
+            gw::validate_path(v)
+        };
+        check.map_err(AppError::Validation)?;
+    }
+    for (key, value) in fields {
+        if let Some(v) = value.as_deref().map(str::trim) {
+            upsert_setting(state, key, v.trim_end_matches('/')).await?;
+            info!(setting = key, "Gateway API setting updated");
+        }
+    }
+    Ok(())
+}
+
 /// Helper to upsert a key-value pair into the settings table.
 async fn upsert_setting(state: &AppState, key: &str, value: &str) -> Result<(), AppError> {
     sqlx::query(
@@ -873,7 +949,7 @@ mod tests {
     ) -> Result<Json<SettingsResponse>, AppError> {
         let body: UpdateSettingsRequest =
             serde_json::from_value(serde_json::json!({ "scan_interval_seconds": secs })).unwrap();
-        update_settings(State(state.clone()), Json(body)).await
+        update_settings(State(state.clone()), HeaderMap::new(), Json(body)).await
     }
 
     #[tokio::test]
@@ -897,6 +973,93 @@ mod tests {
         let shown = ok(get_settings(State(state.clone())).await).0;
         assert_eq!(shown.scan_interval_seconds, Some(180));
         assert_eq!(scanner_interval().await, 180);
+    }
+
+    #[tokio::test]
+    async fn gateway_settings_are_admin_only_and_validated() {
+        let state = state_with_toml_interval(60).await;
+        let patch = |headers: HeaderMap, v: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let body: UpdateSettingsRequest = serde_json::from_value(v).unwrap();
+                update_settings(State(state), headers, Json(body)).await
+            }
+        };
+        let with_session = |token: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::COOKIE,
+                format!("panoptikon_session={token}").parse().unwrap(),
+            );
+            h
+        };
+        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES ('op', 'op', 'x', 'operator')")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        for (tok, uid) in [("admin-tok", None), ("op-tok", Some("op"))] {
+            sqlx::query("INSERT INTO sessions (token, expires_at, user_id) VALUES (?, datetime('now', '+3600 seconds'), ?)")
+                .bind(tok)
+                .bind(uid)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+        let url = serde_json::json!({ "gateway_api_url": "https://gw.example.test:8443" });
+
+        let r = patch(HeaderMap::new(), url.clone()).await;
+        assert!(matches!(r, Err(AppError::Forbidden(_))));
+        let r = patch(with_session("op-tok"), url.clone()).await;
+        assert!(matches!(r, Err(AppError::Forbidden(_))));
+        let r = patch(
+            with_session("admin-tok"),
+            serde_json::json!({ "gateway_api_url": "ftp://gw.example.test" }),
+        )
+        .await;
+        assert!(matches!(r, Err(AppError::Validation(_))));
+        let r = patch(
+            with_session("admin-tok"),
+            serde_json::json!({ "gateway_api_client_key_path": "client.key" }),
+        )
+        .await;
+        assert!(matches!(r, Err(AppError::Validation(_))));
+
+        let shown = ok(patch(
+            with_session("admin-tok"),
+            serde_json::json!({
+                "gateway_api_url": "https://gw.example.test:8443/",
+                "gateway_api_client_cert_path": "/etc/panoptikon/gateway/client.crt",
+                "gateway_api_client_key_path": "/etc/panoptikon/gateway/client.key",
+                "gateway_api_ca_cert_path": "/etc/panoptikon/gateway/ca.crt",
+            }),
+        )
+        .await)
+        .0;
+        assert_eq!(
+            shown.gateway_api_url.as_deref(),
+            Some("https://gw.example.test:8443")
+        );
+        assert_eq!(
+            shown.gateway_api_client_key_path.as_deref(),
+            Some("/etc/panoptikon/gateway/client.key")
+        );
+
+        // Other settings stay open to every session, as before.
+        assert!(patch(
+            HeaderMap::new(),
+            serde_json::json!({ "scan_interval_seconds": 120 })
+        )
+        .await
+        .is_ok());
+
+        // Empty string clears.
+        let shown = ok(patch(
+            with_session("admin-tok"),
+            serde_json::json!({ "gateway_api_url": "" }),
+        )
+        .await)
+        .0;
+        assert_eq!(shown.gateway_api_url, None);
     }
 
     #[tokio::test]
