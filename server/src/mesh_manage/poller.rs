@@ -465,6 +465,7 @@ async fn raise_alerts(db: &SqlitePool, manager: &MeshManager, snap: &MeshSnapsho
             let missing_or_unverified = !snap.mesh_drift.is_empty() || !snap.untrusted.is_empty();
             tracker.update("satellites", missing_or_unverified, 2)
         } else {
+            tracker.streak.remove("satellites");
             Edge::None
         };
         match edge {
@@ -810,6 +811,22 @@ mod mesh_tests {
                 {"ip": client.addr, "name": "Client"}
             ]
         }));
+        for _ in 0..2 {
+            let snap = poll(&m).await;
+            assert_eq!(snap.satellites_seen, 0);
+            assert_eq!(snap.untrusted.len(), 2);
+        }
+        assert_eq!(m.sat_a.login_attempts(), 0);
+        assert_eq!(m.sat_b.login_attempts(), 0);
+        let unverified_alerts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alerts WHERE type = 'mesh_drift' AND severity = 'CRITICAL'
+             AND message LIKE '%2 unverified%'",
+        )
+        .fetch_one(&m.db)
+        .await
+        .unwrap();
+        assert_eq!(unverified_alerts, 1);
+
         set(
             &m.db,
             crate::mesh_manage::KEY_SATELLITE_MACS,
