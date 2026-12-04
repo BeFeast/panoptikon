@@ -7,6 +7,7 @@ pub mod db;
 pub mod device_resolver;
 pub mod dhcp;
 pub mod enrichment;
+pub mod gateway_api;
 pub mod mdns;
 pub mod mikrotik;
 pub mod mikrotik_traffic;

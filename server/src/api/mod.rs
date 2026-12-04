@@ -6,7 +6,7 @@ use axum::http::{header, Method};
 use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post, put},
+    routing::{any, delete, get, patch, post, put},
     Json, Router,
 };
 use sqlx::SqlitePool;
@@ -38,6 +38,7 @@ pub mod dns_query_log;
 pub mod dns_security;
 pub mod error;
 pub mod export;
+pub mod gateway;
 pub mod mesh;
 pub mod metrics;
 pub mod mikrotik;
@@ -90,6 +91,8 @@ pub struct AppState {
     pub xiaomi_mesh_http: reqwest::Client,
     /// TTL cache for pfSense read operations.
     pub pfsense_cache: Arc<crate::pfsense::client::PfsenseCache>,
+    /// mTLS client of the Panoptikon Gateway API, rebuilt when settings change.
+    pub gateway_clients: Arc<crate::gateway_api::GatewayClientCache>,
 }
 
 impl AppState {
@@ -115,6 +118,7 @@ impl AppState {
                 .build()
                 .expect("xiaomi mesh HTTP client"),
             pfsense_cache: Arc::new(crate::pfsense::client::PfsenseCache::new()),
+            gateway_clients: Arc::new(crate::gateway_api::GatewayClientCache::new()),
         }
     }
 }
@@ -217,6 +221,8 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/netflow-status", get(settings::netflow_status))
         .route("/settings/db-size", get(settings::db_size))
         .route("/settings/vacuum", post(settings::vacuum))
+        // Panoptikon Gateway API (mTLS proxy, allow-listed paths; see api/gateway.rs)
+        .route("/gateway/{*rest}", any(gateway::proxy))
         // Mesh topology (Xiaomi)
         .route("/mesh/topology", get(mesh::topology))
         // Topology

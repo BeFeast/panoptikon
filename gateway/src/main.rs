@@ -14,7 +14,20 @@ use clap::{Parser, Subcommand};
 use panoptikon_gw::model::{DesiredState, SCHEMA_VERSION};
 use panoptikon_gw::overlay::{self, Overlay};
 use panoptikon_gw::validate::{Status, VALIDATORS};
-use panoptikon_gw::{apply, diff, import, leases, render, validate};
+use panoptikon_gw::{api, apply, diff, import, leases, pki, privileged, render, store, validate};
+
+/// Caller of a CLI write (`cli:<user>`).
+fn cli_caller(op: &str) -> store::Caller {
+    let user = std::env::var("SUDO_USER")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "root".into());
+    store::Caller {
+        by: format!("cli:{user}"),
+        actor: None,
+        op: op.into(),
+        target: None,
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -91,6 +104,57 @@ enum Cmd {
         #[arg(long, default_value = "/")]
         root: PathBuf,
     },
+    /// Roll the pending transaction back now (instead of waiting for the deadline).
+    Rollback {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Record a desired state as a new generation and apply it (render +
+    /// apply with confirm deadline). The CLI path: may change protected
+    /// sections (host, management, custom options); used for bootstrap and deploys.
+    ApplyState {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        #[arg(long, default_value_t = 300)]
+        confirm_timeout: u64,
+        /// Refuse unless the current state has this ETag.
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Serve the mTLS management API (run by panoptikon-gw-api.service).
+    Serve {
+        /// LAN address:port to bind (only this address).
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        /// Directory with ca.crt, server.crt, server.key.
+        #[arg(long)]
+        tls_dir: PathBuf,
+        /// Client certificate CN allowed to use the API. Repeatable.
+        #[arg(long = "allow-cn", required = true)]
+        allow_cn: Vec<String>,
+        /// Socket of the privileged helper.
+        #[arg(long, default_value = "/run/panoptikon-gw/priv.sock")]
+        priv_socket: PathBuf,
+        /// Root of the gateway file system (tests only; with a scratch
+        /// root the helper runs in-process).
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Privileged helper: one request on stdin, answer on stdout (systemd socket unit).
+    #[command(name = "_priv", hide = true)]
+    Priv {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Private CA and certificates of the management API.
+    Pki {
+        #[command(subcommand)]
+        cmd: PkiCmd,
+    },
     /// Watcher of a transaction (run by systemd).
     #[command(name = "_watch", hide = true)]
     Watch {
@@ -119,6 +183,48 @@ enum Cmd {
         /// Overlay merged on top of --state-b.
         #[arg(long = "overlay-b")]
         overlay_b: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PkiCmd {
+    /// Create a CA (ca.crt, ca.key 0600) in DIR. Keep it OFF the gateway.
+    Init {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "Panoptikon Gateway API CA")]
+        cn: String,
+        #[arg(long, default_value_t = 3650)]
+        days: u32,
+    },
+    /// Sign the gateway's server certificate (server.crt, server.key, ca.crt into OUT_DIR).
+    IssueServer {
+        #[arg(long)]
+        ca_dir: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        cn: String,
+        /// IP SAN (the API listen address). Repeatable.
+        #[arg(long)]
+        ip: Vec<std::net::IpAddr>,
+        /// DNS SAN. Repeatable.
+        #[arg(long)]
+        dns: Vec<String>,
+        #[arg(long, default_value_t = 825)]
+        days: u32,
+    },
+    /// Sign a client certificate (client.crt, client.key, ca.crt into OUT_DIR).
+    IssueClient {
+        #[arg(long)]
+        ca_dir: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Must be listed in management.api.allowed_client_cns.
+        #[arg(long)]
+        cn: String,
+        #[arg(long, default_value_t = 825)]
+        days: u32,
     },
 }
 
@@ -325,6 +431,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 root,
                 confirm_timeout,
                 foreground,
+                no_guards: false,
             };
             Ok(match apply::apply(&rendered, &opts)? {
                 apply::ApplyResult::NothingToDo => {
@@ -346,7 +453,149 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             })
         }
         Cmd::Confirm { root } => {
-            println!("{}", apply::confirm(&root)?);
+            let st = store::Store::new(&root);
+            if st.pending().is_some() {
+                // A store transaction: confirm, record and audit it there.
+                let out = st.confirm(&cli_caller("confirm"))?;
+                println!("transaction {} confirmed", out.transaction_id);
+            } else {
+                let r = apply::confirm(&root);
+                st.audit_cli(&cli_caller("confirm"), None, &r);
+                println!("{}", r?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Rollback { root } => {
+            let st = store::Store::new(&root);
+            if st.pending().is_some() {
+                let out = st.rollback(&cli_caller("rollback"))?;
+                println!("transaction {} rolled back", out.transaction_id);
+            } else {
+                let r = apply::request_rollback(&root, std::time::Duration::from_secs(60));
+                st.audit_cli(&cli_caller("rollback"), None, &r);
+                println!("transaction {} rolled back", r?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::ApplyState {
+            state,
+            overlay,
+            confirm_timeout,
+            if_match,
+            root,
+        } => {
+            let s = load_state(&state)?;
+            let o = overlay.as_deref().map(load_overlay).transpose()?;
+            let s = match merged(&s, o.as_ref()) {
+                Ok(s) => s,
+                Err(code) => return Ok(code),
+            };
+            let out = store::Store::new(&root).apply_state(
+                store::ApplyRequest {
+                    state: s,
+                    if_match,
+                    confirm_timeout,
+                    source: store::ChangeSource::Cli,
+                    restored_from: None,
+                    enforce_protected: false,
+                },
+                &cli_caller("apply_state"),
+            )?;
+            eprint!("{}", out.state_diff);
+            for f in &out.files_changed {
+                eprintln!("changed: {f}");
+            }
+            match &out.transaction {
+                Some(t) => eprintln!(
+                    "generation {}: transaction {} installed; confirm before {} with `panoptikon-gw confirm`",
+                    out.generation, t.id, t.deadline
+                ),
+                None => eprintln!("generation {}: {:?}", out.generation, out.status),
+            }
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Serve {
+            listen,
+            tls_dir,
+            allow_cn,
+            priv_socket,
+            root,
+        } => {
+            for cn in &allow_cn {
+                if !panoptikon_gw::check::is_client_cn(cn) {
+                    bail!("--allow-cn {cn:?}: 1..64 of letters, digits, . - _ @");
+                }
+            }
+            let helper = if root == Path::new("/") {
+                api::Priv::Socket(priv_socket)
+            } else {
+                api::Priv::InProcess(root.clone())
+            };
+            let cfg = api::tls::server_config(&tls_dir)?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(listen)
+                    .await
+                    .with_context(|| format!("binding {listen}"))?;
+                eprintln!("panoptikon-gw serve: listening on https://{listen} (mTLS)");
+                let st = api::AppState::new(root, helper, allow_cn.into_iter().collect());
+                let shutdown = async {
+                    let mut term =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .expect("SIGTERM handler");
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
+                };
+                api::tls::serve(listener, cfg, api::router(st), shutdown).await
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Priv { root } => {
+            privileged::serve_stdio(root)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Pki { cmd } => {
+            match cmd {
+                PkiCmd::Init { dir, cn, days } => {
+                    pki::init(&dir, &cn, days)?;
+                    eprintln!(
+                        "CA written to {} (ca.key 0600: keep this directory off the gateway)",
+                        dir.display()
+                    );
+                }
+                PkiCmd::IssueServer {
+                    ca_dir,
+                    out_dir,
+                    cn,
+                    ip,
+                    dns,
+                    days,
+                } => {
+                    pki::issue(&ca_dir, &out_dir, pki::Kind::Server, &cn, &ip, &dns, days)?;
+                    eprintln!(
+                        "server.crt, server.key, ca.crt written to {}",
+                        out_dir.display()
+                    );
+                }
+                PkiCmd::IssueClient {
+                    ca_dir,
+                    out_dir,
+                    cn,
+                    days,
+                } => {
+                    pki::issue(&ca_dir, &out_dir, pki::Kind::Client, &cn, &[], &[], days)?;
+                    eprintln!(
+                        "client.crt, client.key, ca.crt written to {}",
+                        out_dir.display()
+                    );
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Watch { root, tx } => {

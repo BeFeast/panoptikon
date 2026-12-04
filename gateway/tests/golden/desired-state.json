@@ -50,7 +50,8 @@
     "prefix": 24
   },
   "firewall": {
-    "lan_to_wan_allowed": true
+    "lan_to_wan_allowed": true,
+    "log_drops": true
   },
   "dhcp": {
     "range_start": "10.99.0.100",

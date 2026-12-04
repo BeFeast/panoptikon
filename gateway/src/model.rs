@@ -41,9 +41,53 @@ pub struct DesiredState {
     pub dns: Dns,
     pub nat: Nat,
     pub ddns: Vec<Ddns>,
+    /// Gateway management plane (API listener). Never imported; set by an
+    /// overlay or the CLI, never by the API itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<Management>,
+}
+
+/// Default TCP port of the gateway management API.
+pub const DEFAULT_API_PORT: u16 = 8443;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Management {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ManagementApi>,
+}
+
+/// `panoptikon-gw serve`: mTLS API on one LAN address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementApi {
+    /// Listen address; `None` = the LAN address (the only one allowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<Ipv4Addr>,
+    #[serde(default = "default_api_port")]
+    pub port: u16,
+    /// Only these LAN hosts may reach the API port (nftables).
+    pub controller_ips: Vec<Ipv4Addr>,
+    /// Subject CNs of client certificates that may use the API.
+    pub allowed_client_cns: Vec<String>,
+}
+
+fn default_api_port() -> u16 {
+    DEFAULT_API_PORT
+}
+
+impl ManagementApi {
+    pub fn listen_addr(&self, lan: &Lan) -> Ipv4Addr {
+        self.listen.unwrap_or(lan.address)
+    }
 }
 
 impl DesiredState {
+    /// Management API settings, if the API is enabled.
+    pub fn api(&self) -> Option<&ManagementApi> {
+        self.management.as_ref().and_then(|m| m.api.as_ref())
+    }
+
     /// Linux NIC names on the gateway VM: overlay values or the defaults.
     pub fn interfaces(&self) -> HostInterfaces {
         self.host
@@ -210,6 +254,14 @@ pub fn prefix_mask(prefix: u8) -> Ipv4Addr {
 pub struct Firewall {
     /// pfSense "Default allow LAN to any rule" (IPv4) is present and enabled.
     pub lan_to_wan_allowed: bool,
+    /// Rate-limited `log prefix "pgw-drop "` before the WAN input and
+    /// forward drops (journal: `journalctl -k -g pgw-drop`).
+    #[serde(default = "default_true")]
+    pub log_drops: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,7 +328,43 @@ pub struct Dns {
     /// Sorted by domain. The only zones exempted from rebinding protection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domain_overrides: Vec<DomainOverride>,
+    /// Structured local zones (managed by the API). Sorted by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<DnsZone>,
     pub custom_options: Option<CustomOptions>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneKind {
+    /// `local-zone redirect`: the name and everything below answer with `ips`.
+    Redirect,
+    /// `local-zone transparent` below a redirect zone: resolves on its own.
+    CarveOut,
+    /// `local-zone typetransparent`: only this name answers with `ips`.
+    SingleName,
+}
+
+impl ZoneKind {
+    pub fn unbound_type(self) -> &'static str {
+        match self {
+            ZoneKind::Redirect => "redirect",
+            ZoneKind::CarveOut => "transparent",
+            ZoneKind::SingleName => "typetransparent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsZone {
+    /// Without the trailing dot, lowercase.
+    pub name: String,
+    pub kind: ZoneKind,
+    #[serde(default)]
+    pub ips: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +393,7 @@ pub struct HostOverride {
     pub domain: String,
     pub ips: Vec<IpAddr>,
     pub description: Option<String>,
+    #[serde(default)]
     pub aliases: Vec<HostAlias>,
 }
 
