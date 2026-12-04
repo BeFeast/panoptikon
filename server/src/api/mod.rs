@@ -768,13 +768,7 @@ pub fn router(state: AppState) -> Router {
             public_routes
                 .merge(agent_ws)
                 .merge(protected_routes)
-                .fallback(|| async {
-                    gateway::err(
-                        axum::http::StatusCode::NOT_FOUND,
-                        "not_found",
-                        "Unknown API route",
-                    )
-                }),
+                .fallback(|| async { AppError::NotFound }),
         )
         .fallback(serve_static_asset)
         .layer(cors)
