@@ -33,6 +33,7 @@ use super::types::*;
 pub fn shared_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(4)
         .tcp_keepalive(Duration::from_secs(30))
@@ -84,6 +85,26 @@ impl std::fmt::Display for LoginRedirected {
 }
 
 impl std::error::Error for LoginRedirected {}
+
+/// Future returned by a [`DispatchCheck`].
+pub type CheckFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+/// Condition re-checked right before a write request is sent (after any
+/// session renewal the send needed). Return [`DispatchRefused`] to stop it:
+/// the request is then not sent.
+pub type DispatchCheck<'a> = &'a (dyn Fn() -> CheckFuture + Send + Sync);
+
+/// A write request stopped by its [`DispatchCheck`]; nothing was sent.
+#[derive(Debug)]
+pub struct DispatchRefused(pub String);
+
+impl std::fmt::Display for DispatchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not sent: {}", self.0)
+    }
+}
+
+impl std::error::Error for DispatchRefused {}
 
 /// Result of one authenticated request.
 enum Sent {
@@ -496,6 +517,12 @@ impl XiaomiClient {
         }
     }
 
+    /// Drop the cached token, e.g. after a reboot, so the next call logs in
+    /// again. The login backoff is kept.
+    pub async fn invalidate_session(&self) {
+        *self.stok.write().await = None;
+    }
+
     /// Make the cached token look older than it is (tests only).
     #[cfg(test)]
     pub(crate) async fn age_stok_for_test(&self, by: Duration) {
@@ -545,7 +572,20 @@ impl XiaomiClient {
 
     /// GET an authenticated endpoint (uses stok token in URL path).
     async fn get_authed(&self, api_path: &str) -> Result<Value> {
-        self.request_authed(reqwest::Method::GET, api_path, None)
+        self.request_authed(reqwest::Method::GET, api_path, None, None)
+            .await
+    }
+
+    /// POST a form to an authenticated endpoint. `check` runs right before
+    /// every send (also before the retry that follows a session renewal) and
+    /// aborts the request when it fails.
+    async fn post_authed(
+        &self,
+        api_path: &str,
+        form: &[(&str, &str)],
+        check: DispatchCheck<'_>,
+    ) -> Result<Value> {
+        self.request_authed(reqwest::Method::POST, api_path, Some(form), Some(check))
             .await
     }
 
@@ -560,8 +600,12 @@ impl XiaomiClient {
         method: reqwest::Method,
         api_path: &str,
         form: Option<&[(&str, &str)]>,
+        check: Option<DispatchCheck<'_>>,
     ) -> Result<Value> {
         let stok = self.get_stok().await?;
+        if let Some(check) = check {
+            check().await?;
+        }
         if let Sent::Answer(v) = self.send_once(&method, api_path, form, &stok, 0).await? {
             self.set_path_rejects_tokens(api_path, false);
             return Ok(v);
@@ -582,6 +626,9 @@ impl XiaomiClient {
             self.invalidate_stok(&stok).await;
         }
         let fresh = self.get_stok().await?;
+        if let Some(check) = check {
+            check().await?;
+        }
         match self.send_once(&method, api_path, form, &fresh, 1).await? {
             Sent::Answer(v) => {
                 self.set_path_rejects_tokens(api_path, false);
@@ -742,8 +789,10 @@ impl XiaomiClient {
         Ok(res.uptime)
     }
 
-    /// Fetch per-interface radio state (`wl0` = 5 GHz, `wl1` = 2.4 GHz).
-    /// The Wi-Fi password in the response is not deserialized.
+    /// Fetch raw per-interface radio state (`wl0` = 5 GHz, `wl1` = 2.4 GHz).
+    ///
+    /// The result carries the Wi-Fi password, which `set_wifi` must send back
+    /// unchanged; it is never serialized or logged.
     pub async fn wifi_radios(&self) -> Result<Vec<WifiRadioIface>> {
         let val = self.get_authed("xqnetwork/wifi_detail_all").await?;
         ensure_app_ok(&val, "xqnetwork/wifi_detail_all")?;
@@ -760,6 +809,51 @@ impl XiaomiClient {
             serde_json::from_value(val).context("failed to parse get_hostap_mlo")?;
         Ok(res.mlo_enable)
     }
+
+    /// Apply radio settings to one band (`xqnetwork/set_wifi`).
+    /// `check` runs right before the request leaves (see [`DispatchCheck`]).
+    pub async fn set_wifi(&self, req: &SetWifiRequest<'_>, check: DispatchCheck<'_>) -> Result<()> {
+        let index = req.wifi_index.to_string();
+        let on = if req.on { "1" } else { "0" };
+        let form = [
+            ("wifiIndex", index.as_str()),
+            ("on", on),
+            ("ssid", req.ssid),
+            ("pwd", req.password),
+            ("encryption", req.encryption),
+            ("channel", req.channel),
+            ("bandwidth", req.bandwidth),
+            ("txpwr", req.txpwr),
+        ];
+        let val = self.post_authed("xqnetwork/set_wifi", &form, check).await?;
+        match val.get("code").and_then(Value::as_i64) {
+            Some(0) => Ok(()),
+            Some(code) => anyhow::bail!("set_wifi answered code {code}"),
+            None => anyhow::bail!("set_wifi response lacked a numeric result code"),
+        }
+    }
+
+    /// Ask the router to reboot (`xqsystem/reboot`, `client=web`).
+    ///
+    /// The router may drop the connection before answering; callers verify
+    /// the reboot separately (uptime reset).
+    pub async fn reboot(&self, check: DispatchCheck<'_>) -> Result<Value> {
+        self.post_authed("xqsystem/reboot", &[("client", "web")], check)
+            .await
+    }
+}
+
+/// Parameters for [`XiaomiClient::set_wifi`].
+pub struct SetWifiRequest<'a> {
+    /// 1 = 2.4 GHz, 2 = 5 GHz.
+    pub wifi_index: u8,
+    pub on: bool,
+    pub ssid: &'a str,
+    pub password: &'a str,
+    pub encryption: &'a str,
+    pub channel: &'a str,
+    pub bandwidth: &'a str,
+    pub txpwr: &'a str,
 }
 
 /// Registry key: router IP and optional proxy host.
@@ -1052,12 +1146,12 @@ mod tests {
 
         let before = XiaomiClients::new();
         before.ledger().attach_store(db.clone()).await;
-        before.ledger().consume_for_test(&mock.addr, 9).await;
+        before.ledger().consume_for_test(&mock.addr, 1).await;
         before
             .client_for(&mock.addr, "pw", None)
             .device_list()
             .await
-            .expect("tenth login");
+            .expect("second login of the hour");
         drop(before);
 
         let after = XiaomiClients::new();

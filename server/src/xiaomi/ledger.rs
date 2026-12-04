@@ -5,7 +5,8 @@
 //! (UTC day), further logins are refused until midnight UTC, so a bug in any
 //! caller cannot turn into a login storm against the router again (#933).
 //!
-//! With a store attached (production), the permit is a row in
+//! With a store attached (production), a rolling hourly cap also applies.
+//! The permit is a row in
 //! `mesh_login_events` written **before** the POST, by one atomic
 //! check-and-insert. A crash right after the POST therefore still counts, a
 //! restart cannot reset the budget, and an unavailable store refuses the
@@ -23,6 +24,8 @@ use std::time::Duration;
 /// One long-lived client per node renews its token every 30 minutes, i.e. at
 /// most 48 logins a day; the rest is headroom for retries and reboot checks.
 pub const DEFAULT_DAILY_LOGIN_BUDGET: u32 = 60;
+/// Maximum login POSTs per node in a rolling hour, including failed attempts.
+const HOURLY_LOGIN_BUDGET: u32 = 2;
 
 /// Setting that holds the daily limit; with a store attached it is read by
 /// every reservation, so a cached copy can never override it.
@@ -49,6 +52,7 @@ pub struct BudgetExhausted {
     pub limit: u32,
     /// The budget store could not be read or written (fail closed).
     pub store_unavailable: bool,
+    pub hourly: bool,
 }
 
 impl std::fmt::Display for BudgetExhausted {
@@ -59,6 +63,9 @@ impl std::fmt::Display for BudgetExhausted {
                 "MiWiFi login for {} refused: login budget store unavailable",
                 self.node
             );
+        }
+        if self.hourly {
+            return write!(f, "rolling hourly MiWiFi login budget exhausted for {} (maximum {HOURLY_LOGIN_BUDGET} per hour)", self.node);
         }
         write!(
             f,
@@ -218,6 +225,7 @@ impl LoginLedger {
         now: DateTime<Utc>,
     ) -> Result<LoginPermit, BudgetExhausted> {
         let since = day_start(now);
+        let hour_start = ts(now - chrono::Duration::hours(1));
         // The saved setting is the limit (the cached copy is only for display).
         let limit = sqlx::query_scalar::<_, i64>(&format!("SELECT {}", limit_sql()))
             .fetch_one(db)
@@ -235,14 +243,16 @@ impl LoginLedger {
                     used: 0,
                     limit: self.limit(),
                     store_unavailable: true,
+                    hourly: false,
                 });
             }
         };
-        let refused = |used: u32, store_unavailable: bool| BudgetExhausted {
+        let refused = |used: u32, store_unavailable: bool, hourly: bool| BudgetExhausted {
             node: node.to_string(),
             used,
             limit,
             store_unavailable,
+            hourly,
         };
         // One statement: count today's reservations and insert only below the
         // saved limit. SQLite serializes writers, so concurrent callers cannot
@@ -251,20 +261,24 @@ impl LoginLedger {
             "INSERT INTO mesh_login_events (at, node_ip, outcome) \
              SELECT ?, ?, 'pending' WHERE \
                (SELECT COUNT(*) FROM mesh_login_events \
-                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < {}",
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < {} AND
+               (SELECT COUNT(*) FROM mesh_login_events
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < {HOURLY_LOGIN_BUDGET}",
             limit_sql()
         ))
         .bind(ts(now))
         .bind(node)
         .bind(node)
         .bind(&since)
+        .bind(node)
+        .bind(&hour_start)
         .execute(db)
         .await;
         let res = match res {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(node, "login budget store unavailable: {e}; refusing login");
-                return Err(refused(0, true));
+                return Err(refused(0, true, false));
             }
         };
         let used: i64 = sqlx::query_scalar(
@@ -305,8 +319,9 @@ impl LoginLedger {
             u.attempts = used;
             u.refused = u.refused.saturating_add(1);
         }
-        tracing::warn!(node, used, limit, "daily MiWiFi login budget exhausted");
-        Err(refused(used, false))
+        let err = refused(used, false, used < limit);
+        tracing::warn!(node, "{err}");
+        Err(err)
     }
 
     fn reserve_in_memory(
@@ -325,6 +340,7 @@ impl LoginLedger {
                 used: usage.attempts,
                 limit,
                 store_unavailable: false,
+                hourly: false,
             });
         }
         usage.attempts += 1;
@@ -375,13 +391,34 @@ impl LoginLedger {
         self.limit().saturating_sub(self.usage(node).attempts)
     }
 
+    /// Is there room to log in after a reboot? Actual POSTs still need reservations.
+    pub async fn has_hourly_capacity(&self, node: &str) -> Result<bool, sqlx::Error> {
+        let db = self.store.get().ok_or(sqlx::Error::PoolClosed)?;
+        let since = ts(Utc::now() - chrono::Duration::hours(1));
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mesh_login_events +             WHERE node_ip = ? AND at >= ? AND outcome != 'refused'",
+        )
+        .bind(node)
+        .bind(since)
+        .fetch_one(db)
+        .await?;
+        Ok(attempts < i64::from(HOURLY_LOGIN_BUDGET))
+    }
+
     /// Test helper: use up `n` slots of `node` in memory and in the store.
     #[cfg(test)]
     pub(crate) async fn consume_for_test(&self, node: &str, n: u32) {
+        let now = ts(Utc::now());
         for _ in 0..n {
-            let p = self.reserve(node).await.expect("slot");
-            self.complete(p, true, Duration::from_millis(1)).await;
+            let db = self.store.get().expect("store");
+            sqlx::query("INSERT INTO mesh_login_events (at, node_ip, outcome) VALUES (?, ?, 'ok')")
+                .bind(&now)
+                .bind(node)
+                .execute(db)
+                .await
+                .unwrap();
         }
+        self.refresh_usage().await;
     }
 }
 
@@ -430,24 +467,43 @@ mod tests {
     #[tokio::test]
     async fn reservation_is_durable_before_the_login_completes() {
         let (db, path) = store().await;
-        save_limit(&db, 10).await;
         let ledger = LoginLedger::new(60);
         ledger.attach_store(db.clone()).await;
-        // Ten POSTs reserved, the process dies before any completes.
-        let mut permits = Vec::new();
-        for _ in 0..10 {
-            permits.push(ledger.reserve("n").await.unwrap());
-        }
-        drop(permits);
+        // Both slots are reserved, but the process dies before either completes.
+        let _first = ledger.reserve("n").await.unwrap();
+        let _second = ledger.reserve("n").await.unwrap();
         drop(ledger);
 
         // "Restart": a fresh ledger on the same store refuses the next one.
         let restarted = LoginLedger::new(60);
         restarted.attach_store(db.clone()).await;
-        assert_eq!(restarted.usage("n").attempts, 10);
         let err = restarted.reserve("n").await.unwrap_err();
         assert!(!err.store_unavailable);
-        assert_eq!(err.used, 10);
+        assert!(err.hourly);
+        restarted.reserve("other").await.unwrap();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn mesh_hourly_budget_rolls_across_midnight() {
+        let (db, path) = store().await;
+        let ledger = LoginLedger::new(60);
+        let before = "2026-01-01T23:50:00Z".parse::<DateTime<Utc>>().unwrap();
+        for _ in 0..2 {
+            ledger.reserve_durable(&db, "n", before).await.unwrap();
+        }
+        let after = before + chrono::Duration::minutes(20);
+        assert!(
+            ledger
+                .reserve_durable(&db, "n", after)
+                .await
+                .unwrap_err()
+                .hourly
+        );
+        ledger
+            .reserve_durable(&db, "n", before + chrono::Duration::minutes(61))
+            .await
+            .unwrap();
         cleanup(&path);
     }
 
@@ -456,20 +512,23 @@ mod tests {
     #[tokio::test]
     async fn reservation_uses_the_saved_limit() {
         let (db, path) = store().await;
-        sqlx::query(
-            "INSERT INTO settings (key, value) VALUES ('xiaomi_mesh_login_budget_per_day', '10')",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
+        save_limit(&db, 10).await;
         let ledger = LoginLedger::new(60);
         ledger.attach_store(db.clone()).await;
         ledger.set_limit(60); // stale copy
-        for _ in 0..10 {
-            ledger.reserve("n").await.expect("within the saved limit");
+        let start = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for hour in 0..10 {
+            ledger
+                .reserve_durable(&db, "n", start + chrono::Duration::hours(hour))
+                .await
+                .expect("within the saved limit");
         }
-        let err = ledger.reserve("n").await.expect_err("saved limit is 10");
+        let err = ledger
+            .reserve_durable(&db, "n", start + chrono::Duration::hours(11))
+            .await
+            .expect_err("saved limit is 10");
         assert_eq!(err.limit, 10);
+        assert!(!err.hourly);
         cleanup(&path);
     }
 

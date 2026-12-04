@@ -443,9 +443,71 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
     next.run(req).await
 }
 
+/// Role of the session behind these request headers: `admin`, `operator`
+/// or `read-only`. The legacy single-password session (no user) is `admin`.
+/// `None` when there is no valid session.
+pub(crate) async fn session_role(
+    db: &sqlx::SqlitePool,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
+    // Role-protected writes are made by the same-origin UI or API clients.
+    // Cookies can accompany cross-origin requests from a sibling site.
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return None;
+    }
+    let token = token_from_headers(headers)?;
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT s.user_id, u.role FROM sessions s LEFT JOIN users u ON u.id = s.user_id \
+         WHERE s.token = ? AND s.expires_at > datetime('now')",
+    )
+    .bind(token)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    match row? {
+        (None, _) => Some("admin".to_string()),
+        // A session whose user no longer exists has no role.
+        (Some(_), role) => role,
+    }
+}
+
+/// Server-side role check: `Ok` for a session whose role is in `allowed`,
+/// 403 for any other role, 401 without a valid session. `what` names the
+/// refused operation in the response.
+pub(crate) async fn require_role(
+    db: &sqlx::SqlitePool,
+    headers: &axum::http::HeaderMap,
+    allowed: &[&str],
+    what: &str,
+) -> Result<(), Response> {
+    match session_role(db, headers).await.as_deref() {
+        Some(r) if allowed.contains(&r) => Ok(()),
+        Some(r) => {
+            warn!(role = r, what, "request refused for role");
+            Err((
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "code": "forbidden",
+                    "message": format!("Role '{r}' may not {what}."),
+                })),
+            )
+                .into_response())
+        }
+        None => Err(StatusCode::UNAUTHORIZED.into_response()),
+    }
+}
+
 /// Extract the session token from the Cookie header.
 fn extract_session_token(req: &Request) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?.to_str().ok()?;
+    token_from_headers(req.headers())
+}
+
+fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie_header.split(';') {
         let trimmed = part.trim();
         if let Some(value) = trimmed.strip_prefix("panoptikon_session=") {

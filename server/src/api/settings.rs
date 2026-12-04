@@ -1,4 +1,8 @@
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
@@ -390,8 +394,24 @@ pub async fn get_settings(
 /// PATCH /api/v1/settings — update settings.
 pub async fn update_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsResponse>, AppError> {
+    let changes_xiaomi = body.xiaomi_mesh_enabled.is_some()
+        || body.xiaomi_mesh_ip.is_some()
+        || body.xiaomi_mesh_password.is_some()
+        || body.xiaomi_mesh_poll_interval.is_some()
+        || body.xiaomi_mesh_proxy_host.is_some();
+    if changes_xiaomi
+        && super::auth::session_role(&state.db, &headers)
+            .await
+            .as_deref()
+            != Some("admin")
+    {
+        return Err(AppError::Forbidden(
+            "Only admins may change Xiaomi mesh settings.".into(),
+        ));
+    }
     if let Some(ref url) = body.webhook_url {
         upsert_setting(&state, "webhook_url", url).await?;
         info!(webhook_url = %url, "Webhook URL updated");
@@ -544,6 +564,11 @@ pub async fn update_settings(
     }
 
     // --- Xiaomi Mesh settings ---
+    let mesh_gate = if changes_xiaomi {
+        Some(state.mesh_manager.lock_writes().await)
+    } else {
+        None
+    };
     if let Some(enabled) = body.xiaomi_mesh_enabled {
         upsert_setting(
             &state,
@@ -579,6 +604,12 @@ pub async fn update_settings(
         upsert_setting(&state, "xiaomi_mesh_proxy_host", proxy_host).await?;
         info!(xiaomi_mesh_proxy_host = %proxy_host, "Xiaomi Mesh proxy host updated");
     }
+    if changes_xiaomi {
+        // Discard observations made with the old target or credentials.
+        state.mesh_manager.set_snapshot(None);
+        state.mesh_manager.request_poll();
+    }
+    drop(mesh_gate);
 
     // --- Cloudflare Tunnel settings ---
     if let Some(ref token) = body.cloudflare_api_token {

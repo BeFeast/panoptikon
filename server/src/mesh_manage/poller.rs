@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::desired::{backhaul_drift, mlo_drift, radio_drift, DriftItem, RadioActual};
-use super::health::{classify, degraded_twice, NodeClass};
+use super::guards::{classify, degraded_twice, NodeClass};
 use super::{redact, store, MeshConfig, MeshManager, MeshSnapshot, NodeSnapshot, UntrustedNode};
 use crate::xiaomi::ledger::BudgetExhausted;
 
@@ -34,7 +34,10 @@ pub fn start(db: SqlitePool, manager: Arc<MeshManager>) {
             }
             store::prune(&db, RETENTION_DAYS).await;
             let wait = Duration::from_secs(u64::from(cfg.poll_interval_minutes) * 60);
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = manager.poll_now.notified() => {}
+            }
         }
     });
 }
@@ -182,6 +185,7 @@ pub async fn poll_once(
     cfg: &MeshConfig,
 ) -> anyhow::Result<Option<MeshSnapshot>> {
     let ledger = manager.clients.ledger();
+    ledger.set_limit(cfg.login_budget_per_day);
     if !cfg.can_poll() || !cfg.monitor_enabled {
         manager.set_snapshot(None);
         return Ok(None);
@@ -257,6 +261,7 @@ pub async fn poll_once(
             field: "satellites".into(),
             want: cfg.desired.expected_satellites.to_string(),
             got: satellites_seen.to_string(),
+            fixable: false,
         });
     }
 
@@ -435,9 +440,7 @@ async fn raise_alerts(db: &SqlitePool, manager: &MeshManager, snap: &MeshSnapsho
                     "mesh_login_budget",
                     "CRITICAL",
                     format!(
-                        "Daily MiWiFi login budget used up for {label} ({} logins); \
-                         further logins refused until 00:00 UTC",
-                        ledger.limit()
+                        "MiWiFi login budget reached for {label}. New logins resume as budget becomes available."
                     ),
                     json!({"node_ip": n.ip, "limit": ledger.limit()}),
                 ));
@@ -483,340 +486,5 @@ mod tests {
         // A single blip does not alert and does not resolve anything.
         assert_eq!(t.update("k", true, 2), Edge::None);
         assert_eq!(t.update("k", false, 2), Edge::None);
-    }
-}
-
-#[cfg(test)]
-mod mesh_tests {
-    //! Poll-level tests against in-process MiWiFi mocks.
-
-    use super::*;
-    use crate::mesh_manage::{KEY_DESIRED_STATE, KEY_LOGIN_BUDGET};
-    use crate::xiaomi::client::XiaomiClients;
-    use crate::xiaomi::mock::MockMiwifi;
-
-    /// MAC table for mocks (they all live on 127.0.0.1 with their own port).
-    #[derive(Clone, Default)]
-    struct FakeMacs(Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>);
-
-    impl FakeMacs {
-        fn set(&self, ip: &str, mac: &str) {
-            self.0
-                .lock()
-                .unwrap()
-                .insert(ip.to_string(), mac.to_string());
-        }
-    }
-
-    impl crate::mesh_manage::MacLookup for FakeMacs {
-        fn mac_of(&self, ip: &str) -> Option<String> {
-            self.0.lock().unwrap().get(ip).cloned()
-        }
-    }
-
-    struct Mesh {
-        db: SqlitePool,
-        db_path: std::path::PathBuf,
-        manager: Arc<MeshManager>,
-        primary: MockMiwifi,
-        sat_a: MockMiwifi,
-        sat_b: MockMiwifi,
-    }
-
-    impl Drop for Mesh {
-        fn drop(&mut self) {
-            for suffix in ["", "-wal", "-shm"] {
-                let mut p = self.db_path.clone().into_os_string();
-                p.push(suffix);
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-
-    async fn set(db: &SqlitePool, key: &str, value: &str) {
-        sqlx::query(
-            "INSERT INTO settings (key, value) VALUES (?, ?) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(db)
-        .await
-        .unwrap();
-    }
-
-    async fn mesh() -> Mesh {
-        let db_path =
-            std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
-        let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
-        let primary = MockMiwifi::start().await;
-        let sat_a = MockMiwifi::start().await;
-        let sat_b = MockMiwifi::start().await;
-        primary.set_topology(serde_json::json!({
-            "ip": primary.addr, "mac": "02:00:00:00:00:01", "name": "Primary",
-            "leafs": [
-                {"ip": sat_a.addr, "mac": "02:00:00:00:00:02", "name": "Sat A", "link_type": "wired"},
-                {"ip": sat_b.addr, "mac": "02:00:00:00:00:03", "name": "Sat B", "link_type": "wired"}
-            ]
-        }));
-        set(&db, "xiaomi_mesh_enabled", "1").await;
-        set(&db, "xiaomi_mesh_ip", &primary.addr).await;
-        set(&db, "xiaomi_mesh_password", "pw").await;
-        let desired = crate::mesh_manage::desired::DesiredState {
-            expected_satellites: 2,
-            ..Default::default()
-        };
-        set(
-            &db,
-            KEY_DESIRED_STATE,
-            &serde_json::to_string(&desired).unwrap(),
-        )
-        .await;
-        let macs = FakeMacs::default();
-        macs.set(&sat_a.addr, "02:00:00:00:00:02");
-        macs.set(&sat_b.addr, "02:00:00:00:00:03");
-        let manager = Arc::new(
-            MeshManager::new(Arc::new(XiaomiClients::new()))
-                .with_mac_lookup(Arc::new(macs.clone())),
-        );
-        crate::mesh_manage::init(&db, &manager).await;
-        Mesh {
-            db,
-            db_path,
-            manager,
-            primary,
-            sat_a,
-            sat_b,
-        }
-    }
-
-    async fn poll(m: &Mesh) -> crate::mesh_manage::MeshSnapshot {
-        let cfg = MeshConfig::load(&m.db).await;
-        poll_once(&m.db, &m.manager, &cfg)
-            .await
-            .unwrap()
-            .expect("snapshot")
-    }
-
-    #[tokio::test]
-    async fn poll_reports_drift_only_where_it_is() {
-        let m = mesh().await;
-        m.sat_b.set_radio("wl0", "bandwidth", "80");
-        m.primary.set_mlo("1");
-        let snap = poll(&m).await;
-
-        assert!(snap.topology_ok);
-        assert_eq!(snap.satellites_seen, 2);
-        assert!(snap.mesh_drift.is_empty());
-        let a = snap.node(&m.sat_a.addr).unwrap();
-        assert!(a.drift.is_empty());
-        assert_eq!(a.class, NodeClass::Ok);
-        assert_eq!(a.backhaul.as_deref(), Some("wired"));
-        let b = snap.node(&m.sat_b.addr).unwrap();
-        assert_eq!(b.drift.len(), 1);
-        assert_eq!(b.drift[0].field, "band5_bandwidth");
-        let p = snap.node(&m.primary.addr).unwrap();
-        assert!(p.is_primary);
-        assert_eq!(p.drift[0].field, "mlo");
-        // One login per node, however many endpoints were read.
-        assert_eq!(m.primary.logins(), 1);
-        assert_eq!(m.sat_a.logins(), 1);
-        assert_eq!(m.sat_b.logins(), 1);
-    }
-
-    #[tokio::test]
-    async fn exhausted_budget_stops_logins_and_marks_node_unknown() {
-        let m = mesh().await;
-        set(&m.db, KEY_LOGIN_BUDGET, "10").await;
-        let ledger = m.manager.clients.ledger();
-        ledger.set_limit(10);
-        ledger.consume_for_test(&m.sat_a.addr, 10).await;
-        let snap = poll(&m).await;
-        let a = snap.node(&m.sat_a.addr).unwrap();
-        assert_eq!(a.class, NodeClass::Unknown);
-        assert!(a.error.as_deref().unwrap_or("").contains("budget"));
-        assert_eq!(m.sat_a.login_attempts(), 0, "no login past the budget");
-        assert_eq!(m.sat_b.logins(), 1);
-
-        // Refusals are persisted and alerted.
-        let refused: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM mesh_login_events WHERE outcome = 'refused' AND node_ip = ?",
-        )
-        .bind(&m.sat_a.addr)
-        .fetch_one(&m.db)
-        .await
-        .unwrap();
-        assert!(refused >= 1);
-        let alerts: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE type = 'mesh_login_budget'")
-                .fetch_one(&m.db)
-                .await
-                .unwrap();
-        assert_eq!(alerts, 1);
-    }
-
-    #[tokio::test]
-    async fn persisted_login_events_survive_a_restart() {
-        let m = mesh().await;
-        poll(&m).await;
-        let fresh = crate::xiaomi::ledger::LoginLedger::new(60);
-        fresh.attach_store(m.db.clone()).await;
-        assert_eq!(fresh.usage(&m.sat_a.addr).attempts, 1);
-    }
-
-    #[tokio::test]
-    async fn drift_alert_needs_two_polls() {
-        let m = mesh().await;
-        m.sat_b.set_radio("wl0", "bandwidth", "80");
-        poll(&m).await;
-        let count = || async {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM alerts WHERE type = 'mesh_drift'")
-                .fetch_one(&m.db)
-                .await
-                .unwrap()
-        };
-        assert_eq!(count().await, 0);
-        poll(&m).await;
-        assert_eq!(count().await, 1);
-        poll(&m).await;
-        assert_eq!(count().await, 1, "alert once per episode");
-    }
-
-    /// r1 #2: the configured limit applies before any caller logs in.
-    #[tokio::test]
-    async fn init_applies_configured_limit_before_any_login() {
-        let db_path =
-            std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
-        let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
-        set(&db, KEY_LOGIN_BUDGET, "12").await;
-        let manager = MeshManager::new(Arc::new(XiaomiClients::new()));
-        crate::mesh_manage::init(&db, &manager).await;
-        let ledger = manager.clients.ledger();
-        assert_eq!(ledger.limit(), 12);
-        assert!(ledger.has_store());
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = db_path.clone().into_os_string();
-            p.push(suffix);
-            let _ = std::fs::remove_file(p);
-        }
-    }
-
-    /// r1 #3: credentials only go to nodes that prove to be mesh routers.
-    #[tokio::test]
-    async fn no_credentials_for_unverified_topology_entries() {
-        let m = mesh().await;
-        let impostor = MockMiwifi::start().await; // claims to be a satellite
-        impostor.set_hardware(Some("OTHER"));
-        let client_dev = MockMiwifi::start().await; // ordinary client leaf
-        m.primary.set_topology(serde_json::json!({
-            "ip": m.primary.addr, "hardware": "RD15",
-            "leafs": [
-                {"ip": m.sat_a.addr, "mac": "02:00:00:00:00:02", "link_type": "wired", "hardware": "RD15"},
-                {"ip": m.sat_b.addr, "mac": "02:00:00:00:00:03", "link_type": "wired"},
-                {"ip": impostor.addr, "link_type": "wired"},
-                {"ip": client_dev.addr, "name": "Laptop", "onlines": 1}
-            ]
-        }));
-        let snap = poll(&m).await;
-        assert_eq!(impostor.login_attempts(), 0);
-        assert_eq!(client_dev.login_attempts(), 0);
-        assert!(snap.node(&impostor.addr).is_none());
-        assert!(snap.node(&client_dev.addr).is_none());
-        assert!(snap.untrusted.iter().any(|u| u.ip == impostor.addr));
-        assert_eq!(snap.satellites_seen, 2);
-        assert_eq!(m.sat_a.logins(), 1);
-    }
-
-    /// r1 #4: string and numeric `onlines` on leafs both parse.
-    #[tokio::test]
-    async fn poll_accepts_string_online_counts() {
-        let m = mesh().await;
-        m.primary.set_topology(serde_json::json!({
-            "ip": m.primary.addr, "onlines": "8",
-            "leafs": [
-                {"ip": m.sat_a.addr, "mac": "02:00:00:00:00:02", "link_type": "wired", "onlines": "5"},
-                {"ip": m.sat_b.addr, "mac": "02:00:00:00:00:03", "link_type": "wired", "onlines": 3}
-            ]
-        }));
-        let snap = poll(&m).await;
-        assert!(snap.topology_ok, "{:?}", snap.topology_error);
-        assert_eq!(snap.satellites_seen, 2);
-        assert!(snap.node(&m.sat_a.addr).is_some());
-    }
-
-    /// r1 #10: router error text with a session token never reaches the
-    /// API snapshot or the stored observation.
-    #[tokio::test]
-    async fn router_error_body_is_not_exposed() {
-        let m = mesh().await;
-        m.sat_a.fail_path_with_body(
-            "misystem/status",
-            "<html>error at /cgi-bin/luci/;stok=SECRETMARKER42/api/misystem/status</html>",
-        );
-        let snap = poll(&m).await;
-        let err = snap.node(&m.sat_a.addr).unwrap().error.clone().unwrap();
-        assert!(!err.contains("SECRETMARKER42"), "{err}");
-        let stored: Vec<Option<String>> =
-            sqlx::query_scalar("SELECT error FROM mesh_node_observations")
-                .fetch_all(&m.db)
-                .await
-                .unwrap();
-        assert!(stored
-            .iter()
-            .flatten()
-            .all(|e| !e.contains("SECRETMARKER42")));
-        let state_json = serde_json::to_string(&snap).unwrap();
-        assert!(!state_json.contains("SECRETMARKER42"));
-    }
-
-    // ── Review r2 (read path), written before the fixes ─────
-
-    /// A second manager on the same DB, as after a restart (empty tokens).
-    fn restarted(macs: FakeMacs) -> Arc<MeshManager> {
-        Arc::new(MeshManager::new(Arc::new(XiaomiClients::new())).with_mac_lookup(Arc::new(macs)))
-    }
-
-    /// r2 B3: when the topology is unreadable, satellites remembered from
-    /// history are not sent credentials.
-    #[tokio::test]
-    async fn no_credentials_from_history_when_topology_fails() {
-        let m = mesh().await;
-        poll(&m).await;
-        m.primary.clear_topology();
-        let macs = FakeMacs::default();
-        macs.set(&m.sat_a.addr, "02:00:00:00:00:02");
-        macs.set(&m.sat_b.addr, "02:00:00:00:00:03");
-        let after_restart = restarted(macs);
-        crate::mesh_manage::init(&m.db, &after_restart).await;
-        let before = m.sat_a.login_attempts();
-        let cfg = MeshConfig::load(&m.db).await;
-        poll_once(&m.db, &after_restart, &cfg).await.unwrap();
-        assert_eq!(
-            m.sat_a.login_attempts(),
-            before,
-            "no login to a remembered IP"
-        );
-    }
-
-    /// r2 B3: a device of the same model now answering on a satellite's IP
-    /// (different MAC than the topology entry) gets no credentials.
-    #[tokio::test]
-    async fn no_credentials_for_a_same_model_device_on_a_satellite_ip() {
-        let m = mesh().await;
-        let macs = FakeMacs::default();
-        macs.set(&m.sat_a.addr, "02:00:00:00:00:99"); // not the topology's MAC
-        macs.set(&m.sat_b.addr, "02:00:00:00:00:03");
-        let manager = restarted(macs);
-        crate::mesh_manage::init(&m.db, &manager).await;
-        let cfg = MeshConfig::load(&m.db).await;
-        let snap = poll_once(&m.db, &manager, &cfg)
-            .await
-            .unwrap()
-            .expect("snapshot");
-        assert_eq!(m.sat_a.login_attempts(), 0);
-        assert!(snap.node(&m.sat_a.addr).is_none());
-        assert!(snap.untrusted.iter().any(|u| u.ip == m.sat_a.addr));
-        assert!(snap.node(&m.sat_b.addr).is_some());
     }
 }

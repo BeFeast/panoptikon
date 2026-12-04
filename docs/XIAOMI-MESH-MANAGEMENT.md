@@ -1,13 +1,15 @@
 # Xiaomi mesh health
 
-Status: **current**, read-only. Panoptikon polls every node of the Xiaomi
-mesh, compares it with a desired state, alerts on drift and degraded nodes,
-keeps login latency history and enforces a hard per-node daily login budget.
-Nothing in this feature writes to a router. Write actions (re-applying radio
-settings, guarded node reboot) are **planned** as a separate change.
+Status: health monitoring is **current** and read-only. Write actions
+(re-applying radio settings, guarded node reboot) are **current but off by
+default** (`xiaomi_mesh_manage_enabled=0`); see
+[design/mesh-write-actions.md](design/mesh-write-actions.md) for their
+guards.
 
-Page: `/mesh/health` (linked from the Mesh topology toolbar). API (GET only):
-`/api/v1/mesh/manage/state`, `/config`, `/latency`.
+Page: `/mesh/health` (linked from the Mesh topology toolbar). API:
+`GET /api/v1/mesh/manage/state`, `/config`, `/latency`, `/actions`;
+`PUT /config` (admin); `POST /fix`, `POST /nodes/{ip}/reboot` (admin or
+operator).
 
 ## What is polled
 
@@ -35,7 +37,7 @@ Per verified node, through the node's single long-lived `XiaomiClient`:
 | radio state | `xqnetwork/wifi_detail_all` (`wl0` = 5 GHz, `wl1` = 2.4 GHz; the Wi-Fi password in it is not deserialized) |
 | MLO (primary only) | `xqnetwork/get_hostap_mlo` |
 
-A token lives 30 min, so a node sees at most about two logins per hour.
+A token lives 30 minutes. A durable rolling limit allows at most two login POSTs per node in an hour.
 
 Health class per poll: `ok`; `slow` (last login within 45 min took more than
 6 s); `alive` (API fails, TCP/80 answers); `dead` (nothing answers);
@@ -57,8 +59,7 @@ Wi-Fi restarts); one alert per episode, one "resolved" alert at the end. A
 node degraded in two polls in a row, a missing satellite and a used-up login
 budget alert too.
 
-This change has no endpoint to edit these settings; they are read from the
-`settings` table with the defaults above.
+They are edited on `/mesh/health` (admin only, saved atomically).
 
 ## Login budget
 
@@ -68,8 +69,8 @@ day, and counts login **POSTs** (on a BE3600 the first login is two: the
 rejected SHA256 attempt and the plain one; later renewals are one).
 
 - Each POST is reserved in `mesh_login_events` by one atomic statement that
-  reads the saved limit and inserts only below it, **before** the POST is
-  sent. A crash after the POST still counts; a restart cannot reset the
+  reads the saved daily limit and checks the rolling hourly cap **before**
+  the POST is sent. A crash after the POST still counts; a restart cannot reset the
   budget; a lowered limit applies to the next POST.
 - If the store cannot be read or written, the login is refused (fail closed).
 - The store is attached at startup before the scanner or any API handler can
@@ -95,6 +96,5 @@ With healthy tokens Panoptikon logs in about 48 times per node per day (one
 renewal every 30 min, shared by scanner, API pages and poller), plus one extra
 POST after each restart on a BE3600; the budget of 60 caps only Panoptikon. An
 external monitor that logs in on every 15-minute run adds its own ~96 per node
-per day, so the router sees both while they run side by side. This feature
-does not reboot or reconfigure anything, so it cannot conflict with an
-external tool's write actions.
+per day, so the router sees both while they run side by side. Before enabling
+write actions, stop the external tool's own writes (see the design note).

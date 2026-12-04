@@ -4,9 +4,6 @@
 //! loopback port and counts logins, so tests can assert how often a caller
 //! really authenticates against the router.
 
-// Shared test infrastructure: not every helper is used by every test set.
-#![allow(dead_code)]
-
 use axum::{
     body::Bytes,
     http::{Method, Uri},
@@ -62,6 +59,9 @@ struct MockState {
     release_all: AtomicBool,
     /// Answer login POSTs with a 307 to this URL.
     login_redirect: Mutex<Option<String>>,
+    /// Logins after a reboot that answer slowly, and how slowly.
+    slow_logins: AtomicUsize,
+    slow_login_ms: AtomicUsize,
 }
 
 fn healthy_radios() -> Vec<Value> {
@@ -93,6 +93,7 @@ impl MockMiwifi {
             let state = handler_state.clone();
             async move {
                 hold_if_requested(&state, uri.path()).await;
+                slow_login_if_requested(&state, uri.path()).await;
                 handle(&state, method, uri, body)
             }
         });
@@ -203,7 +204,25 @@ impl MockMiwifi {
         self.state.stale_uptime_reads.store(n, Ordering::SeqCst);
     }
 
-    /// Hold every request to this authed endpoint until [`Self::release`].
+    /// Remove a radio interface from `wifi_detail_all` (partial answer).
+    pub fn remove_iface(&self, ifname: &str) {
+        self.state
+            .radios
+            .lock()
+            .unwrap()
+            .retain(|r| r["ifname"] != ifname);
+    }
+
+    /// Delay the next `n` logins after a reboot by `ms` milliseconds.
+    pub fn slow_logins_after_reboot(&self, n: usize, ms: u64) {
+        self.state.slow_logins.store(n, Ordering::SeqCst);
+        self.state
+            .slow_login_ms
+            .store(ms as usize, Ordering::SeqCst);
+    }
+
+    /// Hold every request to this endpoint (`xqsystem/login` included) until
+    /// [`Self::release`].
     pub fn hold_path(&self, endpoint: &str) {
         *self.state.hold_endpoint.lock().unwrap() = Some(endpoint.to_string());
     }
@@ -259,13 +278,26 @@ async fn hold_if_requested(state: &MockState, path: &str) {
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|e| path.starts_with("/cgi-bin/luci/;stok=") && path.ends_with(e.as_str()));
+        .is_some_and(|e| path.ends_with(e.as_str()));
     if !held || state.release_all.load(Ordering::SeqCst) {
         return;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.held.lock().unwrap().push(Some(tx));
     let _ = rx.await;
+}
+
+async fn slow_login_if_requested(state: &MockState, path: &str) {
+    if path != "/cgi-bin/luci/api/xqsystem/login" || state.reboots.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let n = state.slow_logins.load(Ordering::SeqCst);
+    if n == 0 {
+        return;
+    }
+    state.slow_logins.store(n - 1, Ordering::SeqCst);
+    let ms = state.slow_login_ms.load(Ordering::SeqCst) as u64;
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 }
 
 /// Minimal `application/x-www-form-urlencoded` decoder for test bodies.
