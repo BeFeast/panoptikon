@@ -527,20 +527,34 @@ impl GatewayClient {
             .0)
     }
 
-    /// `POST /confirm`.
-    pub async fn confirm(&self, actor: Option<String>) -> Result<TransactionOutcome, CallError> {
-        Ok(self
-            .call_json(GatewayRequest::new(Method::POST, "/confirm").actor(actor))
-            .await?
-            .0)
+    /// `POST /confirm` of the transaction the operator reviewed.
+    pub async fn confirm(
+        &self,
+        transaction_id: &str,
+        actor: Option<String>,
+    ) -> Result<TransactionOutcome, CallError> {
+        self.decide("/confirm", transaction_id, actor).await
     }
 
-    /// `POST /rollback`.
-    pub async fn rollback(&self, actor: Option<String>) -> Result<TransactionOutcome, CallError> {
-        Ok(self
-            .call_json(GatewayRequest::new(Method::POST, "/rollback").actor(actor))
-            .await?
-            .0)
+    /// `POST /rollback` of the transaction the operator reviewed.
+    pub async fn rollback(
+        &self,
+        transaction_id: &str,
+        actor: Option<String>,
+    ) -> Result<TransactionOutcome, CallError> {
+        self.decide("/rollback", transaction_id, actor).await
+    }
+
+    async fn decide(
+        &self,
+        path: &str,
+        transaction_id: &str,
+        actor: Option<String>,
+    ) -> Result<TransactionOutcome, CallError> {
+        let req = GatewayRequest::new(Method::POST, path)
+            .json(&serde_json::json!({ "transaction_id": transaction_id }))
+            .actor(actor);
+        Ok(self.call_json(req).await?.0)
     }
 }
 
