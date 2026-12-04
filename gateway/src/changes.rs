@@ -187,19 +187,17 @@ pub fn pending_id(store: &Store, pending: &store::Pending) -> String {
 pub fn visible_pending(store: &Store) -> Option<store::Pending> {
     let engine = crate::apply::read_state(store.root()).ok()?;
     let n = engine.pending.filter(|_| engine.applied)?;
-    if let Some(pending) = store.pending().filter(|p| p.generation == n) {
+    let now = store::now();
+    let deadline = epoch_deadline(&engine, now)?;
+    if let Some(mut pending) = store.pending().filter(|p| p.generation == n) {
+        pending.deadline = deadline;
         return Some(pending);
     }
-    let now = store::now();
     Some(store::Pending {
         id: n.to_string(),
         generation: n,
         created: now,
-        deadline: now.saturating_add(
-            (engine.deadline.unwrap_or_default() - crate::apply::uptime())
-                .ceil()
-                .max(0.0) as u64,
-        ),
+        deadline,
         by: "cli:local".into(),
         actor: None,
         source: ChangeSource::Cli,
@@ -208,7 +206,14 @@ pub fn visible_pending(store: &Store) -> Option<store::Pending> {
     })
 }
 
+fn epoch_deadline(engine: &crate::apply::State, now: u64) -> Option<u64> {
+    engine.deadline.map(|deadline| {
+        now.saturating_add((deadline - crate::apply::uptime()).ceil().max(0.0) as u64)
+    })
+}
+
 fn generation_change(store: &Store, id: &str, change: &mut Value) -> SResult<()> {
+    let now = store::now();
     let meta = match change["generation"].as_u64() {
         Some(n) => store.load_meta(n).ok(),
         None if matches!(change["status"].as_str(), Some("validating" | "applying")) => {
@@ -219,14 +224,16 @@ fn generation_change(store: &Store, id: &str, change: &mut Value) -> SResult<()>
     if let Some(meta) = meta {
         change["generation"] = json!(meta.generation);
         change["status"] = json!(meta.status);
-        if meta.status == GenStatus::Pending {
-            let engine = crate::apply::read_state(store.root())?;
-            if engine.pending == Some(meta.generation) && !engine.applied {
-                change["status"] = json!("applying");
-            }
-        }
         change["deadline"] = if meta.status == GenStatus::Pending {
-            json!(meta.deadline)
+            let engine = crate::apply::read_state(store.root())?;
+            if engine.pending == Some(meta.generation) {
+                if !engine.applied {
+                    change["status"] = json!("applying");
+                }
+                json!(epoch_deadline(&engine, now))
+            } else {
+                Value::Null
+            }
         } else {
             Value::Null
         };
@@ -242,7 +249,7 @@ fn generation_change(store: &Store, id: &str, change: &mut Value) -> SResult<()>
             change["rendered_diff"] = json!(pending.rendered_diff);
         }
     }
-    change["server_time"] = json!(store::now());
+    change["server_time"] = json!(now);
     Ok(())
 }
 
