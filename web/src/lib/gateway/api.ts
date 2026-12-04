@@ -29,6 +29,18 @@ import type {
 } from "./types";
 
 export const GATEWAY_API = "/api/v1/gateway";
+const pendingListeners = new Set<(id: string) => void>();
+
+export function subscribeToGatewayPending(listener: (id: string) => void): () => void {
+  pendingListeners.add(listener);
+  return () => { pendingListeners.delete(listener); };
+}
+
+/** The header names a change. Only /transactions supplies decision details. */
+export function observeGatewayPending(headers: Headers) {
+  const id = headers.get("X-Panoptikon-Pending");
+  if (id) pendingListeners.forEach((listener) => listener(id));
+}
 
 export class GatewayApiError extends Error {
   status: number;
@@ -87,6 +99,8 @@ export async function gwRequest<T>(
     clearTimeout(timer);
   }
 
+  if (res.ok) observeGatewayPending(res.headers);
+
   if (res.status === 401) {
     if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
       window.location.href = "/login";
@@ -141,17 +155,7 @@ export const gwPaths = {
 export type { DnsSettings, DnsZonesResponse, DhcpScope, Lease, OutboundNat, GatewayStatus };
 
 export async function fetchAccess(): Promise<GatewayAccess> {
-  try {
-    return (await gwRequest<GatewayAccess>("/access")).data;
-  } catch (e) {
-    // The Controller has a single admin login today; until the proxy
-    // reports roles, a missing access route means "may write". Writes are
-    // still authorized by the Controller (403 switches the UI to read-only).
-    if (e instanceof GatewayApiError && (e.status === 404 || e.status === 405)) {
-      return { can_write: true, role: null };
-    }
-    throw e;
-  }
+  return (await gwRequest<GatewayAccess>("/access")).data;
 }
 
 export async function fetchTransactions(): Promise<GatewayResponse<TransactionList>> {

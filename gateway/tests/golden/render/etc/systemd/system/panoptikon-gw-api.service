@@ -9,7 +9,6 @@ Requires=panoptikon-gw-priv.socket
 Type=simple
 User=panoptikon-gw-api
 Group=panoptikon-gw-api
-SupplementaryGroups=systemd-journal
 ExecStart=/usr/local/sbin/panoptikon-gw serve --listen 10.99.0.1:8443 --tls-dir /etc/panoptikon-gw/api --priv-socket /run/panoptikon-gw/priv.sock --allow-cn panoptikon-controller
 Restart=on-failure
 RestartSec=5

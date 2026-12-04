@@ -19,6 +19,8 @@ pub struct LeaseReport {
     pub skipped_static: usize,
     pub skipped_expired: usize,
     pub skipped_reserved: usize,
+    /// Active dynamic leases of MACs that now have a reservation elsewhere.
+    pub moved_to_reservation: usize,
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
@@ -117,8 +119,27 @@ pub fn convert(
                 continue;
             }
         };
-        if status == "static" || kind == "static" || reserved.contains_key(mac.as_str()) {
+        if status == "static" || kind == "static" {
             report.skipped_static += 1;
+            continue;
+        }
+        if let Some(res_ip) = reserved.get(mac.as_str()) {
+            // A new reservation for a MAC that still holds a dynamic lease:
+            // dnsmasq gives it the reserved address on its next request,
+            // while the old address may stay in use until then.
+            if raw_ip.parse::<Ipv4Addr>().ok() != Some(*res_ip)
+                && !matches!(
+                    status.as_str(),
+                    "expired" | "free" | "backup" | "abandoned" | "released"
+                )
+            {
+                issues.warn(format!(
+                    "{who}: MAC {mac} now has a reservation at {res_ip}; its active lease is not migrated, and the old address may stay in use until the client renews (cutover: reconnect it)"
+                ));
+                report.moved_to_reservation += 1;
+            } else {
+                report.skipped_static += 1;
+            }
             continue;
         }
         if matches!(

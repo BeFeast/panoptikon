@@ -75,6 +75,47 @@ pub fn decode_entities(s: &str) -> String {
     out
 }
 
+/// Ways an associated pfSense pass rule differs from the only shape the
+/// rendered firewall reproduces: pass, interface wan, IPv4, source any (no
+/// negation), destination exactly the target address and port (no
+/// negation), no policy gateway. Protocol, address and port equality are
+/// checked against the redirect separately.
+fn associated_rule_differences(r: XNode<'_>) -> Vec<String> {
+    let mut d = Vec::new();
+    if !matches!(txt(r, "type").as_str(), "" | "pass") {
+        d.push(format!("type {:?}", txt(r, "type")));
+    }
+    if txt(r, "interface") != "wan" {
+        d.push(format!("interface {:?}", txt(r, "interface")));
+    }
+    if !matches!(txt(r, "ipprotocol").as_str(), "" | "inet") {
+        d.push(format!("address family {:?}", txt(r, "ipprotocol")));
+    }
+    match el(r, "source") {
+        Some(src) => {
+            let kids: Vec<&str> = elements(src).map(|c| c.tag_name().name()).collect();
+            if kids != ["any"] {
+                d.push(format!("source <{}> instead of any", kids.join(">, <")));
+            }
+        }
+        None => d.push("no source".into()),
+    }
+    match el(r, "destination") {
+        Some(dst) => {
+            let mut kids: Vec<&str> = elements(dst).map(|c| c.tag_name().name()).collect();
+            kids.sort_unstable();
+            if kids != ["address", "port"] {
+                d.push(format!("destination <{}>", kids.join(">, <")));
+            }
+        }
+        None => d.push("no destination".into()),
+    }
+    if opt_txt(r, "gateway").is_some() {
+        d.push("policy gateway".into());
+    }
+    d
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -571,6 +612,12 @@ impl<'a> Importer<'a, '_> {
             ));
         }
         let ports = txt(p, "ports");
+        if !ports.contains(',') && !ports.is_empty() && !crate::check::is_nic_name(&ports) {
+            self.err(format!(
+                "ppps/ppp ports {:?}: not an interface identifier",
+                ports.escape_debug().to_string()
+            ));
+        }
         if ports.contains(',') {
             self.err(format!(
                 "ppps/ppp ports {ports:?}: multilink PPP is not supported"
@@ -630,6 +677,12 @@ impl<'a> Importer<'a, '_> {
             self.err("interfaces/lan: LAN is disabled");
         }
         let pf_nic = txt(l, "if");
+        if !pf_nic.is_empty() && !crate::check::is_nic_name(&pf_nic) {
+            self.err(format!(
+                "interfaces/lan/if {:?}: not an interface identifier",
+                pf_nic.escape_debug().to_string()
+            ));
+        }
         if pf_nic.contains('.') || self.is_vlan_if(&pf_nic) {
             self.err(format!(
                 "interfaces/lan/if {pf_nic:?}: LAN on a VLAN is not supported"
@@ -1006,7 +1059,7 @@ impl<'a> Importer<'a, '_> {
                 ("ddnsdomainsecondary", P::Value),
                 ("ddnsdomainkeyname", P::Value),
                 ("ddnsdomainkeyalgorithm", P::Default(&["", "hmac-md5"])),
-                ("ddnsdomainkey", P::Value),
+                ("ddnsdomainkey", P::Secret),
                 ("ddnsupdate", P::Flag),
                 ("ddnsforcehostname", P::Flag),
                 ("ddnsreverse", P::Flag),
@@ -1146,7 +1199,7 @@ impl<'a> Importer<'a, '_> {
                 ("ddnsdomainsecondary", P::Value),
                 ("ddnsdomainkeyname", P::Value),
                 ("ddnsdomainkeyalgorithm", P::Default(&["", "hmac-md5"])),
-                ("ddnsdomainkey", P::Value),
+                ("ddnsdomainkey", P::Secret),
                 ("dnsserver", P::Value),
                 ("ntpserver", P::Value),
                 ("winsserver", P::Value),
@@ -1756,13 +1809,100 @@ impl<'a> Importer<'a, '_> {
             }
         };
         let local = self.port(&txt(r, "local-port"), &who, "local-port");
+        let filter = self.forward_filter(r, &who, protocol, target, local);
         Some(PortForward {
             protocol: protocol?,
             external_port: ext?,
             target: target?,
             target_port: local?,
             description: descr(r, "descr"),
+            filter: filter?,
         })
+    }
+
+    /// Filter rules associated with a NAT redirect, by association id:
+    /// (enabled, protocol, destination address, destination port, ways the
+    /// rule differs from the only supported shape).
+    #[allow(clippy::type_complexity)]
+    fn associated_filter_rules(
+        &mut self,
+    ) -> BTreeMap<String, (bool, String, String, String, Vec<String>)> {
+        let mut m = BTreeMap::new();
+        if let Some(f) = self.section("filter") {
+            for r in els(f, "rule") {
+                if let Some(id) = opt_txt(r, "associated-rule-id") {
+                    let dest = el(r, "destination");
+                    m.insert(
+                        id,
+                        (
+                            !has(r, "disabled"),
+                            txt(r, "protocol"),
+                            dest.map(|d| txt(d, "address")).unwrap_or_default(),
+                            dest.map(|d| txt(d, "port")).unwrap_or_default(),
+                            associated_rule_differences(r),
+                        ),
+                    );
+                }
+            }
+        }
+        m
+    }
+
+    /// pfSense filter rule association of an enabled redirect.
+    fn forward_filter(
+        &mut self,
+        r: XNode<'a>,
+        who: &str,
+        protocol: Option<Protocol>,
+        target: Option<Ipv4Addr>,
+        local: Option<u16>,
+    ) -> Option<ForwardFilter> {
+        let assoc = txt(r, "associated-rule-id");
+        match assoc.as_str() {
+            "pass" => Some(ForwardFilter::Pass),
+            "" => {
+                self.err(format!(
+                    "{who}: no filter rule association (pfSense \"None\"): traffic would need a separate WAN pass rule, which is not supported"
+                ));
+                None
+            }
+            id => {
+                let rules = self.associated_filter_rules();
+                match rules.get(id) {
+                    None => {
+                        self.err(format!(
+                            "{who}: associated filter rule {id:?} does not exist; pfSense blocks this forward"
+                        ));
+                        None
+                    }
+                    Some((false, ..)) => {
+                        self.err(format!(
+                            "{who}: associated filter rule {id:?} is disabled; pfSense blocks this forward"
+                        ));
+                        None
+                    }
+                    Some((true, _, _, _, diffs)) if !diffs.is_empty() => {
+                        self.err(format!(
+                            "{who}: associated filter rule {id:?} is not a plain WAN pass of the redirect ({}); importing it would widen it",
+                            diffs.join("; ")
+                        ));
+                        None
+                    }
+                    Some((true, proto, addr, port, _)) => {
+                        let want_proto = protocol.map(|p| p.as_str()).unwrap_or_default();
+                        let want_addr = target.map(|t| t.to_string()).unwrap_or_default();
+                        let want_port = local.map(|p| p.to_string()).unwrap_or_default();
+                        if proto != want_proto || *addr != want_addr || *port != want_port {
+                            self.err(format!(
+                                "{who}: associated filter rule {id:?} passes {proto} {addr}:{port}, not the redirect's {want_proto} {want_addr}:{want_port}"
+                            ));
+                            return None;
+                        }
+                        Some(ForwardFilter::AssociatedRule)
+                    }
+                }
+            }
+        }
     }
 
     fn port(&mut self, v: &str, who: &str, what: &str) -> Option<u16> {

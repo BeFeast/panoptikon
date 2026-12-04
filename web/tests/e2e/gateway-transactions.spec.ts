@@ -109,6 +109,32 @@ test.describe("Gateway transactions", () => {
     expect(mock.writes()).toHaveLength(0);
   });
 
+  test("a pending header locks edits while the shared banner verifies the transaction", async ({ page }) => {
+    const mock = await openGateway(page, "/gateway/dns");
+    await expect(page.getByTestId("add-host-override")).toBeEnabled();
+    await expect.poll(() => mock.requests.some((r) => r.path === "/transactions")).toBe(true);
+
+    let release = () => {};
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/api/v1/gateway/transactions?*", async (route) => {
+      await blocked;
+      await route.fallback();
+    });
+    mock.startCliTransaction();
+    try {
+      await page.locator('aside nav a[href="/gateway/dhcp"], aside nav a[href="/gateway/dhcp/"]').click();
+      await expect(banner(page)).toHaveAttribute("data-state", "checking");
+      await expect(banner(page).getByRole("button", { name: "Confirm" })).toHaveCount(0);
+      await expect(page.getByTestId("add-reservation")).toBeDisabled();
+      await shot(page, "gateway-pending-header");
+    } finally {
+      release();
+    }
+    await expect(banner(page)).toHaveAttribute("data-state", "pending-local");
+    await expect(page.getByTestId("gateway-tx-countdown")).toBeVisible();
+    expect(mock.writes()).toHaveLength(0);
+  });
+
   test("transaction_mismatch: the banner switches to the transaction that is really pending", async ({ page }) => {
     const mock = await openGateway(page, "/gateway/port-forwards");
     await page.getByTestId("add-port-forward").click();

@@ -125,6 +125,11 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
             ppp_wan_dropin(),
         ),
         file(
+            "etc/systemd/system/unbound.service.d/10-panoptikon-gw.conf",
+            0o644,
+            format!("# {HEADER}\n# Rebuild the runtime DHCP names from the lease file before unbound loads\n# them (bounded: 5 s DHCP lock wait; a failure never blocks unbound).\n[Service]\nExecStartPre=-{gw} dhcp-names rebuild\n", gw = crate::apply::GW_BIN),
+        ),
+        file(
             "etc/systemd/system/nftables.service.d/10-panoptikon-gw.conf",
             0o644,
             nftables_dropin(),
@@ -163,7 +168,7 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         ));
         files.push(file(
             WAN_MONITOR_CONF.trim_start_matches('/'),
-            0o644,
+            0o600,
             wan_monitor_conf(state),
         ));
         files.push(file(
@@ -173,6 +178,29 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         ));
         files.push(file(
             "etc/systemd/system/panoptikon-gw-wan-monitor.timer",
+            0o644,
+            timer,
+        ));
+    }
+    if let Some(m) = lan_monitor(state) {
+        let (service, timer) = lan_monitor_units();
+        files.push(file(
+            LAN_MONITOR_PATH.trim_start_matches('/'),
+            0o755,
+            lan_monitor_script(),
+        ));
+        files.push(file(
+            LAN_MONITOR_CONF.trim_start_matches('/'),
+            0o600,
+            lan_monitor_conf(state, m),
+        ));
+        files.push(file(
+            "etc/systemd/system/panoptikon-gw-lan-monitor.service",
+            0o644,
+            service,
+        ));
+        files.push(file(
+            "etc/systemd/system/panoptikon-gw-lan-monitor.timer",
             0o644,
             timer,
         ));
@@ -346,8 +374,8 @@ fn ppp_peer(s: &DesiredState) -> String {
     let _ = writeln!(
         o,
         "# WAN: PPPoE over {} (untagged; pfSense NIC {}).",
-        s.interfaces().wan_nic,
-        w.pfsense_nic
+        clean(&s.interfaces().wan_nic),
+        clean(&w.pfsense_nic)
     );
     let _ = writeln!(
         o,
@@ -546,11 +574,12 @@ fn nftables(s: &DesiredState) -> String {
     o.push_str("table ip nat {\n");
     o.push_str("\tchain prerouting {\n");
     o.push_str("\t\ttype nat hook prerouting priority dstnat; policy accept;\n");
-    o.push_str("\t\t# Port forwards match on WAN only: NAT reflection is off.\n");
+    o.push_str("\t\t# Port forwards match on WAN only (NAT reflection is off) and only traffic\n");
+    o.push_str("\t\t# addressed to the WAN interface's own address (pfSense destination wanip).\n");
     for p in &s.nat.port_forwards {
         let _ = writeln!(
             o,
-            "\t\tiifname \"{wan}\" {} dport {} dnat to {}:{} comment \"{}\"",
+            "\t\tiifname \"{wan}\" fib daddr . iif type local {} dport {} dnat to {}:{} comment \"{}\"",
             nft_l4(p.protocol),
             p.external_port,
             p.target,
@@ -896,9 +925,10 @@ fn dnsmasq(s: &DesiredState, d: &Dhcp) -> String {
     let _ = writeln!(o, "interface={}", s.interfaces().lan_nic);
     o.push_str("bind-interfaces\n");
     o.push_str("dhcp-authoritative\n");
-    o.push_str("# Ping check before offering an address stays on (no `no-ping`). dnsmasq\n");
-    o.push_str("# pings only before an OFFER: a REQUEST for a free address is ACKed without\n");
-    o.push_str("# one, so import the active pfSense leases (import-leases) at cutover.\n");
+    o.push_str("# A ping before offering a new address blocks other DHCP replies for\n");
+    o.push_str("# several seconds per allocation. Import active leases at cutover and\n");
+    o.push_str("# keep manually assigned addresses outside the dynamic pool.\n");
+    o.push_str("no-ping\n");
     let _ = writeln!(o, "dhcp-leasefile={DNSMASQ_LEASES}");
     let _ = writeln!(o, "dhcp-script={DHCP_EVENT_PATH}");
     let _ = writeln!(
@@ -998,8 +1028,9 @@ set -u
     let _ = writeln!(o, "PTR_OWNED_IPS=\" {} \"", join(&ptr_owned));
     let _ = writeln!(o, "LAN_NET={net}");
     let _ = writeln!(o, "LAN_MASK={mask}");
+    let _ = writeln!(o, "LEASES=\"{DNSMASQ_LEASES}\"");
     o.push_str(
-        r#"LOCK="/run/panoptikon-gw-dhcp-names.lock"
+        r##"LOCK="/run/panoptikon-gw-dhcp-names.lock"
 
 log() { logger -t panoptikon-dhcp-event -- "$*"; }
 
@@ -1039,14 +1070,16 @@ case "$name" in
 esac
 if [ "${#name}" -gt 63 ]; then valid=0; fi
 if [ "$valid" = 1 ]; then
-	case "$PROTECTED_NAMES" in *" $name "*) log "not registering $name: name is configured statically"; exit 0 ;; esac
+	# A configured name is never registered, but the address's old records
+	# are still cleaned up below.
+	case "$PROTECTED_NAMES" in *" $name "*) log "not registering $name: name is configured statically"; valid=0 ;; esac
 fi
 fqdn="$name.$DOMAIN"
 ptr=1
 case "$PTR_OWNED_IPS" in *" $ip "*) ptr=0 ;; esac
 
-exec 9>"$LOCK"
-flock 9
+exec 9>"$LOCK" || { log "cannot open the lock"; exit 1; }
+flock -w 30 9 || { log "lock busy for 30 s; $action $ip not recorded"; exit 1; }
 
 if [ ! -f "$NAMES_FILE" ]; then
 	mkdir -p "${NAMES_FILE%/*}" || { log "cannot create ${NAMES_FILE%/*}"; exit 1; }
@@ -1073,29 +1106,29 @@ if [ "$action" != del ] && [ "$valid" = 1 ]; then
 	printf '\tlocal-data: "%s. A %s"\n' "$fqdn" "$ip" >> "$tmp"
 	[ "$ptr" = 1 ] && printf '\tlocal-data-ptr: "%s %s."\n' "$ip" "$fqdn" >> "$tmp"
 fi
-chmod 0644 "$tmp"
-mv -f "$tmp" "$NAMES_FILE"
+chmod 0644 "$tmp" || { rm -f "$tmp"; log "chmod failed"; exit 1; }
+mv -f "$tmp" "$NAMES_FILE" || { rm -f "$tmp"; log "publish failed"; exit 1; }
 
 for n in $stale; do
-	unbound-control -q local_data_remove "$n" || log "unbound-control remove $n failed"
+	timeout 10 unbound-control -q local_data_remove "$n" || log "unbound-control remove $n failed"
 done
 if [ "$ptr" = 1 ]; then
-	unbound-control -q local_data_remove "$rev" || log "unbound-control remove $rev failed"
+	timeout 10 unbound-control -q local_data_remove "$rev" || log "unbound-control remove $rev failed"
 fi
 if [ "$valid" = 1 ]; then
-	unbound-control -q local_data_remove "$fqdn." || log "unbound-control remove $fqdn failed"
+	timeout 10 unbound-control -q local_data_remove "$fqdn." || log "unbound-control remove $fqdn failed"
 fi
 if [ "$action" != del ] && [ "$valid" = 1 ]; then
-	unbound-control -q local_data "$fqdn. A $ip" || log "unbound-control add $fqdn failed"
+	timeout 10 unbound-control -q local_data "$fqdn. A $ip" || log "unbound-control add $fqdn failed"
 	if [ "$ptr" = 1 ]; then
-		unbound-control -q local_data "$rev PTR $fqdn." || log "unbound-control add PTR $ip failed"
+		timeout 10 unbound-control -q local_data "$rev PTR $fqdn." || log "unbound-control add PTR $ip failed"
 	fi
 	log "$action: $fqdn -> $ip"
 else
 	log "$action: removed $ip"
 fi
 exit 0
-"#,
+"##,
     );
     o
 }
@@ -1487,6 +1520,192 @@ fn wan_monitor_units() -> (String, String) {
     (service, timer)
 }
 
+// ---------------------------------------------------------------- LAN monitor
+
+pub const LAN_MONITOR_PATH: &str = "/usr/local/lib/panoptikon-gw/lan-monitor";
+pub const LAN_MONITOR_CONF: &str = "/etc/panoptikon-gw/lan-monitor.conf";
+/// State file read by Panoptikon (JSON).
+pub const LAN_MONITOR_STATE: &str = "/var/lib/panoptikon-gw/lan-monitor.json";
+
+/// The LAN monitor settings when it is configured (targets set).
+fn lan_monitor(s: &DesiredState) -> Option<&LanMonitorSettings> {
+    s.host
+        .as_ref()
+        .map(|h| &h.lan_monitor)
+        .filter(|m| !m.targets.is_empty())
+}
+
+/// Settings sourced by the LAN monitor script. A healthy switched LAN answers
+/// in well under a millisecond, so the latency thresholds are far below the
+/// WAN's: degraded at 50 ms average, down at 300 ms or 20 % loss.
+fn lan_monitor_conf(s: &DesiredState, m: &LanMonitorSettings) -> String {
+    let alert = s
+        .host
+        .as_ref()
+        .and_then(|h| h.wan_monitor.alert_command.clone())
+        .unwrap_or_default();
+    let targets: Vec<String> = m.targets.iter().map(|t| t.to_string()).collect();
+    let mut o = String::new();
+    let _ = writeln!(o, "# {HEADER}");
+    o.push_str("# LAN monitor settings. Sourced by the script.\n");
+    let _ = writeln!(o, "IFACE=\"{}\"", s.interfaces().lan_nic);
+    let _ = writeln!(
+        o,
+        "# Wired LAN hosts, pinged in parallel through IFACE.\nTARGETS=\"{}\"",
+        targets.join(" ")
+    );
+    o.push_str("PROBES=10\nINTERVAL=0.5\n");
+    o.push_str("LOSS_WARN=10\nLOSS_DOWN=20\nRTT_WARN_MS=50\nRTT_DOWN_MS=300\n");
+    let _ = writeln!(
+        o,
+        "# Rounds in a row that must disagree with the current state before it changes.\nCONSECUTIVE={}",
+        m.consecutive.unwrap_or(WAN_MONITOR_CONSECUTIVE)
+    );
+    o.push_str("# The WAN monitor's alert command, run on every state change as:\n#   sh -c \"$ALERT_CMD\" lan-monitor OLD NEW LOSS% RTT_MS FAILED_TARGETS MESSAGE\n# MESSAGE starts with \"Home LAN\".\n");
+    let _ = writeln!(o, "ALERT_CMD='{alert}'");
+    o
+}
+
+fn lan_monitor_script() -> String {
+    let mut o = String::new();
+    o.push_str("#!/bin/sh\n");
+    let _ = writeln!(o, "# {HEADER}");
+    let _ = writeln!(o, "CONF=\"{LAN_MONITOR_CONF}\"");
+    let _ = writeln!(o, "STATE_FILE=\"{LAN_MONITOR_STATE}\"");
+    o.push_str(
+        r#"# LAN monitor, run by panoptikon-gw-lan-monitor.timer. Pings wired LAN hosts
+# through the LAN NIC, all in parallel, and classifies each as up / degraded /
+# down by loss and average latency; the worst target sets the LAN state. With
+# the WAN monitor it tells a sick gateway from a sick LAN segment. The state
+# changes only after CONSECUTIVE rounds in a row disagree with it. Writes
+# STATE_FILE (JSON for Panoptikon, atomically) and runs ALERT_CMD on a change
+# with a "Home LAN ..." message naming the targets that are not up.
+set -u
+IFACE=""
+TARGETS=""
+PROBES=10
+INTERVAL=0.5
+LOSS_WARN=10
+LOSS_DOWN=20
+RTT_WARN_MS=50
+RTT_DOWN_MS=300
+CONSECUTIVE=3
+ALERT_CMD=""
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+[ -n "$TARGETS" ] || exit 0
+
+log() { logger -t panoptikon-lan-monitor -- "$*"; }
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+rank() { case "$1" in up) echo 0 ;; degraded) echo 1 ;; *) echo 2 ;; esac; }
+classify() {
+	if [ "$1" -ge "$LOSS_DOWN" ] || [ "$2" -ge "$RTT_DOWN_MS" ]; then echo down
+	elif [ "$1" -ge "$LOSS_WARN" ] || [ "$2" -ge "$RTT_WARN_MS" ]; then echo degraded
+	else echo up
+	fi
+}
+CONSECUTIVE=$(num "$CONSECUTIVE" 3)
+[ "$CONSECUTIVE" -ge 1 ] || CONSECUTIVE=1
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/panoptikon-lan-monitor.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+now=$(date +%s)
+n=0
+for t in $TARGETS; do
+	n=$((n + 1))
+	ping -n -q -I "$IFACE" -c "$PROBES" -i "$INTERVAL" -W 2 "$t" > "$work/$n" 2>&1 &
+done
+wait
+
+# Per target: state, loss, rtt. The worst target (then the higher loss, then
+# the higher latency) sets the LAN state and the reported loss/latency.
+raw=up
+loss=0
+rtt=0
+failed=""
+json=""
+i=0
+for t in $TARGETS; do
+	i=$((i + 1))
+	out=$(cat "$work/$i" 2>/dev/null)
+	p_loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n 1)
+	p_rtt=$(printf '%s\n' "$out" | sed -n 's/^rtt [^=]*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p' | head -n 1)
+	p_loss=$(num "${p_loss%%.*}" 100)
+	p_rtt=$(num "${p_rtt%%.*}" 0)
+	p_state=$(classify "$p_loss" "$p_rtt")
+	json="${json:+$json, }{\"ip\": \"$t\", \"state\": \"$p_state\", \"loss_percent\": $p_loss, \"rtt_avg_ms\": $p_rtt}"
+	if [ "$p_state" != up ]; then
+		failed="${failed:+$failed, }$t ($p_state, ${p_loss}% loss, $p_rtt ms)"
+	fi
+	r=$(rank "$p_state"); w=$(rank "$raw")
+	if [ "$r" -gt "$w" ] ||
+		{ [ "$r" -eq "$w" ] && { [ "$p_loss" -gt "$loss" ] ||
+			{ [ "$p_loss" -eq "$loss" ] && [ "$p_rtt" -gt "$rtt" ]; }; }; }; then
+		raw=$p_state; loss=$p_loss; rtt=$p_rtt
+	fi
+done
+
+# Previous state and hysteresis counter ("state" is the first key).
+old=unknown
+since=$now
+pending=""
+count=0
+if [ -r "$STATE_FILE" ]; then
+	prev=$(sed -n 's/^{"state": *"\([a-z]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
+	prev_since=$(sed -n 's/.*"since": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
+	prev_count=$(sed -n 's/.*"pending_count": *\([0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
+	[ -n "$prev" ] && old=$prev
+	[ -n "$prev_since" ] && since=$prev_since
+	count=$(num "$prev_count" 0)
+fi
+if [ "$old" = unknown ]; then
+	new=$raw; since=$now; count=0
+elif [ "$raw" = "$old" ]; then
+	new=$old; count=0
+else
+	count=$((count + 1))
+	if [ "$count" -ge "$CONSECUTIVE" ]; then
+		new=$raw; since=$now; count=0
+	else
+		new=$old; pending=$raw
+	fi
+fi
+
+mkdir -p "${STATE_FILE%/*}" || exit 1
+tmp=$(mktemp "$STATE_FILE.XXXXXX") || exit 1
+printf '{"state": "%s", "since": %s, "checked_at": %s, "interface": "%s", "loss_percent": %s, "rtt_avg_ms": %s, "failed_targets": "%s", "previous_state": "%s", "pending_state": "%s", "pending_count": %s, "consecutive": %s, "targets": [%s]}\n' \
+	"$new" "$since" "$now" "$IFACE" "$loss" "$rtt" "$failed" "$old" "$pending" "$count" "$CONSECUTIVE" "$json" > "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$STATE_FILE"
+
+if [ "$old" != "$new" ]; then
+	if [ "$new" = up ]; then
+		msg="Home LAN up (was $old): all $n targets answer"
+	else
+		msg="Home LAN $new (was $old): $failed"
+	fi
+	log "$msg"
+	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
+		timeout 30 sh -c "$ALERT_CMD" lan-monitor "$old" "$new" "$loss" "$rtt" "$failed" "$msg" >/dev/null 2>&1 ||
+			log "alert command failed"
+	fi
+fi
+exit 0
+"#,
+    );
+    o
+}
+
+fn lan_monitor_units() -> (String, String) {
+    let service = format!(
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway LAN monitor (one probe round)\nAfter=network.target\n\n[Service]\nType=oneshot\nExecStart={LAN_MONITOR_PATH}\nTimeoutStartSec=60\n"
+    );
+    let timer = format!(
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway LAN monitor, every 30 seconds\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=30s\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"
+    );
+    (service, timer)
+}
+
 // ---------------------------------------------------------------- systemd ordering
 
 /// The WAN never runs without the firewall: ppp@wan is bound to nftables.
@@ -1509,7 +1728,7 @@ fn nftables_dropin() -> String {
 /// systemd-tmpfiles-setup.service; `apply` runs systemd-tmpfiles too).
 fn tmpfiles(s: &DesiredState) -> String {
     let mut o = format!(
-        "# {HEADER}\n# unbound includes {DHCP_DYNAMIC_DIR}/*.conf and fails to start if the directory\n# is missing. Written by dhcp-event (root), read by unbound.\nd {DHCP_DYNAMIC_DIR} 0755 root root -\n# WAN monitor state for Panoptikon.\nd /var/lib/panoptikon-gw 0755 root root -\n# apply/confirm transactions (backups of config files).\nd /var/lib/panoptikon-gw/apply 0700 root root -\n"
+        "# {HEADER}\n# unbound includes {DHCP_DYNAMIC_DIR}/*.conf and fails to start if the directory\n# is missing. Written by dhcp-event (root), read by unbound.\nd {DHCP_DYNAMIC_DIR} 0755 root root -\n# WAN monitor state, apply generations and state for Panoptikon.\nd /var/lib/panoptikon-gw 0755 root root -\n"
     );
     if s.api().is_some() {
         let _ = write!(
@@ -1539,6 +1758,9 @@ pub fn units_to_enable(s: &DesiredState) -> Vec<String> {
     if !s.wan.monitor.disabled {
         u.push("panoptikon-gw-wan-monitor.timer".into());
     }
+    if lan_monitor(s).is_some() {
+        u.push("panoptikon-gw-lan-monitor.timer".into());
+    }
     if s.api().is_some() {
         u.push(API_UNIT.into());
         u.push(PRIV_SOCKET_UNIT.into());
@@ -1565,7 +1787,7 @@ pub const AUDIT_LOG: &str = "/var/lib/panoptikon-gw/audit.jsonl";
 
 fn api_sysusers() -> String {
     format!(
-        "# {HEADER}\n# Unprivileged user of panoptikon-gw serve (mTLS API); reads the journal.\nu {API_USER} - \"Panoptikon gateway API\" /nonexistent /usr/sbin/nologin\nm {API_USER} systemd-journal\n"
+        "# {HEADER}\n# Unprivileged user of panoptikon-gw serve (mTLS API).\nu {API_USER} - \"Panoptikon gateway API\" /nonexistent /usr/sbin/nologin\n"
     )
 }
 
@@ -1581,7 +1803,7 @@ fn api_service(s: &DesiredState, api: &ManagementApi) -> String {
         let _ = write!(args, " --allow-cn {cn}");
     }
     format!(
-        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway management API (mTLS)\nWants=network-online.target\nAfter=network-online.target {PRIV_SOCKET_UNIT} nftables.service\nRequires={PRIV_SOCKET_UNIT}\n\n[Service]\nType=simple\nUser={API_USER}\nGroup={API_USER}\nSupplementaryGroups=systemd-journal\nExecStart={GW_BINARY} {args}\nRestart=on-failure\nRestartSec=5\n# Hardening: no privileges at all; writes go through the helper.\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nProtectClock=yes\nProtectHostname=yes\nRestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK\nRestrictNamespaces=yes\nRestrictRealtime=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\nSystemCallArchitectures=native\nSystemCallFilter=@system-service\nSystemCallErrorNumber=EPERM\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n"
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway management API (mTLS)\nWants=network-online.target\nAfter=network-online.target {PRIV_SOCKET_UNIT} nftables.service\nRequires={PRIV_SOCKET_UNIT}\n\n[Service]\nType=simple\nUser={API_USER}\nGroup={API_USER}\nExecStart={GW_BINARY} {args}\nRestart=on-failure\nRestartSec=5\n# Hardening: no privileges at all; writes go through the helper.\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nProtectClock=yes\nProtectHostname=yes\nRestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK\nRestrictNamespaces=yes\nRestrictRealtime=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\nSystemCallArchitectures=native\nSystemCallFilter=@system-service\nSystemCallErrorNumber=EPERM\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 

@@ -28,7 +28,7 @@ use serde_json::json;
 
 use super::auth::{session_user, SessionUser};
 use super::AppState;
-use crate::gateway_api::{GatewayError, GatewayRequest, GENERATION_HEADER};
+use crate::gateway_api::{GatewayError, GatewayRequest, GENERATION_HEADER, PENDING_HEADER};
 
 /// Prefix of the proxy routes below `/api/v1`.
 const PREFIX: &str = "/api/v1/gateway";
@@ -217,6 +217,34 @@ pub fn gateway_error_response(e: &GatewayError) -> Response {
     }
 }
 
+/// `GET /api/v1/gateway/access`: what the signed-in user may do on the
+/// gateway pages. Answered by the Controller from the session alone (no
+/// gateway call), so it works while the gateway is unconfigured or down.
+/// `actor` is the name sent to the gateway as `X-Panoptikon-Actor`.
+pub async fn access(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match session_user(&state.db, &headers).await {
+        Ok(Some(u)) => Json(json!({
+            "can_write": u.can_write(),
+            "role": u.role,
+            "actor": u.username,
+        }))
+        .into_response(),
+        Ok(None) => err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authentication required",
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, "gateway access: session lookup failed");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "session lookup failed",
+            )
+        }
+    }
+}
+
 /// `ANY /api/v1/gateway/{*rest}`.
 pub async fn proxy(
     State(state): State<AppState>,
@@ -301,16 +329,16 @@ pub async fn proxy(
             "gateway change via Controller"
         );
     }
-    let mut out = Response::builder().status(resp.status.as_u16());
-    let content_type = resp
-        .content_type
-        .as_deref()
-        .unwrap_or("application/json")
-        .to_string();
+    let mut out = Response::builder()
+        .status(resp.status.as_u16())
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     for (name, value) in [
-        (header::CONTENT_TYPE.as_str(), Some(content_type)),
-        (header::ETAG.as_str(), resp.etag.clone()),
-        (GENERATION_HEADER, resp.generation.clone()),
+        (header::ETAG.as_str(), resp.etag),
+        (GENERATION_HEADER, resp.generation),
+        (PENDING_HEADER, resp.pending),
+        (header::DATE.as_str(), resp.date),
     ] {
         if let Some(v) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
             out = out.header(name, v);
@@ -476,6 +504,7 @@ mod tests {
                 .header("content-type", "application/json")
                 .header("etag", "\"abc123\"")
                 .header("x-panoptikon-generation", "7")
+                .header("x-panoptikon-pending", "8")
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap()
         }
@@ -583,6 +612,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         assert_eq!(r.headers()["etag"], "\"abc123\"");
         assert_eq!(r.headers()["x-panoptikon-generation"], "7");
+        assert_eq!(r.headers()["x-panoptikon-pending"], "8");
+        assert_eq!(r.headers()["cache-control"], "no-store");
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["path"], "/api/v1/logs");
         assert_eq!(v["query"], "unit=dnsmasq&lines=50");
@@ -652,6 +683,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_rejects_cross_origin_browser_sessions() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        let client = reqwest::Client::new();
+        for (method, path) in [
+            (Method::GET, "/gateway/access"),
+            (Method::POST, "/gateway/confirm"),
+            (Method::PATCH, "/settings"),
+            (Method::POST, "/users"),
+        ] {
+            let response = client
+                .request(method, format!("{base}/api/v1{path}"))
+                .header("cookie", cookie("admin-tok"))
+                .header("origin", "https://other.example")
+                .header("content-type", "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403, "{path}");
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"], "forbidden_origin", "{path}");
+        }
+        let request = || {
+            client
+                .get(format!("{base}/api/v1/gateway/access"))
+                .header("cookie", cookie("admin-tok"))
+                .header("origin", &base)
+        };
+        assert_eq!(
+            request()
+                .header("sec-fetch-site", "same-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            request()
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    #[tokio::test]
     async fn unreachable_gateway_is_502() {
         let (base, pool) = spawn_controller().await;
         session(&pool, "admin-tok", None).await;
@@ -674,5 +755,44 @@ mod tests {
         assert_eq!(r.status(), 502);
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["error"], "gateway_unreachable");
+    }
+
+    /// UI-A (#951): `GET /api/v1/gateway/access` reports what the session
+    /// may do, without asking the gateway (works while it is unconfigured).
+    #[tokio::test]
+    async fn access_reports_the_session_role() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        session(&pool, "ro-tok", Some("read-only")).await;
+        session(&pool, "op-tok", Some("operator")).await;
+        let http = reqwest::Client::new();
+        let get = |tok: Option<&'static str>| {
+            let mut r = http.get(format!("{base}/api/v1/gateway/access"));
+            if let Some(t) = tok {
+                r = r.header("cookie", cookie(t));
+            }
+            r.send()
+        };
+        assert_eq!(get(None).await.unwrap().status(), 401);
+        for (tok, role, actor, can_write) in [
+            ("ro-tok", "read-only", "name-ro-tok", false),
+            ("op-tok", "operator", "name-op-tok", true),
+            ("admin-tok", "admin", "admin", true),
+        ] {
+            let r = get(Some(tok)).await.unwrap();
+            assert_eq!(r.status(), 200, "{tok}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["can_write"], can_write, "{tok}: {v}");
+            assert_eq!(v["role"], role, "{tok}: {v}");
+            assert_eq!(v["actor"], actor, "{tok}: {v}");
+        }
+        // Any other method is not a gateway route.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/access"))
+            .header("cookie", cookie("admin-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 405);
     }
 }

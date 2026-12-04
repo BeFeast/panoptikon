@@ -678,13 +678,16 @@ async fn test_caddy_sync_endpoint() {
         .expect("create failed");
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // Force sync — should return 204 regardless of Caddy availability.
+    // Force sync — unmanaged by default, so it is a reported no-op.
     let resp = client
         .post(format!("{base_url}/api/v1/caddy/sync"))
         .send()
         .await
         .expect("sync request failed");
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["skipped"], true, "unmanaged sync must skip: {body}");
+    assert_eq!(body["ok"], true);
 }
 
 // ── Test 16: Caddy delete/update non-existent host returns 404 ───────
@@ -757,6 +760,29 @@ async fn test_caddy_requires_auth() {
         resp.status(),
         StatusCode::UNAUTHORIZED,
         "caddy status should require auth"
+    );
+
+    for path in ["settings", "config", "plan"] {
+        let resp = client
+            .get(format!("{base_url}/api/v1/caddy/{path}"))
+            .send()
+            .await
+            .expect("request failed");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "caddy {path} should require auth"
+        );
+    }
+    let resp = client
+        .post(format!("{base_url}/api/v1/caddy/adopt-live"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "adopt-live should require auth"
     );
 
     let resp = client

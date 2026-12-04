@@ -11,8 +11,14 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN bun run build
 
 # ── Stage 2: Build Rust server binary ─────────────────────────────────────────
-FROM rust:1.83-slim AS rust-builder
+# Docker Hub can lag Rust patch releases, so install CI's exact toolchain below.
+FROM rust:1.98.0-slim-bookworm AS rust-builder
+ARG RUST_TOOLCHAIN=1.98.1
 WORKDIR /app
+RUN rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+    && rustup default "$RUST_TOOLCHAIN" \
+    && rustc --version --verbose | grep -Fqx "release: $RUST_TOOLCHAIN" \
+    && cargo --version --verbose | grep -Fqx "release: $RUST_TOOLCHAIN"
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -22,7 +28,7 @@ COPY agent ./agent
 COPY gateway ./gateway
 # Provide the built frontend so rust-embed can embed it into the binary.
 COPY --from=frontend-builder /app/web/out ./web/out
-RUN cargo build --release --bin panoptikon-server
+RUN cargo build --release --locked --bin panoptikon-server
 
 # ── Stage 3: Minimal runtime ─────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
@@ -42,13 +48,9 @@ WORKDIR /data
 # ── Configuration via environment variables ───────────────────────────────────
 # Database
 ENV DATABASE_PATH=/data/panoptikon.db
-# VyOS router
-ENV VYOS_URL=""
-ENV VYOS_API_KEY=""
-# MikroTik router (configured via web UI, declared here for docker-compose)
+# MikroTik router (configured via web UI; secrets are supplied only at runtime)
 ENV MIKROTIK_URL=""
 ENV MIKROTIK_USER=""
-ENV MIKROTIK_PASSWORD=""
 # Caddy reverse proxy (configured via web UI)
 ENV CADDY_ADMIN_URL=""
 # Unbound DNS (configured via web UI)

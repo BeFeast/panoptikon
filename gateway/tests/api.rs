@@ -1258,8 +1258,50 @@ fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
         before,
         "the installed change was rolled back"
     );
-    let (tx, st) = panoptikon_gw::apply::latest(&root).unwrap();
-    assert_eq!(st, panoptikon_gw::apply::TxState::RolledBack, "{}", tx.id);
+    let applied = panoptikon_gw::apply::read_state(&root).unwrap();
+    assert_eq!(applied.pending, None);
+    assert_eq!(applied.confirmed, panoptikon_gw::apply::active_gen(&root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_only_edits_also_need_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut state = bootstrap(&root);
+    state.dns.host_overrides[0].description = Some("Label !".into());
+    cli_apply(&root, state).unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+
+    let server = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let b = &server.base;
+    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
+    let etag = r.headers()["etag"].clone();
+    let mut state: Value = r.json().await.unwrap();
+    state["dns"]["host_overrides"][0]["description"] = json!("Label ?");
+    let (code, result) = json_of(
+        c.put(format!("{b}/desired-state"))
+            .header("if-match", etag)
+            .json(&state)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202, "{result}");
+    assert_eq!(result["files_changed"], json!([]));
+    let st = Store::new(&root);
+    assert_eq!(st.current_generation(), Some(2));
+    assert_eq!(decide(&c, b, "rollback").await.0, 200);
+    assert_eq!(st.current_generation(), Some(2));
+    assert_eq!(
+        st.current().unwrap().unwrap().1.dns.host_overrides[0]
+            .description
+            .as_deref(),
+        Some("Label !")
+    );
 }
 
 /// Review r2 of #945, finding 1: a raw CLI `apply` starts only under the
@@ -1396,4 +1438,101 @@ async fn status_reports_wan_mtu_and_session_start() {
     let (_, v) = json_of(c.get(format!("{}/status", srv.base)).send().await.unwrap()).await;
     assert_eq!(v["wan"]["connected_since"], Value::Null);
     assert_eq!(v["wan"]["mtu"], 1492);
+}
+
+/// UI-A (#951): a pending transaction carries its diffs, generations say
+/// why they ended, and list GETs show the installed (pending) state with a
+/// marker while `GET /desired-state` stays on the confirmed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_views_diffs_and_reasons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let (code, v) = json_of(
+        c.post(format!("{b}/dns/hosts?confirm_timeout=600"))
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({"host": "pend", "domain": "example.test", "ips": ["10.99.0.95"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202, "{v}");
+    let tx = v["transaction"]["id"].as_str().unwrap().to_string();
+
+    // The pending transaction carries its diffs (also after a reload).
+    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
+    assert_eq!(l["pending"]["id"], tx.as_str());
+    assert!(
+        l["pending"]["state_diff"]
+            .as_str()
+            .unwrap()
+            .contains("pend.example.test"),
+        "{l}"
+    );
+    assert!(l["pending"]["rendered_diff"]
+        .as_str()
+        .unwrap()
+        .contains("local-data: \"pend.example.test. A 10.99.0.95\""));
+
+    // Lists show the installed (pending) state, marked.
+    let r = c.get(format!("{b}/dns/hosts")).send().await.unwrap();
+    assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str());
+    assert_eq!(r.headers()["x-panoptikon-generation"], "2");
+    let hosts: Value = r.json().await.unwrap();
+    assert!(hosts.to_string().contains("pend"), "{hosts}");
+    for path in [
+        "dhcp/reservations",
+        "nat/forwards",
+        "nat/outbound",
+        "dns/zones",
+        "dns/settings",
+        "dhcp/scope",
+        "dns/domain-overrides",
+    ] {
+        let r = c.get(format!("{b}/{path}")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str(), "{path}");
+    }
+    // The desired state stays the confirmed one (If-Match base), marked.
+    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
+    assert_eq!(r.headers()["x-panoptikon-generation"], "1");
+    assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str());
+    assert!(!r.text().await.unwrap().contains("pend.example.test"));
+
+    // Rolled back by an operator: the reason names them.
+    let (code, _) = decide(&c, b, "rollback").await;
+    assert_eq!(code, 200);
+    let r = c.get(format!("{b}/dns/hosts")).send().await.unwrap();
+    assert!(r.headers().get("x-panoptikon-pending").is_none());
+    assert!(!r.text().await.unwrap().contains("pend"));
+    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
+    let g = &l["generations"][0];
+    assert_eq!(g["status"], "rolled_back");
+    let reason = g["reason"].as_str().unwrap_or_default();
+    assert!(reason.starts_with("rolled back by"), "{g}");
+    assert!(reason.contains(CN), "{g}");
+
+    // Not confirmed in time: the reason says so.
+    let (code, _) = json_of(
+        c.post(format!("{b}/dns/hosts?confirm_timeout=10"))
+            .json(&json!({"host": "late", "domain": "example.test", "ips": ["10.99.0.96"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
+    let g = &l["generations"][0];
+    assert_eq!(g["status"], "rolled_back", "{l}");
+    assert_eq!(g["reason"], "confirm deadline expired");
+    // Confirmed generations have no reason.
+    assert_eq!(l["generations"][2]["reason"], Value::Null, "{l}");
 }

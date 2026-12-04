@@ -65,6 +65,10 @@ async fn main() -> Result<()> {
     // Build shared application state (contains WsHub, session store, etc.).
     let state = api::AppState::new(pool, app_config.clone());
 
+    // Mesh management: attach the durable login budget and load its limit
+    // before anything (scanner, API) can talk to a Xiaomi router.
+    panoptikon_server::mesh_manage::init(&state.db, &state.mesh_manager).await;
+
     // Start periodic maintenance task (every hour): purge expired sessions + stale rate-limit entries.
     {
         let cleanup_pool = state.db.clone();
@@ -140,6 +144,9 @@ async fn main() -> Result<()> {
 
     // Start the MikroTik interface traffic poller (polls every 60s when enabled).
     mikrotik_traffic::start_mikrotik_traffic_poller(state.db.clone(), state.mikrotik_http.clone());
+
+    // Xiaomi mesh health poller (read-only).
+    panoptikon_server::mesh_manage::start(state.db.clone(), state.mesh_manager.clone());
 
     // Sync proxy host config to Caddy on startup.
     api::caddy::start_caddy_sync_task(state.clone());

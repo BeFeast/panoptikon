@@ -18,7 +18,7 @@ import type { BrowserContext, Page, Route } from "@playwright/test";
 export interface MockOptions {
   /** Force the confirm window (seconds), whatever the UI asks for. */
   confirmTimeoutOverride?: number;
-  /** `GET /access` result; `undefined` = route missing (404). */
+  /** `GET /access` result; defaults to an administrator. */
   canWrite?: boolean;
 }
 
@@ -424,8 +424,8 @@ export class GatewayMock {
     const nf = { status: 404, body: { error: "not_found", message: `No such item: ${path}` } };
 
     if (path === "/access") {
-      if (this.opts.canWrite === undefined) return { status: 404, body: { error: "not_found", message: "no route" } };
-      return { status: 200, body: { can_write: this.opts.canWrite, role: this.opts.canWrite ? "admin" : "read-only" } };
+      const canWrite = this.opts.canWrite ?? true;
+      return { status: 200, body: { can_write: canWrite, role: canWrite ? "admin" : "read-only" } };
     }
     if (method === "GET") {
       switch (path) {
@@ -574,10 +574,14 @@ export class GatewayMock {
     const ifMatch = (await req.headerValue("if-match")) ?? null;
     this.requests.push({ method: req.method(), path, query: url.search, ifMatch, body });
     const res = this.handle(req.method(), path, url.searchParams, ifMatch, body);
+    const marked = this.pending && req.method() === "GET" && res.status === 200
+      && (path === "/status" || path === "/desired-state" || /^\/(dns|dhcp|nat)\//.test(path))
+      ? { "X-Panoptikon-Pending": this.pending.id }
+      : undefined;
     await route.fulfill({
       status: res.status,
       contentType: "application/json",
-      headers: { Date: new Date().toUTCString(), ...(res.headers ?? {}) },
+      headers: { Date: new Date().toUTCString(), ...res.headers, ...marked },
       body: JSON.stringify(res.body),
     });
   }

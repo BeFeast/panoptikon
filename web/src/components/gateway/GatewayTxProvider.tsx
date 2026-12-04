@@ -22,6 +22,7 @@ import {
   fetchTransactions,
   putDesiredState,
   rollbackTransaction,
+  subscribeToGatewayPending,
   writeResource,
   type ResourceWrite,
 } from "@/lib/gateway/api";
@@ -55,6 +56,7 @@ interface GatewayTxContextValue {
   access: GatewayAccess | null;
   canWrite: boolean;
   tracked: TrackedTx | null;
+  checkingPending: boolean;
   outcome: TxOutcome | null;
   staged: StagedOp[];
   confirmTimeout: number;
@@ -131,6 +133,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
   const [access, setAccess] = useState<GatewayAccess | null>(null);
   const [tracked, setTrackedState] = useState<TrackedTx | null>(null);
+  const [pendingHint, setPendingHintState] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<TxOutcome | null>(null);
   const [staged, setStaged] = useState<StagedOp[]>([]);
   const [confirmTimeout, setConfirmTimeoutState] = useState(300);
@@ -138,25 +141,31 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
   const [busy, setBusy] = useState<GatewayTxContextValue["busy"]>(null);
   const [forbidden, setForbidden] = useState(false);
   const trackedRef = useRef<TrackedTx | null>(null);
+  const pendingHintRef = useRef<string | null>(null);
+  const setPendingHint = useCallback((id: string | null) => {
+    pendingHintRef.current = id;
+    setPendingHintState(id);
+  }, []);
   // Keep the ref in step synchronously, so a poll that lands right after a
   // write sees the transaction this tab started.
   const setTracked = useCallback((t: TrackedTx | null) => {
     trackedRef.current = t;
     setTrackedState(t);
   }, []);
-  // Client time (ms) of the last local transaction change (write, confirm,
-  // rollback). A poll that started before it carries stale data: ignore it.
-  const localChangeAt = useRef(0);
+  const localChange = useRef(0);
+  const refreshSequence = useRef(0);
 
   // Restore persisted state after mount (localStorage is client-only).
   useEffect(() => {
-    setTracked(lsGet<TrackedTx>(LS_TX));
+    const saved = lsGet<TrackedTx>(LS_TX);
+    setTracked(saved);
+    setPendingHint(saved?.id ?? null);
     setOutcome(lsGet<TxOutcome>(LS_OUTCOME));
     setStaged(lsGet<StagedOp[]>(LS_STAGED) ?? []);
     const t = lsGet<number>(LS_TIMEOUT);
     if (typeof t === "number" && t >= 10 && t <= 1800) setConfirmTimeoutState(t);
     setHydrated(true);
-  }, [setTracked]);
+  }, [setPendingHint, setTracked]);
 
   useEffect(() => {
     if (hydrated) lsSet(LS_TX, tracked);
@@ -174,12 +183,13 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
 
   const settle = useCallback(
     (o: TxOutcome) => {
-      localChangeAt.current = Date.now();
+      localChange.current += 1;
+      setPendingHint(null);
       setTracked(null);
       setOutcome(o);
       revalidateData();
     },
-    [revalidateData, setTracked],
+    [revalidateData, setPendingHint, setTracked],
   );
 
   const handleList = useCallback(
@@ -220,28 +230,39 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refresh = useCallback(async () => {
-    const startedAt = Date.now();
+    const sequence = ++refreshSequence.current;
+    const revision = localChange.current;
     try {
       const res = await fetchTransactions();
+      if (sequence !== refreshSequence.current || revision !== localChange.current) return;
       if (res.serverTime) setClockOffset(res.serverTime - Math.floor(Date.now() / 1000));
-      if (startedAt < localChangeAt.current) return;
       handleList(res.data);
+      setPendingHint(null);
     } catch {
       /* the page shows gateway errors; the banner keeps its last state */
     }
-  }, [handleList]);
+  }, [handleList, setPendingHint]);
 
-  // Access (role) once per session when a gateway page is opened.
+  useEffect(() => subscribeToGatewayPending((id) => {
+    if (pendingHintRef.current === id || (!pendingHintRef.current && trackedRef.current?.id === id)) return;
+    setPendingHint(id);
+    void refresh();
+  }), [refresh, setPendingHint]);
+
+  // Verify authority even when the banner was restored outside the Gateway pages.
+  const needsAccess = onGatewayPage || tracked !== null || pendingHint !== null;
   useEffect(() => {
-    if (!onGatewayPage || access) return;
+    if (!needsAccess || access) return;
+    let active = true;
     fetchAccess()
-      .then(setAccess)
-      .catch(() => setAccess({ can_write: true, role: null }));
-  }, [onGatewayPage, access]);
+      .then((result) => { if (active) setAccess(result); })
+      .catch(() => { if (active) setAccess({ can_write: false, role: null }); });
+    return () => { active = false; };
+  }, [needsAccess, access]);
 
   // Poll: on gateway pages always, elsewhere only while a transaction is tracked.
-  const polling = hydrated && (onGatewayPage || tracked !== null);
-  const fast = tracked !== null;
+  const polling = hydrated && needsAccess;
+  const fast = tracked !== null || pendingHint !== null;
   useEffect(() => {
     if (!polling) return;
     let cancelled = false;
@@ -260,7 +281,8 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
   const onApplyResult = useCallback(
     (res: ApplyResult, label: string) => {
       if (res.status === "pending" && res.transaction) {
-        localChangeAt.current = Date.now();
+        localChange.current += 1;
+        setPendingHint(null);
         setOutcome(null);
         setTracked({
           id: res.transaction.id,
@@ -282,14 +304,16 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
       }
       revalidateData();
     },
-    [revalidateData, setTracked],
+    [revalidateData, setPendingHint, setTracked],
   );
 
   const handleWriteError = useCallback(
     (e: unknown, label: string) => {
       if (e instanceof GatewayApiError) {
         if (e.status === 403) setForbidden(true);
-        if (e.code === "transaction_pending") void refresh();
+        if (e.code === "transaction_pending" || e.status === 0 || e.status === 502 || e.status === 504) {
+          void refresh();
+        }
         if (e.code === "store_write_failed") {
           // The gateway could not record the change and already rolled it back.
           settle({
@@ -380,7 +404,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
   const decide = useCallback(
     async (kind: "confirm" | "rollback") => {
       const cur = trackedRef.current;
-      if (!cur) return;
+      if (!cur || pendingHintRef.current || !access?.can_write || forbidden || cur.source === "cli") return;
       setBusy(kind);
       try {
         const out = kind === "confirm" ? await confirmTransaction(cur.id) : await rollbackTransaction(cur.id);
@@ -414,7 +438,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
         setBusy(null);
       }
     },
-    [settle, refresh, setTracked, handleWriteError],
+    [access, forbidden, settle, refresh, setTracked, handleWriteError],
   );
   const confirm = useCallback(() => decide("confirm"), [decide]);
   const rollback = useCallback(() => decide("rollback"), [decide]);
@@ -424,14 +448,19 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
     lsSet(LS_TIMEOUT, secs);
   }, []);
 
-  const canWrite = !forbidden && (access?.can_write ?? true);
-  const editLock = !canWrite ? LOCK_READ_ONLY : tracked ? LOCK_PENDING : busy ? "Working…" : null;
+  const canWrite = !forbidden && access?.can_write === true;
+  const checkingPending = pendingHint !== null;
+  const editLock = tracked || checkingPending ? LOCK_PENDING
+    : !access ? "Checking gateway permissions…"
+    : !canWrite ? LOCK_READ_ONLY
+    : busy ? "Working…" : null;
 
   const value = useMemo<GatewayTxContextValue>(
     () => ({
       access,
       canWrite,
       tracked,
+      checkingPending,
       outcome,
       staged,
       confirmTimeout,
@@ -450,7 +479,7 @@ export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
       dismissOutcome: () => setOutcome(null),
       refresh,
     }),
-    [access, canWrite, tracked, outcome, staged, confirmTimeout, clockOffset, busy, editLock, setConfirmTimeout, write, writeOps, stage, unstage, clearStaged, applyStaged, confirm, rollback, refresh],
+    [access, canWrite, tracked, checkingPending, outcome, staged, confirmTimeout, clockOffset, busy, editLock, setConfirmTimeout, write, writeOps, stage, unstage, clearStaged, applyStaged, confirm, rollback, refresh],
   );
 
   return <GatewayTxContext.Provider value={value}>{children}</GatewayTxContext.Provider>;

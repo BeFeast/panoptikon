@@ -42,6 +42,19 @@ info:
     pending transaction and its id; decide it from there. Without a decision
     it is rolled back at its deadline.
 
+    **Reads while a transaction is pending.** The fine-grained GETs
+    (`/dns/hosts`, `/dns/hosts/{fqdn}`, `/dns/zones`, `/dns/domain-overrides`,
+    `/dns/settings`, `/dhcp/scope`, `/dhcp/reservations`, `/nat/forwards`,
+    `/nat/outbound`) return the pending generation, i.e. what the gateway
+    runs now, with `X-Panoptikon-Pending: <transaction id>` and
+    `X-Panoptikon-Generation: <pending generation>`. Without a pending
+    transaction they return the current generation and no
+    `X-Panoptikon-Pending`. `GET /desired-state` always returns the current
+    (confirmed) state, the If-Match base, and also sends
+    `X-Panoptikon-Pending` while one is pending. Writes are refused with
+    `409 transaction_pending` until it is decided; after a rollback the
+    shown ETag of `/nat/outbound` no longer matches, so the client reloads.
+
     **Redaction.** The WAN monitor alert command (`host.wan_monitor.alert_command`,
     a root shell command that may hold a credential) is returned as
     `<redacted>` in every state, generation, diff and audit view, and the
@@ -125,6 +138,7 @@ paths:
           headers:
             ETag: { $ref: '#/components/headers/ETag' }
             X-Panoptikon-Generation: { $ref: '#/components/headers/Generation' }
+            X-Panoptikon-Pending: { $ref: '#/components/headers/Pending' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/DesiredState' }
@@ -756,6 +770,7 @@ paths:
           headers:
             ETag: { $ref: '#/components/headers/ETag' }
             X-Panoptikon-Generation: { $ref: '#/components/headers/Generation' }
+            X-Panoptikon-Pending: { $ref: '#/components/headers/Pending' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OutboundNat' }
@@ -1073,8 +1088,11 @@ components:
       description: Strong ETag of the current desired state (`"<sha256 of canonical JSON>"`).
       schema: { type: string }
     Generation:
-      description: Generation number of the current desired state.
+      description: Generation number of the returned state (the pending one on fine-grained GETs while a transaction is pending).
       schema: { type: integer }
+    Pending:
+      description: Id of the transaction that waits for confirm or rollback; absent when none.
+      schema: { type: string }
 
   parameters:
     IfMatchRequired:
@@ -1113,7 +1131,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ApplyResult' }
     NoChange:
-      description: The rendered files did not change; recorded as a new current generation without a transaction (`status` `no_change`), or nothing at all when the state is identical (`status` `unchanged`).
+      description: The desired state is identical to the current generation (`status` `unchanged`). Any change to the desired state requires confirmation.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ApplyResult' }
@@ -1191,8 +1209,8 @@ components:
       properties:
         status:
           type: string
-          enum: [pending, no_change, unchanged]
-          description: '`pending` = installed, confirm before the deadline; `no_change` = new generation, rendered files identical; `unchanged` = same state as the current one, nothing recorded.'
+          enum: [pending, unchanged]
+          description: '`pending` = installed, confirm before the deadline; `unchanged` = same state as the current one, nothing recorded.'
         generation: { type: integer, description: Generation the change becomes on confirm. }
         etag: { type: string, description: ETag of the new state (current after confirm). }
         transaction:

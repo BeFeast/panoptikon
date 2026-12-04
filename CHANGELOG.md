@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- **Xiaomi mesh health** (`/mesh/health`, #941, read-only) — every mesh node
+  is polled (default every 15 min, one shared client per node): health class
+  (ok / slow login / API down / unreachable), uptime, backhaul, 5 GHz
+  width/channel/tx power, 2.4 GHz, MLO on the primary, compared with a desired
+  state that has per-node exceptions. Drift, degraded nodes, missing
+  satellites and a used-up login budget raise alerts. Login latency history
+  per node is kept for 30 days. Satellites get credentials only when their
+  IP answers with the MAC the primary's topology names. Nothing writes to a
+  router. See [docs/XIAOMI-MESH-MANAGEMENT.md](docs/XIAOMI-MESH-MANAGEMENT.md).
+- **Daily MiWiFi login budget** — every router client is held to a hard
+  per-node daily limit of login POSTs (default 60, UTC day). Each POST is
+  reserved in SQLite before it is sent, so restarts cannot reset it and a
+  store failure refuses the login. Refusals are counted, alerted and shown on
+  the mesh health page. After a successful plain-password login the client
+  skips the SHA256 attempt the BE3600 rejects anyway; a burst of rejected
+  calls renews the session once; redirects are not followed.
+
 ### Fixed
 
 - **Router admin API login on every scan cycle** — the scanner, the device

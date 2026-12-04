@@ -56,7 +56,7 @@ function useNow(active: boolean): number {
  * scrolling content of every app page, so it stays in view.
  */
 export function GatewayTxBanner() {
-  const { tracked, outcome, busy, clockOffset, canWrite, confirm, rollback, dismissOutcome } = useGatewayTx();
+  const { tracked, checkingPending, outcome, busy, clockOffset, canWrite, confirm, rollback, dismissOutcome } = useGatewayTx();
   const [open, setOpen] = useState(false);
   const [showRendered, setShowRendered] = useState(false);
   const now = useNow(tracked !== null);
@@ -67,6 +67,19 @@ export function GatewayTxBanner() {
     const id = setTimeout(dismissOutcome, 15_000);
     return () => clearTimeout(id);
   }, [outcome, dismissOutcome]);
+
+  if (checkingPending) {
+    return (
+      <div
+        role="status"
+        data-testid="gateway-tx-banner"
+        data-state="checking"
+        className="border-b border-status-warning/40 bg-mesh-surface-2 px-3 py-2 text-sm text-mesh-text md:px-6"
+      >
+        Checking the pending gateway change…
+      </div>
+    );
+  }
 
   if (tracked) {
     const remaining = tracked.deadline - (now / 1000 + clockOffset);
