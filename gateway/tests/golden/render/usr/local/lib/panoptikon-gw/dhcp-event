@@ -29,8 +29,9 @@ name="${4:-}"
 # reservation always wins over an older DHCP registration.
 if [ "$action" = reconcile ]; then
 	[ -f "$NAMES_FILE" ] || exit 0
-	exec 9>"$LOCK"
-	flock 9
+	exec 9>"$LOCK" || { log "reconcile: cannot open the lock"; exit 1; }
+	# Bounded wait: unbound start (ExecStartPre) and apply must never hang here.
+	flock -w 5 9 || { log "reconcile: lock busy for 5 s; skipped"; exit 75; }
 	tmp=$(mktemp "$NAMES_FILE.XXXXXX") || { log "mktemp failed"; exit 1; }
 	awk -v dom=".$DOMAIN." -v pn="$PROTECTED_NAMES" -v pi="$PROTECTED_IPS" -v po="$PTR_OWNED_IPS" -v reg="$REGISTER_DYNAMIC" '
 		function label(n) {
@@ -50,8 +51,8 @@ if [ "$action" = reconcile ]; then
 		{ print }
 		END { printf "%d\n", dropped > "/dev/stderr" }' "$NAMES_FILE" > "$tmp" 2>"$tmp.count" || { rm -f "$tmp" "$tmp.count"; log "reconcile failed"; exit 1; }
 	n=$(cat "$tmp.count"); rm -f "$tmp.count"
-	chmod 0644 "$tmp"
-	mv -f "$tmp" "$NAMES_FILE"
+	chmod 0644 "$tmp" || { rm -f "$tmp"; log "reconcile: chmod failed"; exit 1; }
+	mv -f "$tmp" "$NAMES_FILE" || { rm -f "$tmp"; log "reconcile: publish failed"; exit 1; }
 	[ "${n:-0}" = 0 ] || log "reconcile: removed $n runtime record(s) that collide with configured names or addresses"
 	exit 0
 fi
@@ -96,8 +97,8 @@ fqdn="$name.$DOMAIN"
 ptr=1
 case "$PTR_OWNED_IPS" in *" $ip "*) ptr=0 ;; esac
 
-exec 9>"$LOCK"
-flock 9
+exec 9>"$LOCK" || { log "cannot open the lock"; exit 1; }
+flock -w 30 9 || { log "lock busy for 30 s; $action $ip not recorded"; exit 1; }
 
 if [ ! -f "$NAMES_FILE" ]; then
 	mkdir -p "${NAMES_FILE%/*}" || { log "cannot create ${NAMES_FILE%/*}"; exit 1; }
@@ -124,8 +125,8 @@ if [ "$action" != del ] && [ "$valid" = 1 ]; then
 	printf '\tlocal-data: "%s. A %s"\n' "$fqdn" "$ip" >> "$tmp"
 	[ "$ptr" = 1 ] && printf '\tlocal-data-ptr: "%s %s."\n' "$ip" "$fqdn" >> "$tmp"
 fi
-chmod 0644 "$tmp"
-mv -f "$tmp" "$NAMES_FILE"
+chmod 0644 "$tmp" || { rm -f "$tmp"; log "chmod failed"; exit 1; }
+mv -f "$tmp" "$NAMES_FILE" || { rm -f "$tmp"; log "publish failed"; exit 1; }
 
 for n in $stale; do
 	unbound-control -q local_data_remove "$n" || log "unbound-control remove $n failed"
