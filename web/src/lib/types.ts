@@ -2696,6 +2696,8 @@ export interface MeshManageState {
   mesh_drift: MeshDriftItem[];
   nodes: MeshManagedNode[];
   fixable_nodes: string[];
+  /** Topology entries that failed the identity check (never polled). */
+  untrusted_nodes?: { ip: string; reason: string }[];
   fix: MeshGuardView;
   running_action: { kind: string; nodes: string[]; started_at: string } | null;
   recent_actions: MeshAction[];

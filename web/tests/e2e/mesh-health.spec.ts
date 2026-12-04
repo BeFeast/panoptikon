@@ -125,6 +125,7 @@ function mockState(manageEnabled: boolean) {
       }),
     ],
     fixable_nodes: ["192.0.2.52"],
+    untrusted_nodes: [{ ip: "192.0.2.99", reason: "does not identify as a mesh router" }],
     fix: manageEnabled
       ? ALLOWED
       : { allowed: false, code: "management_disabled", reason: "Mesh management is disabled.", cooldown_until: null },
@@ -194,6 +195,9 @@ test.describe("Mesh health page", () => {
     // Fix targets drifted nodes only.
     await expect(page.getByTestId("fix-drift")).toBeEnabled();
     await expect(page.getByTestId("fix-reason")).toContainText("1 node(s) to re-apply");
+
+    // Topology entries that failed the identity check are listed, not polled.
+    await expect(page.getByTestId("untrusted-nodes")).toContainText("1 unverified entry skipped");
 
     // Latency history.
     await expect(page.getByTestId("latency-192.0.2.51")).toContainText("3 logins");

@@ -424,6 +424,17 @@ export default function MeshHealthPage() {
                 Topology unreadable
               </p>
             )}
+            {(data.untrusted_nodes ?? []).length > 0 && (
+              <p
+                className="text-[11px]"
+                style={{ color: "#fbbf24" }}
+                data-testid="untrusted-nodes"
+                title={(data.untrusted_nodes ?? []).map((u) => `${u.ip}: ${u.reason}`).join("\n")}
+              >
+                {(data.untrusted_nodes ?? []).length} unverified entr
+                {(data.untrusted_nodes ?? []).length === 1 ? "y" : "ies"} skipped
+              </p>
+            )}
           </div>
           <div className="mesh-card px-4 py-3">
             <p className="text-[11px] uppercase tracking-wide text-mesh-text-mute">Drifted nodes</p>
