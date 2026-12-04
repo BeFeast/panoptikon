@@ -1256,7 +1256,7 @@ async fn caddy_host_history_and_undo() {
 
 #[tokio::test]
 async fn caddy_duplicate_hostnames_are_rejected() {
-    let (client, base) = setup_fresh("dup_pw").await;
+    let (client, base) = setup_fresh("duplicate_pw").await;
     let ok = client
         .post(format!("{base}/api/v1/caddy/proxy-hosts"))
         .json(&serde_json::json!({"domain": "one.example.com", "aliases": ["two.example.com"], "forward_host": "10.0.0.1", "forward_port": 80}))
