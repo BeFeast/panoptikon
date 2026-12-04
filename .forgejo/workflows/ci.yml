@@ -62,7 +62,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, t3/gateway-api-v1-1-contract]
   workflow_dispatch:
 
 # One live run per ref. For pull requests a newer push supersedes (cancels)
@@ -332,6 +332,24 @@ jobs:
       - name: Test gateway renderer (panoptikon-gw)
         run: cargo test -p panoptikon-gw
 
+      - name: Package isolated fixtures for Gateway Playwright tests
+        run: |
+          set -euo pipefail
+          fixture=$(cargo test -p panoptikon-gw --test api --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "api" and .executable) | .executable')
+          install -D "$fixture" gateway-e2e/gateway-api-test
+          controller=$(cargo test -p panoptikon-server --test integration --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "integration" and .executable) | .executable')
+          install -D "$controller" gateway-e2e/controller-test
+
+      - name: Upload Gateway test fixture
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: gateway-e2e-fixture
+          path: gateway-e2e/
+          if-no-files-found: error
+          retention-days: 3
+
       # The rendered golden tree must be accepted by the real daemons' own
       # checkers. Packages are only used for their check tools: policy-rc.d
       # keeps their postinst from starting services in the job container.
@@ -525,6 +543,25 @@ jobs:
         # write the same MikroTik/router settings and interfere at higher parallelism
         # (observed: settings-router save/reload failed + 4 flaky at 7 workers). Keep 2.
         run: bunx playwright test --workers=2
+
+      - name: Download isolated Gateway test fixture
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: gateway-e2e-fixture
+          path: gateway-e2e
+
+      - name: Test Gateway slice against Controller and Gateway
+        run: |
+          chmod +x gateway-e2e/controller-test gateway-e2e/gateway-api-test
+          scripts/test-gateway-ui.sh gateway-e2e/controller-test gateway-e2e/gateway-api-test web/test-results/gateway-slice
+
+      - name: Upload Gateway Playwright evidence
+        if: '!cancelled()'
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: gateway-playwright-evidence
+          path: web/test-results/gateway-slice/
+          retention-days: 14
 
       - name: Collect server log for the report
         if: failure()

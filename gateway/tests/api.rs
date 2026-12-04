@@ -22,17 +22,20 @@ fn manifest() -> PathBuf {
 }
 
 fn merged_fixture() -> DesiredState {
-    let fx = manifest().join("tests/fixtures/pfsense");
+    merged_fixture_from(&manifest().join("tests/fixtures"))
+}
+
+fn merged_fixture_from(fixtures: &Path) -> DesiredState {
+    let fx = fixtures.join("pfsense");
     let (s, _) = import_pfsense(
         &std::fs::read(fx.join("config.xml")).unwrap(),
         Some(&fx.join("api")),
         &ImportOptions::default(),
     )
     .unwrap_or_else(|i| panic!("{}", i.report()));
-    let o: Overlay = serde_json::from_str(
-        &std::fs::read_to_string(manifest().join("tests/fixtures/overlay.json")).unwrap(),
-    )
-    .unwrap();
+    let o: Overlay =
+        serde_json::from_str(&std::fs::read_to_string(fixtures.join("overlay.json")).unwrap())
+            .unwrap();
     overlay::apply(&s, &o).unwrap().0
 }
 
@@ -122,7 +125,10 @@ async fn start(root: &Path, tls_dir: &Path) -> Server {
 
 /// Bootstrap generation 1 with the CLI path and confirm it.
 fn bootstrap(root: &Path) -> DesiredState {
-    let state = merged_fixture();
+    bootstrap_state(root, merged_fixture())
+}
+
+fn bootstrap_state(root: &Path, state: DesiredState) -> DesiredState {
     let st = Store::new(root);
     let caller = Caller {
         by: "cli:test".into(),
@@ -146,6 +152,36 @@ fn bootstrap(root: &Path) -> DesiredState {
     st.confirm(&caller).unwrap();
     assert_eq!(st.current_generation(), Some(out.generation));
     state
+}
+
+// Started explicitly by scripts/test-gateway-ui.sh. Use the same router,
+// mTLS and isolated apply engine as the API integration tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "loopback Gateway fixture for Playwright"]
+async fn playwright_gateway() {
+    let directory = PathBuf::from(std::env::var_os("GATEWAY_E2E_DIR").unwrap());
+    let fixtures = PathBuf::from(std::env::var_os("GATEWAY_E2E_FIXTURES").unwrap());
+    let root = directory.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let pki = make_pki(&directory);
+    bootstrap_state(&root, merged_fixture_from(&fixtures));
+
+    std::fs::create_dir_all(root.join("var/lib/misc")).unwrap();
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        format!(
+            "{} 02:00:00:00:00:55 10.99.0.155 e2e-phone *\n",
+            store::now() + 3600
+        ),
+    )
+    .unwrap();
+    let server = start(&root, &pki.server).await;
+    std::fs::write(
+        directory.join("gateway-ready"),
+        server.base.strip_suffix("/api/v1").unwrap(),
+    )
+    .unwrap();
+    std::future::pending::<()>().await;
 }
 
 async fn json_of(r: reqwest::Response) -> (u16, Value) {
