@@ -399,9 +399,27 @@ fn once(
     execute: impl FnOnce(&str, bool) -> SResult<Reply>,
 ) -> SResult<Value> {
     let id = key_id(caller, key)?;
-    let _lock = lock(store)?;
     let path = receipt_path(store, &id);
     let fingerprint = sha256_hex(fingerprint.to_string().as_bytes());
+    // Receipts are written atomically (temp file + rename), so they can be read
+    // without the protocol lock. Answer key reuse and finished replays before
+    // waiting for the lock: a different request under a used key is always an
+    // idempotency conflict, even while another write holds the lock.
+    if let Some(value) = read(path.clone())? {
+        let previous: Receipt =
+            serde_json::from_value(value).map_err(|e| StoreError::internal(e.into()))?;
+        if previous.fingerprint != fingerprint {
+            return Err(StoreError::new(
+                409,
+                "idempotency_conflict",
+                "This key was already used with a different request.",
+            ));
+        }
+        if let Some(reply) = previous.reply {
+            return serde_json::to_value(reply).map_err(|e| StoreError::internal(e.into()));
+        }
+    }
+    let _lock = lock(store)?;
     let replay = if let Some(value) = read(path.clone())? {
         let previous: Receipt =
             serde_json::from_value(value).map_err(|e| StoreError::internal(e.into()))?;
