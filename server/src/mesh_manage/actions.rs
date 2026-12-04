@@ -340,14 +340,21 @@ pub async fn start_reboot(
     ip: &str,
 ) -> Result<i64, StartError> {
     let cfg = MeshConfig::load(db).await;
-    // Take the lock first so the guard sees a consistent "nothing running".
-    let guard = acquire(manager, "reboot", vec![ip.to_string()]);
-    let check = reboot_guard(db, manager, &cfg, ip, guard.is_none()).await;
-    if let Err(refusal) = check {
-        let _ = store::insert_action(db, "reboot", ip, "refused", Some(&refusal.to_string())).await;
-        return Err(refusal.into());
-    }
-    let guard = guard.ok_or(Refusal::ActionInProgress)?;
+    // Check the guards first, so a refused reboot never holds the action
+    // lock (and never blocks a concurrent Fix). Taking the lock afterwards
+    // can still fail if another action started in between: refuse then.
+    let check = reboot_guard(db, manager, &cfg, ip, manager.action_busy()).await;
+    let guard = check.and_then(|()| {
+        acquire(manager, "reboot", vec![ip.to_string()]).ok_or(Refusal::ActionInProgress)
+    });
+    let guard = match guard {
+        Ok(g) => g,
+        Err(refusal) => {
+            let note = refusal.to_string();
+            let _ = store::insert_action(db, "reboot", ip, "refused", Some(&note)).await;
+            return Err(refusal.into());
+        }
+    };
     let id = store::insert_action(db, "reboot", ip, "running", None)
         .await
         .map_err(|e| StartError::Internal(e.to_string()))?;
@@ -416,8 +423,8 @@ async fn reboot_job(
             return ("failed", note);
         }
     };
-    let up = parse_uptime(pre.uptime.as_deref());
-    if let Some(up) = up {
+    let pre_up = parse_uptime(pre.uptime.as_deref());
+    if let Some(up) = pre_up {
         if up < MIN_UPTIME_S {
             return (
                 "skipped",
@@ -461,7 +468,11 @@ async fn reboot_job(
                     up.map_or("n/a".into(), |u| format!("{u:.0} s"))
                 );
                 if login.is_some_and(|s| s < VERIFY_LOGIN_S) {
-                    let reset = up.is_some_and(|u| u < sent.elapsed().as_secs_f64() + 60.0);
+                    // Rebooted: uptime is below the time since the request, or at
+                    // least went down compared to the pre-check.
+                    let since = sent.elapsed().as_secs_f64();
+                    let reset =
+                        up.is_some_and(|u| u < since + 60.0 || pre_up.is_some_and(|p| u < p));
                     return if reset {
                         (
                             "ok",

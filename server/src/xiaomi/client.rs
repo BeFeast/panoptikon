@@ -277,10 +277,14 @@ impl XiaomiClient {
     /// to plain password auth.
     async fn login(&self) -> Result<String> {
         if self.prefer_plain.load(Ordering::Relaxed) {
-            // One POST only. On failure the next login (after backoff) runs
-            // the full SHA256 + plain sequence again.
-            return self.login_plain().await.inspect_err(|_| {
-                self.prefer_plain.store(false, Ordering::Relaxed);
+            // One POST only. If the router rejected it, the next login (after
+            // backoff) runs the full SHA256 + plain sequence again; a network
+            // error says nothing about the method, so the preference stays.
+            return self.login_plain().await.inspect_err(|e| {
+                let network = e.chain().any(|c| c.is::<reqwest::Error>());
+                if !network {
+                    self.prefer_plain.store(false, Ordering::Relaxed);
+                }
             });
         }
         match self.login_sha256().await {

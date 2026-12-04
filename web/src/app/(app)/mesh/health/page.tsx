@@ -571,11 +571,14 @@ export default function MeshHealthPage() {
                         Reboot
                       </button>
                       <div className="mt-1 max-w-[180px] text-[10px] text-mesh-text-mute" data-testid={`reboot-reason-${n.ip}`}>
-                        {r.cooldown_until
-                          ? `Cooldown until ${fmtTime(r.cooldown_until)}`
-                          : r.allowed
-                            ? ""
+                        {r.allowed
+                          ? ""
+                          : r.code === "cooldown" && r.cooldown_until
+                            ? `Cooldown until ${fmtTime(r.cooldown_until)}`
                             : r.reason}
+                        {r.code !== "cooldown" && r.cooldown_until && (
+                          <div>Cooldown until {fmtTime(r.cooldown_until)}</div>
+                        )}
                       </div>
                     </td>
                   </tr>
