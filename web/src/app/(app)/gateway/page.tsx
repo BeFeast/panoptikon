@@ -68,6 +68,12 @@ export default function GatewayOverviewPage() {
                       <span className="mono text-mesh-text-dim">{s.wan.ifname}</span>
                     </div>
                     <div className="mono text-sm text-mesh-text">{s.wan.ipv4 ?? "no address"}</div>
+                    <div className="t-small text-mesh-text-dim">
+                      {s.wan.mtu ? `MTU ${s.wan.mtu}` : null}
+                      {s.wan.connected_since ? ` · up since ${new Date(s.wan.connected_since * 1000).toLocaleString()}` : null}
+                      {s.wan.monitor?.state ? ` · monitor ${s.wan.monitor.state}` : null}
+                      {typeof s.wan.monitor?.rtt_avg_ms === "number" ? ` · ${s.wan.monitor.rtt_avg_ms} ms` : null}
+                    </div>
                   </>
                 )}
               </CardContent>

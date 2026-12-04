@@ -11,6 +11,7 @@ test.describe("Gateway transactions", () => {
     }
     await expect(page.getByRole("heading", { name: "Gateway", level: 1 })).toBeVisible();
     await expect(page.getByText("203.0.113.7")).toBeVisible();
+    await expect(page.getByText(/MTU 1492 · up since .* · monitor up · 4 ms/)).toBeVisible();
     await shot(page, "gateway-overview");
   });
 

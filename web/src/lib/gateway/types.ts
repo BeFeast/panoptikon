@@ -74,6 +74,22 @@ export interface TransactionList {
   generations: Generation[];
 }
 
+export interface WanMonitor {
+  state?: "up" | "degraded" | "down" | "unknown";
+  since?: number;
+  checked_at?: number;
+  interface?: string;
+  monitor_ip?: string;
+  secondary_ip?: string;
+  loss_percent?: number;
+  rtt_avg_ms?: number;
+  failed_targets?: string;
+  previous_state?: string;
+  pending_state?: string;
+  pending_count?: number;
+  consecutive?: number;
+}
+
 export interface GatewayStatus {
   hostname: string;
   version: string;
@@ -85,8 +101,11 @@ export interface GatewayStatus {
     link_up: boolean;
     ipv4?: string | null;
     peer?: string | null;
+    mtu?: number | null;
+    connected_since?: number | null;
     rx_bytes?: number | null;
     tx_bytes?: number | null;
+    monitor?: WanMonitor | null;
   };
   services: { name: string; active_state: string }[];
   system: {

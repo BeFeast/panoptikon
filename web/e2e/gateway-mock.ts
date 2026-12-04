@@ -437,7 +437,16 @@ export class GatewayMock {
               version: "0.0.0-mock",
               time: now(),
               uptime_secs: 86400,
-              wan: { ifname: "ppp0", unit_state: "active", link_up: true, ipv4: "203.0.113.7", peer: "203.0.113.1" },
+              wan: {
+                ifname: "ppp0",
+                unit_state: "active",
+                link_up: true,
+                ipv4: "203.0.113.7",
+                peer: "203.0.113.1",
+                mtu: 1492,
+                connected_since: now() - 7200,
+                monitor: { state: "up", since: now() - 7200, checked_at: now() - 10, interface: "ppp0", monitor_ip: "203.0.113.1", secondary_ip: "", loss_percent: 0, rtt_avg_ms: 4, failed_targets: "", previous_state: "unknown", pending_state: "", pending_count: 0, consecutive: 3 },
+              },
               services: ["unbound", "dnsmasq", "nftables", "chrony"].map((name) => ({ name, active_state: "active" })),
               system: { load: [0.1, 0.1, 0.1], cpu_count: 4 },
               generation: { current: this.generations.find((g) => g.current)?.generation ?? null, etag: this.etag(this.confirmedState()) },
@@ -473,7 +482,11 @@ export class GatewayMock {
           };
         }
         case "/nat/outbound":
-          return { status: 200, body: { outbound_mode: this.state.nat.outbound_mode, mappings: this.state.nat.outbound_mappings } };
+          return {
+            status: 200,
+            body: { outbound_mode: this.state.nat.outbound_mode, mappings: this.state.nat.outbound_mappings },
+            headers: { ETag: this.etag(this.state), "X-Panoptikon-Generation": String(this.generations.find((g) => g.current)?.generation ?? "") },
+          };
       }
       if (COLLECTIONS[path]) return { status: 200, body: COLLECTIONS[path].get(this.state) };
       return nf;
@@ -510,7 +523,9 @@ export class GatewayMock {
       return this.apply(clone(body), query, "desired-state");
     }
     if (path === "/nat/outbound" || path.startsWith("/nat/outbound/")) {
-      if (!ifMatch) return { status: 428, body: { error: "if_match_required", message: "Outbound writes need If-Match." } };
+      // Exactly one strong ETag: missing, `*`, weak or a list are refused.
+      if (!ifMatch || ifMatch.trim() === "*" || ifMatch.startsWith("W/") || ifMatch.includes(","))
+        return { status: 428, body: { error: "if_match_required", message: "Outbound writes need one strong ETag in If-Match." } };
       return { status: 400, body: { error: "bad_request", message: "outbound writes are not mocked" } };
     }
 
