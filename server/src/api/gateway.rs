@@ -328,6 +328,15 @@ pub async fn proxy(
         Err(e) => return gateway_error_response(&e),
     };
     if method == Method::POST && (path == "/changes" || path.starts_with("/changes/")) {
+        if headers.get_all("idempotency-key").iter().count() > 1
+            || headers.get_all(header::IF_MATCH).iter().count() > 1
+        {
+            return err(
+                StatusCode::PRECONDITION_REQUIRED,
+                "bad_request",
+                "Use a single Idempotency-Key and If-Match.",
+            );
+        }
         let caps = match client.capabilities().await {
             Ok(caps) => caps,
             Err(_) => {

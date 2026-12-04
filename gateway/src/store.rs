@@ -668,12 +668,12 @@ impl Store {
             .collect()
     }
 
-    pub fn change_generation(&self, id: &str) -> Result<Option<GenerationMeta>> {
-        Ok(self.generation_numbers().into_iter().rev().find_map(|n| {
+    pub fn change_generation(&self, id: &str) -> Option<GenerationMeta> {
+        self.generation_numbers().into_iter().rev().find_map(|n| {
             self.load_meta(n)
                 .ok()
                 .filter(|meta| meta.change_id.as_deref() == Some(id))
-        }))
+        })
     }
 
     /// Current generation and state.
@@ -851,6 +851,23 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    fn record_firewall_observation(&self, generation: u64) {
+        if self.live() {
+            if let Some(hash) = crate::privileged::firewall_fingerprint() {
+                let path = self.dir().join("observed").join(generation.to_string());
+                if let Err(error) = self.write(&path, hash.as_bytes()) {
+                    eprintln!(
+                        "panoptikon-gw: could not record the applied firewall observation: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn firewall_observation(&self, generation: u64) -> Option<String> {
+        std::fs::read_to_string(self.dir().join("observed").join(generation.to_string())).ok()
     }
 
     pub fn confirmed_exports(&self, after: u64, limit: usize) -> Result<Vec<Value>> {
@@ -1310,6 +1327,7 @@ impl Store {
                     self.sync_under_writer_lock()?;
                     return self.refuse(caller, StoreError::new(409, "transaction_decided", "the gateway rolled the change back before it could be offered for confirmation"));
                 }
+                self.record_firewall_observation(generation);
                 self.audit_result(
                     caller,
                     "pending",

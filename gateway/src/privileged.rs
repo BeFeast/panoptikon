@@ -153,7 +153,7 @@ pub fn handle(root: &Path, req: Request) -> Response {
             .dry_run(state, true)
             .map_err(StoreError::internal)
             .and_then(to_value),
-        Request::Observe => Ok(crate::apply::observe(root)),
+        Request::Observe => Ok(observe(&store)),
         Request::Ruleset => ruleset(root),
         Request::Logs { unit, since, lines } => logs(root, &unit, since.as_deref(), lines),
         Request::Conntrack { top } => conntrack(root, top.clamp(1, 100)).and_then(to_value),
@@ -196,6 +196,59 @@ fn ruleset(root: &Path) -> SResult<Value> {
     let v: Value = serde_json::from_str(&r.output)
         .map_err(|e| StoreError::new(502, "helper_failed", format!("nft -j: {e}")))?;
     Ok(json!({ "ruleset": v }))
+}
+
+pub(crate) fn firewall_fingerprint() -> Option<String> {
+    fn remove_counters(value: &mut Value) {
+        match value {
+            Value::Array(items) => {
+                items.retain(|item| item.get("metainfo").is_none());
+                for item in items {
+                    remove_counters(item);
+                }
+            }
+            Value::Object(fields) => {
+                for key in ["handle", "packets", "bytes"] {
+                    fields.remove(key);
+                }
+                for item in fields.values_mut() {
+                    remove_counters(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ruleset = ruleset(Path::new("/")).ok()?;
+    remove_counters(&mut ruleset);
+    Some(crate::import::sha256_hex(ruleset.to_string().as_bytes()))
+}
+
+fn observe(store: &Store) -> Value {
+    let mut observed = crate::apply::observe(store.root());
+    let baseline = observed["generation"]
+        .as_u64()
+        .and_then(|n| store.firewall_observation(n));
+    let actual = if baseline.is_some() && live(store.root()) {
+        firewall_fingerprint()
+    } else {
+        None
+    };
+    let mut checks = vec!["managed_files"];
+    if live(store.root()) {
+        checks.push("systemd_units");
+    }
+    if let (Some(expected), Some(actual)) = (baseline, actual) {
+        checks.push("nftables_ruleset");
+        if expected != actual {
+            if let Some(drift) = observed["drift"].as_array_mut() {
+                drift.push(json!({"component":"nftables","code":"live_ruleset_drift","message":"The loaded ruleset differs from the one observed after apply."}));
+            }
+        }
+        observed["matches_applied"] =
+            json!(observed["drift"].as_array().is_some_and(Vec::is_empty));
+    }
+    observed["checks"] = json!(checks);
+    observed
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

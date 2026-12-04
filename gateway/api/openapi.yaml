@@ -14,6 +14,8 @@ info:
     Controller at `/api/v1/gateway/…`. Any authenticated role may read. Only
     admin and operator can submit changes, decide them, or run diagnostics.
     The Controller authenticates the session and supplies the actor identity.
+    Originless Controller write clients send application/json as the media
+    type, including when a decision has no body.
 
     Clients discover the version and supported operations via `GET /capabilities`.
     The Controller must refuse writes when it cannot establish a compatible
@@ -1214,7 +1216,7 @@ components:
             ready: { type: boolean }
         observed:
           type: object
-          description: Live verification against the applied generation. An incomplete or unavailable verification is unknown.
+          description: Verification against the applied generation, scoped to the reported checks. An incomplete or unavailable verification is unknown.
           required: [generation, checked_at, matches_applied, drift]
           properties:
             generation:
@@ -1223,6 +1225,7 @@ components:
                 - type: 'null'
             checked_at: { type: [integer, 'null'], minimum: 0 }
             matches_applied: { type: [boolean, 'null'], description: Null when comparison is unavailable or incomplete without a known mismatch. }
+            checks: { type: array, items: { type: string }, description: File integrity, service state and the loaded firewall ruleset when a baseline is available. }
             drift:
               type: array
               items:

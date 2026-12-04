@@ -184,11 +184,35 @@ pub fn pending_id(store: &Store, pending: &store::Pending) -> String {
         .unwrap_or_else(|| format!("local-{}", pending.generation))
 }
 
+pub fn visible_pending(store: &Store) -> Option<store::Pending> {
+    let engine = crate::apply::read_state(store.root()).ok()?;
+    let n = engine.pending.filter(|_| engine.applied)?;
+    if let Some(pending) = store.pending().filter(|p| p.generation == n) {
+        return Some(pending);
+    }
+    let now = store::now();
+    Some(store::Pending {
+        id: n.to_string(),
+        generation: n,
+        created: now,
+        deadline: now.saturating_add(
+            (engine.deadline.unwrap_or_default() - crate::apply::uptime())
+                .ceil()
+                .max(0.0) as u64,
+        ),
+        by: "cli:local".into(),
+        actor: None,
+        source: ChangeSource::Cli,
+        state_diff: String::new(),
+        rendered_diff: String::new(),
+    })
+}
+
 fn generation_change(store: &Store, id: &str, change: &mut Value) -> SResult<()> {
     let meta = match change["generation"].as_u64() {
         Some(n) => store.load_meta(n).ok(),
         None if matches!(change["status"].as_str(), Some("validating" | "applying")) => {
-            store.change_generation(id)?
+            store.change_generation(id)
         }
         None => None,
     };
@@ -285,7 +309,7 @@ pub fn get(store: &Store, id: &str) -> SResult<Value> {
         generation_change(store, id, &mut change)?;
         return Ok(change);
     }
-    if let Some(p) = store.pending().filter(|p| pending_id(store, p) == id) {
+    if let Some(p) = visible_pending(store).filter(|p| pending_id(store, p) == id) {
         return Ok(json!({
             "id": id, "operation": "local_recovery", "status": "pending", "source": "local_recovery",
             "generation": p.generation, "base_generation": store.current_generation(), "decision_scope": "local",
@@ -311,7 +335,7 @@ pub fn list(store: &Store, limit: usize) -> SResult<Value> {
             }
         }
     }
-    let pending = store.pending().map(|p| pending_id(store, &p));
+    let pending = visible_pending(store).map(|p| pending_id(store, &p));
     if let Some(id) = pending.as_deref().filter(|s| s.starts_with("local-")) {
         changes.push(get(store, id)?);
     }

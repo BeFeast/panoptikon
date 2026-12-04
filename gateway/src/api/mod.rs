@@ -303,6 +303,9 @@ fn caller(peer: &Peer, h: &HeaderMap, op: &str, target: Option<String>) -> Calle
 }
 
 fn if_match(h: &HeaderMap) -> Option<String> {
+    if h.get_all(axum::http::header::IF_MATCH).iter().count() != 1 {
+        return None;
+    }
     h.get(axum::http::header::IF_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
@@ -323,7 +326,17 @@ fn header(name: &'static str, v: &str) -> (HeaderName, HeaderValue) {
 
 async fn current(st: &AppState) -> ApiResult<(u64, DesiredState)> {
     st.synced().await?;
-    Ok(st.store().current()?.ok_or_else(no_state)?)
+    let (n, state) = st.store().current()?.ok_or_else(no_state)?;
+    let engine = crate::apply::read_state(&st.root)?;
+    if engine.confirmed.or(engine.prev) != Some(n) {
+        return Err(StoreError::new(
+            409,
+            "state_out_of_sync",
+            "Register the active configuration on the gateway first",
+        )
+        .into());
+    }
+    Ok((n, state))
 }
 
 pub const PENDING_HEADER: &str = "x-panoptikon-pending";
@@ -333,15 +346,16 @@ pub const PENDING_HEADER: &str = "x-panoptikon-pending";
 /// otherwise the current one. `GET /desired-state` stays on the confirmed
 /// state (the If-Match base).
 async fn shown(st: &AppState) -> ApiResult<(u64, DesiredState)> {
-    let (n, s) = current(st).await?;
-    let store = st.store();
-    match store.pending() {
-        Some(p) => match store.load_generation(p.generation) {
-            Ok(ps) => Ok((p.generation, ps)),
-            Err(_) => Ok((n, s)),
-        },
-        None => Ok((n, s)),
-    }
+    st.synced().await?;
+    let n = crate::apply::active_gen(&st.root).ok_or_else(no_state)?;
+    let state = st.store().load_generation(n).map_err(|_| {
+        StoreError::new(
+            409,
+            "state_out_of_sync",
+            "The applied generation has no registered desired state",
+        )
+    })?;
+    Ok((n, state))
 }
 
 /// `X-Panoptikon-Generation` of the shown state, and `X-Panoptikon-Pending:
@@ -428,7 +442,7 @@ async fn status(State(st): S) -> ApiResult {
     st.synced().await?;
     let store = st.store();
     let cur = store.current()?;
-    let pending_id = store.pending().map(|p| changes::pending_id(&store, &p));
+    let pending_id = changes::visible_pending(&store).map(|p| changes::pending_id(&store, &p));
     let applied = crate::apply::active_gen(&st.root);
     let observed = st.helper.call(Request::Observe).await?;
     let root = st.root.clone();
@@ -450,7 +464,7 @@ async fn status(State(st): S) -> ApiResult {
     let engine = crate::apply::read_state(&st.root)?;
     body["desired"] = json!({
         "generation": engine.confirmed.or(engine.prev),
-        "etag": cur.as_ref().map(|(_, s)| store::etag(s)),
+        "etag": cur.as_ref().filter(|(n, _)| engine.confirmed.or(engine.prev) == Some(*n)).map(|(_, s)| store::etag(s)),
     });
     body["applied"] = json!({
         "generation": applied,
@@ -503,12 +517,7 @@ async fn json_errors(req: HttpRequest, next: Next) -> Response {
 }
 
 fn pending_response(mut response: Response, store: &Store) -> Response {
-    let engine = crate::apply::read_state(store.root()).ok();
-    if let Some(pending) = store.pending().filter(|p| {
-        engine
-            .as_ref()
-            .is_some_and(|s| s.applied && s.pending == Some(p.generation))
-    }) {
+    if let Some(pending) = changes::visible_pending(store) {
         let (name, value) = header(PENDING_HEADER, &changes::pending_id(store, &pending));
         response.headers_mut().insert(name, value);
     }
@@ -525,6 +534,7 @@ fn bounded_limit(value: Option<usize>) -> ApiResult<usize> {
 
 async fn list_changes(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
     let limit = bounded_limit(q.limit)?;
+    st.synced().await?;
     Ok(pending_response(
         Json(changes::list(&st.store(), limit)?).into_response(),
         &st.store(),
@@ -540,6 +550,9 @@ async fn get_change(State(st): S, UrlPath(id): UrlPath<String>) -> ApiResult {
 }
 
 fn idempotency_key(h: &HeaderMap) -> String {
+    if h.get_all("idempotency-key").iter().count() != 1 {
+        return String::new();
+    }
     h.get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
