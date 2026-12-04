@@ -27,7 +27,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::apply::{self, TxState};
+use crate::apply;
 use crate::check::{self, normalize_mac};
 use crate::model::DesiredState;
 use crate::render;
@@ -90,6 +90,9 @@ pub struct GenerationMeta {
     pub etag: String,
     #[serde(default)]
     pub summary: String,
+    /// Why it ended `rolled_back` or `failed`; `None` otherwise.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// The transaction waiting for confirm or rollback.
@@ -103,6 +106,13 @@ pub struct Pending {
     #[serde(default)]
     pub actor: Option<String>,
     pub source: ChangeSource,
+    /// What waits for confirm (redacted state diff), for clients that
+    /// reload while the transaction is pending.
+    #[serde(default)]
+    pub state_diff: String,
+    /// Unified diff of the rendered files (cut at 256 KiB).
+    #[serde(default)]
+    pub rendered_diff: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,7 +370,10 @@ pub const REDACTED: &str = "<redacted>";
 
 /// Rendered files that carry executable configuration (the WAN monitor
 /// alert command); their contents never appear in remote diffs.
-const WITHHELD_FILES: &[&str] = &["etc/panoptikon-gw/wan-monitor.conf"];
+const WITHHELD_FILES: &[&str] = &[
+    "etc/panoptikon-gw/wan-monitor.conf",
+    "etc/panoptikon-gw/lan-monitor.conf",
+];
 
 /// The state as remote clients see it: the WAN monitor alert command (a
 /// root shell command that may hold a webhook credential) is replaced by
@@ -454,6 +467,12 @@ fn rendered_diff(rendered: &Path, root: &Path, changed: &[String]) -> String {
     out
 }
 
+/// An error message as a generation reason (one line, at most 500 chars).
+fn reason_text(msg: &str) -> String {
+    let one: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars().take(500).collect()
+}
+
 /// First lines of a state diff, for the generation list.
 fn summarize(diff: &str) -> String {
     let lines: Vec<&str> = diff.lines().collect();
@@ -540,7 +559,13 @@ impl Store {
             f.sync_all()?;
             self.share(&f)?;
         }
-        std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("renaming to {}", path.display()))
+            .and_then(|()| {
+                std::fs::File::open(dir)?
+                    .sync_all()
+                    .context("syncing store directory")
+            })
     }
 
     /// Mode 0640 and the API user's group (when it exists).
@@ -557,6 +582,13 @@ impl Store {
     #[cfg(not(unix))]
     fn share(&self, _f: &std::fs::File) -> Result<()> {
         Ok(())
+    }
+
+    /// The store's writer lock, for a raw CLI `apply`: a transaction is
+    /// only started while no store operation (apply, decision,
+    /// reconciliation) runs.
+    pub fn writer_lock(&self) -> Result<std::fs::File> {
+        self.lock()
     }
 
     /// Exclusive writer lock (one apply/confirm/rollback at a time, across
@@ -599,6 +631,29 @@ impl Store {
             None => Ok(None),
             Some(n) => Ok(Some((n, self.load_generation(n)?))),
         }
+    }
+
+    /// Read the settings of the apply generation that is active now.
+    pub fn serving_state(&self) -> Result<DesiredState> {
+        let active = apply::active_gen(&self.root).context("no active apply generation")?;
+        if let Some(p) = self.pending() {
+            if p.id.parse::<u64>().ok() == Some(active) {
+                return self.load_generation(p.generation);
+            }
+        }
+        let n = self
+            .current_generation()
+            .context("no registered desired state")?;
+        let meta = self.load_meta(n)?;
+        if meta
+            .transaction_id
+            .as_deref()
+            .and_then(|id| id.parse().ok())
+            != Some(active)
+        {
+            anyhow::bail!("active apply generation differs from the registered desired state");
+        }
+        self.load_generation(n)
     }
 
     pub fn pending(&self) -> Option<Pending> {
@@ -786,61 +841,66 @@ impl Store {
     /// interleaved with an apply, confirm or rollback.
     pub fn sync_locked(&self) -> Result<Option<Pending>> {
         let _lock = self.lock()?;
-        self.sync()
+        self.sync_under_writer_lock()
     }
 
     /// Resolve the pending transaction if its outcome is decided. Needs the
     /// apply state (root). Callers hold the store lock (see `sync_locked`).
     /// Returns the pending transaction still open.
-    fn sync(&self) -> Result<Option<Pending>> {
+    pub fn sync_under_writer_lock(&self) -> Result<Option<Pending>> {
         self.reshare();
         let Some(p) = self.pending() else {
             return Ok(None);
         };
-        let state = match apply::latest(&self.root) {
-            Some((tx, st)) if tx.id == p.id => st,
-            // The apply state no longer knows this transaction: it never
-            // got installed (e.g. arming failed after pending.json was
-            // written). Treat as failed.
-            _ => {
-                let mut m = self.load_meta(p.generation)?;
-                m.status = GenStatus::Failed;
-                self.save_meta(&m)?;
-                self.clear_pending_if(&p.id)?;
-                return Ok(None);
+        // Store transaction IDs name an immutable generation in apply.
+        // A record from the former file-backup implementation cannot name
+        // a generation in the new engine.
+        let n = p.id.parse::<u64>().ok();
+        let mut st = apply::read_state(&self.root)?;
+        if let Some(n) = n.filter(|n| st.pending == Some(*n)) {
+            let expired = st.boot_id != apply::boot_id()
+                || apply::uptime()
+                    >= st.deadline.unwrap_or_default()
+                        + if self.live() {
+                            apply::BACKSTOP_GRACE_SECS as f64
+                        } else {
+                            0.0
+                        };
+            if !expired {
+                return Ok(Some(p));
             }
-        };
-        let state = match state {
-            // Scratch roots have no watcher: emulate it at the deadline.
-            // On the live root this is only a late backstop (the watcher
-            // and the systemd timer act at deadline and deadline + 60 s).
-            TxState::Pending
-                if (!self.live() && now() >= p.deadline)
-                    || (self.live() && now() >= p.deadline + 120) =>
-            {
-                apply::guard(&self.root, &p.id)?;
-                apply::tx_state(&self.root, &p.id)
-            }
-            s => s,
-        };
-        match state {
-            TxState::Pending | TxState::RollingBack => Ok(Some(p)),
-            TxState::Confirmed => {
-                let mut m = self.load_meta(p.generation)?;
-                m.status = GenStatus::Confirmed;
-                self.save_meta(&m)?;
-                self.set_current(p.generation)?;
-                self.clear_pending_if(&p.id)?;
-                Ok(None)
-            }
-            TxState::RolledBack => {
-                let mut m = self.load_meta(p.generation)?;
-                m.status = GenStatus::RolledBack;
-                self.save_meta(&m)?;
-                self.clear_pending_if(&p.id)?;
-                Ok(None)
-            }
+            apply::guard(&self.root, n)?;
+            st = apply::read_state(&self.root)?;
         }
+        let mut m = self.load_meta(p.generation)?;
+        m.transaction_id = Some(p.id.clone());
+        m.deadline = Some(p.deadline);
+        if n.is_some() && st.confirmed == n {
+            m.status = GenStatus::Confirmed;
+            self.save_meta(&m)?;
+            self.set_current(p.generation)?;
+        } else {
+            if let Some(n) = n {
+                if st.restore.is_some() {
+                    apply::guard(&self.root, n)?;
+                }
+                m.status = GenStatus::RolledBack;
+                m.reason.get_or_insert_with(|| {
+                    if now() >= p.deadline {
+                        "confirm deadline expired".into()
+                    } else {
+                        "rolled back on the gateway".into()
+                    }
+                });
+            } else {
+                m.status = GenStatus::Failed;
+                m.reason
+                    .get_or_insert_with(|| "transaction uses the former apply format".into());
+            }
+            self.save_meta(&m)?;
+        }
+        self.clear_pending_if(&p.id)?;
+        Ok(None)
     }
 
     /// IPv4 addresses configured on the host. Live root: `ip -j -4 addr`
@@ -917,7 +977,7 @@ impl Store {
             files_changed: Vec::new(),
             rendered_diff: String::new(),
         };
-        if issues.has_errors() {
+        if !out.valid {
             return Ok(out);
         }
         let tmp = tempfile::Builder::new()
@@ -927,8 +987,9 @@ impl Store {
         let tree = tmp.path().join("rendered");
         let files = render::render(&state, None).map_err(|i| anyhow!(i.report()))?;
         render::write_tree(&files, &tree)?;
-        let plan = apply::plan(&tree, &self.root)?;
-        out.files_changed = plan.changed.iter().cloned().collect();
+        out.files_changed = apply::planned_changes(&tree, &self.root)?
+            .into_iter()
+            .collect();
         out.rendered_diff = rendered_diff(&tree, &self.root, &out.files_changed);
         Ok(out)
     }
@@ -936,7 +997,7 @@ impl Store {
     /// The single write path: validate -> render -> apply with a deadline.
     pub fn apply_state(&self, req: ApplyRequest, caller: &Caller) -> SResult<ApplyOutcome> {
         let _lock = self.lock()?;
-        if let Some(p) = self.sync()? {
+        if let Some(p) = self.sync_under_writer_lock()? {
             return self.refuse(
                 caller,
                 StoreError::new(
@@ -959,6 +1020,32 @@ impl Store {
             );
         }
         let current = self.current()?;
+        let applied = apply::read_state(&self.root)?;
+        if applied.pending.is_some() {
+            return self.refuse(
+                caller,
+                StoreError::new(
+                    409,
+                    "transaction_pending",
+                    "a local apply awaits its decision",
+                ),
+            );
+        }
+        let store_matches_active = if let Some((generation, _)) = &current {
+            let n = self
+                .load_meta(*generation)?
+                .transaction_id
+                .and_then(|id| id.parse::<u64>().ok());
+            n.is_some() && applied.confirmed == n && apply::active_gen(&self.root) == n
+        } else {
+            false
+        };
+        if req.enforce_protected && current.is_some() && !store_matches_active {
+            return self.refuse(
+                caller,
+                StoreError::new(409, "state_out_of_sync", "the active configuration was changed locally; register it with apply-state on the gateway"),
+            );
+        }
         let cur_etag = current.as_ref().map(|(_, s)| etag(s));
         if let Some(m) = &req.if_match {
             if !if_match_ok(m, cur_etag.as_deref()) {
@@ -1020,7 +1107,7 @@ impl Store {
             None => String::new(),
         };
         if let Some((n, c)) = &current {
-            if *c == state {
+            if store_matches_active && *c == state {
                 self.audit_result(caller, "unchanged", Some(*n), None, None);
                 return Ok(ApplyOutcome {
                     status: ApplyStatus::Unchanged,
@@ -1046,8 +1133,9 @@ impl Store {
             StoreError::new(422, "invalid_state", "render refused").with_details(i.errors)
         })?;
         render::write_tree(&files, &tree)?;
-        let plan = apply::plan(&tree, &self.root)?;
-        let files_changed: Vec<String> = plan.changed.iter().cloned().collect();
+        let files_changed: Vec<String> = apply::planned_changes(&tree, &self.root)?
+            .into_iter()
+            .collect();
         let rdiff = rendered_diff(&tree, &self.root, &files_changed);
 
         let generation = self.generation_numbers().last().copied().unwrap_or(0) + 1;
@@ -1064,6 +1152,7 @@ impl Store {
             status: GenStatus::Pending,
             etag: new_etag.clone(),
             summary: summarize(&state_diff),
+            reason: None,
         };
         self.write(
             &self.gen_path(generation),
@@ -1075,40 +1164,36 @@ impl Store {
             root: self.root.clone(),
             confirm_timeout: req.confirm_timeout,
             foreground: false,
-            no_guards: !self.live(),
         };
-        let result = apply::apply(&tree, &opts);
+        let result = apply::apply_state(&tree, &opts);
         let audit_diff = Some(state_diff.clone());
         match result {
-            Ok(apply::ApplyResult::NothingToDo) => {
-                meta.status = GenStatus::NoChange;
-                self.save_meta(&meta)?;
-                self.set_current(generation)?;
-                self.audit_result(caller, "no_change", Some(generation), None, audit_diff);
-                Ok(ApplyOutcome {
-                    status: ApplyStatus::NoChange,
-                    generation,
-                    etag: new_etag,
-                    transaction: None,
-                    state_diff,
-                    files_changed,
-                    rendered_diff: rdiff,
-                    warnings: issues.warnings,
-                })
-            }
-            Ok(apply::ApplyResult::Armed(id)) => {
-                let tx = apply::latest(&self.root)
-                    .map(|(t, _)| t)
-                    .filter(|t| t.id == id)
-                    .ok_or_else(|| anyhow!("transaction {id} vanished after apply"))?;
+            Ok(apply::ApplyResult::Armed(n)) => {
+                let id = n.to_string();
+                let installed = apply::read_state(&self.root)?;
+                if installed.pending != Some(n) || !installed.applied {
+                    meta.status = GenStatus::RolledBack;
+                    meta.reason = Some("transaction ended while apply was returning".into());
+                    self.save_meta(&meta)?;
+                    return self.refuse(caller, StoreError::new(409, "transaction_decided", "the gateway rolled the change back before it could be offered for confirmation"));
+                }
+                // The engine's deadline stays monotonic. Translate it into
+                // epoch seconds only for the browser countdown and audit.
+                let deadline = now().saturating_add(
+                    (installed.deadline.unwrap_or_default() - apply::uptime())
+                        .ceil()
+                        .max(0.0) as u64,
+                );
                 let pending = Pending {
                     id: id.clone(),
                     generation,
-                    created: tx.created,
-                    deadline: tx.deadline,
+                    created,
+                    deadline,
                     by: caller.by.clone(),
                     actor: caller.actor.clone(),
                     source: req.source,
+                    state_diff: state_diff.clone(),
+                    rendered_diff: rdiff.clone(),
                 };
                 let record = serde_json::to_vec_pretty(&pending)
                     .map_err(anyhow::Error::from)
@@ -1116,10 +1201,9 @@ impl Store {
                 if let Err(e) = record {
                     // Without its record the API could neither show nor
                     // decide this transaction: undo it now.
-                    let undo = apply::request_rollback(&self.root, Duration::from_secs(60));
+                    let undo = apply::rollback_generation(&self.root, Some(n));
                     meta.status = GenStatus::Failed;
                     meta.transaction_id = Some(id.clone());
-                    let _ = self.save_meta(&meta);
                     let msg = match &undo {
                         Ok(_) => format!(
                             "transaction {id} was installed but its record could not be written ({e:#}); it was rolled back"
@@ -1128,6 +1212,8 @@ impl Store {
                             "transaction {id} was installed but its record could not be written ({e:#}); the rollback failed too ({u:#}); its guards roll it back at the deadline"
                         ),
                     };
+                    meta.reason = Some(reason_text(&msg));
+                    let _ = self.save_meta(&meta);
                     self.audit_result(
                         caller,
                         "store_write_failed",
@@ -1140,7 +1226,7 @@ impl Store {
                     return Err(err);
                 }
                 meta.transaction_id = Some(id.clone());
-                meta.deadline = Some(tx.deadline);
+                meta.deadline = Some(deadline);
                 self.save_meta(&meta)?;
                 self.audit_result(caller, "pending", Some(generation), Some(id), audit_diff);
                 Ok(ApplyOutcome {
@@ -1158,10 +1244,11 @@ impl Store {
                 "unexpected apply result {other:?}"
             ))),
             Err(e) => {
-                meta.status = GenStatus::Failed;
-                let _ = self.save_meta(&meta);
                 let msg = format!("{e:#}");
-                let code = if msg.contains("still waiting for confirm") {
+                meta.status = GenStatus::Failed;
+                meta.reason = Some(reason_text(&msg));
+                let _ = self.save_meta(&meta);
+                let code = if msg.contains("is pending until its deadline") {
                     (409, "transaction_pending")
                 } else {
                     (502, "apply_failed")
@@ -1184,6 +1271,33 @@ impl Store {
         self.decide(Decision::Rollback, None, false, caller)
     }
 
+    /// Keep the CLI decision serialized with store and raw apply operations.
+    pub fn decide_cli(
+        &self,
+        what: Decision,
+        expected: Option<u64>,
+        caller: &Caller,
+    ) -> Result<String> {
+        let _lock = self.lock()?;
+        let had_store_pending = self.pending().is_some();
+        let pending = self.sync_under_writer_lock()?;
+        if had_store_pending || pending.is_some() {
+            let id = expected.map(|n| n.to_string());
+            let out = self.decide_under_lock(what, id.as_deref(), false, caller, pending)?;
+            return Ok(format!(
+                "transaction {} {}",
+                out.transaction_id,
+                out.status.replace('_', " ")
+            ));
+        }
+        let result = match what {
+            Decision::Confirm => apply::confirm(&self.root, expected),
+            Decision::Rollback => apply::rollback_generation(&self.root, expected),
+        };
+        self.audit_cli(caller, expected.map(|n| n.to_string()), &result);
+        result
+    }
+
     /// Confirm or roll back the pending transaction, under the store lock.
     ///
     /// `tx`: the transaction the caller reviewed; when given it must be the
@@ -1198,6 +1312,18 @@ impl Store {
         caller: &Caller,
     ) -> SResult<TxOutcome> {
         let _lock = self.lock()?;
+        let pending = self.sync_under_writer_lock()?;
+        self.decide_under_lock(what, tx, remote, caller, pending)
+    }
+
+    fn decide_under_lock(
+        &self,
+        what: Decision,
+        tx: Option<&str>,
+        remote: bool,
+        caller: &Caller,
+        pending: Option<Pending>,
+    ) -> SResult<TxOutcome> {
         if remote && tx.is_none() {
             return self.refuse(
                 caller,
@@ -1206,7 +1332,7 @@ impl Store {
                 ),
             );
         }
-        let Some(p) = self.sync()? else {
+        let Some(p) = pending else {
             return self.refuse(
                 caller,
                 StoreError::new(409, "no_pending_transaction", "no transaction is pending"),
@@ -1235,16 +1361,21 @@ impl Store {
                 ),
             );
         }
+        let n =
+            p.id.parse::<u64>()
+                .map_err(|e| StoreError::internal(e.into()))?;
         let (result, status) = match what {
-            Decision::Confirm => (apply::confirm(&self.root).map(|_| ()), "confirmed"),
+            // The validated id goes down to the apply layer, which refuses
+            // if another transaction became current in the meantime.
+            Decision::Confirm => (apply::confirm(&self.root, Some(n)).map(|_| ()), "confirmed"),
             Decision::Rollback => (
-                apply::request_rollback(&self.root, Duration::from_secs(60)).map(|_| ()),
+                apply::rollback_generation(&self.root, Some(n)).map(|_| ()),
                 "rolled_back",
             ),
         };
         if let Err(e) = result {
             let msg = format!("{e:#}");
-            let _ = self.sync();
+            let _ = self.sync_under_writer_lock();
             let e = match what {
                 Decision::Confirm => StoreError::new(409, "transaction_decided", msg),
                 Decision::Rollback if msg.contains("confirmed") => {
@@ -1254,7 +1385,17 @@ impl Store {
             };
             return self.refuse(caller, e);
         }
-        self.sync()?;
+        if what == Decision::Rollback {
+            if let Ok(mut m) = self.load_meta(p.generation) {
+                let who = match &caller.actor {
+                    Some(a) => format!("{a} ({})", caller.by),
+                    None => caller.by.clone(),
+                };
+                m.reason = Some(format!("rolled back by {who}"));
+                let _ = self.save_meta(&m);
+            }
+        }
+        self.sync_under_writer_lock()?;
         self.audit_result(caller, "ok", Some(p.generation), Some(p.id.clone()), None);
         Ok(TxOutcome {
             transaction_id: p.id,

@@ -897,12 +897,20 @@ async fn update_gateway_settings(
         };
         check.map_err(AppError::Validation)?;
     }
+    let mut tx = state.db.begin().await?;
     for (key, value) in fields {
         if let Some(v) = value.as_deref().map(str::trim) {
-            upsert_setting(state, key, v.trim_end_matches('/')).await?;
-            info!(setting = key, "Gateway API setting updated");
+            sqlx::query(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(key)
+            .bind(v.trim_end_matches('/'))
+            .execute(&mut *tx)
+            .await?;
         }
     }
+    tx.commit().await?;
+    info!("Gateway API settings updated");
     Ok(())
 }
 

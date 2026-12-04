@@ -8,6 +8,8 @@
  * `gateway/api/openapi.yaml`.
  */
 
+import { observeGatewayPending } from "@/lib/gateway/api";
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
 export const GATEWAY_BASE = `${API_BASE}/api/v1/gateway`;
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -292,6 +294,7 @@ export async function gatewayRequest<T>(
       }
       throw new GatewayError(401, "unauthorized", "Unauthorized");
     }
+    if (res.ok) observeGatewayPending(res.headers);
     const text = await res.text();
     let json: unknown = null;
     if (text) {
@@ -413,13 +416,6 @@ export async function restoreGatewayGeneration(
     60_000,
   );
 }
-
-/** Keep the pending transaction the operator reviewed (`PendingTransaction.id`). */
-export const confirmGatewayTransaction = async (transactionId: string) =>
-  (await post<TransactionOutcome>("/confirm", { transaction_id: transactionId }, undefined, 30_000)).data;
-/** Roll back the pending transaction the operator reviewed. */
-export const rollbackGatewayTransaction = async (transactionId: string) =>
-  (await post<TransactionOutcome>("/rollback", { transaction_id: transactionId }, undefined, 60_000)).data;
 
 export function fetchGatewayLogs(unit: LogUnit, lines: number, since?: string) {
   const q = new URLSearchParams({ unit, lines: String(lines) });

@@ -15,6 +15,7 @@ PROTECTED_IPS=" 10.99.0.1 10.99.0.10 10.99.0.11 10.99.0.12 10.99.0.13 10.99.0.14
 PTR_OWNED_IPS=" 10.99.0.1 10.99.0.10 10.99.0.11 10.99.0.12 10.99.0.13 10.99.0.14 10.99.0.150 10.99.0.160 10.99.0.20 10.99.0.30 10.99.0.40 10.99.0.41 10.99.0.60 "
 LAN_NET=174260224
 LAN_MASK=4294967040
+LEASES="/var/lib/misc/dnsmasq.leases"
 LOCK="/run/panoptikon-gw-dhcp-names.lock"
 
 log() { logger -t panoptikon-dhcp-event -- "$*"; }
@@ -55,14 +56,16 @@ case "$name" in
 esac
 if [ "${#name}" -gt 63 ]; then valid=0; fi
 if [ "$valid" = 1 ]; then
-	case "$PROTECTED_NAMES" in *" $name "*) log "not registering $name: name is configured statically"; exit 0 ;; esac
+	# A configured name is never registered, but the address's old records
+	# are still cleaned up below.
+	case "$PROTECTED_NAMES" in *" $name "*) log "not registering $name: name is configured statically"; valid=0 ;; esac
 fi
 fqdn="$name.$DOMAIN"
 ptr=1
 case "$PTR_OWNED_IPS" in *" $ip "*) ptr=0 ;; esac
 
-exec 9>"$LOCK"
-flock 9
+exec 9>"$LOCK" || { log "cannot open the lock"; exit 1; }
+flock -w 30 9 || { log "lock busy for 30 s; $action $ip not recorded"; exit 1; }
 
 if [ ! -f "$NAMES_FILE" ]; then
 	mkdir -p "${NAMES_FILE%/*}" || { log "cannot create ${NAMES_FILE%/*}"; exit 1; }
@@ -89,22 +92,22 @@ if [ "$action" != del ] && [ "$valid" = 1 ]; then
 	printf '\tlocal-data: "%s. A %s"\n' "$fqdn" "$ip" >> "$tmp"
 	[ "$ptr" = 1 ] && printf '\tlocal-data-ptr: "%s %s."\n' "$ip" "$fqdn" >> "$tmp"
 fi
-chmod 0644 "$tmp"
-mv -f "$tmp" "$NAMES_FILE"
+chmod 0644 "$tmp" || { rm -f "$tmp"; log "chmod failed"; exit 1; }
+mv -f "$tmp" "$NAMES_FILE" || { rm -f "$tmp"; log "publish failed"; exit 1; }
 
 for n in $stale; do
-	unbound-control -q local_data_remove "$n" || log "unbound-control remove $n failed"
+	timeout 10 unbound-control -q local_data_remove "$n" || log "unbound-control remove $n failed"
 done
 if [ "$ptr" = 1 ]; then
-	unbound-control -q local_data_remove "$rev" || log "unbound-control remove $rev failed"
+	timeout 10 unbound-control -q local_data_remove "$rev" || log "unbound-control remove $rev failed"
 fi
 if [ "$valid" = 1 ]; then
-	unbound-control -q local_data_remove "$fqdn." || log "unbound-control remove $fqdn failed"
+	timeout 10 unbound-control -q local_data_remove "$fqdn." || log "unbound-control remove $fqdn failed"
 fi
 if [ "$action" != del ] && [ "$valid" = 1 ]; then
-	unbound-control -q local_data "$fqdn. A $ip" || log "unbound-control add $fqdn failed"
+	timeout 10 unbound-control -q local_data "$fqdn. A $ip" || log "unbound-control add $fqdn failed"
 	if [ "$ptr" = 1 ]; then
-		unbound-control -q local_data "$rev PTR $fqdn." || log "unbound-control add PTR $ip failed"
+		timeout 10 unbound-control -q local_data "$rev PTR $fqdn." || log "unbound-control add PTR $ip failed"
 	fi
 	log "$action: $fqdn -> $ip"
 else

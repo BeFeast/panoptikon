@@ -1,5 +1,5 @@
 import { test, expect, login } from "../../e2e/fixtures";
-import { installGatewayMock, WAN_IP, WAN_PEER } from "../../e2e/gateway-mock";
+import { installGatewayMock, WAN_IP, WAN_PEER } from "../../e2e/gateway-management-mock";
 
 /**
  * Gateway management pages against the in-memory gateway mock behind
@@ -105,6 +105,28 @@ test.describe("Gateway management", () => {
     await page.screenshot({ path: "tests/screenshots/gateway-firewall.png", fullPage: true });
   });
 
+  test("dashboard status discovers a pending transaction before history is available", async ({ page }) => {
+    await installGatewayMock(page, { cliPending: true });
+    await login(page);
+    let release = () => {};
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/api/v1/gateway/transactions?*", async (route) => {
+      await blocked;
+      await route.fallback();
+    });
+    const pending = page.getByTestId("gateway-tx-banner");
+    try {
+      await page.goto("/gateway");
+      await expect(pending).toHaveAttribute("data-state", "checking");
+      await expect(pending.getByRole("button", { name: "Confirm", exact: true })).toHaveCount(0);
+      await page.screenshot({ path: "tests/screenshots/gateway-dashboard-pending-header.png", fullPage: true });
+    } finally {
+      release();
+    }
+    await expect(pending).toHaveAttribute("data-state", "pending-local");
+    await expect(page.getByTestId("gateway-tx-countdown")).toBeVisible();
+  });
+
   test("history: diff, restore a generation, then confirm the pending change", async ({ page }) => {
     const mock = await installGatewayMock(page);
     await login(page);
@@ -123,18 +145,21 @@ test.describe("Gateway management", () => {
     await expect(page.getByRole("alertdialog")).toContainText("Restore generation 2?");
     await page.getByRole("button", { name: "Restore and apply" }).click();
 
-    const pending = page.getByTestId("gateway-pending");
+    const pending = page.getByTestId("gateway-tx-banner");
     await expect(pending).toBeVisible();
-    await expect(pending).toContainText("Generation 4 is applied and waits for confirmation");
-    await expect(page.getByTestId("gateway-pending-countdown")).toContainText("m");
+    await expect(pending).toHaveAttribute("data-state", "pending");
+    await expect(pending).toContainText("generation 4");
+    await expect(page.getByTestId("gateway-tx-countdown")).toHaveText(/^\d{2}:\d{2}$/);
     await expect(page.getByTestId("gw-gen-4")).toContainText("pending");
     await expect(page.getByTestId("gw-gen-4")).toContainText("restore of gen 2");
     const restoreCall = mock.calls.find((c) => c.path.startsWith("/generations/2/restore"));
     expect(restoreCall?.headers["if-match"]).toBe('"etag-3"');
     await page.screenshot({ path: "tests/screenshots/gateway-history-pending.png", fullPage: true });
 
-    await pending.getByRole("button", { name: "Keep changes" }).click();
-    await expect(pending).toBeHidden();
+    await page.reload();
+    await expect(pending).toHaveAttribute("data-state", "pending");
+    await pending.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(pending).toHaveAttribute("data-state", "confirmed");
     await expect(page.getByTestId("gw-gen-4")).toContainText("current");
     await expect(page.getByTestId("gw-gen-4")).toContainText("confirmed");
     expect(mock.confirms).toBe(1);
@@ -148,11 +173,11 @@ test.describe("Gateway management", () => {
     await login(page);
     await page.goto("/gateway/history");
 
-    const pending = page.getByTestId("gateway-pending");
+    const pending = page.getByTestId("gateway-tx-banner");
     await expect(pending).toBeVisible({ timeout: 15000 });
-    await expect(pending).toContainText("transaction tx-cli-4");
-    await expect(page.getByTestId("gateway-pending-local")).toContainText("decide it there");
-    await expect(pending.getByRole("button", { name: "Keep changes" })).toHaveCount(0);
+    await expect(pending).toHaveAttribute("data-state", "pending-local");
+    await expect(pending).toContainText("decide there");
+    await expect(pending.getByRole("button", { name: "Confirm", exact: true })).toHaveCount(0);
     await expect(pending.getByRole("button", { name: "Roll back" })).toHaveCount(0);
     // Restore stays disabled while anything is pending.
     await expect(page.getByTestId("gw-gen-2").getByRole("button", { name: "Restore" })).toBeDisabled();
@@ -181,7 +206,7 @@ test.describe("Gateway management", () => {
     const problem = page.getByTestId("gw-restore-problem");
     await expect(problem).toContainText("Restore of generation 2 was rolled back");
     await expect(problem).toContainText("already rolled it back; nothing changed");
-    await expect(page.getByTestId("gateway-pending")).toHaveCount(0);
+    await expect(page.getByTestId("gateway-tx-banner")).toHaveCount(0);
     await expect(page.getByTestId("gw-gen-3")).toContainText("current");
     await page.screenshot({ path: "tests/screenshots/gateway-history-store-write-failed.png", fullPage: true });
   });

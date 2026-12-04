@@ -3,7 +3,7 @@
 # Replaces .github/workflows/ci.yml. Same coverage, Forgejo-native mechanics:
 #
 #   rust      fmt, clippy, release build, unit + integration tests, and the Caddy
-#             integration suite (C-01..C-24) against a real Caddy 2.11.x with the
+#             integration suite (C-01..C-38) against a real Caddy 2.11.x with the
 #             cloudflare DNS module; gateway renderer tests plus the rendered
 #             golden config checked by unbound-checkconf, nft -c and dnsmasq
 #             --test. Publishes the release binary as an artifact.
@@ -134,10 +134,26 @@ jobs:
             | sh -s -- -y --no-modify-path --profile minimal \
                 --default-toolchain "$RUST_TOOLCHAIN" -c clippy -c rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustc" --version | tee /tmp/rustc-version.txt
-          "$HOME/.cargo/bin/cargo" --version
-          grep -q "^rustc $RUST_TOOLCHAIN " /tmp/rustc-version.txt \
+          "$HOME/.cargo/bin/rustc" --version --verbose | tee /tmp/rustc-version.txt
+          "$HOME/.cargo/bin/cargo" --version --verbose | tee /tmp/cargo-version.txt
+          grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/rustc-version.txt \
             || { echo "expected rustc $RUST_TOOLCHAIN" >&2; exit 1; }
+          grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/cargo-version.txt \
+            || { echo "expected cargo $RUST_TOOLCHAIN" >&2; exit 1; }
+
+      - name: Check Docker Rust toolchain pin
+        run: |
+          set -euo pipefail
+          mapfile -t docker_toolchains < <(
+            sed -nE 's/^[[:space:]]*ARG[[:space:]]+RUST_TOOLCHAIN=([^[:space:]#]+)([[:space:]]*#.*)?$/\1/p' Dockerfile
+          )
+          if (( ${#docker_toolchains[@]} != 1 )); then
+            echo "expected exactly one defaulted RUST_TOOLCHAIN ARG in Dockerfile; found ${#docker_toolchains[@]}" >&2
+            exit 1
+          fi
+          docker_toolchain=${docker_toolchains[0]}
+          test "$docker_toolchain" = "$RUST_TOOLCHAIN" \
+            || { echo "Dockerfile uses Rust $docker_toolchain; CI uses $RUST_TOOLCHAIN" >&2; exit 1; }
 
       # ~/.cargo/bin is intentionally NOT cached: rustup just installed the
       # proxies there and a restored copy would clobber them. The cache is
@@ -270,8 +286,20 @@ jobs:
           # executes each step with docker exec, and a background child that
           # keeps the step's stdout/stderr open would hang the step, hence
           # nohup + redirecting every fd. Nothing kills it when the shell exits.
+          # Panoptikon now pushes the WHOLE config with POST /load, including a
+          # DNS-01 issuer that references {env.CLOUDFLARE_API_TOKEN}. The
+          # cloudflare module rejects a malformed token at provision time (an
+          # empty or short value fails /load), so a dummy with the right shape
+          # is exported. ACME itself points at an unroutable CA in the tests:
+          # nothing ever reaches Cloudflare or Let's Encrypt.
+          # The suite also binds :80, :443 (proxy servers), 127.0.0.1:2029
+          # (admin gate) and :8099 (seed server); fail fast if any is busy.
+          if command -v ss >/dev/null 2>&1 && ss -ltn '( sport = :80 or sport = :443 or sport = :2019 or sport = :2029 or sport = :8099 )' | tail -n +2 | grep -q .; then
+            echo 'port 80/443/2019/2029/8099 busy on runner'; ss -ltnp; exit 1
+          fi
           echo '{"admin":{"listen":"127.0.0.1:2019"}}' > /tmp/caddy-test.json
-          nohup "$CADDY" run --config /tmp/caddy-test.json \
+          CLOUDFLARE_API_TOKEN=ci0dummy0token0for0panoptikon0ci0000000 \
+            nohup "$CADDY" run --config /tmp/caddy-test.json \
             > /tmp/caddy.log 2>&1 < /dev/null &
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:2019/config/ > /dev/null 2>&1; then

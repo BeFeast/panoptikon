@@ -440,7 +440,57 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
+    // These routes expose gateway management or control who can use it.
+    // The general API CORS layer mirrors Origin, including sibling domains.
+    let path = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1")
+        .unwrap_or(req.uri().path());
+    if (path == "/gateway"
+        || path.starts_with("/gateway/")
+        || path == "/settings"
+        || path == "/users"
+        || path.starts_with("/users/"))
+        && !same_origin_browser_request(&req)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden_origin", "message": "Use the Controller origin for this request"})),
+        ).into_response();
+    }
+
     next.run(req).await
+}
+
+fn same_origin_browser_request(req: &Request) -> bool {
+    let headers = req.headers();
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return false;
+    }
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        // CLI callers and same-origin browser GETs may send neither header.
+        return true;
+    };
+    let authority = headers
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let origin = origin
+        .to_str()
+        .ok()
+        .and_then(|s| s.parse::<axum::http::Uri>().ok());
+    origin.is_some_and(|origin| {
+        matches!(origin.scheme_str(), Some("http" | "https"))
+            && origin.path_and_query().is_none_or(|pq| pq.as_str() == "/")
+            && origin
+                .authority()
+                .zip(authority)
+                .is_some_and(|(a, host)| a.as_str().eq_ignore_ascii_case(host))
+    })
 }
 
 /// User behind a valid session.

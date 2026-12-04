@@ -1,0 +1,119 @@
+# Build-only validation for the source Docker/Compose distribution path.
+#
+# Container images are not published: docker-compose.yml intentionally builds
+# from this repository. The isolated ubuntu-latest runner has no Docker socket,
+# so this gate uses the Docker-capable heavy runner. Fork pull requests are
+# skipped because checking out untrusted Dockerfiles on a host runner is unsafe.
+name: Docker build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .dockerignore
+      - .forgejo/workflows/ci.yml
+      - .forgejo/workflows/docker.yml
+      - Cargo.lock
+      - Cargo.toml
+      - Dockerfile
+      - agent/**
+      - docker-compose.yml
+      - docker-entrypoint.sh
+      - server/**
+      - web/**
+  pull_request:
+    branches: [main]
+    paths:
+      - .dockerignore
+      - .forgejo/workflows/ci.yml
+      - .forgejo/workflows/docker.yml
+      - Cargo.lock
+      - Cargo.toml
+      - Dockerfile
+      - agent/**
+      - docker-compose.yml
+      - docker-entrypoint.sh
+      - server/**
+      - web/**
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BUILDX_VERSION: v0.37.0
+  BUILDX_LINUX_AMD64_SHA256: ae43fa08c796b44efc86d7a63c55f73f7c35f3101188dea7bf93bcd6f99577ba
+  BINFMT_IMAGE: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+  BUILDKIT_IMAGE: moby/buildkit:v0.33.0@sha256:6c2fa84a6b61ccd72899dde4239f8d5717f05f9a8ca6f3cad185fb1a95a94de3
+
+jobs:
+  docker:
+    name: Build linux/amd64 and linux/arm64
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: heavy
+    timeout-minutes: 180
+    steps:
+      - name: Check out repository
+        uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install pinned Docker Buildx
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64 \
+            || { echo "the pinned Buildx binary requires an x86_64 runner" >&2; exit 1; }
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          plugin="$DOCKER_CONFIG/cli-plugins/docker-buildx"
+          mkdir -p "$(dirname "$plugin")"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/docker/buildx/releases/download/$BUILDX_VERSION/buildx-$BUILDX_VERSION.linux-amd64" \
+            -o "$plugin"
+          echo "$BUILDX_LINUX_AMD64_SHA256  $plugin" | sha256sum -c -
+          chmod 0755 "$plugin"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          docker buildx version
+
+      - name: Register arm64 emulation
+        run: |
+          set -euo pipefail
+          docker version
+          if [[ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]]; then
+            docker run --privileged --rm "$BINFMT_IMAGE" --install arm64
+          fi
+          test -e /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: Create pinned BuildKit builder
+        run: |
+          set -euo pipefail
+          builder="panoptikon-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
+          echo "BUILDER_NAME=$builder" >> "$GITHUB_ENV"
+          docker buildx create \
+            --name "$builder" \
+            --driver docker-container \
+            --driver-opt "image=$BUILDKIT_IMAGE" \
+            --use
+          docker buildx inspect --bootstrap "$builder"
+
+      - name: Build both Linux architectures
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --builder "$BUILDER_NAME" \
+            --platform linux/amd64,linux/arm64 \
+            --output type=cacheonly \
+            --progress plain \
+            .
+
+      # binfmt registrations are host-global across heavy-runner jobs. Leave
+      # the shared, idempotently installed handler in place: unregistering it
+      # here can break another job that is still using arm64 emulation.
+      - name: Remove temporary builder
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -n "${BUILDER_NAME:-}" ]]; then
+            docker buildx rm "$BUILDER_NAME" || true
+          fi

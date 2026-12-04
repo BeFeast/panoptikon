@@ -21,7 +21,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { GatewayCard, GatewayHeader, HealthBadge, TableSkeleton } from "@/components/gateway/common";
-import { PendingTransactionBanner } from "@/components/gateway/PendingTransactionBanner";
+import { useGatewayTx } from "@/components/gateway/GatewayTxProvider";
 import { useApiFetch } from "@/hooks/useApiFetch";
 import {
   fetchGatewayDesiredState,
@@ -66,6 +66,7 @@ export default function GatewayHistoryPage() {
     () => fetchGatewayTransactions(100),
     { refreshInterval: 10_000 },
   );
+  const { editLock, trackApplyResult, refresh: refreshPending } = useGatewayTx();
   const [diffFor, setDiffFor] = useState<GenerationRecord | null>(null);
   const [restoreFor, setRestoreFor] = useState<GenerationRecord | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -99,7 +100,7 @@ export default function GatewayHistoryPage() {
   };
 
   const restore = async () => {
-    if (!restoreFor || !data) return;
+    if (!restoreFor || !data || editLock) return;
     if (!data.etag) {
       toast.error("The current state has no ETag; reload and try again");
       return;
@@ -108,15 +109,10 @@ export default function GatewayHistoryPage() {
     setRestoreProblem(null);
     try {
       const res = await restoreGatewayGeneration(restoreFor.generation, data.etag, CONFIRM_TIMEOUT_SECS);
-      if (res.data.status === "pending") {
-        toast.message(`Generation ${restoreFor.generation} applied as ${res.data.generation}; confirm to keep it`);
-      } else if (res.data.status === "no_change") {
-        toast.success(`Recorded as generation ${res.data.generation}; the rendered files did not change`);
-      } else {
-        toast.message("Nothing to do: that is the current state");
-      }
+      trackApplyResult(res.data, `Restore of generation ${restoreFor.generation}`);
       setRestoreFor(null);
     } catch (e) {
+      void refreshPending();
       if (isGatewayError(e, "store_write_failed")) {
         // 502 after an apply: the gateway restored the previous files itself.
         setRestoreProblem(
@@ -152,7 +148,6 @@ export default function GatewayHistoryPage() {
           }
         />
 
-        {data && <PendingTransactionBanner pending={data.pending} onDone={() => void mutate()} />}
         {restoreProblem && (
           <div
             role="alert"
@@ -235,7 +230,7 @@ export default function GatewayHistoryPage() {
                             size="sm"
                             variant="outline"
                             className="border-mesh-border-strong"
-                            disabled={g.current || !!data.pending || g.status === "pending"}
+                            disabled={g.current || Boolean(editLock) || !!data.pending || g.status === "pending"}
                             onClick={() => setRestoreFor(g)}
                           >
                             Restore
@@ -274,7 +269,7 @@ export default function GatewayHistoryPage() {
                 e.preventDefault();
                 void restore();
               }}
-              disabled={restoring}
+              disabled={restoring || Boolean(editLock)}
             >
               {restoring ? "Applying…" : "Restore and apply"}
             </AlertDialogAction>

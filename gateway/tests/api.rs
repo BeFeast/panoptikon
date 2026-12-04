@@ -1258,6 +1258,281 @@ fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
         before,
         "the installed change was rolled back"
     );
-    let (tx, st) = panoptikon_gw::apply::latest(&root).unwrap();
-    assert_eq!(st, panoptikon_gw::apply::TxState::RolledBack, "{}", tx.id);
+    let applied = panoptikon_gw::apply::read_state(&root).unwrap();
+    assert_eq!(applied.pending, None);
+    assert_eq!(applied.confirmed, panoptikon_gw::apply::active_gen(&root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_only_edits_also_need_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut state = bootstrap(&root);
+    state.dns.host_overrides[0].description = Some("Label !".into());
+    cli_apply(&root, state).unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+
+    let server = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let b = &server.base;
+    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
+    let etag = r.headers()["etag"].clone();
+    let mut state: Value = r.json().await.unwrap();
+    state["dns"]["host_overrides"][0]["description"] = json!("Label ?");
+    let (code, result) = json_of(
+        c.put(format!("{b}/desired-state"))
+            .header("if-match", etag)
+            .json(&state)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202, "{result}");
+    assert_eq!(result["files_changed"], json!([]));
+    let st = Store::new(&root);
+    assert_eq!(st.current_generation(), Some(2));
+    assert_eq!(decide(&c, b, "rollback").await.0, 200);
+    assert_eq!(st.current_generation(), Some(2));
+    assert_eq!(
+        st.current().unwrap().unwrap().1.dns.host_overrides[0]
+            .description
+            .as_deref(),
+        Some("Label !")
+    );
+}
+
+/// Review r2 of #945, finding 1: a raw CLI `apply` starts only under the
+/// store lock, so it never interleaves with a store decision.
+#[test]
+fn r2_raw_apply_waits_for_the_store_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let tree = tmp.path().join("tree");
+    panoptikon_gw::render::write_tree(
+        &panoptikon_gw::render::render(&merged_fixture(), None).unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let dir = root.join(store::STORE_REL);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_panoptikon-gw"))
+        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&tree)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let installed = root.join("etc/dnsmasq.d/panoptikon-dhcp.conf").exists();
+    if installed {
+        let _ = child.kill();
+    }
+    assert!(
+        !installed,
+        "raw apply installed while the store lock was held"
+    );
+    drop(lock);
+    for _ in 0..100 {
+        if root.join("etc/dnsmasq.d/panoptikon-dhcp.conf").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let st = std::process::Command::new(env!("CARGO_BIN_EXE_panoptikon-gw"))
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(child.wait().unwrap().success());
+}
+
+/// Review r2 of #945, finding 2: outbound edits need a concrete strong ETag
+/// (no wildcard), and the outbound list carries the ETag of its snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_outbound_needs_a_concrete_etag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let r = c.get(format!("{b}/nat/outbound")).send().await.unwrap();
+    let tag = r
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string())
+        .expect("outbound list has an ETag");
+    let state_tag = c
+        .get(format!("{b}/desired-state"))
+        .send()
+        .await
+        .unwrap()
+        .headers()["etag"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(tag, state_tag);
+    let out: Value = r.json().await.unwrap();
+    let m = out["mappings"][0].clone();
+    for bad in ["*", &format!("W/{tag}"), &format!("{tag}, *")] {
+        let (code, v) = json_of(
+            c.put(format!("{b}/nat/outbound/0"))
+                .header("If-Match", bad)
+                .json(&m)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 428, "If-Match {bad}: {v}");
+    }
+    assert!(Store::new(&root).pending().is_none());
+    let (code, v) = json_of(
+        c.put(format!("{b}/nat/outbound/0"))
+            .header("If-Match", &tag)
+            .json(&m)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(code == 200 || code == 202, "{v}");
+}
+
+/// UI-B (#948): `Status.wan.mtu` and `Status.wan.connected_since`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reports_wan_mtu_and_session_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let net = root.join("sys/class/net/ppp0");
+    std::fs::create_dir_all(net.join("statistics")).unwrap();
+    std::fs::write(net.join("operstate"), "unknown\n").unwrap();
+    std::fs::write(net.join("mtu"), "1492\n").unwrap();
+    std::fs::create_dir_all(root.join("run/panoptikon-gw")).unwrap();
+    std::fs::write(root.join("run/panoptikon-gw/wan-up"), "1796299200\n").unwrap();
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let (_, v) = json_of(c.get(format!("{}/status", srv.base)).send().await.unwrap()).await;
+    assert_eq!(v["wan"]["link_up"], true, "{v}");
+    assert_eq!(v["wan"]["mtu"], 1492);
+    assert_eq!(v["wan"]["connected_since"], 1796299200u64);
+    // Link down: no session start, MTU still read.
+    std::fs::write(net.join("operstate"), "down\n").unwrap();
+    let (_, v) = json_of(c.get(format!("{}/status", srv.base)).send().await.unwrap()).await;
+    assert_eq!(v["wan"]["connected_since"], Value::Null);
+    assert_eq!(v["wan"]["mtu"], 1492);
+}
+
+/// UI-A (#951): a pending transaction carries its diffs, generations say
+/// why they ended, and list GETs show the installed (pending) state with a
+/// marker while `GET /desired-state` stays on the confirmed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_views_diffs_and_reasons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let (code, v) = json_of(
+        c.post(format!("{b}/dns/hosts?confirm_timeout=600"))
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({"host": "pend", "domain": "example.test", "ips": ["10.99.0.95"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202, "{v}");
+    let tx = v["transaction"]["id"].as_str().unwrap().to_string();
+
+    // The pending transaction carries its diffs (also after a reload).
+    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
+    assert_eq!(l["pending"]["id"], tx.as_str());
+    assert!(
+        l["pending"]["state_diff"]
+            .as_str()
+            .unwrap()
+            .contains("pend.example.test"),
+        "{l}"
+    );
+    assert!(l["pending"]["rendered_diff"]
+        .as_str()
+        .unwrap()
+        .contains("local-data: \"pend.example.test. A 10.99.0.95\""));
+
+    // Lists show the installed (pending) state, marked.
+    let r = c.get(format!("{b}/dns/hosts")).send().await.unwrap();
+    assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str());
+    assert_eq!(r.headers()["x-panoptikon-generation"], "2");
+    let hosts: Value = r.json().await.unwrap();
+    assert!(hosts.to_string().contains("pend"), "{hosts}");
+    for path in [
+        "dhcp/reservations",
+        "nat/forwards",
+        "nat/outbound",
+        "dns/zones",
+        "dns/settings",
+        "dhcp/scope",
+        "dns/domain-overrides",
+    ] {
+        let r = c.get(format!("{b}/{path}")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str(), "{path}");
+    }
+    // The desired state stays the confirmed one (If-Match base), marked.
+    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
+    assert_eq!(r.headers()["x-panoptikon-generation"], "1");
+    assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str());
+    assert!(!r.text().await.unwrap().contains("pend.example.test"));
+
+    // Rolled back by an operator: the reason names them.
+    let (code, _) = decide(&c, b, "rollback").await;
+    assert_eq!(code, 200);
+    let r = c.get(format!("{b}/dns/hosts")).send().await.unwrap();
+    assert!(r.headers().get("x-panoptikon-pending").is_none());
+    assert!(!r.text().await.unwrap().contains("pend"));
+    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
+    let g = &l["generations"][0];
+    assert_eq!(g["status"], "rolled_back");
+    let reason = g["reason"].as_str().unwrap_or_default();
+    assert!(reason.starts_with("rolled back by"), "{g}");
+    assert!(reason.contains(CN), "{g}");
+
+    // Not confirmed in time: the reason says so.
+    let (code, _) = json_of(
+        c.post(format!("{b}/dns/hosts?confirm_timeout=10"))
+            .json(&json!({"host": "late", "domain": "example.test", "ips": ["10.99.0.96"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
+    let g = &l["generations"][0];
+    assert_eq!(g["status"], "rolled_back", "{l}");
+    assert_eq!(g["reason"], "confirm deadline expired");
+    // Confirmed generations have no reason.
+    assert_eq!(l["generations"][2]["reason"], Value::Null, "{l}");
 }

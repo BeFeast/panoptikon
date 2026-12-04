@@ -7,6 +7,7 @@ import { PageTransition } from "@/components/PageTransition";
 import { ErrorState } from "@/components/ErrorState";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useGatewayTx } from "@/components/gateway/GatewayTxProvider";
 import {
   CommandOutput,
   GatewayCard,
@@ -28,10 +29,12 @@ export default function GatewayDdnsPage() {
   const { data, error, isLoading, mutate } = useApiFetch<DdnsStatus>("gateway:ddns", fetchGatewayDdns, {
     refreshInterval: 30_000,
   });
+  const { editLock, refresh: refreshPending } = useGatewayTx();
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<CommandResult | null>(null);
 
   const forceUpdate = async () => {
+    if (editLock) return;
     setRunning(true);
     try {
       const r = await forceGatewayDdnsUpdate();
@@ -40,6 +43,7 @@ export default function GatewayDdnsPage() {
       else toast.error(`DDNS update failed (exit ${r.exit_code ?? "timeout"})`);
       void mutate();
     } catch (e) {
+      void refreshPending();
       if (e instanceof GatewayError && e.status === 404) toast.error("No DDNS record is configured");
       else toast.error(`DDNS update failed: ${gatewayErrorMessage(e)}`);
     } finally {
@@ -56,7 +60,7 @@ export default function GatewayDdnsPage() {
           onRefresh={() => void mutate()}
           refreshing={isLoading}
           actions={
-            <Button size="sm" onClick={forceUpdate} disabled={running || !data || data.records.length === 0}>
+            <Button size="sm" onClick={forceUpdate} disabled={running || Boolean(editLock) || !data || data.records.length === 0}>
               <RefreshCcw className={running ? "h-4 w-4 animate-spin motion-reduce:animate-none" : "h-4 w-4"} />
               {running ? "Updating…" : "Force update"}
             </Button>

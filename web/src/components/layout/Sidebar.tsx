@@ -22,7 +22,6 @@ import {
   LogOut,
   MonitorSmartphone,
   Network,
-  RadioTower,
   Router,
   ScrollText,
   Search as SearchIcon,
@@ -84,19 +83,6 @@ export const navGroups: NavGroup[] = [
     ],
   },
   {
-    key: "gateway",
-    label: "Gateway",
-    items: [
-      { href: "/gateway", label: "Status", icon: RadioTower, exact: true },
-      { href: "/gateway/firewall", label: "Firewall", icon: BrickWall },
-      { href: "/gateway/ddns", label: "Dynamic DNS", icon: Globe2 },
-      { href: "/gateway/history", label: "Config history", icon: History },
-      { href: "/gateway/diagnostics", label: "Diagnostics", icon: Stethoscope },
-      { href: "/gateway/logs", label: "Logs", icon: ScrollText },
-      { href: "/gateway/services", label: "Gateway services", icon: Server },
-    ],
-  },
-  {
     key: "network",
     label: "Network",
     items: [
@@ -106,6 +92,22 @@ export const navGroups: NavGroup[] = [
       { href: "/qos", label: "QoS", icon: Gauge },
       { href: "/nat", label: "NAT", icon: ArrowRightLeft },
       { href: "/traffic", label: "Traffic", icon: Activity },
+    ],
+  },
+  {
+    key: "gateway",
+    label: "Gateway",
+    items: [
+      { href: "/gateway", label: "Overview", icon: Router, exact: true },
+      { href: "/gateway/dns", label: "DNS", icon: Globe },
+      { href: "/gateway/dhcp", label: "DHCP", icon: Network },
+      { href: "/gateway/port-forwards", label: "Port forwards", icon: ArrowRightLeft },
+      { href: "/gateway/firewall", label: "Firewall", icon: BrickWall },
+      { href: "/gateway/ddns", label: "Dynamic DNS", icon: Globe2 },
+      { href: "/gateway/history", label: "Config history", icon: History },
+      { href: "/gateway/diagnostics", label: "Diagnostics", icon: Stethoscope },
+      { href: "/gateway/logs", label: "Logs", icon: ScrollText },
+      { href: "/gateway/services", label: "Gateway services", icon: Server },
     ],
   },
   {

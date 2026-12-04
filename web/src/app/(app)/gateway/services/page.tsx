@@ -17,6 +17,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { useGatewayTx } from "@/components/gateway/GatewayTxProvider";
 import {
   CommandOutput,
   GatewayCard,
@@ -58,12 +59,13 @@ const isRestartable = (name: string): name is RestartableService =>
 
 export default function GatewayServicesPage() {
   const { status, error, isLoading, mutate } = useGatewayStatus(5000);
+  const { editLock, refresh: refreshPending } = useGatewayTx();
   const [target, setTarget] = useState<RestartableService | null>(null);
   const [busy, setBusy] = useState(false);
   const [last, setLast] = useState<{ name: string; result: CommandResult } | null>(null);
 
   const restart = async () => {
-    if (!target) return;
+    if (!target || editLock) return;
     setBusy(true);
     try {
       const result = await restartGatewayService(target);
@@ -71,6 +73,7 @@ export default function GatewayServicesPage() {
       if (result.exit_code === 0 && !result.timed_out) toast.success(`${target} restarted`);
       else toast.error(`${target} restart failed (exit ${result.exit_code ?? "timeout"})`);
     } catch (e) {
+      void refreshPending();
       if (e instanceof GatewayError && e.status === 409) {
         toast.error("A configuration change is pending; confirm or roll it back first");
       } else {
@@ -124,7 +127,7 @@ export default function GatewayServicesPage() {
                             variant="outline"
                             className="border-mesh-border-strong"
                             onClick={() => setTarget(s.name as RestartableService)}
-                            disabled={busy}
+                            disabled={busy || Boolean(editLock)}
                             aria-label={`Restart ${s.name}`}
                           >
                             <RotateCw className="h-4 w-4" /> Restart
@@ -163,7 +166,7 @@ export default function GatewayServicesPage() {
                 e.preventDefault();
                 void restart();
               }}
-              disabled={busy}
+              disabled={busy || Boolean(editLock)}
             >
               {busy ? "Restarting…" : "Restart"}
             </AlertDialogAction>

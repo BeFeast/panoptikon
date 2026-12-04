@@ -26,7 +26,6 @@ import {
   useGatewayStatus,
   useNow,
 } from "@/components/gateway/common";
-import { PendingTransactionBanner } from "@/components/gateway/PendingTransactionBanner";
 import { useApiFetch } from "@/hooks/useApiFetch";
 import {
   fetchGatewayDdns,
@@ -84,7 +83,6 @@ export default function GatewayDashboardPage() {
           refreshing={isLoading}
         />
 
-        {status && <PendingTransactionBanner pending={status.pending} onDone={refresh} />}
         {status && <WanAlert status={status} />}
         {error && status && (
           <p className="rounded-md border border-[#fb7185]/30 bg-[#fb7185]/5 px-3 py-2 text-sm text-[#fb7185]">

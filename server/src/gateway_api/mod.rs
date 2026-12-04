@@ -54,6 +54,7 @@ pub fn encode_actor(name: &str) -> String {
 }
 /// Header with the generation number of the current desired state.
 pub const GENERATION_HEADER: &str = "x-panoptikon-generation";
+pub const PENDING_HEADER: &str = "x-panoptikon-pending";
 
 /// Connection settings of the gateway API, as stored in the settings table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -93,14 +94,6 @@ fn non_empty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-async fn setting(db: &sqlx::SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
-    let v: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(key)
-        .fetch_optional(db)
-        .await?;
-    Ok(non_empty(v))
-}
-
 /// `https://` always; plain `http://` only in this crate's unit tests.
 fn scheme_allowed(url: &str) -> bool {
     url.starts_with("https://") || (cfg!(test) && url.starts_with("http://"))
@@ -109,14 +102,23 @@ fn scheme_allowed(url: &str) -> bool {
 impl GatewaySettings {
     /// Read the settings; `None` when no gateway URL is set.
     pub async fn load(db: &sqlx::SqlitePool) -> Result<Option<Self>, sqlx::Error> {
-        let Some(base_url) = setting(db, SETTING_URL).await? else {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?)")
+                .bind(SETTING_URL)
+                .bind(SETTING_CLIENT_CERT)
+                .bind(SETTING_CLIENT_KEY)
+                .bind(SETTING_CA_CERT)
+                .fetch_all(db)
+                .await?;
+        let mut values: std::collections::HashMap<_, _> = rows.into_iter().collect();
+        let Some(base_url) = non_empty(values.remove(SETTING_URL)) else {
             return Ok(None);
         };
         Ok(Some(GatewaySettings {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client_cert_path: setting(db, SETTING_CLIENT_CERT).await?,
-            client_key_path: setting(db, SETTING_CLIENT_KEY).await?,
-            ca_cert_path: setting(db, SETTING_CA_CERT).await?,
+            client_cert_path: non_empty(values.remove(SETTING_CLIENT_CERT)),
+            client_key_path: non_empty(values.remove(SETTING_CLIENT_KEY)),
+            ca_cert_path: non_empty(values.remove(SETTING_CA_CERT)),
         }))
     }
 
@@ -193,6 +195,8 @@ pub struct GatewayResponse {
     pub content_type: Option<String>,
     pub etag: Option<String>,
     pub generation: Option<String>,
+    pub pending: Option<String>,
+    pub date: Option<String>,
     pub body: Bytes,
 }
 
@@ -381,6 +385,7 @@ impl GatewayClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(WRITE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .pool_max_idle_per_host(2);
         if settings.base_url.starts_with("https://") {
             let cert = read_file("client certificate", &settings.client_cert_path)?;
@@ -457,12 +462,16 @@ impl GatewayClient {
         let content_type = header("content-type");
         let etag = header("etag");
         let generation = header(GENERATION_HEADER);
+        let pending = header(PENDING_HEADER);
+        let date = header("date");
         let body = resp.bytes().await.map_err(map_reqwest)?;
         Ok(GatewayResponse {
             status,
             content_type,
             etag,
             generation,
+            pending,
+            date,
             body,
         })
     }
@@ -527,20 +536,34 @@ impl GatewayClient {
             .0)
     }
 
-    /// `POST /confirm`.
-    pub async fn confirm(&self, actor: Option<String>) -> Result<TransactionOutcome, CallError> {
-        Ok(self
-            .call_json(GatewayRequest::new(Method::POST, "/confirm").actor(actor))
-            .await?
-            .0)
+    /// `POST /confirm` of the transaction the operator reviewed.
+    pub async fn confirm(
+        &self,
+        transaction_id: &str,
+        actor: Option<String>,
+    ) -> Result<TransactionOutcome, CallError> {
+        self.decide("/confirm", transaction_id, actor).await
     }
 
-    /// `POST /rollback`.
-    pub async fn rollback(&self, actor: Option<String>) -> Result<TransactionOutcome, CallError> {
-        Ok(self
-            .call_json(GatewayRequest::new(Method::POST, "/rollback").actor(actor))
-            .await?
-            .0)
+    /// `POST /rollback` of the transaction the operator reviewed.
+    pub async fn rollback(
+        &self,
+        transaction_id: &str,
+        actor: Option<String>,
+    ) -> Result<TransactionOutcome, CallError> {
+        self.decide("/rollback", transaction_id, actor).await
+    }
+
+    async fn decide(
+        &self,
+        path: &str,
+        transaction_id: &str,
+        actor: Option<String>,
+    ) -> Result<TransactionOutcome, CallError> {
+        let req = GatewayRequest::new(Method::POST, path)
+            .json(&serde_json::json!({ "transaction_id": transaction_id }))
+            .actor(actor);
+        Ok(self.call_json(req).await?.0)
     }
 }
 
@@ -681,5 +704,61 @@ mod actor_tests {
     fn actor_is_percent_encoded() {
         assert_eq!(super::encode_actor("alice"), "alice");
         assert_eq!(super::encode_actor("Jürgen K"), "J%C3%BCrgen%20K");
+    }
+}
+
+/// Review r2 of #945, finding 3: the typed decision methods send the
+/// transaction id the gateway requires.
+#[cfg(test)]
+mod decision_body_tests {
+    use super::*;
+
+    async fn mock() -> String {
+        use axum::routing::post;
+        async fn decide(uri: axum::http::Uri, body: Bytes) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            match v["transaction_id"].as_str() {
+                Some(id) => axum::Json(serde_json::json!({
+                    "transaction_id": id,
+                    "generation": 2,
+                    "status": if uri.path().ends_with("confirm") { "confirmed" } else { "rolled_back" },
+                }))
+                .into_response(),
+                None => (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({"error": "bad_request", "message": "transaction_id"})),
+                )
+                    .into_response(),
+            }
+        }
+        let app = axum::Router::new()
+            .route("/api/v1/confirm", post(decide))
+            .route("/api/v1/rollback", post(decide));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn confirm_and_rollback_send_the_transaction_id() {
+        let base = mock().await;
+        let c = GatewayClient::build(&GatewaySettings {
+            base_url: base,
+            client_cert_path: None,
+            client_key_path: None,
+            ca_cert_path: None,
+        })
+        .unwrap();
+        let out = c.confirm("1700000000-42", None).await.unwrap();
+        assert_eq!(out.transaction_id, "1700000000-42");
+        assert_eq!(out.status, "confirmed");
+        let out = c
+            .rollback("1700000000-43", Some("alice".into()))
+            .await
+            .unwrap();
+        assert_eq!(out.transaction_id, "1700000000-43");
+        assert_eq!(out.status, "rolled_back");
     }
 }

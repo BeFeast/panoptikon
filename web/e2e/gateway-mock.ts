@@ -1,106 +1,45 @@
-import type { Page, Route } from "@playwright/test";
-
 /**
- * In-memory Panoptikon Gateway behind the Controller proxy
- * (`/api/v1/gateway/*`), for Playwright. Implements the routes of
- * `gateway/api/openapi.yaml` the Gateway pages use, with enough state to
- * exercise apply → pending → confirm/rollback, DDNS force update and
- * service restarts. Addresses are documentation/lab ranges only.
+ * In-memory mock of the Gateway management API behind the Controller proxy
+ * (`/api/v1/gateway/*`), for Playwright.
+ *
+ * Implements the routes the Gateway screens use, following
+ * `gateway/api/openapi.yaml`: reads, fine-grained writes, `PUT
+ * /desired-state` with If-Match, one pending transaction at a time,
+ * confirm / rollback and the automatic rollback at the deadline.
+ *
+ * All data is synthetic (RFC 5737 addresses, `.example` names, locally
+ * administered MACs).
  */
 
-export const WAN_IP = "203.0.113.7";
-export const WAN_PEER = "198.51.100.1";
+import type { BrowserContext, Page, Route } from "@playwright/test";
 
-const rule = (chain: string, family: string, table: string, handle: number, expr: unknown[], comment?: string) => ({
-  rule: { family, table, chain, handle, ...(comment ? { comment } : {}), expr },
-});
-const iif = (name: string) => ({ match: { op: "==", left: { meta: { key: "iifname" } }, right: name } });
-const oif = (name: string) => ({ match: { op: "==", left: { meta: { key: "oifname" } }, right: name } });
-const dport = (proto: string, port: unknown) => ({
-  match: { op: "==", left: { payload: { protocol: proto, field: "dport" } }, right: port },
-});
-const ctState = { match: { op: "in", left: { ct: { key: "state" } }, right: ["established", "related"] } };
-const counter = (packets: number, bytes: number) => ({ counter: { packets, bytes } });
+/* eslint-disable @typescript-eslint/no-explicit-any */
 
-/** `nft -j list ruleset` of the rendered golden ruleset (shortened). */
-export const RULESET = {
-  nftables: [
-    { metainfo: { version: "1.1.1", release_name: "Commodore Bullmoose #2", json_schema_version: 1 } },
-    { table: { family: "inet", name: "filter", handle: 1 } },
-    { chain: { family: "inet", table: "filter", name: "input", handle: 1, type: "filter", hook: "input", prio: 0, policy: "drop" } },
-    { chain: { family: "inet", table: "filter", name: "forward", handle: 2, type: "filter", hook: "forward", prio: 0, policy: "drop" } },
-    rule("input", "inet", "filter", 3, [ctState, { accept: null }]),
-    rule("input", "inet", "filter", 4, [iif("ens19"), dport("udp", { set: [53, 67, 123] }), { accept: null }], "LAN: DNS, DHCP, NTP"),
-    rule("input", "inet", "filter", 5, [iif("ens19"), dport("tcp", { set: [22, 53] }), { accept: null }], "LAN: SSH, DNS"),
-    rule("input", "inet", "filter", 6, [iif("ppp0"), { log: { prefix: "pgw-drop " } }, counter(1834, 99120), { drop: null }], "WAN: nothing is served"),
-    rule("forward", "inet", "filter", 7, [ctState, { accept: null }]),
-    rule(
-      "forward",
-      "inet",
-      "filter",
-      8,
-      [iif("ppp0"), { match: { op: "==", left: { payload: { protocol: "ip", field: "saddr" } }, right: { set: [{ prefix: { addr: "10.0.0.0", len: 8 } }, { prefix: { addr: "192.168.0.0", len: 16 } }] } } }, { drop: null }],
-      "WAN: block private and loopback sources",
-    ),
-    rule("forward", "inet", "filter", 9, [iif("ens19"), oif("ppp0"), { accept: null }], "LAN to any"),
-    rule(
-      "forward",
-      "inet",
-      "filter",
-      10,
-      [iif("ppp0"), oif("ens19"), { match: { op: "in", left: { ct: { key: "status" } }, right: "dnat" } }, { accept: null }],
-      "port forwards only",
-    ),
-    { table: { family: "ip", name: "nat", handle: 2 } },
-    { chain: { family: "ip", table: "nat", name: "prerouting", handle: 1, type: "nat", hook: "prerouting", prio: -100, policy: "accept" } },
-    { chain: { family: "ip", table: "nat", name: "postrouting", handle: 2, type: "nat", hook: "postrouting", prio: 100, policy: "accept" } },
-    rule("prerouting", "ip", "nat", 3, [iif("ppp0"), dport("tcp", 443), counter(52011, 3120660), { dnat: { addr: "10.99.0.30", port: 443 } }], "HTTPS to ingress"),
-    rule("prerouting", "ip", "nat", 4, [iif("ppp0"), dport("tcp", 2222), { dnat: { addr: "10.99.0.10", port: 22 } }], "SSH to NAS"),
-    rule(
-      "prerouting",
-      "ip",
-      "nat",
-      5,
-      [iif("ppp0"), { match: { op: "==", left: { meta: { key: "l4proto" } }, right: { set: ["tcp", "udp"] } } }, dport("th", 3478), { dnat: { addr: "10.99.0.40", port: 3478 } }],
-      "STUN/TURN",
-    ),
-    rule("prerouting", "ip", "nat", 6, [iif("ppp0"), dport("udp", 51820), { dnat: { addr: "10.99.0.10", port: 51820 } }], "WireGuard to NAS"),
-    rule("postrouting", "ip", "nat", 7, [oif("ppp0"), { masquerade: { flags: "random" } }], "LAN outbound NAT"),
-  ],
-};
-
-export const PORT_FORWARDS = [
-  { protocol: "tcp", external_port: 443, target: "10.99.0.30", target_port: 443, description: "HTTPS to ingress" },
-  { protocol: "tcp", external_port: 2222, target: "10.99.0.10", target_port: 22, description: "SSH to NAS" },
-  { protocol: "tcp/udp", external_port: 3478, target: "10.99.0.40", target_port: 3478, description: "STUN/TURN" },
-  { protocol: "udp", external_port: 51820, target: "10.99.0.10", target_port: 51820, description: "WireGuard to NAS" },
-];
-
-function desiredState(forwards: typeof PORT_FORWARDS, hostname = "gw-lab") {
-  return {
-    schema_version: 1,
-    // The gateway always returns the alert command redacted.
-    host: { interfaces: { wan_nic: "ens18", lan_nic: "ens19" }, wan_monitor: { alert_command: "<redacted>", secondary_ip: "192.0.2.53", consecutive: 3 } },
-    source: { kind: "pfsense", pfsense_config_version: "23.3", config_sha256: "0".repeat(64), api_cross_checked: [], warnings: [] },
-    system: { hostname, domain: "home.example.test" },
-    wan: { pfsense_nic: "igc0", ppp_ifname: "ppp0", mtu: 1492, mss_clamp: true, block_private: true, block_bogons: true, monitor: { ip: null, disabled: false }, pppoe: { username_ref: "secret:wan-user", password_ref: "secret:wan-pass", service_name: null } },
-    lan: { pfsense_nic: "igc1", address: "10.99.0.1", prefix: 24 },
-    firewall: { lan_to_wan_allowed: true, log_drops: true },
-    dhcp: null,
-    dns: { dnssec: true, host_overrides: [], custom_options: null },
-    nat: { outbound_mode: "automatic", outbound_mappings: [], port_forwards: forwards, reflection: false },
-    ddns: [],
-  };
+export interface MockOptions {
+  /** Force the confirm window (seconds), whatever the UI asks for. */
+  confirmTimeoutOverride?: number;
+  /** `GET /access` result; defaults to an administrator. */
+  canWrite?: boolean;
 }
 
-export type WanScenario = "healthy" | "degraded" | "down";
+export interface MockRequest {
+  method: string;
+  path: string;
+  query: string;
+  ifMatch: string | null;
+  body: any;
+}
 
-export interface GatewayMockOptions {
-  wan?: WanScenario;
-  /** Start with a transaction started by the CLI on the gateway (decided there only). */
-  cliPending?: boolean;
-  /** Make generation restores fail after the apply (`502 store_write_failed`, already rolled back). */
-  restoreFails?: boolean;
+interface Pending {
+  id: string;
+  generation: number;
+  created: number;
+  deadline: number;
+  by: string;
+  actor: string | null;
+  source: "api" | "cli";
+  state_diff: string;
+  rendered_diff: string;
 }
 
 interface Gen {
@@ -108,305 +47,570 @@ interface Gen {
   created: number;
   by: string;
   actor: string | null;
-  source: "api" | "cli" | "restore";
-  restored_from: number | null;
+  source: "api" | "cli";
+  restored_from: null;
   transaction_id: string | null;
   deadline: number | null;
   status: "pending" | "confirmed" | "no_change" | "rolled_back" | "failed";
   current: boolean;
   etag: string;
   summary: string;
-  state: Record<string, unknown>;
+  reason: string | null;
 }
 
-export interface GatewayMock {
-  calls: { method: string; path: string; body: unknown; headers: Record<string, string> }[];
-  restarts: string[];
-  ddnsUpdates: number;
-  confirms: number;
-  rollbacks: number;
-  decisions: { op: "confirm" | "rollback"; body: unknown; result: string }[];
+export function seedState(): any {
+  return {
+    schema_version: 1,
+    // The gateway always returns the alert command redacted; sending `<redacted>` back keeps it.
+    host: { interfaces: { wan_nic: "wan0", lan_nic: "lan0" }, wan_monitor: { alert_command: "<redacted>", secondary_ip: null, consecutive: 3 } },
+    source: { kind: "pfsense", pfsense_config_version: "23.3", config_sha256: "0".repeat(64), api_cross_checked: [], warnings: [] },
+    system: { hostname: "gw", domain: "home.example" },
+    wan: {
+      pfsense_nic: "wan0",
+      ppp_ifname: "ppp0",
+      pppoe: { username_ref: "secret://wan/user", password_ref: "secret://wan/pass", service_name: null },
+      mtu: 1492,
+      mss_clamp: true,
+      block_private: true,
+      block_bogons: true,
+      monitor: { ip: null, disabled: false },
+    },
+    lan: { pfsense_nic: "lan0", address: "192.0.2.1", prefix: 24 },
+    firewall: { lan_to_wan_allowed: true, log_drops: true },
+    dhcp: {
+      range_start: "192.0.2.100",
+      range_end: "192.0.2.199",
+      default_lease_secs: 7200,
+      max_lease_secs: 86400,
+      gateway: "192.0.2.1",
+      dns_servers: ["192.0.2.1"],
+      domain: "home.example",
+      reservations: [
+        { mac: "02:00:00:00:00:10", ip: "192.0.2.10", hostname: "nas", description: "Storage", from_overlay: false },
+        { mac: "02:00:00:00:00:11", ip: "192.0.2.11", hostname: "printer", description: null, from_overlay: false },
+      ],
+    },
+    dns: {
+      dnssec: true,
+      hide_identity: true,
+      hide_version: true,
+      harden_dnssec_stripped: true,
+      forwarding: true,
+      forward_tls_upstream: true,
+      register_dhcp: false,
+      register_dhcp_static: true,
+      register_system_host: true,
+      rebind_protection: true,
+      system_domain_local_zone_type: "transparent",
+      upstream_servers: ["198.51.100.53", "198.51.100.54"],
+      host_overrides: [
+        { host: "nas", domain: "home.example", ips: ["192.0.2.10"], description: "Storage", aliases: [] },
+        { host: "proxy", domain: "home.example", ips: ["192.0.2.20"], description: null, aliases: [] },
+      ],
+      domain_overrides: [{ domain: "corp.example", servers: [{ ip: "198.51.100.10", port: null }], description: "Work VPN" }],
+      zones: [{ name: "lab.example", kind: "redirect", ips: ["192.0.2.20"], description: "Lab ingress" }],
+      custom_options: null,
+    },
+    nat: {
+      outbound_mode: "hybrid",
+      outbound_mappings: [{ source: "192.0.2.40/32", protocol: "udp", source_port: null, static_port: true, description: "Game console" }],
+      port_forwards: [{ protocol: "tcp", external_port: 443, target: "192.0.2.20", target_port: 443, description: "HTTPS ingress" }],
+      reflection: false,
+    },
+    ddns: [],
+  };
 }
 
-export async function installGatewayMock(page: Page, opts: GatewayMockOptions = {}): Promise<GatewayMock> {
-  const t0 = Math.floor(Date.now() / 1000);
-  let tick = 0;
-  let rx = 9_000_000_000;
-  let tx = 1_200_000_000;
-  const scenario = opts.wan ?? "healthy";
+const LEASES = [
+  { ip: "192.0.2.10", mac: "02:00:00:00:00:10", hostname: "nas", client_id: null, online: true },
+  { ip: "192.0.2.120", mac: "02:00:00:00:01:20", hostname: "laptop", client_id: null, online: true },
+  { ip: "192.0.2.121", mac: "02:00:00:00:01:21", hostname: "phone", client_id: null, online: false },
+];
 
-  const gens: Gen[] = [
-    { generation: 3, created: t0 - 3600, by: "panoptikon-controller", actor: "operator", source: "api", restored_from: null, transaction_id: "tx-3", deadline: null, status: "confirmed", current: true, etag: '"etag-3"', summary: "nat.port_forwards: + udp/51820 -> 10.99.0.10:51820", state: desiredState(PORT_FORWARDS) },
-    { generation: 2, created: t0 - 86400, by: "panoptikon-controller", actor: "operator", source: "api", restored_from: null, transaction_id: "tx-2", deadline: null, status: "confirmed", current: false, etag: '"etag-2"', summary: "nat.port_forwards: + tcp/2222 -> 10.99.0.10:22", state: desiredState(PORT_FORWARDS.slice(0, 3)) },
-    { generation: 1, created: t0 - 172800, by: "cli:root", actor: null, source: "cli", restored_from: null, transaction_id: "tx-1", deadline: null, status: "confirmed", current: false, etag: '"etag-1"', summary: "initial import from pfSense", state: desiredState(PORT_FORWARDS.slice(0, 1)) },
-  ];
-  let pending: { id: string; generation: number; created: number; deadline: number; by: string; actor: string | null; source: "api" | "cli" | "restore" } | null = null;
+function hash(s: string): string {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return `"${h.toString(16).padStart(8, "0")}"`;
+}
 
-  const ddns = {
-    wan_ipv4: WAN_IP,
-    records: [{ name: "home.example.test", provider: "cloudflare", proxied: false, ttl: 120, resolved: "203.0.113.99", in_sync: false }],
-    runs: [
-      { unit: "panoptikon-gw-ddns.service", active_state: "inactive", result: "exit-code", exit_status: 1, last_start: "Fri 2026-12-04 09:00:01 UTC", last_exit: "Fri 2026-12-04 09:00:03 UTC" },
-      { unit: "panoptikon-gw-ddns-force.service", active_state: "inactive", result: null, exit_status: null, last_start: null, last_exit: null },
-    ],
-  };
+const now = () => Math.floor(Date.now() / 1000);
+const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+const normMac = (m: string) => {
+  const hex = m.toLowerCase().replace(/[^0-9a-f]/g, "");
+  return hex.length === 12 ? hex.match(/.{2}/g)!.join(":") : m.toLowerCase();
+};
+const fqdn = (h: any) => (h.host ? `${h.host}.${h.domain}` : h.domain);
+const fwdId = (f: any) => `${f.protocol === "tcp/udp" ? "tcpudp" : f.protocol}-${f.external_port}`;
+const ipNum = (ip: string) => ip.split(".").reduce((a, p) => a * 256 + Number(p), 0);
+const isIPv4 = (s: unknown) => typeof s === "string" && /^(\d{1,3})(\.\d{1,3}){3}$/.test(s) && s.split(".").every((p) => Number(p) <= 255);
 
-  const services: Record<string, string> = {
-    "ppp@wan": scenario === "down" ? "activating" : "active",
-    unbound: "active",
-    dnsmasq: "active",
-    chrony: "active",
-    "systemd-resolved": "active",
-    nftables: "active",
-    "panoptikon-gw-api": "active",
-    "panoptikon-gw-wan-monitor.timer": "active",
-    "panoptikon-gw-ddns.timer": "failed",
-  };
-
-  const mock: GatewayMock = { calls: [], restarts: [], ddnsUpdates: 0, confirms: 0, rollbacks: 0, decisions: [] };
-  if (opts.cliPending) {
-    const n = 4;
-    pending = { id: "tx-cli-4", generation: n, created: t0 - 30, deadline: t0 + 270, by: "cli:root", actor: null, source: "cli" };
-    gens.push({ generation: n, created: t0 - 30, by: "cli:root", actor: null, source: "cli", restored_from: null, transaction_id: pending.id, deadline: pending.deadline, status: "pending", current: false, etag: '"etag-4"', summary: "host.wan_monitor.alert_command: <redacted>\nwan.mtu: 1492 -> 1480", state: desiredState(PORT_FORWARDS) });
+/** Minimal line diff (LCS) of two texts, `+`/`-`/` ` prefixed. */
+export function lineDiff(a: string, b: string): string {
+  const x = a.split("\n");
+  const y = b.split("\n");
+  const n = x.length;
+  const m = y.length;
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = x[i] === y[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const out: string[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (x[i] === y[j]) {
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) out.push(`- ${x[i++]}`);
+    else out.push(`+ ${y[j++]}`);
   }
-  const current = () => gens.find((g) => g.current)!;
+  while (i < n) out.push(`- ${x[i++]}`);
+  while (j < m) out.push(`+ ${y[j++]}`);
+  return out.join("\n");
+}
 
-  const monitor = () => {
-    const now = t0 + tick * 5;
-    if (scenario === "healthy") {
-      return { state: "up", since: t0 - 7200, checked_at: now, interface: "ppp0", monitor_ip: WAN_PEER, secondary_ip: "192.0.2.53", loss_percent: 0, rtt_avg_ms: 8 + (tick % 3), failed_targets: "", previous_state: "unknown", pending_state: "", pending_count: 0, consecutive: 3 };
+type Collection = {
+  get: (s: any) => any[];
+  set: (s: any, list: any[]) => void;
+  key: (item: any) => string;
+  sort: (a: any, b: any) => number;
+  normKey?: (k: string) => string;
+  validate: (item: any, s: any) => string[];
+};
+
+const COLLECTIONS: Record<string, Collection> = {
+  "/dns/hosts": {
+    get: (s) => s.dns.host_overrides,
+    set: (s, l) => (s.dns.host_overrides = l),
+    key: fqdn,
+    sort: (a, b) => fqdn(a).localeCompare(fqdn(b)),
+    validate: (h) => {
+      const e: string[] = [];
+      if (!h.domain) e.push("dns.host_overrides: domain is required");
+      if (!Array.isArray(h.ips) || h.ips.length === 0) e.push(`dns.host_overrides[${fqdn(h)}]: at least one IP`);
+      else for (const ip of h.ips) if (!isIPv4(ip) && !String(ip).includes(":")) e.push(`dns.host_overrides[${fqdn(h)}]: invalid IP ${ip}`);
+      return e;
+    },
+  },
+  "/dns/zones": {
+    get: (s) => s.dns.zones,
+    set: (s, l) => (s.dns.zones = l),
+    key: (z) => z.name,
+    sort: (a, b) => a.name.localeCompare(b.name),
+    validate: (z) => {
+      const e: string[] = [];
+      if (!["redirect", "carve_out", "single_name"].includes(z.kind)) e.push(`dns.zones[${z.name}]: invalid kind`);
+      if (z.kind !== "carve_out" && (!z.ips || z.ips.length === 0)) e.push(`dns.zones[${z.name}]: ${z.kind} needs at least one IP`);
+      return e;
+    },
+  },
+  "/dns/domain-overrides": {
+    get: (s) => s.dns.domain_overrides,
+    set: (s, l) => (s.dns.domain_overrides = l),
+    key: (d) => d.domain,
+    sort: (a, b) => a.domain.localeCompare(b.domain),
+    validate: (d) => (!d.servers?.length ? [`dns.domain_overrides[${d.domain}]: at least one server`] : []),
+  },
+  "/dhcp/reservations": {
+    get: (s) => s.dhcp.reservations,
+    set: (s, l) => (s.dhcp.reservations = l),
+    key: (r) => normMac(r.mac),
+    normKey: normMac,
+    sort: (a, b) => ipNum(a.ip) - ipNum(b.ip),
+    validate: (r, s) => {
+      const e: string[] = [];
+      const size = 2 ** (32 - s.lan.prefix);
+      const net = Math.floor(ipNum(s.lan.address) / size) * size;
+      if (!isIPv4(r.ip) || ipNum(r.ip) < net || ipNum(r.ip) >= net + size)
+        e.push(`dhcp.reservations[${normMac(r.mac)}]: ${r.ip} is outside the LAN ${s.lan.address}/${s.lan.prefix}`);
+      const dup = s.dhcp.reservations.filter((x: any) => x.ip === r.ip);
+      if (dup.length > 1) e.push(`dhcp.reservations: ${r.ip} is reserved twice`);
+      return e;
+    },
+  },
+  "/nat/forwards": {
+    get: (s) => s.nat.port_forwards,
+    set: (s, l) => (s.nat.port_forwards = l),
+    key: fwdId,
+    sort: (a, b) => a.external_port - b.external_port || a.protocol.localeCompare(b.protocol),
+    validate: (f) => {
+      const e: string[] = [];
+      if (!isIPv4(f.target)) e.push(`nat.port_forwards[${fwdId(f)}]: invalid target ${f.target}`);
+      return e;
+    },
+  },
+};
+
+export class GatewayMock {
+  state: any;
+  /** State before the pending transaction (restored on rollback). */
+  private before: any = null;
+  pending: Pending | null = null;
+  generations: Gen[] = [];
+  requests: MockRequest[] = [];
+  private txSeq = 0;
+  private failNext: string | null = null;
+
+  /** Make the next accepted write fail with `502 store_write_failed` (state unchanged). */
+  failNextWriteWithStoreError() {
+    this.failNext = "store_write_failed";
+  }
+
+  /** A transaction started with the CLI on the gateway (decided there only). */
+  startCliTransaction(): string {
+    const created = now();
+    const generation = Math.max(...this.generations.map((g) => g.generation)) + 1;
+    this.pending = {
+      id: `cli-${++this.txSeq}-${created}`,
+      generation,
+      created,
+      deadline: created + 300,
+      by: "cli:root",
+      actor: null,
+      source: "cli",
+      state_diff: "~ wan.mtu: 1492 -> 1480",
+      rendered_diff: "",
+    };
+    this.generations.push({
+      generation, created, by: "cli:root", actor: null, source: "cli", restored_from: null,
+      transaction_id: this.pending.id, deadline: this.pending.deadline, status: "pending",
+      current: false, etag: this.etag(this.state), summary: "~ wan.mtu: 1492 -> 1480", reason: null,
+    });
+    this.before = clone(this.state);
+    return this.pending.id;
+  }
+
+  /** `/transactions` answer frozen until the next decision (makes a stale id deterministic). */
+  private frozenList: any = null;
+
+  /** Another client replaced the pending transaction (the UI still shows the old id). */
+  replacePendingId(): string {
+    this.frozenList = this.transactionList();
+    const p = this.pending!;
+    const gen = this.generations.find((g) => g.transaction_id === p.id)!;
+    p.id = `tx-${++this.txSeq}-other`;
+    p.actor = "other-user";
+    gen.transaction_id = p.id;
+    return p.id;
+  }
+
+  constructor(private opts: MockOptions = {}) {
+    this.state = seedState();
+    this.generations.push({
+      generation: 1,
+      created: now() - 3600,
+      by: "cli:root",
+      actor: null,
+      source: "cli",
+      restored_from: null,
+      transaction_id: null,
+      deadline: null,
+      status: "confirmed",
+      current: true,
+      etag: this.etag(this.state),
+      summary: "initial import",
+      reason: null,
+    });
+  }
+
+  etag(s: any): string {
+    return hash(JSON.stringify(s));
+  }
+
+  /** Confirmed state: the pre-transaction state while one is pending. */
+  confirmedState(): any {
+    return this.pending ? this.before : this.state;
+  }
+
+  private tick() {
+    if (this.pending && now() >= this.pending.deadline) {
+      this.finish("rolled_back", "Confirm deadline expired; previous configuration restored.");
     }
-    return {
-      state: scenario === "degraded" ? "degraded" : "down",
-      since: t0 - 300,
-      checked_at: now,
-      interface: "ppp0",
-      monitor_ip: WAN_PEER,
-      secondary_ip: "192.0.2.53",
-      loss_percent: scenario === "degraded" ? 15 : 100,
-      rtt_avg_ms: scenario === "degraded" ? 240 + tick : 0,
-      failed_targets: "secondary=192.0.2.53",
-      previous_state: "up",
-      pending_state: "",
-      pending_count: 0,
-      consecutive: 3,
+  }
+
+  private finish(status: "confirmed" | "rolled_back", reason: string | null) {
+    const p = this.pending!;
+    const gen = this.generations.find((g) => g.generation === p.generation)!;
+    gen.status = status;
+    gen.reason = reason;
+    gen.deadline = null;
+    if (status === "confirmed") {
+      for (const g of this.generations) g.current = g.generation === p.generation;
+    } else {
+      this.state = this.before;
+    }
+    this.before = null;
+    this.pending = null;
+  }
+
+  private apply(next: any, query: URLSearchParams, op: string): { status: number; body: any } {
+    if (this.pending) return { status: 409, body: { error: "transaction_pending", message: "Another transaction waits for confirm or rollback." } };
+    if (this.failNext) {
+      this.failNext = null;
+      return { status: 502, body: { error: "store_write_failed", message: "The gateway could not record the new generation." } };
+    }
+    for (const key of Object.keys(COLLECTIONS)) {
+      const c = COLLECTIONS[key];
+      c.set(next, [...c.get(next)].sort(c.sort));
+      const errs = c.get(next).flatMap((item: any) => c.validate(item, next));
+      if (errs.length) return { status: 422, body: { error: "invalid_state", message: "The desired state is invalid.", details: [...new Set(errs)] } };
+    }
+    const oldText = JSON.stringify(this.state, null, 2);
+    const newText = JSON.stringify(next, null, 2);
+    const etag = this.etag(next);
+    if (oldText === newText) {
+      return {
+        status: 200,
+        body: { status: "unchanged", generation: this.generations[this.generations.length - 1].generation, etag, transaction: null, state_diff: "", files_changed: [], warnings: [] },
+      };
+    }
+    const generation = Math.max(...this.generations.map((g) => g.generation)) + 1;
+    const timeout = this.opts.confirmTimeoutOverride ?? Number(query.get("confirm_timeout") ?? 300);
+    const created = now();
+    const stateDiff = lineDiff(oldText, newText);
+    const renderedDiff = `--- a/etc/panoptikon-gw/${op}\n+++ b/etc/panoptikon-gw/${op}\n${stateDiff}`;
+    this.pending = {
+      id: `tx-${++this.txSeq}-${created}`,
+      generation,
+      created,
+      deadline: created + timeout,
+      by: "controller",
+      actor: "admin",
+      source: "api",
+      state_diff: stateDiff,
+      rendered_diff: renderedDiff,
     };
-  };
-
-  const status = () => {
-    tick += 1;
-    rx += 2_500_000 * 5;
-    tx += 250_000 * 5;
+    this.generations.push({
+      generation,
+      created,
+      by: "controller",
+      actor: "admin",
+      source: "api",
+      restored_from: null,
+      transaction_id: this.pending.id,
+      deadline: this.pending.deadline,
+      status: "pending",
+      current: false,
+      etag,
+      summary: stateDiff.split("\n").slice(0, 3).join("\n"),
+      reason: null,
+    });
+    this.before = this.state;
+    this.state = next;
     return {
-      hostname: "gw-lab",
-      version: "0.1.0",
-      time: t0 + tick * 5,
-      uptime_secs: 3 * 86400 + 4 * 3600 + tick * 5,
-      wan: {
-        ifname: "ppp0",
-        unit_state: services["ppp@wan"],
-        link_up: scenario !== "down",
-        ipv4: scenario === "down" ? null : WAN_IP,
-        peer: scenario === "down" ? null : WAN_PEER,
-        mtu: 1492,
-        connected_since: t0 - 2 * 86400 - 3600,
-        rx_bytes: rx,
-        tx_bytes: tx,
-        monitor: monitor(),
+      status: 202,
+      body: {
+        status: "pending",
+        generation,
+        etag,
+        transaction: { ...this.pending },
+        state_diff: stateDiff,
+        files_changed: [`/etc/panoptikon-gw/${op}`],
+        rendered_diff: renderedDiff,
+        warnings: [],
       },
-      services: Object.entries(services).map(([name, active_state]) => ({ name, active_state })),
-      system: {
-        load: [0.12, 0.08, 0.05],
-        cpu_count: 4,
-        cpu_percent: 6.5,
-        mem_total_bytes: 4 * 1024 ** 3,
-        mem_available_bytes: 3 * 1024 ** 3,
-        disk_total_bytes: 32 * 1024 ** 3,
-        disk_available_bytes: 24 * 1024 ** 3,
-      },
-      generation: { current: current().generation, etag: current().etag },
-      pending,
     };
-  };
+  }
 
-  const json = (route: Route, status: number, body: unknown, headers: Record<string, string> = {}) =>
-    route.fulfill({ status, contentType: "application/json", headers, body: JSON.stringify(body) });
-  const err = (route: Route, status: number, error: string, message: string) => json(route, status, { error, message });
+  private transactionList() {
+    return clone({
+      current_generation: this.generations.find((g) => g.current)?.generation ?? null,
+      etag: this.etag(this.confirmedState()),
+      pending: this.pending,
+      generations: [...this.generations].reverse(),
+    });
+  }
 
-  const cmd = (command: string[], output: string, exit_code = 0) => ({ command, exit_code, timed_out: false, output });
+  handle(method: string, path: string, query: URLSearchParams, ifMatch: string | null, body: any): { status: number; body: any; headers?: Record<string, string> } {
+    this.tick();
+    const nf = { status: 404, body: { error: "not_found", message: `No such item: ${path}` } };
 
-  await page.route("**/api/v1/gateway/**", async (route) => {
+    if (path === "/access") {
+      const canWrite = this.opts.canWrite ?? true;
+      return { status: 200, body: { can_write: canWrite, role: canWrite ? "admin" : "read-only" } };
+    }
+    if (method === "GET") {
+      switch (path) {
+        case "/status":
+          return {
+            status: 200,
+            body: {
+              hostname: "gw",
+              version: "0.0.0-mock",
+              time: now(),
+              uptime_secs: 86400,
+              wan: {
+                ifname: "ppp0",
+                unit_state: "active",
+                link_up: true,
+                ipv4: "203.0.113.7",
+                peer: "203.0.113.1",
+                mtu: 1492,
+                connected_since: now() - 7200,
+                monitor: { state: "up", since: now() - 7200, checked_at: now() - 10, interface: "ppp0", monitor_ip: "203.0.113.1", secondary_ip: "", loss_percent: 0, rtt_avg_ms: 4, failed_targets: "", previous_state: "unknown", pending_state: "", pending_count: 0, consecutive: 3 },
+              },
+              services: ["unbound", "dnsmasq", "nftables", "chrony"].map((name) => ({ name, active_state: "active" })),
+              system: { load: [0.1, 0.1, 0.1], cpu_count: 4 },
+              generation: { current: this.generations.find((g) => g.current)?.generation ?? null, etag: this.etag(this.confirmedState()) },
+              pending: this.pending,
+            },
+          };
+        case "/transactions":
+          return { status: 200, body: this.frozenList ?? this.transactionList() };
+        case "/desired-state": {
+          const s = this.confirmedState();
+          return { status: 200, body: s, headers: { ETag: this.etag(s) } };
+        }
+        case "/dns/zones":
+          return { status: 200, body: { zones: this.state.dns.zones, custom_options: [{ name: "legacy.example", type: "static" }] } };
+        case "/dns/settings": {
+          const { host_overrides, domain_overrides, zones, custom_options, ...settings } = this.state.dns;
+          void host_overrides;
+          void domain_overrides;
+          void zones;
+          void custom_options;
+          return { status: 200, body: settings };
+        }
+        case "/dhcp/scope": {
+          const { reservations, ...scope } = this.state.dhcp;
+          void reservations;
+          return { status: 200, body: scope };
+        }
+        case "/dhcp/leases": {
+          const reserved = new Set(this.state.dhcp.reservations.map((r: any) => normMac(r.mac)));
+          return {
+            status: 200,
+            body: { leases: LEASES.map((l) => ({ ...l, expires: now() + 3600, reserved: reserved.has(normMac(l.mac)) })) },
+          };
+        }
+        case "/nat/outbound":
+          return {
+            status: 200,
+            body: { outbound_mode: this.state.nat.outbound_mode, mappings: this.state.nat.outbound_mappings },
+            headers: { ETag: this.etag(this.state), "X-Panoptikon-Generation": String(this.generations.find((g) => g.current)?.generation ?? "") },
+          };
+      }
+      if (COLLECTIONS[path]) return { status: 200, body: COLLECTIONS[path].get(this.state) };
+      return nf;
+    }
+
+    if (method === "POST" && (path === "/confirm" || path === "/rollback")) {
+      this.frozenList = null;
+      if (!body || typeof body.transaction_id !== "string")
+        return { status: 400, body: { error: "bad_request", message: "transaction_id is required" } };
+      if (!this.pending) return { status: 409, body: { error: "no_pending_transaction", message: "Nothing pending." } };
+      if (this.pending.source === "cli")
+        return { status: 409, body: { error: "local_transaction", message: "Started with the CLI on the gateway; decide it there." } };
+      if (body.transaction_id !== this.pending.id)
+        return { status: 409, body: { error: "transaction_mismatch", message: `Pending transaction is ${this.pending.id}.` } };
+    }
+    if (method === "POST" && path === "/confirm") {
+      const p = this.pending!;
+      this.finish("confirmed", null);
+      return { status: 200, body: { transaction_id: p.id, generation: p.generation, status: "confirmed" } };
+    }
+    if (method === "POST" && path === "/rollback") {
+      const p = this.pending!;
+      this.finish("rolled_back", "Rolled back by admin.");
+      return { status: 200, body: { transaction_id: p.id, generation: p.generation, status: "rolled_back", message: "Rolled back by admin." } };
+    }
+    if (method === "PUT" && path === "/desired-state") {
+      if (!ifMatch) return { status: 428, body: { error: "if_match_required", message: "If-Match is required." } };
+      if (this.pending) return { status: 409, body: { error: "transaction_pending", message: "Another transaction waits for confirm or rollback." } };
+      if (ifMatch !== this.etag(this.state)) return { status: 412, body: { error: "etag_mismatch", message: "The state changed." } };
+      const prot: string[] = [];
+      if (body?.host?.wan_monitor?.alert_command !== "<redacted>") prot.push("host.wan_monitor.alert_command");
+      if (JSON.stringify(body?.lan) !== JSON.stringify(this.state.lan)) prot.push("lan");
+      if (prot.length) return { status: 422, body: { error: "protected_field", message: "Protected fields changed.", details: prot } };
+      return this.apply(clone(body), query, "desired-state");
+    }
+    if (path === "/nat/outbound" || path.startsWith("/nat/outbound/")) {
+      // Exactly one strong ETag: missing, `*`, weak or a list are refused.
+      if (!ifMatch || ifMatch.trim() === "*" || ifMatch.startsWith("W/") || ifMatch.includes(","))
+        return { status: 428, body: { error: "if_match_required", message: "Outbound writes need one strong ETag in If-Match." } };
+      return { status: 400, body: { error: "bad_request", message: "outbound writes are not mocked" } };
+    }
+
+    // Fine-grained collection writes.
+    const base = Object.keys(COLLECTIONS).find((p) => path === p || path.startsWith(`${p}/`));
+    if (!base) return nf;
+    const c = COLLECTIONS[base];
+    if (ifMatch && ifMatch !== this.etag(this.state)) return { status: 412, body: { error: "etag_mismatch", message: "The state changed." } };
+    const next = clone(this.state);
+    const list: any[] = c.get(next);
+    const op = base.slice(1).replace(/\//g, "-");
+    if (path === base && method === "POST") {
+      if (list.some((i) => c.key(i).toLowerCase() === c.key(body).toLowerCase()))
+        return { status: 409, body: { error: "already_exists", message: `${c.key(body)} already exists.` } };
+      c.set(next, [...list, body]);
+      return this.apply(next, query, op);
+    }
+    const rawKey = decodeURIComponent(path.slice(base.length + 1));
+    const key = (c.normKey ? c.normKey(rawKey) : rawKey).toLowerCase();
+    const idx = list.findIndex((i) => c.key(i).toLowerCase() === key);
+    if (idx < 0) return nf;
+    if (method === "DELETE") {
+      c.set(next, list.filter((_, i) => i !== idx));
+      return this.apply(next, query, op);
+    }
+    if (method === "PUT") {
+      if (c.key(body).toLowerCase() !== key)
+        return { status: 422, body: { error: "key_mismatch", message: "Replace never renames: delete and create." } };
+      c.set(next, list.map((item, i) => (i === idx ? body : item)));
+      return this.apply(next, query, op);
+    }
+    return { status: 400, body: { error: "bad_request", message: `${method} ${path}` } };
+  }
+
+  async route(route: Route) {
     const req = route.request();
     const url = new URL(req.url());
-    const path = url.pathname.replace(/^.*\/api\/v1\/gateway/, "").replace(/\/$/, "");
-    const method = req.method();
-    let body: unknown = null;
+    const path = url.pathname.replace(/^\/api\/v1\/gateway/, "").replace(/\/$/, "") || "/";
+    const raw = req.postData();
+    let body: any = null;
     try {
-      body = req.postDataJSON();
+      body = raw ? JSON.parse(raw) : null;
     } catch {
       body = null;
     }
-    mock.calls.push({ method, path: `${path}${url.search}`, body, headers: req.headers() });
+    const ifMatch = (await req.headerValue("if-match")) ?? null;
+    this.requests.push({ method: req.method(), path, query: url.search, ifMatch, body });
+    const res = this.handle(req.method(), path, url.searchParams, ifMatch, body);
+    const marked = this.pending && req.method() === "GET" && res.status === 200
+      && (path === "/status" || path === "/desired-state" || /^\/(dns|dhcp|nat)\//.test(path))
+      ? { "X-Panoptikon-Pending": this.pending.id }
+      : undefined;
+    await route.fulfill({
+      status: res.status,
+      contentType: "application/json",
+      headers: { Date: new Date().toUTCString(), ...res.headers, ...marked },
+      body: JSON.stringify(res.body),
+    });
+  }
 
-    if (method === "GET" && path === "/status") return json(route, 200, status());
+  writes(): MockRequest[] {
+    return this.requests.filter((r) => r.method !== "GET");
+  }
+}
 
-    if (method === "GET" && path === "/transactions") {
-      return json(route, 200, {
-        current_generation: current().generation,
-        etag: current().etag,
-        pending,
-        generations: [...gens]
-          .sort((a, b) => b.generation - a.generation)
-          .map((g) => Object.fromEntries(Object.entries(g).filter(([k]) => k !== "state"))),
-      });
-    }
-
-    const genMatch = path.match(/^\/generations\/(\d+)(\/restore)?$/);
-    if (genMatch) {
-      const g = gens.find((x) => x.generation === Number(genMatch[1]));
-      if (!g) return err(route, 404, "not_found", "no such generation");
-      if (method === "GET" && !genMatch[2]) {
-        const rec = Object.fromEntries(Object.entries(g).filter(([k]) => k !== "state"));
-        return json(route, 200, { generation: rec, state: g.state });
-      }
-      if (method === "POST" && genMatch[2]) {
-        if (pending) return err(route, 409, "transaction_pending", "a transaction is pending");
-        const ifMatch = req.headers()["if-match"];
-        if (!ifMatch) return err(route, 428, "if_match_required", "If-Match is required");
-        if (ifMatch !== current().etag) return err(route, 412, "etag_mismatch", "state changed");
-        if (opts.restoreFails) {
-          return err(route, 502, "store_write_failed", "generation store write failed; the apply was rolled back");
-        }
-        const n = Math.max(...gens.map((x) => x.generation)) + 1;
-        const timeout = Number(url.searchParams.get("confirm_timeout") ?? 300);
-        const now = Math.floor(Date.now() / 1000);
-        pending = { id: `tx-${n}`, generation: n, created: now, deadline: now + timeout, by: "panoptikon-controller", actor: "operator", source: "restore" };
-        gens.push({ generation: n, created: now, by: "panoptikon-controller", actor: "operator", source: "restore", restored_from: g.generation, transaction_id: pending.id, deadline: pending.deadline, status: "pending", current: false, etag: `"etag-${n}"`, summary: `restore of generation ${g.generation}`, state: g.state });
-        return json(route, 202, { status: "pending", generation: n, etag: `"etag-${n}"`, transaction: pending, state_diff: `restore of generation ${g.generation}`, files_changed: ["/etc/nftables.conf"], warnings: [] });
-      }
-    }
-
-    const decision = method === "POST" && (path === "/confirm" || path === "/rollback") ? path.slice(1) : null;
-    if (decision) {
-      const op = decision as "confirm" | "rollback";
-      const record = (result: string) => mock.decisions.push({ op, body, result });
-      const id = (body as { transaction_id?: unknown } | null)?.transaction_id;
-      if (typeof id !== "string") {
-        record("bad_request");
-        return err(route, 400, "bad_request", "body must be {\"transaction_id\": ...}");
-      }
-      if (!pending) {
-        record("no_pending_transaction");
-        return err(route, 409, "no_pending_transaction", "nothing to decide");
-      }
-      if (pending.source === "cli") {
-        record("local_transaction");
-        return err(route, 409, "local_transaction", "started with the CLI; decide it on the gateway");
-      }
-      if (id !== pending.id) {
-        record("transaction_mismatch");
-        return err(route, 409, "transaction_mismatch", `pending is ${pending.id}, not ${id}`);
-      }
-      record("ok");
-      const p = pending;
-      pending = null;
-      const g = gens.find((x) => x.generation === p.generation)!;
-      g.deadline = null;
-      if (op === "confirm") {
-        mock.confirms += 1;
-        for (const x of gens) x.current = false;
-        g.current = true;
-        g.status = "confirmed";
-        return json(route, 200, { transaction_id: p.id, generation: p.generation, status: "confirmed" });
-      }
-      mock.rollbacks += 1;
-      g.status = "rolled_back";
-      return json(route, 200, { transaction_id: p.id, generation: p.generation, status: "rolled_back" });
-    }
-
-    if (method === "GET" && path === "/desired-state") {
-      return json(route, 200, current().state, { ETag: current().etag, "X-Panoptikon-Generation": String(current().generation) });
-    }
-
-    if (method === "GET" && path === "/ddns") return json(route, 200, ddns);
-    if (method === "POST" && path === "/ddns/update") {
-      mock.ddnsUpdates += 1;
-      ddns.records = ddns.records.map((r) => ({ ...r, resolved: WAN_IP, in_sync: true }));
-      ddns.runs[1] = { ...ddns.runs[1], result: "success", exit_status: 0, last_start: "Fri 2026-12-04 10:00:00 UTC", last_exit: "Fri 2026-12-04 10:00:02 UTC" };
-      return json(route, 200, cmd(["systemctl", "start", "panoptikon-gw-ddns-force.service"], `home.example.test: A ${WAN_IP} updated (was 203.0.113.99)\n`));
-    }
-
-    if (method === "GET" && path === "/firewall/ruleset") return json(route, 200, { ruleset: RULESET });
-    if (method === "GET" && path === "/nat/forwards") return json(route, 200, PORT_FORWARDS);
-
-    if (method === "GET" && path === "/logs") {
-      const unit = url.searchParams.get("unit") ?? "";
-      const base = Date.now() * 1000;
-      const lines =
-        unit === "firewall"
-          ? [
-              { time_us: base - 60_000_000, unit: null, priority: 4, message: "pgw-drop IN=ppp0 OUT= SRC=192.0.2.200 DST=203.0.113.7 PROTO=TCP SPT=51515 DPT=23" },
-              { time_us: base - 30_000_000, unit: null, priority: 4, message: "pgw-drop IN=ppp0 OUT= SRC=198.51.100.77 DST=203.0.113.7 PROTO=UDP SPT=5353 DPT=1900" },
-            ]
-          : [
-              { time_us: base - 120_000_000, unit, priority: 6, message: "Plugin rp-pppoe.so loaded." },
-              { time_us: base - 90_000_000, unit, priority: 6, message: `local  IP address ${WAN_IP}` },
-              { time_us: base - 60_000_000, unit, priority: 6, message: `remote IP address ${WAN_PEER}` },
-              { time_us: base - 10_000_000, unit, priority: 3, message: "LCP: timeout sending Config-Requests" },
-            ];
-      return json(route, 200, { unit, lines });
-    }
-
-    if (method === "GET" && path === "/arp") {
-      return json(route, 200, {
-        entries: [
-          { ip: "10.99.0.10", mac: "02:00:00:00:00:10", device: "ens19", complete: true },
-          { ip: "10.99.0.30", mac: "02:00:00:00:00:30", device: "ens19", complete: true },
-          { ip: "10.99.0.77", mac: "00:00:00:00:00:00", device: "ens19", complete: false },
-        ],
-      });
-    }
-    if (method === "GET" && path === "/conntrack") {
-      return json(route, 200, {
-        count: 1234,
-        max: 262144,
-        by_protocol: { tcp: 900, udp: 320, icmp: 14 },
-        by_state: { ESTABLISHED: 850, TIME_WAIT: 40 },
-        top_sources: [{ ip: "10.99.0.10", connections: 410 }],
-        top_destinations: [{ ip: "192.0.2.53", connections: 120 }],
-      });
-    }
-
-    if (method === "POST" && path === "/diag/ping") {
-      const host = (body as { host?: string })?.host ?? "";
-      const count = (body as { count?: number })?.count ?? 4;
-      const out = [`PING ${host} (${host}) 56(84) bytes of data.`];
-      for (let i = 1; i <= count; i++) out.push(`64 bytes from ${host}: icmp_seq=${i} ttl=57 time=9.${i} ms`);
-      out.push("", `--- ${host} ping statistics ---`, `${count} packets transmitted, ${count} received, 0% packet loss`);
-      return json(route, 200, cmd(["ping", "-n", "-c", String(count), "-W", "2", host], out.join("\n")));
-    }
-    if (method === "POST" && path === "/diag/traceroute") {
-      const host = (body as { host?: string })?.host ?? "";
-      return json(route, 200, cmd(["traceroute", "-n", "-q", "1", "-w", "2", "-m", "20", host], ` 1  ${WAN_PEER}  3.1 ms\n 2  ${host}  9.8 ms\n`));
-    }
-    if (method === "POST" && path === "/diag/dns") {
-      const b = body as { name: string; type?: string; server?: string };
-      return json(route, 200, { server: b.server === "local" ? "127.0.0.1" : b.server, name: b.name, type: b.type ?? "A", rcode: "NOERROR", authoritative: false, truncated: false, answers: [{ name: b.name, type: b.type ?? "A", ttl: 300, data: "192.0.2.80" }], elapsed_ms: 12 });
-    }
-
-    const restart = path.match(/^\/services\/([^/]+)\/restart$/);
-    if (method === "POST" && restart) {
-      const name = decodeURIComponent(restart[1]);
-      if (!["unbound", "dnsmasq", "chrony", "ppp@wan", "systemd-resolved"].includes(name)) {
-        return err(route, 400, "bad_request", "service not restartable");
-      }
-      mock.restarts.push(name);
-      services[name] = "active";
-      return json(route, 200, cmd(["systemctl", "restart", name], ""));
-    }
-
-    return err(route, 404, "not_found", `mock: no route for ${method} ${path}`);
+/**
+ * Local runs without a Controller: answer every other `/api/v1/*` call so
+ * the app shell renders (`PANOPTIKON_E2E_MOCK_AUTH=1`). CI runs against the
+ * real server and leaves this off.
+ */
+async function installAuthMock(context: BrowserContext) {
+  await context.route("**/api/v1/**", (route) => {
+    const p = new URL(route.request().url()).pathname;
+    if (p.endsWith("/auth/status"))
+      return route.fulfill({ json: { authenticated: true, needs_setup: false, sso_enabled: false, sso_login_url: null } });
+    if (p.endsWith("/version")) return route.fulfill({ json: { version: "0.0.0", uptime_seconds: 1 } });
+    return route.fulfill({ status: 404, json: { error: "not_found" } });
   });
+}
 
+/** Route `/api/v1/gateway/*` of the page's browser context to a fresh mock. */
+export async function installGatewayMock(page: Page, opts: MockOptions = {}): Promise<GatewayMock> {
+  const mock = new GatewayMock(opts);
+  if (process.env.PANOPTIKON_E2E_MOCK_AUTH === "1") await installAuthMock(page.context());
+  // Registered last = matched first.
+  await page.context().route("**/api/v1/gateway/**", (route) => mock.route(route));
   return mock;
 }

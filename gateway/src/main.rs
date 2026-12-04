@@ -99,12 +99,15 @@ enum Cmd {
         #[arg(long)]
         foreground: bool,
     },
-    /// Keep the pending `apply` transaction.
+    /// Keep the pending generation.
     Confirm {
         #[arg(long, default_value = "/")]
         root: PathBuf,
+        /// Generation printed by `apply`; refused if it is not the pending one.
+        #[arg(long = "gen")]
+        generation: Option<u64>,
     },
-    /// Roll the pending transaction back now (instead of waiting for the deadline).
+    /// Roll back the pending generation now.
     Rollback {
         #[arg(long, default_value = "/")]
         root: PathBuf,
@@ -155,21 +158,32 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PkiCmd,
     },
-    /// Watcher of a transaction (run by systemd).
+    /// Runtime DHCP names from the lease file (run by apply, rollback and unbound).
+    DhcpNames {
+        #[command(subcommand)]
+        action: DhcpNamesCmd,
+    },
+    /// Boot: switch back a generation left pending by an earlier boot (run by systemd).
+    #[command(name = "_boot", hide = true, alias = "_recover")]
+    Boot {
+        #[arg(long)]
+        root: PathBuf,
+    },
+    /// Watcher of a pending generation (run by systemd).
     #[command(name = "_watch", hide = true)]
     Watch {
         #[arg(long)]
         root: PathBuf,
-        #[arg(long)]
-        tx: String,
+        #[arg(long = "gen")]
+        generation: u64,
     },
     /// Rollback guard: watcher ExecStopPost and backstop timer (run by systemd).
     #[command(name = "_post", hide = true, alias = "_deadline")]
     Guard {
         #[arg(long)]
         root: PathBuf,
-        #[arg(long)]
-        tx: String,
+        #[arg(long = "gen")]
+        generation: u64,
     },
     /// Human-readable diff of two desired states.
     Diff {
@@ -183,6 +197,23 @@ enum Cmd {
         /// Overlay merged on top of --state-b.
         #[arg(long = "overlay-b")]
         overlay_b: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DhcpNamesCmd {
+    /// Regenerate the runtime names (DHCP lock wait at most 5 s).
+    Rebuild {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Rebuild, reload unbound if needed; never blocks long, retries later.
+    Settle {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// Called by apply/rollback: reset the follow-up budget.
+        #[arg(long)]
+        first: bool,
     },
 }
 
@@ -226,6 +257,13 @@ enum PkiCmd {
         #[arg(long, default_value_t = 825)]
         days: u32,
     },
+}
+
+fn epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
@@ -374,12 +412,13 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     eprint!("{}", issues.report());
                     write_atomic(&out, text.as_bytes())?;
                     eprintln!(
-                        "wrote {}: {} active dynamic leases (skipped: {} static, {} expired, {} now reserved)",
+                        "wrote {}: {} active dynamic leases (skipped: {} static, {} expired, {} now reserved, {} moving to a reservation)",
                         out.display(),
                         report.converted,
                         report.skipped_static,
                         report.skipped_expired,
-                        report.skipped_reserved
+                        report.skipped_reserved,
+                        report.moved_to_reservation
                     );
                     Ok(ExitCode::SUCCESS)
                 }
@@ -427,13 +466,28 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             root,
             foreground,
         } => {
+            let store = store::Store::new(&root);
+            let lock = store.writer_lock()?;
+            if let Some(p) = store.sync_under_writer_lock()? {
+                bail!(
+                    "store transaction {} is pending; confirm or roll it back first",
+                    p.id
+                );
+            }
             let opts = apply::ApplyOptions {
                 root,
                 confirm_timeout,
                 foreground,
-                no_guards: false,
             };
-            Ok(match apply::apply(&rendered, &opts)? {
+            let result = apply::apply(&rendered, &opts)?;
+            // Confirm and rollback also serialize with store operations.
+            // Release this lock before foreground apply waits for them.
+            drop(lock);
+            let result = match result {
+                apply::ApplyResult::Armed(n) if foreground => apply::watch(&opts.root, n)?,
+                result => result,
+            };
+            Ok(match result {
                 apply::ApplyResult::NothingToDo => {
                     eprintln!("apply: nothing changed");
                     ExitCode::SUCCESS
@@ -443,38 +497,29 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     ExitCode::SUCCESS
                 }
                 apply::ApplyResult::Confirmed(id) => {
-                    eprintln!("apply: transaction {id} confirmed");
+                    eprintln!("apply: generation {id} confirmed");
                     ExitCode::SUCCESS
                 }
                 apply::ApplyResult::RolledBack(id) => {
-                    eprintln!("apply: transaction {id} rolled back");
+                    eprintln!("apply: generation {id} rolled back");
                     ExitCode::from(1)
                 }
             })
         }
-        Cmd::Confirm { root } => {
-            let st = store::Store::new(&root);
-            if st.pending().is_some() {
-                // A store transaction: confirm, record and audit it there.
-                let out = st.confirm(&cli_caller("confirm"))?;
-                println!("transaction {} confirmed", out.transaction_id);
-            } else {
-                let r = apply::confirm(&root);
-                st.audit_cli(&cli_caller("confirm"), None, &r);
-                println!("{}", r?);
-            }
+        Cmd::Confirm { root, generation } => {
+            let store = store::Store::new(&root);
+            println!(
+                "{}",
+                store.decide_cli(store::Decision::Confirm, generation, &cli_caller("confirm"))?
+            );
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Rollback { root } => {
-            let st = store::Store::new(&root);
-            if st.pending().is_some() {
-                let out = st.rollback(&cli_caller("rollback"))?;
-                println!("transaction {} rolled back", out.transaction_id);
-            } else {
-                let r = apply::request_rollback(&root, std::time::Duration::from_secs(60));
-                st.audit_cli(&cli_caller("rollback"), None, &r);
-                println!("transaction {} rolled back", r?);
-            }
+            let store = store::Store::new(&root);
+            println!(
+                "{}",
+                store.decide_cli(store::Decision::Rollback, None, &cli_caller("rollback"))?
+            );
             Ok(ExitCode::SUCCESS)
         }
         Cmd::ApplyState {
@@ -527,9 +572,27 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     bail!("--allow-cn {cn:?}: 1..64 of letters, digits, . - _ @");
                 }
             }
+            let allowed_cns: std::collections::BTreeSet<_> = allow_cn.into_iter().collect();
             let helper = if root == Path::new("/") {
+                let state = store::Store::new(&root).serving_state()?;
+                let api = state.api().context("management API is disabled")?;
+                let expected = std::net::SocketAddr::from((api.listen_addr(&state.lan), api.port));
+                if listen != expected
+                    || listen.ip().is_unspecified()
+                    || !api
+                        .allowed_client_cns
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .eq(&allowed_cns)
+                {
+                    bail!("serve address or allowed client names differ from the active LAN management settings");
+                }
                 api::Priv::Socket(priv_socket)
             } else {
+                if !listen.ip().is_loopback() {
+                    bail!("a scratch root may only serve on loopback");
+                }
                 api::Priv::InProcess(root.clone())
             };
             let cfg = api::tls::server_config(&tls_dir)?;
@@ -542,7 +605,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     .await
                     .with_context(|| format!("binding {listen}"))?;
                 eprintln!("panoptikon-gw serve: listening on https://{listen} (mTLS)");
-                let st = api::AppState::new(root, helper, allow_cn.into_iter().collect());
+                let st = api::AppState::new(root, helper, allowed_cns);
                 let shutdown = async {
                     let mut term =
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -598,12 +661,33 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Watch { root, tx } => {
-            apply::watch(&root, &tx)?;
+        Cmd::DhcpNames { action } => {
+            match action {
+                DhcpNamesCmd::Rebuild { root } => {
+                    match panoptikon_gw::dhcpnames::rebuild(&root, epoch())? {
+                        panoptikon_gw::dhcpnames::Rebuild::Busy => {
+                            eprintln!("dhcp-names: DHCP lock busy for 5 s");
+                            return Ok(ExitCode::from(75));
+                        }
+                        r => eprintln!("dhcp-names: {r:?}"),
+                    }
+                }
+                DhcpNamesCmd::Settle { root, first } => {
+                    panoptikon_gw::dhcpnames::settle(&root, epoch(), first)?
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Guard { root, tx } => {
-            apply::guard(&root, &tx)?;
+        Cmd::Boot { root } => {
+            apply::boot(&root)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Watch { root, generation } => {
+            apply::watch(&root, generation)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Guard { root, generation } => {
+            apply::guard(&root, generation)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Diff {

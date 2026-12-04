@@ -28,7 +28,9 @@ info:
     of the current state server-side under the writer lock; `If-Match` is
     optional there and checked when sent, except on `/nat/outbound`, whose
     rules are addressed by position: every outbound write needs `If-Match`
-    (`428` without it).
+    with exactly one strong ETag (`428` without it, or for `*`, a weak tag
+    or a list). `GET /nat/outbound` returns the ETag of the snapshot its
+    mappings come from.
 
     **Decisions.** `POST /confirm` and `POST /rollback` take
     `{"transaction_id": ...}`: the transaction the operator reviewed. Another
@@ -39,6 +41,19 @@ info:
     an apply that changed its own unit), `GET /transactions` shows the
     pending transaction and its id; decide it from there. Without a decision
     it is rolled back at its deadline.
+
+    **Reads while a transaction is pending.** The fine-grained GETs
+    (`/dns/hosts`, `/dns/hosts/{fqdn}`, `/dns/zones`, `/dns/domain-overrides`,
+    `/dns/settings`, `/dhcp/scope`, `/dhcp/reservations`, `/nat/forwards`,
+    `/nat/outbound`) return the pending generation, i.e. what the gateway
+    runs now, with `X-Panoptikon-Pending: <transaction id>` and
+    `X-Panoptikon-Generation: <pending generation>`. Without a pending
+    transaction they return the current generation and no
+    `X-Panoptikon-Pending`. `GET /desired-state` always returns the current
+    (confirmed) state, the If-Match base, and also sends
+    `X-Panoptikon-Pending` while one is pending. Writes are refused with
+    `409 transaction_pending` until it is decided; after a rollback the
+    shown ETag of `/nat/outbound` no longer matches, so the client reloads.
 
     **Redaction.** The WAN monitor alert command (`host.wan_monitor.alert_command`,
     a root shell command that may hold a credential) is returned as
@@ -70,7 +85,11 @@ info:
     time, client CN (`by`), optional `X-Panoptikon-Actor` (the Controller
     user), operation, result (`ok`, `pending`, or the error code), message
     and state diff. CLI `confirm`/`rollback`/`apply-state` are logged too
-    (`by` = `cli:<user>`).
+    (`by` = `cli:<user>`). `by` is the authenticated identity (client
+    certificate CN); `actor` is an unverified assertion made by that client.
+    Audit writes are best effort: if appending to the log fails, the
+    gateway reports it on stderr (its journal) and the request outcome is
+    unchanged.
 
     Times are Unix epoch seconds unless stated otherwise. All error bodies
     are `Error`.
@@ -119,6 +138,7 @@ paths:
           headers:
             ETag: { $ref: '#/components/headers/ETag' }
             X-Panoptikon-Generation: { $ref: '#/components/headers/Generation' }
+            X-Panoptikon-Pending: { $ref: '#/components/headers/Pending' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/DesiredState' }
@@ -746,7 +766,11 @@ paths:
       operationId: getOutboundNat
       responses:
         '200':
-          description: Outbound NAT mode and mappings (in rule order).
+          description: Outbound NAT mode and mappings (in rule order), with the ETag of that snapshot.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Panoptikon-Generation: { $ref: '#/components/headers/Generation' }
+            X-Panoptikon-Pending: { $ref: '#/components/headers/Pending' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OutboundNat' }
@@ -1064,8 +1088,11 @@ components:
       description: Strong ETag of the current desired state (`"<sha256 of canonical JSON>"`).
       schema: { type: string }
     Generation:
-      description: Generation number of the current desired state.
+      description: Generation number of the returned state (the pending one on fine-grained GETs while a transaction is pending).
       schema: { type: integer }
+    Pending:
+      description: Id of the transaction that waits for confirm or rollback; absent when none.
+      schema: { type: string }
 
   parameters:
     IfMatchRequired:
@@ -1089,7 +1116,7 @@ components:
       name: X-Panoptikon-Actor
       in: header
       required: false
-      description: Controller user on whose behalf the call is made, percent-encoded UTF-8; recorded (decoded) in the audit log next to the client CN. Informational only.
+      description: Controller user on whose behalf the call is made, percent-encoded UTF-8; recorded (decoded, control characters dropped, at most 128 characters) in the audit log next to the client CN. An unverified assertion of the client; `by` (the CN) is the authenticated identity.
       schema: { type: string, maxLength: 128 }
     GenerationPath:
       name: generation
@@ -1104,7 +1131,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ApplyResult' }
     NoChange:
-      description: The rendered files did not change; recorded as a new current generation without a transaction (`status` `no_change`), or nothing at all when the state is identical (`status` `unchanged`).
+      description: The desired state is identical to the current generation (`status` `unchanged`). Any change to the desired state requires confirmation.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ApplyResult' }
@@ -1170,14 +1197,20 @@ components:
         by: { type: string, description: 'Client certificate CN, or `cli:<user>`.' }
         actor: { type: [string, 'null'] }
         source: { type: string, enum: [api, cli, restore] }
+        state_diff:
+          type: string
+          description: '`panoptikon-gw diff` text of this transaction against the previous state (same as `ApplyResult.state_diff`), so a client that reloads can show what waits for confirm.'
+        rendered_diff:
+          type: string
+          description: Unified diff of the rendered files of this transaction (same as `ApplyResult.rendered_diff`, cut at 256 KiB).
     ApplyResult:
       type: object
       required: [status, generation, etag, state_diff, files_changed, warnings]
       properties:
         status:
           type: string
-          enum: [pending, no_change, unchanged]
-          description: '`pending` = installed, confirm before the deadline; `no_change` = new generation, rendered files identical; `unchanged` = same state as the current one, nothing recorded.'
+          enum: [pending, unchanged]
+          description: '`pending` = installed, confirm before the deadline; `unchanged` = same state as the current one, nothing recorded.'
         generation: { type: integer, description: Generation the change becomes on confirm. }
         etag: { type: string, description: ETag of the new state (current after confirm). }
         transaction:
@@ -1238,6 +1271,9 @@ components:
         current: { type: boolean }
         etag: { type: string }
         summary: { type: string, description: First lines of the state diff against the previous generation. }
+        reason:
+          type: [string, 'null']
+          description: 'Why a transaction ended `rolled_back` or `failed`: e.g. `confirm deadline expired`, `rolled back by <actor>`, or the helper error. null otherwise.'
     TransactionList:
       type: object
       required: [current_generation, generations]

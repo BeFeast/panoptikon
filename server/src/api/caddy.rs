@@ -5,7 +5,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use tracing::{error, info, warn};
+use tracing::error;
 
 use super::{AppError, AppState};
 
@@ -41,240 +41,85 @@ fn default_scheme() -> String {
     "http".to_string()
 }
 
-/// Status response for Caddy connection check.
-#[derive(Debug, Serialize)]
-pub struct CaddyStatus {
-    pub configured: bool,
-    pub reachable: bool,
-}
-
-/// Response for the "Test Connection" button.
-#[derive(Debug, Serialize)]
-pub struct TestConnectionResponse {
-    pub success: bool,
-    pub message: String,
-}
-
 // ─── Helpers ────────────────────────────────────────────────
 
-/// Read a setting from the database.
-async fn get_setting(state: &AppState, key: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
-        .bind(key)
+pub use super::caddy_admin::{start_caddy_sync_task, sync_to_caddy, SyncOptions};
+
+/// Validate a create/update body: hostname, upstream, scheme, and — for TLS
+/// hosts on public names — that the DNS token's zones cover the domain.
+async fn validate(state: &AppState, body: &CaddyProxyHostRequest) -> Result<(), AppError> {
+    let domain = body.domain.trim().to_ascii_lowercase();
+    if domain.is_empty() {
+        return Err(AppError::Validation("domain is required".into()));
+    }
+    if !crate::caddy::config::valid_hostname(&domain) {
+        return Err(AppError::Validation(format!(
+            "domain {domain} is not a valid hostname"
+        )));
+    }
+    if body.forward_host.trim().is_empty() || body.forward_host.contains(['/', ' ']) {
+        return Err(AppError::Validation(
+            "forward_host must be a bare host name or IP".into(),
+        ));
+    }
+    if body.forward_port == 0 {
+        return Err(AppError::Validation("forward_port must be 1-65535".into()));
+    }
+    if body.forward_scheme != "http" && body.forward_scheme != "https" {
+        return Err(AppError::Validation(
+            "forward_scheme must be http or https".into(),
+        ));
+    }
+    if body.tls_enabled && !crate::caddy::config::is_private_tld(&domain) {
+        let zones = super::caddy_admin::get_setting(state, "caddy_acme_zones")
+            .await
+            .unwrap_or_default();
+        let zones: Vec<String> = zones
+            .split([',', ' ', '\n'])
+            .map(|z| z.trim().to_string())
+            .filter(|z| !z.is_empty())
+            .collect();
+        if let Err(e) = crate::caddy::tls_subjects(std::slice::from_ref(&domain), &zones) {
+            return Err(AppError::Validation(e.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Is another row already using this domain?
+async fn domain_taken(
+    state: &AppState,
+    domain: &str,
+    except_id: Option<&str>,
+) -> Result<bool, AppError> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM caddy_proxy_hosts WHERE lower(domain) = lower(?) AND id != ?",
+    )
+    .bind(domain.trim())
+    .bind(except_id.unwrap_or(""))
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(n > 0)
+}
+
+async fn row_enabled(state: &AppState, id: &str) -> Result<Option<bool>, AppError> {
+    let v: Option<i64> = sqlx::query_scalar("SELECT enabled FROM caddy_proxy_hosts WHERE id = ?")
+        .bind(id)
         .fetch_optional(&state.db)
         .await
-        .ok()
-        .flatten()
-        .filter(|v| !v.is_empty())
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(v.map(|e| e != 0))
 }
 
-/// Get the Caddy admin API base URL from settings, defaulting to localhost:2019.
-async fn caddy_admin_url(state: &AppState) -> String {
-    get_setting(state, "caddy_admin_url")
-        .await
-        .unwrap_or_else(|| "http://localhost:2019".to_string())
-}
-
-/// `caddy_managed`: absent or "1"/"true" means Panoptikon pushes config to Caddy;
-/// "0"/"false" turns every push (startup, CRUD, manual sync) into a no-op.
-async fn caddy_managed(state: &AppState) -> bool {
-    match get_setting(state, "caddy_managed").await {
-        Some(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
-        None => true,
-    }
-}
-
-/// HTTP client for the admin endpoint. When `caddy_admin_resolve_ip` is set the
-/// hostname of `caddy_admin_url` is resolved to that IP without DNS — the
-/// production admin gate is a TLS name that deliberately has no DNS record.
-async fn caddy_client(state: &AppState) -> reqwest::Client {
-    let url = caddy_admin_url(state).await;
-    if let Some(ip) = get_setting(state, "caddy_admin_resolve_ip").await {
-        if let (Ok(parsed), Ok(addr)) = (reqwest::Url::parse(&url), ip.parse::<std::net::IpAddr>())
-        {
-            if let Some(host) = parsed.host_str() {
-                let port = parsed.port_or_known_default().unwrap_or(2019);
-                match reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(10))
-                    .resolve(host, std::net::SocketAddr::new(addr, port))
-                    .build()
-                {
-                    Ok(client) => return client,
-                    Err(e) => warn!("Caddy client with resolve override failed to build: {e}"),
-                }
-            }
-        }
-    }
-    state.caddy_http.clone()
-}
-
-/// Attach HTTP basic auth when `caddy_admin_user` is configured (the admin gate).
-async fn with_auth(state: &AppState, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match get_setting(state, "caddy_admin_user").await {
-        Some(user) => req.basic_auth(user, get_setting(state, "caddy_admin_password").await),
-        None => req,
-    }
-}
-
-/// Sync proxy hosts to Caddy on server startup (fire-and-forget).
-pub fn start_caddy_sync_task(state: AppState) {
-    tokio::spawn(async move {
-        // Small delay to let Caddy finish starting if launched alongside Panoptikon.
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        if !caddy_managed(&state).await {
-            info!("caddy_managed is off — skipping initial Caddy config sync");
-            return;
-        }
-        info!("Running initial Caddy config sync");
-        sync_to_caddy(&state).await;
-    });
-}
-
-/// Build Caddy JSON config from all enabled proxy hosts and PATCH it to the admin API.
-///
-/// Called after every CRUD mutation and once at startup to ensure
-/// Caddy's live config always reflects the SQLite source of truth.
-pub async fn sync_to_caddy(state: &AppState) {
-    if !caddy_managed(state).await {
-        info!("caddy_managed is off — not pushing config to Caddy");
-        return;
-    }
-    let hosts: Vec<(String, String, i64, String, i64)> = match sqlx::query_as(
-        "SELECT domain, forward_host, forward_port, forward_scheme, tls_enabled \
-         FROM caddy_proxy_hosts WHERE enabled = 1 ORDER BY domain",
-    )
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            error!("Failed to load proxy hosts for Caddy sync: {e}");
-            return;
-        }
-    };
-
-    // Build Caddy route objects.
-    let routes: Vec<serde_json::Value> = hosts
-        .iter()
-        .map(
-            |(domain, forward_host, forward_port, forward_scheme, tls_enabled)| {
-                let upstream = format!("{forward_scheme}://{forward_host}:{forward_port}");
-                let mut route = serde_json::json!({
-                    "match": [{ "host": [domain] }],
-                    "handle": [{
-                        "handler": "reverse_proxy",
-                        "upstreams": [{ "dial": format!("{forward_host}:{forward_port}") }]
-                    }]
-                });
-
-                // Add transport if HTTPS upstream
-                if forward_scheme == "https" {
-                    if let Some(handlers) = route["handle"].as_array_mut() {
-                        if let Some(handler) = handlers.first_mut() {
-                            handler["transport"] = serde_json::json!({
-                                "protocol": "http",
-                                "tls": {}
-                            });
-                        }
-                    }
-                }
-
-                // If TLS is enabled, Caddy will auto-provision certs via the domain match.
-                let _ = (upstream, *tls_enabled);
-
-                route
-            },
-        )
-        .collect();
-
-    let client = caddy_client(state).await;
-    let admin_url = caddy_admin_url(state).await;
-    let route_count = routes.len();
-
-    // Primary path: replace ONLY this server's routes. Everything else Caddy
-    // holds (other servers such as the admin gate, TLS automation policies,
-    // certificates) is left untouched — PATCHing the whole http app used to
-    // wipe it.
-    let routes_url = format!("{admin_url}/config/apps/http/servers/proxy/routes");
-    let patched = matches!(
-        with_auth(state, client.patch(&routes_url))
-            .await
-            .header("Content-Type", "application/json")
-            .json(&routes)
-            .send()
-            .await,
-        Ok(resp) if resp.status().is_success()
-    );
-    if patched {
-        info!("Caddy config synced successfully ({route_count} routes)");
-        return;
-    }
-
-    // Fallback 1: the `proxy` server does not exist yet (fresh Caddy, CI) —
-    // create it. POST on an object path creates or replaces that key only.
-    let server = serde_json::json!({ "listen": [":443", ":80"], "routes": routes });
-    let server_url = format!("{admin_url}/config/apps/http/servers/proxy");
-    let created = matches!(
-        with_auth(state, client.post(&server_url))
-            .await
-            .header("Content-Type", "application/json")
-            .json(&server)
-            .send()
-            .await,
-        Ok(resp) if resp.status().is_success()
-    );
-    if created {
-        info!("Caddy proxy server created and synced ({route_count} routes)");
-        return;
-    }
-
-    // Fallback 2: Caddy has no apps at all — POST the full apps object.
-    let apps_payload = serde_json::json!({ "http": { "servers": { "proxy": server } } });
-    let post_url = format!("{admin_url}/config/apps");
-    match with_auth(state, client.post(&post_url))
-        .await
-        .header("Content-Type", "application/json")
-        .json(&apps_payload)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            info!("Caddy config synced via apps fallback ({route_count} routes)");
-        }
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!("Caddy sync failed: HTTP {status} — {body}");
-        }
-        Err(e) => {
-            warn!("Caddy sync request failed: {e}");
-        }
-    }
+/// Push after a mutation. SQLite stays the source of truth: the HTTP result
+/// of the mutation does not depend on the push; its outcome is visible in
+/// `GET /caddy/status`.
+async fn push_after_mutation(state: &AppState) {
+    let _ = sync_to_caddy(state, SyncOptions::mutation()).await;
 }
 
 // ─── Handlers ──────────────────────────────────────────────
-
-/// GET /api/v1/caddy/status — check if Caddy admin API is reachable.
-pub async fn status(State(state): State<AppState>) -> Json<CaddyStatus> {
-    let admin_url = caddy_admin_url(&state).await;
-    let url = format!("{admin_url}/config/");
-    let client = caddy_client(&state).await;
-
-    match with_auth(&state, client.get(&url)).await.send().await {
-        Ok(resp) if resp.status().is_success() => Json(CaddyStatus {
-            configured: true,
-            reachable: true,
-        }),
-        Ok(_) => Json(CaddyStatus {
-            configured: true,
-            reachable: false,
-        }),
-        Err(_) => Json(CaddyStatus {
-            configured: true,
-            reachable: false,
-        }),
-    }
-}
 
 /// GET /api/v1/caddy/proxy-hosts — list all proxy hosts from SQLite.
 pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<CaddyProxyHost>>, AppError> {
@@ -313,6 +158,13 @@ pub async fn create(
     State(state): State<AppState>,
     Json(body): Json<CaddyProxyHostRequest>,
 ) -> Result<(StatusCode, Json<CaddyProxyHost>), AppError> {
+    validate(&state, &body).await?;
+    if domain_taken(&state, &body.domain, None).await? {
+        return Err(AppError::Conflict(format!(
+            "a proxy host for {} already exists",
+            body.domain.trim()
+        )));
+    }
     let id = uuid::Uuid::new_v4().to_string();
 
     sqlx::query(
@@ -320,8 +172,8 @@ pub async fn create(
          VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(&body.domain)
-    .bind(&body.forward_host)
+    .bind(body.domain.trim().to_ascii_lowercase())
+    .bind(body.forward_host.trim())
     .bind(body.forward_port as i32)
     .bind(&body.forward_scheme)
     .bind(body.tls_enabled as i32)
@@ -332,8 +184,8 @@ pub async fn create(
         AppError::Internal(e.to_string())
     })?;
 
-    // Sync to Caddy after insert.
-    sync_to_caddy(&state).await;
+    // New rows are enabled (migration 020 default), so the served set changed.
+    push_after_mutation(&state).await;
 
     let host = fetch_host_by_id(&state, &id).await?;
     Ok((StatusCode::CREATED, Json(host)))
@@ -345,14 +197,22 @@ pub async fn update(
     Path(id): Path<String>,
     Json(body): Json<CaddyProxyHostRequest>,
 ) -> Result<Json<CaddyProxyHost>, AppError> {
+    validate(&state, &body).await?;
+    let was_enabled = row_enabled(&state, &id).await?.ok_or(AppError::NotFound)?;
+    if domain_taken(&state, &body.domain, Some(&id)).await? {
+        return Err(AppError::Conflict(format!(
+            "a proxy host for {} already exists",
+            body.domain.trim()
+        )));
+    }
     let affected = sqlx::query(
         "UPDATE caddy_proxy_hosts \
          SET domain = ?, forward_host = ?, forward_port = ?, forward_scheme = ?, \
              tls_enabled = ?, updated_at = datetime('now') \
          WHERE id = ?",
     )
-    .bind(&body.domain)
-    .bind(&body.forward_host)
+    .bind(body.domain.trim().to_ascii_lowercase())
+    .bind(body.forward_host.trim())
     .bind(body.forward_port as i32)
     .bind(&body.forward_scheme)
     .bind(body.tls_enabled as i32)
@@ -369,7 +229,10 @@ pub async fn update(
         return Err(AppError::NotFound);
     }
 
-    sync_to_caddy(&state).await;
+    // Editing a disabled row changes nothing Caddy serves: no push.
+    if was_enabled {
+        push_after_mutation(&state).await;
+    }
 
     let host = fetch_host_by_id(&state, &id).await?;
     Ok(Json(host))
@@ -380,6 +243,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    let was_enabled = row_enabled(&state, &id).await?.ok_or(AppError::NotFound)?;
     let affected = sqlx::query("DELETE FROM caddy_proxy_hosts WHERE id = ?")
         .bind(&id)
         .execute(&state.db)
@@ -394,7 +258,9 @@ pub async fn delete(
         return Err(AppError::NotFound);
     }
 
-    sync_to_caddy(&state).await;
+    if was_enabled {
+        push_after_mutation(&state).await;
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -422,50 +288,10 @@ pub async fn toggle(
         return Err(AppError::NotFound);
     }
 
-    sync_to_caddy(&state).await;
+    push_after_mutation(&state).await;
 
     let host = fetch_host_by_id(&state, &id).await?;
     Ok(Json(host))
-}
-
-/// POST /api/v1/caddy/sync — force a sync from SQLite to Caddy.
-pub async fn sync(State(state): State<AppState>) -> StatusCode {
-    sync_to_caddy(&state).await;
-    StatusCode::NO_CONTENT
-}
-
-/// POST /api/v1/caddy/test-connection — ping Caddy Admin API and return detailed result.
-pub async fn test_connection(State(state): State<AppState>) -> Json<TestConnectionResponse> {
-    let admin_url = caddy_admin_url(&state).await;
-    let url = format!("{admin_url}/config/");
-    let client = caddy_client(&state).await;
-
-    match with_auth(&state, client.get(&url)).await.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let body = resp.text().await.unwrap_or_default();
-            let version_hint = if body.contains("apps") {
-                " (config loaded)"
-            } else {
-                ""
-            };
-            Json(TestConnectionResponse {
-                success: true,
-                message: format!("Connected to Caddy Admin API at {admin_url}{version_hint}"),
-            })
-        }
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            Json(TestConnectionResponse {
-                success: false,
-                message: format!("Caddy responded with HTTP {status}: {body}"),
-            })
-        }
-        Err(e) => Json(TestConnectionResponse {
-            success: false,
-            message: format!("Failed to reach Caddy at {admin_url}: {e}"),
-        }),
-    }
 }
 
 #[derive(Debug, Deserialize)]
