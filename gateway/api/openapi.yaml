@@ -1230,11 +1230,18 @@ components:
             link_up: { type: boolean }
             ipv4: { type: [string, 'null'] }
             peer: { type: [string, 'null'] }
+            mtu:
+              type: [integer, 'null']
+              description: Current MTU of `ifname` (`/sys/class/net/<ifname>/mtu`); null without the interface.
+            connected_since:
+              type: [integer, 'null']
+              description: Epoch seconds the current PPP session came up (`ppp@wan` ActiveEnterTimestamp, or the `ip-up` time); null while down.
             rx_bytes: { type: [integer, 'null'] }
             tx_bytes: { type: [integer, 'null'] }
             monitor:
-              type: [object, 'null']
-              description: Content of `/var/lib/panoptikon-gw/wan-monitor.json` (state, loss, rtt, targets, changed).
+              oneOf:
+                - $ref: '#/components/schemas/WanMonitor'
+                - type: 'null'
         services:
           type: array
           items:
@@ -1262,6 +1269,27 @@ components:
           oneOf:
             - $ref: '#/components/schemas/PendingTransaction'
             - type: 'null'
+
+    WanMonitor:
+      type: object
+      description: |
+        Content of `/var/lib/panoptikon-gw/wan-monitor.json`, written by the
+        WAN monitor each round (only the latest round; the web UI keeps its
+        own short history for sparklines).
+      properties:
+        state: { type: string, enum: [up, degraded, down, unknown] }
+        since: { type: integer, description: Epoch seconds of the last state change. }
+        checked_at: { type: integer, description: Epoch seconds of the last round. }
+        interface: { type: string }
+        monitor_ip: { type: string, description: Monitored address (default the PPPoE peer); empty when none. }
+        secondary_ip: { type: string, description: Second target beyond the ISP; empty when not set. }
+        loss_percent: { type: integer }
+        rtt_avg_ms: { type: integer }
+        failed_targets: { type: string, description: 'Comma separated `peer=<ip>` / `secondary=<ip>` that failed the last round; empty when none.' }
+        previous_state: { type: string }
+        pending_state: { type: string, description: State the hysteresis is counting towards; empty when stable. }
+        pending_count: { type: integer }
+        consecutive: { type: integer, description: Rounds in a row needed to change state. }
 
     # ---------------------------------------------------- live
     Lease:
