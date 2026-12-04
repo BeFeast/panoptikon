@@ -256,28 +256,32 @@
         "external_port": 443,
         "target": "10.99.0.30",
         "target_port": 443,
-        "description": "HTTPS to ingress"
+        "description": "HTTPS to ingress",
+        "filter": "associated_rule"
       },
       {
         "protocol": "tcp",
         "external_port": 2222,
         "target": "10.99.0.10",
         "target_port": 22,
-        "description": "SSH to NAS"
+        "description": "SSH to NAS",
+        "filter": "associated_rule"
       },
       {
         "protocol": "tcp/udp",
         "external_port": 3478,
         "target": "10.99.0.40",
         "target_port": 3478,
-        "description": "STUN/TURN"
+        "description": "STUN/TURN",
+        "filter": "associated_rule"
       },
       {
         "protocol": "udp",
         "external_port": 51820,
         "target": "10.99.0.10",
         "target_port": 51820,
-        "description": "WireGuard to NAS"
+        "description": "WireGuard to NAS",
+        "filter": "associated_rule"
       }
     ],
     "reflection": false

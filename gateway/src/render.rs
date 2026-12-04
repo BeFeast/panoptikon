@@ -125,6 +125,11 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
             ppp_wan_dropin(),
         ),
         file(
+            "etc/systemd/system/unbound.service.d/10-panoptikon-gw.conf",
+            0o644,
+            format!("# {HEADER}\n# Drop runtime DHCP names that collide with configured ones before unbound\n# loads them (see dhcp-event reconcile).\n[Service]\nExecStartPre=-/bin/sh -c '[ ! -x {DHCP_EVENT_PATH} ] || {DHCP_EVENT_PATH} reconcile'\n"),
+        ),
+        file(
             "etc/systemd/system/nftables.service.d/10-panoptikon-gw.conf",
             0o644,
             nftables_dropin(),
@@ -314,8 +319,8 @@ fn ppp_peer(s: &DesiredState) -> String {
     let _ = writeln!(
         o,
         "# WAN: PPPoE over {} (untagged; pfSense NIC {}).",
-        s.interfaces().wan_nic,
-        w.pfsense_nic
+        clean(&s.interfaces().wan_nic),
+        clean(&w.pfsense_nic)
     );
     let _ = writeln!(
         o,
@@ -492,11 +497,12 @@ fn nftables(s: &DesiredState) -> String {
     o.push_str("table ip nat {\n");
     o.push_str("\tchain prerouting {\n");
     o.push_str("\t\ttype nat hook prerouting priority dstnat; policy accept;\n");
-    o.push_str("\t\t# Port forwards match on WAN only: NAT reflection is off.\n");
+    o.push_str("\t\t# Port forwards match on WAN only (NAT reflection is off) and only traffic\n");
+    o.push_str("\t\t# addressed to the WAN interface's own address (pfSense destination wanip).\n");
     for p in &s.nat.port_forwards {
         let _ = writeln!(
             o,
-            "\t\tiifname \"{wan}\" {} dport {} dnat to {}:{} comment \"{}\"",
+            "\t\tiifname \"{wan}\" fib daddr . iif type local {} dport {} dnat to {}:{} comment \"{}\"",
             nft_l4(p.protocol),
             p.external_port,
             p.target,
@@ -941,6 +947,39 @@ action="${1:-}"
 ip="${3:-}"
 name="${4:-}"
 
+# reconcile: drop runtime records that collide with the configured names,
+# addresses and PTR owners of this render. Run by unbound's ExecStartPre and
+# by `panoptikon-gw apply` before unbound reloads, so a new static name or
+# reservation always wins over an older DHCP registration.
+if [ "$action" = reconcile ]; then
+	[ -f "$NAMES_FILE" ] || exit 0
+	exec 9>"$LOCK"
+	flock 9
+	tmp=$(mktemp "$NAMES_FILE.XXXXXX") || { log "mktemp failed"; exit 1; }
+	awk -v dom=".$DOMAIN." -v pn="$PROTECTED_NAMES" -v pi="$PROTECTED_IPS" -v po="$PTR_OWNED_IPS" -v reg="$REGISTER_DYNAMIC" '
+		function label(n) {
+			if (length(n) > length(dom) && substr(n, length(n) - length(dom) + 1) == dom)
+				return substr(n, 1, length(n) - length(dom))
+			return ""
+		}
+		{ t = $0; sub(/^[ \t]+/, "", t) }
+		index(t, "local-data: \"") == 1 {
+			split(substr(t, 14), f, " "); n = f[1]; a = f[3]; sub(/"$/, "", a); l = label(n)
+			if (reg != 1 || l == "" || index(pn, " " l " ") || index(pi, " " a " ")) { dropped++; next }
+		}
+		index(t, "local-data-ptr: \"") == 1 {
+			split(substr(t, 18), f, " "); a = f[1]; n = f[2]; sub(/"$/, "", n); l = label(n)
+			if (reg != 1 || l == "" || index(pn, " " l " ") || index(pi, " " a " ") || index(po, " " a " ")) { dropped++; next }
+		}
+		{ print }
+		END { printf "%d\n", dropped > "/dev/stderr" }' "$NAMES_FILE" > "$tmp" 2>"$tmp.count" || { rm -f "$tmp" "$tmp.count"; log "reconcile failed"; exit 1; }
+	n=$(cat "$tmp.count"); rm -f "$tmp.count"
+	chmod 0644 "$tmp"
+	mv -f "$tmp" "$NAMES_FILE"
+	[ "${n:-0}" = 0 ] || log "reconcile: removed $n runtime record(s) that collide with configured names or addresses"
+	exit 0
+fi
+
 case "$action" in
 	add|old|del) ;;
 	*) exit 0 ;;
@@ -973,7 +1012,9 @@ case "$name" in
 esac
 if [ "${#name}" -gt 63 ]; then valid=0; fi
 if [ "$valid" = 1 ]; then
-	case "$PROTECTED_NAMES" in *" $name "*) log "not registering $name: name is configured statically"; exit 0 ;; esac
+	# A configured name is never registered, but the address's old records
+	# are still cleaned up below.
+	case "$PROTECTED_NAMES" in *" $name "*) log "not registering $name: name is configured statically"; valid=0 ;; esac
 fi
 fqdn="$name.$DOMAIN"
 ptr=1

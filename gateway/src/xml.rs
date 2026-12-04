@@ -67,6 +67,9 @@ pub enum P {
     Flag,
     /// Unsupported value: any content is an error, empty is fine.
     Value,
+    /// Unsupported secret (TSIG key, password): presence is an error; the
+    /// value is never formatted into a message.
+    Secret,
     /// Tunable that must keep one of these values (`""` = empty/absent).
     Default(&'static [&'static str]),
 }
@@ -108,6 +111,13 @@ pub fn check_children(
                     ));
                 }
             }
+            P::Secret => {
+                if !is_blank(c) {
+                    issues.error(format!(
+                        "{path}/{name}: unsupported secret is set (value not shown)"
+                    ));
+                }
+            }
             P::Default(allowed) => {
                 let v = node_text(c);
                 if elements(c).next().is_some() || !allowed.contains(&v.as_str()) {
@@ -128,6 +138,23 @@ pub fn check_children(
 /// Short description of an element's content for error messages. Never
 /// prints text of elements that may hold secrets.
 fn preview(n: XNode<'_>) -> String {
+    // Never echo anything that may be a credential, whatever the policy.
+    let lname = n.tag_name().name().to_ascii_lowercase();
+    if [
+        "key",
+        "pass",
+        "secret",
+        "psk",
+        "token",
+        "community",
+        "cert",
+        "prv",
+    ]
+    .iter()
+    .any(|w| lname.contains(w))
+    {
+        return "value not shown".to_string();
+    }
     let kids: Vec<&str> = elements(n).map(|c| c.tag_name().name()).collect();
     if !kids.is_empty() {
         let mut k = kids;

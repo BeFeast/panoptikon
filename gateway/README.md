@@ -56,19 +56,44 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
 
 ## apply and confirm
 
-`apply` validates the tree, backs up every file it will change (and every
-file the previous apply installed that the new tree drops), then arms two
-independent guards before it touches anything: a transient systemd unit that
-waits for `confirm` (its `ExecStopPost` rolls back if the watcher dies for
-any reason) and a transient timer at the deadline + 60 s that rolls back if
-both are gone. Files are installed atomically; affected services are
-reloaded in a fixed order (daemon-reload, systemd-tmpfiles, `nft -f`,
-sysctl, resolved, unbound, dnsmasq, chrony, `ppp@wan` last; services are
-only restarted when running). Secret templates (`*.template`) are never
-installed: filling secrets is the deploy step's job, so a credential change
-still goes through the deploy tooling. Without `confirm` before the deadline the previous files are
-restored and reloaded. The decision file is created with `O_EXCL`, so a late
-confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
+A transaction moves `installing` -> `installed` -> `confirmed`, or
+`rolling-back` -> `rolled-back`. The state is written durably (fsync of the
+file and its directory) under `/var/lib/panoptikon-gw/apply/`. Every
+operation (apply, confirm, the watcher, the guards, boot recovery) runs under
+one exclusive `flock` on `/var/lib/panoptikon-gw/apply/lock`, so none of them
+overlap.
+
+`apply`:
+1. Validates the tree.
+2. On the live root, installs and enables the boot recovery unit
+   `panoptikon-gw-apply-recover.service` with a copy of its own binary in
+   `/var/lib/panoptikon-gw/bin/`. The unit runs before nftables, unbound,
+   dnsmasq, chrony, resolved and `ppp@wan`, and rolls back any undecided
+   transaction after a crash or power loss.
+3. Backs up every file it will change (symlinks as symlinks) and records
+   whether each affected service is active.
+4. Arms two guards before touching anything, `--foreground` included: a
+   transient watcher unit whose `ExecStopPost` rolls back if the watcher
+   dies, and a backstop timer at the deadline + 60 s.
+5. Installs the files atomically and reloads in a fixed order:
+   daemon-reload, systemd-tmpfiles, `nft -f`, sysctl, `dhcp-event
+   reconcile`, then resolved, unbound, dnsmasq, chrony, and `ppp@wan` last.
+   Services are only restarted when they are running.
+
+Only after all of that is the transaction `installed`. Only then does
+`confirm [--tx ID]` accept it, and only for the current transaction.
+
+Rollback (deadline, a dead watcher, boot, or a failed install) restores the
+files. It then restarts every affected service that was active before and
+stops the ones that were not; at boot it only restores the files and loads
+the configuration before the services start. The transaction is marked
+`rolled-back` only when every step succeeded. Otherwise it stays
+`rolling-back` and the next guard, boot or apply retries it.
+
+A transaction left undecided after its deadline + 60 s (guards gone) is
+rolled back by the next `apply` instead of blocking it. Transaction ids are
+`<seconds>-<pid>-<nanos>-<n>`, and the directory is created exclusively, so
+an id is never reused. Secret templates (`*.template`) are never installed.
 
 ## Import rules
 
@@ -96,7 +121,17 @@ confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
   disabled rules and scopes) are warnings and are recorded in
   `source.warnings`. `system` is only checked for keys that change traffic
   (DNS servers, IPv6, NAT reflection); users, web GUI and time zone are ignored.
-- The state keeps the pfSense NIC names (`wan.pfsense_nic`, `lan.pfsense_nic`).
+- Port forwards are imported only when pfSense lets their traffic through:
+  `associated-rule-id` = `pass` (the redirect passes itself), or an enabled
+  WAN pass rule associated with it that matches its protocol, target and
+  port. A missing, disabled or different rule, or no association ("None"),
+  fails the import. The rendered DNAT matches only traffic to the PPP
+  interface's own address (`fib daddr . iif type local`), as pfSense's `wanip`.
+- Secret-bearing settings (e.g. a DHCP TSIG `ddnsdomainkey`) are refused
+  without their value ever appearing in a message.
+- The state keeps the pfSense NIC names (`wan.pfsense_nic`, `lan.pfsense_nic`),
+  validated as interface identifiers; the WAN NIC, LAN NIC and PPP interface
+  must all differ. All DDNS records share one token reference.
   Linux NIC names are render parameters from the overlay (`host.interfaces`,
   default `ens18` = WAN/PPPoE, `ens19` = LAN).
 - DNS rebinding protection follows pfSense (`system/webgui/nodnsrebindcheck`
