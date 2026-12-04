@@ -1156,3 +1156,28 @@ mod tests {
         assert!(s.ends_with("... (3 more)"));
     }
 }
+
+/// Review r1 of #945, finding 8: the LAN check fails closed.
+#[cfg(test)]
+mod lan_check_tests {
+    use super::*;
+
+    fn state() -> DesiredState {
+        serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+    }
+
+    #[test]
+    fn unverifiable_lan_is_refused() {
+        let s = state();
+        let nic = s.interfaces().lan_nic;
+        let ok = vec![(nic.clone(), s.lan.address, s.lan.prefix)];
+        assert_eq!(lan_verdict(Some(Ok(ok)), &s), None);
+        assert!(lan_verdict(Some(Ok(vec![])), &s)
+            .unwrap()
+            .contains("not configured"));
+        let e = lan_verdict(Some(Err("ip: timed out".into())), &s).unwrap();
+        assert!(e.contains("could not verify"), "{e}");
+        // Only a scratch root without the test file skips the check.
+        assert_eq!(lan_verdict(None, &s), None);
+    }
+}

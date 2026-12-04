@@ -357,3 +357,143 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 }
+
+/// Review r1 of #945, finding 1: only an admin may create, delete or
+/// re-role users, so a read-only session cannot escalate to gateway writes.
+#[cfg(test)]
+mod role_escalation_tests {
+    use std::net::SocketAddr;
+
+    use crate::api::AppState;
+
+    async fn spawn() -> (String, sqlx::SqlitePool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let state = AppState::new(pool.clone(), crate::config::AppConfig::default());
+        let app = crate::api::router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{addr}"), pool)
+    }
+
+    async fn user_session(pool: &sqlx::SqlitePool, token: &str, role: &str) -> String {
+        let id = format!("user-{token}");
+        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, 'x', ?)")
+            .bind(&id)
+            .bind(format!("name-{token}"))
+            .bind(role)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (token, expires_at, user_id) VALUES (?, datetime('now', '+3600 seconds'), ?)",
+        )
+        .bind(token)
+        .bind(&id)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    fn cookie(token: &str) -> String {
+        format!("panoptikon_session={token}")
+    }
+
+    async fn role_of(pool: &sqlx::SqlitePool, id: &str) -> String {
+        sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn non_admins_cannot_change_users_or_roles() {
+        let (base, pool) = spawn().await;
+        let ro = user_session(&pool, "ro", "read-only").await;
+        let op = user_session(&pool, "op", "operator").await;
+        let admin = user_session(&pool, "adm", "admin").await;
+        let http = reqwest::Client::new();
+
+        // Self-promotion and promoting others.
+        for (tok, target) in [("ro", &ro), ("op", &op), ("op", &ro)] {
+            let r = http
+                .put(format!("{base}/api/v1/users/{target}"))
+                .header("cookie", cookie(tok))
+                .json(&serde_json::json!({"role": "admin"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} -> {target}");
+        }
+        assert_eq!(role_of(&pool, &ro).await, "read-only");
+        assert_eq!(role_of(&pool, &op).await, "operator");
+
+        // Creating an admin, deleting the admin, renaming someone else.
+        for tok in ["ro", "op"] {
+            let r = http
+                .post(format!("{base}/api/v1/users"))
+                .header("cookie", cookie(tok))
+                .json(&serde_json::json!({"username": format!("x-{tok}"), "password": "longenough1", "role": "admin"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} creates a user");
+            let r = http
+                .delete(format!("{base}/api/v1/users/{admin}"))
+                .header("cookie", cookie(tok))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} deletes a user");
+            let r = http
+                .put(format!("{base}/api/v1/users/{admin}"))
+                .header("cookie", cookie(tok))
+                .json(&serde_json::json!({"password": "hijacked-pass"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} sets another user's password");
+        }
+
+        // Own password stays changeable; the role stays as it was.
+        let r = http
+            .put(format!("{base}/api/v1/users/{ro}"))
+            .header("cookie", cookie("ro"))
+            .json(&serde_json::json!({"password": "new-password-1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(role_of(&pool, &ro).await, "read-only");
+
+        // The read-only session still cannot write to the gateway.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/dns/hosts"))
+            .header("cookie", cookie("ro"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // The admin can.
+        let r = http
+            .put(format!("{base}/api/v1/users/{op}"))
+            .header("cookie", cookie("adm"))
+            .json(&serde_json::json!({"role": "read-only"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(role_of(&pool, &op).await, "read-only");
+    }
+}
