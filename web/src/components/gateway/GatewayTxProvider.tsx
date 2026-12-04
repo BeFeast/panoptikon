@@ -10,6 +10,12 @@ import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
 const trackingKey = "panoptikon.gateway.change";
 
+function newRequestKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 interface Review {
   preview: GatewayDryRun;
   etag: string;
@@ -185,7 +191,7 @@ export function GatewayTxProvider({ children }: { children: ReactNode }) {
   const editLock = writeLock ?? (busy || reviewOpen ? "A change review is open." : null);
 
   function stage(op: Omit<StagedOp, "id">) {
-    if (!editLock) setStaged((draft) => [...draft, { ...op, id: crypto.randomUUID() }]);
+    if (!editLock) setStaged((draft) => [...draft, { ...op, id: newRequestKey() }]);
   }
 
   async function reviewChanges() {
@@ -207,7 +213,7 @@ export function GatewayTxProvider({ children }: { children: ReactNode }) {
       setReview({
         preview,
         etag,
-        key: crypto.randomUUID(),
+        key: newRequestKey(),
         body: JSON.stringify({ operation: "apply_desired_state", state, confirm_timeout_seconds: confirmTimeout }),
       });
     } catch (error) {
@@ -254,7 +260,7 @@ export function GatewayTxProvider({ children }: { children: ReactNode }) {
     setBusy(decision);
     setDecisionError(null);
     const action = `${id}/${decision}`;
-    const key = decisionKeys.current.get(action) ?? crypto.randomUUID();
+    const key = decisionKeys.current.get(action) ?? newRequestKey();
     decisionKeys.current.set(action, key);
     try {
       const { data: change, pending } = await gatewayRequest<GatewayChange>(`${changePath(id)}/${decision}`, {

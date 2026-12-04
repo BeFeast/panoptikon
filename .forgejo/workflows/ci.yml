@@ -335,10 +335,11 @@ jobs:
       - name: Package isolated fixtures for Gateway Playwright tests
         run: |
           set -euo pipefail
-          fixture=$(cargo test -p panoptikon-gw --test api --no-run --message-format=json \
+          fixture=$(cargo test -p panoptikon-gw --test api --no-run --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "api" and .executable) | .executable')
           install -D "$fixture" gateway-e2e/gateway-api-test
-          controller=$(cargo test -p panoptikon-server --test integration --no-run --message-format=json \
+          controller=$(cargo test -p panoptikon-server --test integration --no-run \
+            --features rust-embed/debug-embed --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "integration" and .executable) | .executable')
           install -D "$controller" gateway-e2e/controller-test
 
