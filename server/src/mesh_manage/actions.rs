@@ -600,10 +600,11 @@ mod tests {
             .expect("snapshot")
     }
 
-    async fn wait_finished(db: &SqlitePool, id: i64) -> store::ActionRow {
+    /// Wait until the action row is closed and the job released the lock.
+    async fn wait_finished(m: &Mesh, id: i64) -> store::ActionRow {
         for _ in 0..250 {
-            let a = store::action(db, id).await.expect("action row");
-            if a.state != "running" {
+            let a = store::action(&m.db, id).await.expect("action row");
+            if a.state != "running" && !m.manager.action_busy() {
                 return a;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -650,7 +651,7 @@ mod tests {
             .await
             .expect("fix starts");
         assert_eq!(ids.len(), 1);
-        let row = wait_finished(&m.db, ids[0]).await;
+        let row = wait_finished(&m, ids[0]).await;
         assert_eq!(row.state, "ok", "{:?}", row.note);
         assert_eq!(row.node_ip, m.sat_b.addr);
 
@@ -699,7 +700,7 @@ mod tests {
         let id = start_reboot(&m.db, &m.manager, &m.sat_a.addr)
             .await
             .expect("reboot starts");
-        let row = wait_finished(&m.db, id).await;
+        let row = wait_finished(&m, id).await;
         assert_eq!(row.state, "ok", "{:?}", row.note);
         assert!(row.reboot_sent);
         assert_eq!(m.sat_a.reboots(), 1);
