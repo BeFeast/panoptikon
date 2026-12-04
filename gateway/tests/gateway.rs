@@ -1381,16 +1381,18 @@ fn systemd_ordering_units_and_pppd() {
             "chrony.service",
             "dnsmasq.service",
             "nftables.service",
+            "panoptikon-gw-api.service",
             "panoptikon-gw-ddns-force.timer",
             "panoptikon-gw-ddns.timer",
             "panoptikon-gw-lan-monitor.timer",
+            "panoptikon-gw-priv.socket",
             "panoptikon-gw-wan-monitor.timer",
             "ppp@wan.service",
             "systemd-resolved.service",
             "unbound.service",
         ]
     );
-    // Every rendered unit or timer that must be enabled exists.
+    // Every unit listed for enablement is rendered.
     for u in units.iter().filter(|u| u.starts_with("panoptikon-gw")) {
         content(&files, &format!("etc/systemd/system/{u}"));
     }
