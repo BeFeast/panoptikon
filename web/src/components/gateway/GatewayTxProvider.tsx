@@ -1,0 +1,419 @@
+"use client";
+
+/**
+ * Gateway write transactions for the whole app.
+ *
+ * Every gateway write is applied at once with a confirm deadline; without
+ * `POST /confirm` the gateway rolls it back by itself. This provider tracks
+ * the pending transaction (persisted in localStorage and re-read from
+ * `/transactions`, so it survives reloads and navigation), the outcome, the
+ * staged batch and the edit lock that other screens use.
+ */
+
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
+import { useSWRConfig } from "swr";
+import { toast } from "sonner";
+import {
+  GatewayApiError,
+  confirmTransaction,
+  fetchAccess,
+  fetchDesiredState,
+  fetchTransactions,
+  putDesiredState,
+  rollbackTransaction,
+  writeResource,
+  type ResourceWrite,
+} from "@/lib/gateway/api";
+import { applyOps, newOpId, type StagedOp } from "@/lib/gateway/staging";
+import type { ApplyResult, GatewayAccess, Generation, TransactionList } from "@/lib/gateway/types";
+
+export interface TrackedTx {
+  id: string;
+  generation: number;
+  deadline: number;
+  label: string;
+  state_diff: string;
+  rendered_diff: string;
+  files_changed: string[];
+  warnings: string[];
+  by?: string;
+  actor?: string | null;
+}
+
+export interface TxOutcome {
+  status: "confirmed" | "rolled_back" | "failed" | "unknown";
+  generation: number;
+  label: string;
+  reason: string | null;
+  at: number;
+}
+
+interface GatewayTxContextValue {
+  access: GatewayAccess | null;
+  canWrite: boolean;
+  tracked: TrackedTx | null;
+  outcome: TxOutcome | null;
+  staged: StagedOp[];
+  confirmTimeout: number;
+  clockOffset: number;
+  busy: "confirm" | "rollback" | "apply" | "write" | null;
+  /** Why edits are disabled now, or null when editing is allowed. */
+  editLock: string | null;
+  setConfirmTimeout: (secs: number) => void;
+  write: (w: ResourceWrite, label: string) => Promise<ApplyResult>;
+  stage: (op: Omit<StagedOp, "id">) => void;
+  unstage: (id: string) => void;
+  clearStaged: () => void;
+  applyStaged: () => Promise<void>;
+  confirm: () => Promise<void>;
+  rollback: () => Promise<void>;
+  dismissOutcome: () => void;
+  refresh: () => Promise<void>;
+}
+
+const GatewayTxContext = createContext<GatewayTxContextValue | null>(null);
+
+const LS_TX = "panoptikon.gateway.tx";
+const LS_OUTCOME = "panoptikon.gateway.outcome";
+const LS_STAGED = "panoptikon.gateway.staged";
+const LS_TIMEOUT = "panoptikon.gateway.confirmTimeout";
+
+function lsGet<T>(key: string): T | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function lsSet(key: string, value: unknown) {
+  try {
+    if (value === null || value === undefined) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage unavailable: state lives in memory only */
+  }
+}
+
+export const LOCK_PENDING = "Confirm or roll back the pending gateway change first.";
+export const LOCK_READ_ONLY = "Your role is read-only: gateway changes are disabled.";
+
+function outcomeFromGeneration(gen: Generation | undefined, tracked: TrackedTx): TxOutcome {
+  const now = Math.floor(Date.now() / 1000);
+  if (!gen) {
+    return { status: "unknown", generation: tracked.generation, label: tracked.label, reason: "The transaction is no longer pending.", at: now };
+  }
+  const status =
+    gen.status === "confirmed" || gen.status === "no_change"
+      ? "confirmed"
+      : gen.status === "rolled_back"
+        ? "rolled_back"
+        : gen.status === "failed"
+          ? "failed"
+          : "unknown";
+  const reason =
+    gen.reason ??
+    (status === "rolled_back" ? "Not confirmed before the deadline." : status === "failed" ? "The apply failed on the gateway." : null);
+  return { status, generation: gen.generation, label: tracked.label, reason, at: now };
+}
+
+export function GatewayTxProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname() || "";
+  const onGatewayPage = pathname.startsWith("/gateway");
+  const { mutate } = useSWRConfig();
+
+  const [hydrated, setHydrated] = useState(false);
+  const [access, setAccess] = useState<GatewayAccess | null>(null);
+  const [tracked, setTrackedState] = useState<TrackedTx | null>(null);
+  const [outcome, setOutcome] = useState<TxOutcome | null>(null);
+  const [staged, setStaged] = useState<StagedOp[]>([]);
+  const [confirmTimeout, setConfirmTimeoutState] = useState(300);
+  const [clockOffset, setClockOffset] = useState(0);
+  const [busy, setBusy] = useState<GatewayTxContextValue["busy"]>(null);
+  const [forbidden, setForbidden] = useState(false);
+  const trackedRef = useRef<TrackedTx | null>(null);
+  // Keep the ref in step synchronously, so a poll that lands right after a
+  // write sees the transaction this tab started.
+  const setTracked = useCallback((t: TrackedTx | null) => {
+    trackedRef.current = t;
+    setTrackedState(t);
+  }, []);
+  // Client time (ms) of the last local transaction change (write, confirm,
+  // rollback). A poll that started before it carries stale data: ignore it.
+  const localChangeAt = useRef(0);
+
+  // Restore persisted state after mount (localStorage is client-only).
+  useEffect(() => {
+    setTracked(lsGet<TrackedTx>(LS_TX));
+    setOutcome(lsGet<TxOutcome>(LS_OUTCOME));
+    setStaged(lsGet<StagedOp[]>(LS_STAGED) ?? []);
+    const t = lsGet<number>(LS_TIMEOUT);
+    if (typeof t === "number" && t >= 10 && t <= 1800) setConfirmTimeoutState(t);
+    setHydrated(true);
+  }, [setTracked]);
+
+  useEffect(() => {
+    if (hydrated) lsSet(LS_TX, tracked);
+  }, [tracked, hydrated]);
+  useEffect(() => {
+    if (hydrated) lsSet(LS_OUTCOME, outcome);
+  }, [outcome, hydrated]);
+  useEffect(() => {
+    if (hydrated) lsSet(LS_STAGED, staged.length ? staged : null);
+  }, [staged, hydrated]);
+
+  const revalidateData = useCallback(() => {
+    void mutate((key) => typeof key === "string" && key.startsWith("gw:"));
+  }, [mutate]);
+
+  const settle = useCallback(
+    (o: TxOutcome) => {
+      localChangeAt.current = Date.now();
+      setTracked(null);
+      setOutcome(o);
+      revalidateData();
+    },
+    [revalidateData, setTracked],
+  );
+
+  const handleList = useCallback(
+    (list: TransactionList) => {
+      const current = trackedRef.current;
+      const pending = list.pending ?? null;
+      if (pending) {
+        if (!current || current.id !== pending.id) {
+          // Adopt a pending transaction started elsewhere (another tab, user or the CLI).
+          const gen = list.generations.find((g) => g.generation === pending.generation);
+          setTracked({
+            id: pending.id,
+            generation: pending.generation,
+            deadline: pending.deadline,
+            label: pending.source === "cli" ? "Change applied from the gateway CLI" : "Pending gateway change",
+            state_diff: pending.state_diff ?? gen?.summary ?? "",
+            rendered_diff: pending.rendered_diff ?? "",
+            files_changed: [],
+            warnings: [],
+            by: pending.by,
+            actor: pending.actor,
+          });
+          setOutcome(null);
+        } else if (current.deadline !== pending.deadline) {
+          setTracked({ ...current, deadline: pending.deadline });
+        }
+        return;
+      }
+      if (current) {
+        const gen = list.generations.find(
+          (g) => (g.transaction_id && g.transaction_id === current.id) || g.generation === current.generation,
+        );
+        settle(outcomeFromGeneration(gen, current));
+      }
+    },
+    [settle, setTracked],
+  );
+
+  const refresh = useCallback(async () => {
+    const startedAt = Date.now();
+    try {
+      const res = await fetchTransactions();
+      if (res.serverTime) setClockOffset(res.serverTime - Math.floor(Date.now() / 1000));
+      if (startedAt < localChangeAt.current) return;
+      handleList(res.data);
+    } catch {
+      /* the page shows gateway errors; the banner keeps its last state */
+    }
+  }, [handleList]);
+
+  // Access (role) once per session when a gateway page is opened.
+  useEffect(() => {
+    if (!onGatewayPage || access) return;
+    fetchAccess()
+      .then(setAccess)
+      .catch(() => setAccess({ can_write: true, role: null }));
+  }, [onGatewayPage, access]);
+
+  // Poll: on gateway pages always, elsewhere only while a transaction is tracked.
+  const polling = hydrated && (onGatewayPage || tracked !== null);
+  const fast = tracked !== null;
+  useEffect(() => {
+    if (!polling) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const loop = async () => {
+      await refresh();
+      if (!cancelled) timer = setTimeout(loop, fast ? 2000 : 10000);
+    };
+    void loop();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [polling, fast, refresh]);
+
+  const onApplyResult = useCallback(
+    (res: ApplyResult, label: string) => {
+      if (res.status === "pending" && res.transaction) {
+        localChangeAt.current = Date.now();
+        setOutcome(null);
+        setTracked({
+          id: res.transaction.id,
+          generation: res.transaction.generation,
+          deadline: res.transaction.deadline,
+          label,
+          state_diff: res.state_diff ?? "",
+          rendered_diff: res.rendered_diff ?? "",
+          files_changed: res.files_changed ?? [],
+          warnings: res.warnings ?? [],
+          by: res.transaction.by,
+          actor: res.transaction.actor,
+        });
+      } else if (res.status === "no_change") {
+        toast.success("Saved — the rendered config did not change, nothing to confirm.");
+      } else {
+        toast.info("No change: the gateway already has this configuration.");
+      }
+      revalidateData();
+    },
+    [revalidateData, setTracked],
+  );
+
+  const handleWriteError = useCallback(
+    (e: unknown) => {
+      if (e instanceof GatewayApiError) {
+        if (e.status === 403) setForbidden(true);
+        if (e.code === "transaction_pending") void refresh();
+      }
+    },
+    [refresh],
+  );
+
+  const write = useCallback(
+    async (w: ResourceWrite, label: string) => {
+      setBusy("write");
+      try {
+        const res = await writeResource(w, confirmTimeout);
+        onApplyResult(res, label);
+        return res;
+      } catch (e) {
+        handleWriteError(e);
+        throw e;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [confirmTimeout, onApplyResult, handleWriteError],
+  );
+
+  const stage = useCallback((op: Omit<StagedOp, "id">) => {
+    setStaged((prev) => [...prev, { ...op, id: newOpId() }]);
+  }, []);
+  const unstage = useCallback((id: string) => setStaged((prev) => prev.filter((o) => o.id !== id)), []);
+  const clearStaged = useCallback(() => setStaged([]), []);
+
+  const applyStaged = useCallback(async () => {
+    if (staged.length === 0) return;
+    setBusy("apply");
+    try {
+      const cur = await fetchDesiredState();
+      if (!cur.etag) throw new Error("The gateway did not return an ETag for the desired state.");
+      const next = applyOps(cur.data, staged);
+      const label = staged.length === 1 ? staged[0].label : `${staged.length} staged changes`;
+      const res = await putDesiredState(next, cur.etag, confirmTimeout);
+      setStaged([]);
+      onApplyResult(res, label);
+    } catch (e) {
+      handleWriteError(e);
+      if (e instanceof GatewayApiError && e.status === 412) {
+        toast.error("The gateway state changed while applying. Press Apply again to re-apply the staged edits on the new state.");
+      } else {
+        const details = e instanceof GatewayApiError && e.details.length ? ` — ${e.details.join("; ")}` : "";
+        toast.error(`Apply failed: ${e instanceof Error ? e.message : String(e)}${details}`);
+      }
+    } finally {
+      setBusy(null);
+    }
+  }, [staged, confirmTimeout, onApplyResult, handleWriteError]);
+
+  const confirm = useCallback(async () => {
+    const cur = trackedRef.current;
+    setBusy("confirm");
+    try {
+      const out = await confirmTransaction();
+      settle({
+        status: out.status === "confirmed" ? "confirmed" : "rolled_back",
+        generation: out.generation,
+        label: cur?.label ?? "Gateway change",
+        reason: out.message ?? (out.status === "rolled_back" ? "Rolled back before the confirm arrived." : null),
+        at: Math.floor(Date.now() / 1000),
+      });
+    } catch (e) {
+      toast.error(`Confirm failed: ${e instanceof Error ? e.message : String(e)}`);
+      await refresh();
+    } finally {
+      setBusy(null);
+    }
+  }, [settle, refresh]);
+
+  const rollback = useCallback(async () => {
+    const cur = trackedRef.current;
+    setBusy("rollback");
+    try {
+      const out = await rollbackTransaction();
+      settle({
+        status: out.status === "confirmed" ? "confirmed" : "rolled_back",
+        generation: out.generation,
+        label: cur?.label ?? "Gateway change",
+        reason: out.message ?? "Rolled back on request.",
+        at: Math.floor(Date.now() / 1000),
+      });
+    } catch (e) {
+      toast.error(`Rollback failed: ${e instanceof Error ? e.message : String(e)}`);
+      await refresh();
+    } finally {
+      setBusy(null);
+    }
+  }, [settle, refresh]);
+
+  const setConfirmTimeout = useCallback((secs: number) => {
+    setConfirmTimeoutState(secs);
+    lsSet(LS_TIMEOUT, secs);
+  }, []);
+
+  const canWrite = !forbidden && (access?.can_write ?? true);
+  const editLock = !canWrite ? LOCK_READ_ONLY : tracked ? LOCK_PENDING : busy ? "Working…" : null;
+
+  const value = useMemo<GatewayTxContextValue>(
+    () => ({
+      access,
+      canWrite,
+      tracked,
+      outcome,
+      staged,
+      confirmTimeout,
+      clockOffset,
+      busy,
+      editLock,
+      setConfirmTimeout,
+      write,
+      stage,
+      unstage,
+      clearStaged,
+      applyStaged,
+      confirm,
+      rollback,
+      dismissOutcome: () => setOutcome(null),
+      refresh,
+    }),
+    [access, canWrite, tracked, outcome, staged, confirmTimeout, clockOffset, busy, editLock, setConfirmTimeout, write, stage, unstage, clearStaged, applyStaged, confirm, rollback, refresh],
+  );
+
+  return <GatewayTxContext.Provider value={value}>{children}</GatewayTxContext.Provider>;
+}
+
+export function useGatewayTx(): GatewayTxContextValue {
+  const ctx = useContext(GatewayTxContext);
+  if (!ctx) throw new Error("useGatewayTx must be used inside GatewayTxProvider");
+  return ctx;
+}

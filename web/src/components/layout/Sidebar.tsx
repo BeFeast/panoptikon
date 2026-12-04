@@ -91,6 +91,16 @@ export const navGroups: NavGroup[] = [
     ],
   },
   {
+    key: "gateway",
+    label: "Gateway",
+    items: [
+      { href: "/gateway", label: "Overview", icon: Router, exact: true },
+      { href: "/gateway/dns", label: "DNS", icon: Globe },
+      { href: "/gateway/dhcp", label: "DHCP", icon: Network },
+      { href: "/gateway/port-forwards", label: "Port forwards", icon: ArrowRightLeft },
+    ],
+  },
+  {
     key: "services",
     label: "Services",
     items: [

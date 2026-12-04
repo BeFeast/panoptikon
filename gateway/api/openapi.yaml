@@ -1124,6 +1124,12 @@ components:
         by: { type: string, description: 'Client certificate CN, or `cli:<user>`.' }
         actor: { type: [string, 'null'] }
         source: { type: string, enum: [api, cli, restore] }
+        state_diff:
+          type: string
+          description: '`panoptikon-gw diff` text of this transaction against the previous state (same as `ApplyResult.state_diff`), so a client that reloads can show what waits for confirm.'
+        rendered_diff:
+          type: string
+          description: Unified diff of the rendered files of this transaction (same as `ApplyResult.rendered_diff`, cut at 256 KiB).
     ApplyResult:
       type: object
       required: [status, generation, etag, state_diff, files_changed, warnings]
@@ -1186,6 +1192,9 @@ components:
         current: { type: boolean }
         etag: { type: string }
         summary: { type: string, description: First lines of the state diff against the previous generation. }
+        reason:
+          type: [string, 'null']
+          description: 'Why a transaction ended `rolled_back` or `failed`: e.g. `confirm deadline expired`, `rolled back by <actor>`, or the helper error. null otherwise.'
     TransactionList:
       type: object
       required: [current_generation, generations]
