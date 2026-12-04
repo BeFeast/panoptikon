@@ -24,6 +24,12 @@ import type {
   CaddySyncReport,
   CaddyPlan,
   CaddyAdoptResponse,
+  CaddyOverview,
+  CaddyHostCheck,
+  CaddyTestResult,
+  CaddyUpstreamCandidate,
+  CaddyRouteView,
+  CaddyHostLogs,
   CaddyCertificatesResponse,
   CaddyAccessList,
   CaddyHostRevision,
@@ -1589,6 +1595,58 @@ export function fetchCaddyCertificates(): Promise<CaddyCertificatesResponse> {
 
 export function probeCaddyCertificates(): Promise<{ started: boolean }> {
   return apiPost<{ started: boolean }>("/api/v1/caddy/certificates/probe");
+}
+
+export function fetchCaddyOverview(): Promise<CaddyOverview> {
+  return apiGet<CaddyOverview>("/api/v1/caddy/overview", { timeoutMs: 30_000 });
+}
+
+export function refreshCaddyHealth(): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>("/api/v1/caddy/health/refresh", {
+    method: "POST",
+    timeoutMs: 60_000,
+  });
+}
+
+export function checkCaddyHost(id: string): Promise<CaddyHostCheck> {
+  return request<CaddyHostCheck>(`/api/v1/caddy/proxy-hosts/${id}/check`, {
+    method: "POST",
+    timeoutMs: 45_000,
+  });
+}
+
+export function testCaddyHost(
+  host: CaddyProxyHostRequest,
+  id?: string,
+): Promise<CaddyTestResult> {
+  return request<CaddyTestResult>("/api/v1/caddy/test", {
+    method: "POST",
+    body: JSON.stringify({ id: id ?? null, host }),
+    timeoutMs: 45_000,
+  });
+}
+
+export function bulkCaddyHosts(
+  ids: string[],
+  action: "enable" | "disable" | "delete",
+): Promise<{ id: string; ok: boolean; error: string | null }[]> {
+  return request("/api/v1/caddy/proxy-hosts/bulk", {
+    method: "POST",
+    body: JSON.stringify({ ids, action }),
+    timeoutMs: 60_000,
+  });
+}
+
+export function fetchCaddyUpstreamCandidates(): Promise<CaddyUpstreamCandidate[]> {
+  return apiGet<CaddyUpstreamCandidate[]>("/api/v1/caddy/upstream-candidates");
+}
+
+export function fetchCaddyHostRoute(id: string): Promise<CaddyRouteView> {
+  return apiGet<CaddyRouteView>(`/api/v1/caddy/proxy-hosts/${id}/route`);
+}
+
+export function fetchCaddyHostLogs(id: string): Promise<CaddyHostLogs> {
+  return apiGet<CaddyHostLogs>(`/api/v1/caddy/proxy-hosts/${id}/logs`);
 }
 
 export function fetchCaddySettings(): Promise<CaddySettings> {

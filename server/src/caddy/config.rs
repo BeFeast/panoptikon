@@ -82,6 +82,9 @@ pub struct CaddyConfigInput {
     /// Verification lane zone, e.g. `c.oklabs.uk`: every enabled host also
     /// answers on `<name>.c.oklabs.uk` over TLS. Empty = no lane.
     pub lane_zone: String,
+    /// Stream access logs of the host servers to this address (`udp/ip:port`);
+    /// empty = no access logs.
+    pub access_log_target: String,
     /// Enabled hosts only, any order (the generator sorts).
     pub hosts: Vec<ProxyHostRow>,
 }
@@ -552,10 +555,32 @@ pub fn build_caddy_config(input: &CaddyConfigInput) -> Result<Value, ConfigError
         );
     }
 
+    let mut logging = json!({ "logs": { "default": { "level": "INFO" } } });
+    let target = input.access_log_target.trim();
+    if !target.is_empty() {
+        let logger = crate::caddy_logs::LOGGER;
+        let include = format!("http.log.access.{logger}");
+        if let Some(Value::Object(servers)) =
+            apps.get_mut("http").and_then(|h| h.get_mut("servers"))
+        {
+            for (name, srv) in servers.iter_mut() {
+                if name != GATE_SERVER {
+                    srv["logs"] = json!({ "default_logger_name": logger });
+                }
+            }
+        }
+        logging["logs"]["default"]["exclude"] = json!([include]);
+        logging["logs"][logger] = json!({
+            "writer": { "output": "net", "address": target, "soft_start": true },
+            "encoder": { "format": "json" },
+            "include": [include],
+        });
+    }
+
     Ok(json!({
         "admin": { "listen": input.admin_listen.trim() },
         "apps": apps,
-        "logging": { "logs": { "default": { "level": "INFO" } } },
+        "logging": logging,
     }))
 }
 
@@ -942,6 +967,28 @@ mod tests {
         let s = serde_json::to_string(&red).unwrap();
         assert!(!s.contains(HASH));
         assert!(s.contains("panoptikon"));
+    }
+
+    #[test]
+    fn access_logs_stream_to_target() {
+        let mut input = prod(vec![host("a.oklabs.uk", true)]);
+        input.access_log_target = "udp/10.0.0.22:5514".into();
+        let doc = build_caddy_config(&input).unwrap();
+        assert_eq!(
+            doc["apps"]["http"]["servers"][PROXY_SERVER]["logs"]["default_logger_name"],
+            "panoptikon"
+        );
+        assert!(doc["apps"]["http"]["servers"][GATE_SERVER]
+            .get("logs")
+            .is_none());
+        assert_eq!(
+            doc["logging"]["logs"]["panoptikon"]["writer"]["address"],
+            "udp/10.0.0.22:5514"
+        );
+        assert_eq!(
+            doc["logging"]["logs"]["default"]["exclude"],
+            json!(["http.log.access.panoptikon"])
+        );
     }
 
     #[test]

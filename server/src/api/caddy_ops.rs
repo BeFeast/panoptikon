@@ -98,7 +98,10 @@ pub async fn tcp_check(host: &str, port: u16) -> Health {
     let (reachable, error) = match r {
         Ok(Ok(_)) => (true, None),
         Ok(Err(e)) => (false, Some(e.to_string())),
-        Err(_) => (false, Some(format!("timed out after {}s", CHECK_TIMEOUT.as_secs()))),
+        Err(_) => (
+            false,
+            Some(format!("timed out after {}s", CHECK_TIMEOUT.as_secs())),
+        ),
     };
     Health {
         reachable,
@@ -109,7 +112,11 @@ pub async fn tcp_check(host: &str, port: u16) -> Health {
 }
 
 /// GET without following redirects; `resolve` pins the URL host to an IP.
-async fn http_probe(url: &str, resolve: Option<(&str, std::net::SocketAddr)>, insecure: bool) -> HttpProbe {
+async fn http_probe(
+    url: &str,
+    resolve: Option<(&str, std::net::SocketAddr)>,
+    insecure: bool,
+) -> HttpProbe {
     let mut b = reqwest::Client::builder()
         .timeout(CHECK_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -188,7 +195,9 @@ fn classify(ips: &[IpAddr], caddy: Option<IpAddr>, npm: Option<IpAddr>) -> Serve
 
 /// Refresh upstream health and served-by for every host.
 pub async fn refresh_all(state: &AppState) {
-    let Ok(hosts) = load_hosts(state, false).await else { return };
+    let Ok(hosts) = load_hosts(state, false).await else {
+        return;
+    };
     let s = CaddySettings::load(state).await;
     let caddy_ip = s.lan_ip.parse::<IpAddr>().ok();
     let npm = npm_ip(state).await;
@@ -262,7 +271,8 @@ pub fn name_matches(san: &str, name: &str) -> bool {
     let san = san.to_ascii_lowercase();
     let name = name.to_ascii_lowercase();
     if let Some(rest) = san.strip_prefix("*.") {
-        name.split_once('.').is_some_and(|(_, parent)| parent == rest)
+        name.split_once('.')
+            .is_some_and(|(_, parent)| parent == rest)
     } else {
         san == name
     }
@@ -337,8 +347,18 @@ pub async fn check_host(state: &AppState, h: &CaddyProxyHost) -> HostCheck {
         caddy_ready,
     };
     if !h.id.is_empty() {
-        state.caddy_ops.health.write().await.insert(h.id.clone(), upstream);
-        state.caddy_ops.served_by.write().await.insert(h.id.clone(), served_by);
+        state
+            .caddy_ops
+            .health
+            .write()
+            .await
+            .insert(h.id.clone(), upstream);
+        state
+            .caddy_ops
+            .served_by
+            .write()
+            .await
+            .insert(h.id.clone(), served_by);
         state
             .caddy_ops
             .checks
@@ -389,12 +409,16 @@ pub async fn overview(State(state): State<AppState>) -> Result<Json<Overview>, A
             .await
             .as_deref(),
     );
-    let certs: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT domain, via, issuer, not_after, error FROM caddy_certificates",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    let certs: Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as("SELECT domain, via, issuer, not_after, error FROM caddy_certificates")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
     let mut cert_by_domain: HashMap<String, CertRow> = HashMap::new();
     for (domain, via, issuer, not_after, error) in certs {
         let days = not_after
@@ -625,7 +649,9 @@ pub async fn bulk(
     Json(req): Json<BulkRequest>,
 ) -> Result<Json<Vec<BulkResult>>, AppError> {
     if !matches!(req.action.as_str(), "enable" | "disable" | "delete") {
-        return Err(AppError::Validation("action must be enable, disable or delete".into()));
+        return Err(AppError::Validation(
+            "action must be enable, disable or delete".into(),
+        ));
     }
     let hosts = load_hosts(&state, false)
         .await
@@ -637,7 +663,11 @@ pub async fn bulk(
     let mut changed_served = false;
     for id in &req.ids {
         let Some(h) = hosts.iter().find(|h| &h.id == id) else {
-            results.push(BulkResult { id: id.clone(), ok: false, error: Some("not found".into()) });
+            results.push(BulkResult {
+                id: id.clone(),
+                ok: false,
+                error: Some("not found".into()),
+            });
             continue;
         };
         let outcome: Result<(), AppError> = async {
@@ -682,12 +712,22 @@ pub async fn bulk(
         }
         .await;
         results.push(match outcome {
-            Ok(()) => BulkResult { id: id.clone(), ok: true, error: None },
-            Err(e) => BulkResult { id: id.clone(), ok: false, error: Some(error_text(e)) },
+            Ok(()) => BulkResult {
+                id: id.clone(),
+                ok: true,
+                error: None,
+            },
+            Err(e) => BulkResult {
+                id: id.clone(),
+                ok: false,
+                error: Some(error_text(e)),
+            },
         });
     }
     if changed_served {
-        let _ = super::caddy_admin::sync_to_caddy(&state, super::caddy_admin::SyncOptions::mutation()).await;
+        let _ =
+            super::caddy_admin::sync_to_caddy(&state, super::caddy_admin::SyncOptions::mutation())
+                .await;
     }
     info!(action = %req.action, count = req.ids.len(), "Bulk proxy host action");
     Ok(Json(results))
@@ -731,7 +771,9 @@ pub async fn upstream_candidates(
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let mut used: HashMap<String, Vec<u16>> = HashMap::new();
     for h in &hosts {
-        used.entry(h.forward_host.clone()).or_default().push(h.forward_port);
+        used.entry(h.forward_host.clone())
+            .or_default()
+            .push(h.forward_port);
     }
     let out = rows
         .into_iter()
@@ -765,6 +807,46 @@ pub async fn upstream_candidates(
     Ok(Json(out))
 }
 
+#[derive(Debug, Serialize)]
+pub struct HostLogs {
+    /// Whether Panoptikon is receiving Caddy access logs at all.
+    pub listening: bool,
+    pub target: Option<String>,
+    pub received_total: u64,
+    pub names: Vec<String>,
+    pub lines: Vec<crate::caddy_logs::AccessLine>,
+    pub minutes: Vec<crate::caddy_logs::MinuteStats>,
+}
+
+/// GET /api/v1/caddy/proxy-hosts/{id}/logs — recent access-log lines and
+/// per-minute status/latency for the host's names (domain, aliases, lane).
+pub async fn logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<HostLogs>, AppError> {
+    let h = load_hosts(&state, false)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .into_iter()
+        .find(|h| h.id == id)
+        .ok_or(AppError::NotFound)?;
+    let s = CaddySettings::load(&state).await;
+    let mut names: Vec<String> = std::iter::once(h.domain.to_ascii_lowercase())
+        .chain(h.aliases.iter().map(|a| a.to_ascii_lowercase()))
+        .collect();
+    names.extend(lane_alias(&h.domain, &s.lane_zone));
+    let store = state.caddy_logs.store.read().await;
+    let (lines, minutes) = store.view(&names, 100);
+    Ok(Json(HostLogs {
+        listening: state.caddy_logs.listening.lock().await.is_some(),
+        target: super::caddy_admin::get_setting(&state, "caddy_access_log_target").await,
+        received_total: store.received,
+        names,
+        lines,
+        minutes,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,7 +865,10 @@ mod tests {
         let npm: IpAddr = "10.0.0.20".parse().unwrap();
         assert_eq!(classify(&[caddy], Some(caddy), Some(npm)).state, "caddy");
         assert_eq!(classify(&[npm], Some(caddy), Some(npm)).state, "npm");
-        assert_eq!(classify(&["1.1.1.1".parse().unwrap()], Some(caddy), Some(npm)).state, "other");
+        assert_eq!(
+            classify(&["1.1.1.1".parse().unwrap()], Some(caddy), Some(npm)).state,
+            "other"
+        );
         assert_eq!(classify(&[], Some(caddy), Some(npm)).state, "unresolved");
     }
 

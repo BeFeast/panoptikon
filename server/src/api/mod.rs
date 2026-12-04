@@ -330,6 +330,17 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/proxy-hosts/{id}/toggle", post(caddy::toggle))
         .route("/caddy/sync", post(caddy_admin::sync))
         .route("/caddy/test-connection", post(caddy_admin::test_connection))
+        .route("/caddy/overview", get(caddy_ops::overview))
+        .route("/caddy/health/refresh", post(caddy_ops::refresh))
+        .route("/caddy/test", post(caddy_ops::test))
+        .route(
+            "/caddy/upstream-candidates",
+            get(caddy_ops::upstream_candidates),
+        )
+        .route("/caddy/proxy-hosts/bulk", post(caddy_ops::bulk))
+        .route("/caddy/proxy-hosts/{id}/check", post(caddy_ops::check))
+        .route("/caddy/proxy-hosts/{id}/route", get(caddy_ops::route))
+        .route("/caddy/proxy-hosts/{id}/logs", get(caddy_ops::logs))
         .route("/caddy/certificates", get(caddy_certificates::list))
         .route(
             "/caddy/certificates/probe",

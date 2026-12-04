@@ -79,12 +79,20 @@ pub fn parse_line(raw: &str) -> Option<AccessLine> {
     Some(AccessLine {
         ts: v.get("ts").and_then(Value::as_f64).unwrap_or(0.0),
         host,
-        method: req.get("method").and_then(Value::as_str).unwrap_or("").into(),
+        method: req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
         uri: req.get("uri").and_then(Value::as_str).unwrap_or("").into(),
         status: v.get("status").and_then(Value::as_u64).unwrap_or(0) as u16,
         duration_ms: v.get("duration").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0,
         size: v.get("size").and_then(Value::as_u64).unwrap_or(0),
-        remote_ip: req.get("remote_ip").and_then(Value::as_str).unwrap_or("").into(),
+        remote_ip: req
+            .get("remote_ip")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
     })
 }
 
@@ -200,7 +208,9 @@ pub async fn ensure_listener(state: &AppState) {
     let handle = tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         loop {
-            let Ok((n, _)) = socket.recv_from(&mut buf).await else { continue };
+            let Ok((n, _)) = socket.recv_from(&mut buf).await else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&buf[..n]);
             let mut store = logs.store.write().await;
             for line in text.lines() {

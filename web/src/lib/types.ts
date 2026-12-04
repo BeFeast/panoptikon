@@ -1865,6 +1865,8 @@ export interface CaddySettings {
   caddy_cert_probe_port: string;
   caddy_cert_probe_interval_secs: string;
   caddy_cert_expiry_threshold_days: string;
+  caddy_access_log_target: string;
+  caddy_access_log_listen: string;
 }
 
 export type CaddySettingsUpdate = Partial<
@@ -1901,6 +1903,127 @@ export interface CaddyCertificatesResponse {
   probe_port: number;
   threshold_days: number;
   certificates: CaddyCertificate[];
+}
+
+export interface CaddyHealth {
+  reachable: boolean;
+  latency_ms: number | null;
+  error: string | null;
+  checked_at: string;
+}
+
+export interface CaddyServedBy {
+  state: "caddy" | "npm" | "other" | "unresolved";
+  ips: string[];
+}
+
+export interface CaddyHttpProbe {
+  ok: boolean;
+  url: string;
+  status: number | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface CaddyCertSummary {
+  issuer: string | null;
+  days_remaining: number | null;
+  chain_valid: boolean | null;
+  covers_name: boolean;
+  error: string | null;
+}
+
+export interface CaddyHostCheck {
+  host_id: string;
+  domain: string;
+  checked_at: string;
+  upstream: CaddyHealth;
+  upstream_http: CaddyHttpProbe | null;
+  via_caddy: CaddyHttpProbe | null;
+  via_caddy_cert: CaddyCertSummary | null;
+  lane: CaddyHttpProbe | null;
+  served_by: CaddyServedBy;
+  caddy_ready: boolean;
+}
+
+export interface CaddyOverviewHost {
+  id: string;
+  health: CaddyHealth | null;
+  served_by: CaddyServedBy | null;
+  lane_name: string | null;
+  last_check: CaddyHostCheck | null;
+  cert: {
+    via: string;
+    status: "ok" | "expiring" | "expired" | "error";
+    issuer: string | null;
+    days_remaining: number | null;
+    error: string | null;
+  } | null;
+}
+
+export interface CaddyOverview {
+  caddy_ip: string;
+  npm_ip: string | null;
+  lane_zone: string;
+  hosts: CaddyOverviewHost[];
+}
+
+export interface CaddyRouteView {
+  generated: unknown;
+  live: unknown | null;
+  live_error: string | null;
+  diff: string;
+}
+
+export interface CaddyTestResult {
+  valid: boolean;
+  error: string | null;
+  upstream: CaddyHealth | null;
+  upstream_http: CaddyHttpProbe | null;
+  caddy_cert: CaddyCertSummary | null;
+  lane_cert: CaddyCertSummary | null;
+  lane_name: string | null;
+  route: CaddyRouteView | null;
+}
+
+export interface CaddyUpstreamCandidate {
+  device_id: string;
+  name: string;
+  ip: string;
+  online: boolean;
+  ports: { port: number; service: string }[];
+  used_ports: number[];
+}
+
+export interface CaddyAccessLine {
+  ts: number;
+  host: string;
+  method: string;
+  uri: string;
+  status: number;
+  duration_ms: number;
+  size: number;
+  remote_ip: string;
+}
+
+export interface CaddyMinuteStats {
+  minute: number;
+  count: number;
+  s2xx: number;
+  s3xx: number;
+  s4xx: number;
+  s5xx: number;
+  p50_ms: number;
+  p95_ms: number;
+}
+
+export interface CaddyHostLogs {
+  listening: boolean;
+  target: string | null;
+  received_total: number;
+  names: string[];
+  lines: CaddyAccessLine[];
+  minutes: CaddyMinuteStats[];
 }
 
 export interface CaddySyncReport {

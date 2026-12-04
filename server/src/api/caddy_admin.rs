@@ -124,6 +124,8 @@ pub struct CaddySettings {
     pub cert_probe_port: String,
     pub cert_probe_interval_secs: String,
     pub cert_expiry_threshold_days: String,
+    pub access_log_target: String,
+    pub access_log_listen: String,
 }
 
 impl CaddySettings {
@@ -190,6 +192,8 @@ impl CaddySettings {
             cert_expiry_threshold_days: g("caddy_cert_expiry_threshold_days")
                 .await
                 .unwrap_or_default(),
+            access_log_target: g("caddy_access_log_target").await.unwrap_or_default(),
+            access_log_listen: g("caddy_access_log_listen").await.unwrap_or_default(),
             admin_url,
         }
     }
@@ -212,6 +216,7 @@ impl CaddySettings {
             dns_propagation_delay: self.dns_propagation_delay.clone(),
             dns_propagation_timeout: self.dns_propagation_timeout.trim().parse().ok(),
             lane_zone: self.lane_zone.clone(),
+            access_log_target: self.access_log_target.clone(),
             hosts,
         }
     }
@@ -1053,6 +1058,8 @@ pub struct CaddySettingsView {
     pub caddy_cert_probe_port: String,
     pub caddy_cert_probe_interval_secs: String,
     pub caddy_cert_expiry_threshold_days: String,
+    pub caddy_access_log_target: String,
+    pub caddy_access_log_listen: String,
 }
 
 impl From<&CaddySettings> for CaddySettingsView {
@@ -1083,6 +1090,8 @@ impl From<&CaddySettings> for CaddySettingsView {
             caddy_cert_probe_port: s.cert_probe_port.clone(),
             caddy_cert_probe_interval_secs: s.cert_probe_interval_secs.clone(),
             caddy_cert_expiry_threshold_days: s.cert_expiry_threshold_days.clone(),
+            caddy_access_log_target: s.access_log_target.clone(),
+            caddy_access_log_listen: s.access_log_listen.clone(),
         }
     }
 }
@@ -1117,6 +1126,8 @@ pub struct UpdateCaddySettings {
     pub caddy_cert_probe_port: Option<String>,
     pub caddy_cert_probe_interval_secs: Option<String>,
     pub caddy_cert_expiry_threshold_days: Option<String>,
+    pub caddy_access_log_target: Option<String>,
+    pub caddy_access_log_listen: Option<String>,
 }
 
 fn validate_update(b: &UpdateCaddySettings) -> Result<(), AppError> {
@@ -1225,6 +1236,30 @@ fn validate_update(b: &UpdateCaddySettings) -> Result<(), AppError> {
             return bad("caddy_cert_probe_host must be an IP or hostname".into());
         }
     }
+    if let Some(t) = b
+        .caddy_access_log_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let addr = t.strip_prefix("udp/").or_else(|| t.strip_prefix("tcp/"));
+        if addr
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            .is_none()
+        {
+            return bad("caddy_access_log_target must look like udp/10.0.0.22:5514".into());
+        }
+    }
+    if let Some(l) = b
+        .caddy_access_log_listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        if l.parse::<std::net::SocketAddr>().is_err() {
+            return bad("caddy_access_log_listen must be ip:port, e.g. 0.0.0.0:5514".into());
+        }
+    }
     if let Some(l) = b.caddy_admin_listen.as_deref() {
         if l.trim().is_empty() {
             return bad("caddy_admin_listen must not be empty".into());
@@ -1247,7 +1282,7 @@ pub async fn update_settings(
         set_setting(&state, "caddy_managed", if m { "true" } else { "false" }).await?;
         info!(caddy_managed = m, "Caddy managed toggle updated");
     }
-    let strings: [(&str, &Option<String>); 20] = [
+    let strings: [(&str, &Option<String>); 22] = [
         ("caddy_admin_url", &b.caddy_admin_url),
         ("caddy_admin_resolve_ip", &b.caddy_admin_resolve_ip),
         ("caddy_admin_user", &b.caddy_admin_user),
@@ -1283,6 +1318,8 @@ pub async fn update_settings(
             "caddy_cert_expiry_threshold_days",
             &b.caddy_cert_expiry_threshold_days,
         ),
+        ("caddy_access_log_target", &b.caddy_access_log_target),
+        ("caddy_access_log_listen", &b.caddy_access_log_listen),
     ];
     for (key, value) in strings {
         if let Some(v) = value {
@@ -1310,6 +1347,9 @@ pub async fn update_settings(
         }
         set_setting(&state, "caddy_admin_password_hash", &hash).await?;
         info!("Caddy admin password updated (hash stored)");
+    }
+    if b.caddy_access_log_listen.is_some() {
+        crate::caddy_logs::ensure_listener(&state).await;
     }
     Ok(Json(CaddySettingsView::from(
         &CaddySettings::load(&state).await,
