@@ -90,6 +90,15 @@ enum Cmd {
     Confirm {
         #[arg(long, default_value = "/")]
         root: PathBuf,
+        /// Transaction id printed by `apply`; refused if it is not the current one.
+        #[arg(long)]
+        tx: Option<String>,
+    },
+    /// Boot recovery: roll back an unconfirmed transaction (run by systemd).
+    #[command(name = "_recover", hide = true)]
+    Recover {
+        #[arg(long)]
+        root: PathBuf,
     },
     /// Watcher of a transaction (run by systemd).
     #[command(name = "_watch", hide = true)]
@@ -268,12 +277,13 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     eprint!("{}", issues.report());
                     write_atomic(&out, text.as_bytes())?;
                     eprintln!(
-                        "wrote {}: {} active dynamic leases (skipped: {} static, {} expired, {} now reserved)",
+                        "wrote {}: {} active dynamic leases (skipped: {} static, {} expired, {} now reserved, {} moving to a reservation)",
                         out.display(),
                         report.converted,
                         report.skipped_static,
                         report.skipped_expired,
-                        report.skipped_reserved
+                        report.skipped_reserved,
+                        report.moved_to_reservation
                     );
                     Ok(ExitCode::SUCCESS)
                 }
@@ -345,8 +355,12 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 }
             })
         }
-        Cmd::Confirm { root } => {
-            println!("{}", apply::confirm(&root)?);
+        Cmd::Confirm { root, tx } => {
+            println!("{}", apply::confirm(&root, tx.as_deref())?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Recover { root } => {
+            apply::recover(&root)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Watch { root, tx } => {

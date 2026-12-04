@@ -1,23 +1,33 @@
 //! `apply` / `confirm`: install a rendered tree on the gateway with a timed
-//! automatic rollback.
+//! automatic rollback that survives crashes and reboots.
+//!
+//! Transaction states (file `state` in the transaction directory, written
+//! durably): `installing` -> `installed` -> `confirmed` | `rolling-back` ->
+//! `rolled-back`. Every transition happens under one exclusive lock
+//! (`flock` on a file in the persistent state directory), so apply, confirm,
+//! the watcher, the guards and boot recovery never overlap:
 //!
 //! 1. The rendered tree is validated (manifest, checkers).
-//! 2. Every file that will change (and every file the previous apply
-//!    installed but the new tree drops) is copied into a transaction backup.
-//! 3. The rollback guards are armed before anything is installed:
-//!    - a transient systemd unit runs the watcher (`_watch`); its
-//!      `ExecStopPost` (`_post`) rolls back if the watcher dies for any reason
-//!      (crash, SIGKILL, OOM) before a decision;
-//!    - an independent transient timer (`_deadline`, deadline + 60 s) rolls
-//!      back if both the watcher and its `ExecStopPost` are gone.
-//! 4. Files are installed atomically and the affected services reloaded.
-//! 5. `panoptikon-gw confirm` keeps the change; without it the deadline
-//!    restores the previous files and reloads again.
-//!
-//! The decision is a file created with `O_EXCL`: whoever creates it first
-//! (confirm or rollback) wins, so a late confirm can never race a rollback.
+//! 2. On the live root, the boot recovery unit and a copy of this binary are
+//!    installed and enabled first (they are owned by `apply`, not the render).
+//! 3. Every file that will change (and every file the previous apply
+//!    installed but the new tree drops) is backed up durably, symlinks as
+//!    symlinks, and the state of every affected service is recorded.
+//! 4. On the live root the guards are armed before anything is installed,
+//!    also with `--foreground`: a transient watcher unit whose
+//!    `ExecStopPost` rolls back if it dies, and an independent backstop timer
+//!    at the deadline + 60 s. The boot recovery unit rolls back any
+//!    undecided transaction before the gateway services start.
+//! 5. Files are installed atomically and the affected services reloaded; any
+//!    failure rolls back at once. Only then is the state `installed`, and only
+//!    then is `confirm` accepted.
+//! 6. Without `confirm` before the deadline the previous files are restored
+//!    and every affected service is returned to its recorded state. The
+//!    transaction is `rolled-back` only when all of that succeeded; otherwise
+//!    it stays `rolling-back` and the next guard, boot or apply retries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -29,18 +39,28 @@ use serde_json::Value;
 
 use crate::validate::{self, Status};
 
-/// State directory, relative to the root.
+/// State directory, relative to the root (persistent disk, not tmpfs).
 pub const STATE_DIR: &str = "var/lib/panoptikon-gw/apply";
-const DECISION: &str = "decision";
+/// Copy of the binary used by the boot recovery unit.
+pub const RECOVERY_BIN: &str = "/var/lib/panoptikon-gw/bin/panoptikon-gw";
+pub const RECOVERY_UNIT: &str = "panoptikon-gw-apply-recover.service";
+/// The backstop timer fires this long after the deadline.
+pub const BACKSTOP_GRACE_SECS: u64 = 60;
+
+const INSTALLING: &str = "installing";
+const INSTALLED: &str = "installed";
+const CONFIRMED: &str = "confirmed";
+const ROLLING_BACK: &str = "rolling-back";
 const ROLLED_BACK: &str = "rolled-back";
 
 #[derive(Debug, Clone)]
 pub struct ApplyOptions {
-    /// Install root; `/` on the gateway. Anything else is a dry install for
-    /// tests: no service actions, no systemd units (use `foreground`).
+    /// Install root; `/` on the gateway. Anything else is a scratch install
+    /// for tests: no service actions and no systemd units.
     pub root: PathBuf,
     pub confirm_timeout: u64,
-    /// Wait for the decision in this process instead of a systemd unit.
+    /// Also wait for the decision in this process. On the live root the
+    /// guards are armed regardless.
     pub foreground: bool,
 }
 
@@ -53,6 +73,9 @@ pub struct Tx {
     pub files: Vec<Backup>,
     /// Paths the new tree installs (becomes the installed list on confirm).
     pub installed: Vec<String>,
+    /// Was each affected unit active before the change (live root only)?
+    #[serde(default)]
+    pub services: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +83,9 @@ pub struct Backup {
     pub path: String,
     pub existed: bool,
     pub mode: u32,
+    /// The path was a symlink to this target (restored as a symlink).
+    #[serde(default)]
+    pub symlink: Option<String>,
 }
 
 /// Outcome of `apply` for the CLI.
@@ -89,6 +115,12 @@ fn tx_dir(root: &Path, id: &str) -> PathBuf {
 
 fn is_live(root: &Path) -> bool {
     root == Path::new("/")
+}
+
+/// The guards (watcher, backstop, boot recovery) are armed on every live
+/// apply, `--foreground` included.
+pub fn arms_guards(opts: &ApplyOptions) -> bool {
+    is_live(&opts.root)
 }
 
 /// A manifest path must be relative and stay below the root.
@@ -137,6 +169,13 @@ fn installed_list(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn fsync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// Write a file durably: temp file + fsync, rename, fsync of the directory.
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path
         .parent()
@@ -145,14 +184,33 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.panoptikon-gw-tmp"));
     {
-        let mut f =
-            std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        let mut f = File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     set_mode(&tmp, mode)?;
     std::fs::rename(&tmp, path).with_context(|| format!("installing {}", path.display()))?;
-    Ok(())
+    fsync_dir(dir)
+}
+
+#[cfg(unix)]
+fn write_symlink(path: &Path, target: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.panoptikon-gw-link"));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp)
+        .with_context(|| format!("creating symlink {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("restoring {}", path.display()))?;
+    fsync_dir(dir)
+}
+
+#[cfg(not(unix))]
+fn write_symlink(_path: &Path, _target: &str) -> Result<()> {
+    bail!("symlinks are not supported on this platform")
 }
 
 #[cfg(unix)]
@@ -180,6 +238,12 @@ fn mode_of(_p: &Path) -> u32 {
     0o644
 }
 
+fn is_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn load_tx(root: &Path, id: &str) -> Result<Tx> {
     let p = tx_dir(root, id).join("tx.json");
     let raw = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
@@ -193,55 +257,74 @@ fn current_tx(root: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn decision(root: &Path, id: &str) -> Option<String> {
-    std::fs::read_to_string(tx_dir(root, id).join(DECISION))
-        .ok()
+/// State of a transaction. A transaction directory without a state file is
+/// one whose apply died while writing it: treated as `installing`.
+pub fn tx_state(root: &Path, id: &str) -> String {
+    std::fs::read_to_string(tx_dir(root, id).join("state"))
         .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| INSTALLING.to_string())
 }
 
-/// Record `want` unless a decision exists; return the decision in force.
-fn decide(root: &Path, id: &str, want: &str) -> Result<String> {
-    let p = tx_dir(root, id).join(DECISION);
-    match std::fs::OpenOptions::new()
+fn set_state(root: &Path, id: &str, state: &str) -> Result<()> {
+    write_atomic(
+        &tx_dir(root, id).join("state"),
+        format!("{state}\n").as_bytes(),
+        0o644,
+    )
+}
+
+/// Not yet decided, or a rollback that did not finish.
+fn unresolved(state: &str) -> bool {
+    matches!(state, INSTALLING | INSTALLED | ROLLING_BACK)
+}
+
+/// The exclusive lock serializing every transaction operation. Held until
+/// the returned file is dropped (or the process dies).
+pub fn lock(root: &Path) -> Result<File> {
+    let dir = state_dir(root);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
         .write(true)
-        .create_new(true)
-        .open(&p)
-    {
-        Ok(mut f) => {
-            f.write_all(want.as_bytes())?;
-            f.sync_all()?;
-            Ok(want.to_string())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // The winner may still be writing; its content is one word.
-            for _ in 0..50 {
-                if let Some(d) = decision(root, id).filter(|d| !d.is_empty()) {
-                    return Ok(d);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok("rollback".into())
-        }
-        Err(e) => Err(e).with_context(|| format!("creating {}", p.display())),
-    }
-}
-
-/// Still undecided, or decided for rollback that did not finish.
-fn unresolved(root: &Path, id: &str) -> bool {
-    match decision(root, id).as_deref() {
-        None => true,
-        Some("rollback") => !tx_dir(root, id).join(ROLLED_BACK).exists(),
-        _ => false,
-    }
+        .open(dir.join("lock"))
+        .context("opening the apply lock")?;
+    f.lock().context("taking the apply lock")?;
+    Ok(f)
 }
 
 // ------------------------------------------------------------------ actions
 
-/// Service actions for a set of changed paths, in a safe order: the firewall
-/// first, the WAN last. Services are only restarted if they run
-/// (`try-restart`); enabling units is the deploy step's job.
+/// Units whose state an apply can change, with the paths that affect them.
+fn affected_units(paths: &BTreeSet<String>) -> Vec<&'static str> {
+    let any = |pred: &dyn Fn(&str) -> bool| paths.iter().any(|p| pred(p));
+    let mut u = Vec::new();
+    if any(&|p| p.starts_with("etc/systemd/resolved.conf.d/")) {
+        u.push("systemd-resolved.service");
+    }
+    if any(&|p| {
+        p.starts_with("etc/unbound/")
+            || p.ends_with("/dhcp-event")
+            || p.starts_with("etc/systemd/system/unbound.service.d/")
+    }) {
+        u.push("unbound.service");
+    }
+    if any(&|p| p.starts_with("etc/dnsmasq.d/") || p == DHCP_HOSTSFILE) {
+        u.push("dnsmasq.service");
+    }
+    if any(&|p| p.starts_with("etc/chrony/")) {
+        u.push("chrony.service");
+    }
+    if any(&|p| p.starts_with("etc/ppp/peers/") || p.starts_with("etc/systemd/system/ppp@")) {
+        u.push("ppp@wan.service");
+    }
+    u
+}
+
 /// Main unbound config of the render.
 pub const UNBOUND_MAIN: &str = "etc/unbound/unbound.conf.d/panoptikon.conf";
+/// dnsmasq reservations (dhcp-hostsfile), re-read on SIGHUP.
+pub const DHCP_HOSTSFILE: &str = "etc/panoptikon-gw/dhcp-hosts";
 
 /// Settings that `unbound-control reload` cannot apply (sockets are bound
 /// once, before privileges are dropped) or that affect the control channel.
@@ -286,12 +369,40 @@ pub fn unbound_needs_restart(before: Option<&str>, after: Option<&str>) -> bool 
 
 /// Reload unbound in place, keeping its cache, so DNS never stops
 /// answering: `reload_keep_cache` (unbound >= 1.18), then `reload`, and a
-/// restart only if both fail. Does nothing when unbound is not running.
-pub const UNBOUND_RELOAD: &str = "systemctl is-active -q unbound.service || exit 0; unbound-control reload_keep_cache || unbound-control reload || systemctl restart unbound.service";
+/// restart only if both fail.
+const UNBOUND_RELOAD_CHAIN: &str = "unbound-control reload_keep_cache || unbound-control reload || systemctl restart unbound.service";
 
-pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<String>> {
+/// Forward apply: nothing to do when unbound is not running.
+pub fn unbound_reload() -> String {
+    format!("systemctl is-active -q unbound.service || exit 0; {UNBOUND_RELOAD_CHAIN}")
+}
+
+/// How a changed unit is brought to the new configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Only reloadable data changed.
+    Reload,
+    Restart,
+}
+
+/// Per affected unit: reload or restart.
+fn change_kind(unit: &str, paths: &BTreeSet<String>, unbound_restart: bool) -> Change {
+    match unit {
+        "unbound.service" if !unbound_restart => Change::Reload,
+        "dnsmasq.service" if !paths.iter().any(|p| p.starts_with("etc/dnsmasq.d/")) => {
+            Change::Reload
+        }
+        _ => Change::Restart,
+    }
+}
+
+fn cmd(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+/// Steps that load changed configuration that is not owned by a service.
+fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     let any = |pred: &dyn Fn(&str) -> bool| paths.iter().any(|p| pred(p));
-    let cmd = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut a = Vec::new();
     if any(&|p| p.starts_with("etc/systemd/")) {
         a.push(cmd(&["systemctl", "daemon-reload"]));
@@ -310,52 +421,85 @@ pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<S
     if any(&|p| p.starts_with("etc/sysctl.d/")) {
         a.push(cmd(&["sysctl", "--system"]));
     }
-    if any(&|p| p.starts_with("etc/systemd/resolved.conf.d/")) {
-        a.push(cmd(&[
-            "systemctl",
-            "try-restart",
-            "systemd-resolved.service",
-        ]));
-    }
-    if any(&|p| p.starts_with("etc/unbound/")) {
-        if unbound_restart {
-            a.push(cmd(&["systemctl", "try-restart", "unbound.service"]));
-        } else {
-            a.push(cmd(&["sh", "-c", UNBOUND_RELOAD]));
-        }
-    }
-    // dnsmasq: its config needs a restart; the reservations file only a
-    // SIGHUP (the unit's ExecReload). dhcp-event needs nothing: dnsmasq
-    // executes the script file afresh for every event.
-    if any(&|p| p.starts_with("etc/dnsmasq.d/")) {
-        a.push(cmd(&["systemctl", "try-restart", "dnsmasq.service"]));
-    } else if any(&|p| p == "etc/panoptikon-gw/dhcp-hosts") {
-        a.push(cmd(&[
-            "systemctl",
-            "try-reload-or-restart",
-            "dnsmasq.service",
-        ]));
-    }
     if any(&|p| p == "etc/hostname") {
         a.push(cmd(&["hostname", "-F", "/etc/hostname"]));
     }
-    if any(&|p| p.starts_with("etc/chrony/")) {
-        a.push(cmd(&["systemctl", "try-restart", "chrony.service"]));
-    }
-    if any(&|p| p.starts_with("etc/ppp/peers/") || p.starts_with("etc/systemd/system/ppp@")) {
-        a.push(cmd(&["systemctl", "try-restart", "ppp@wan.service"]));
+    // Runtime DHCP names that collide with configured ones go before unbound
+    // loads them again.
+    if any(&|p| p.starts_with("etc/unbound/") || p.ends_with("/dhcp-event")) {
+        a.push(cmd(&[
+            "sh",
+            "-c",
+            "[ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event reconcile",
+        ]));
     }
     a
 }
 
-fn run_actions(root: &Path, paths: &BTreeSet<String>, unbound_restart: bool) -> Result<()> {
-    for a in actions_for(paths, unbound_restart) {
+/// Service actions for a set of changed paths, in a safe order: the firewall
+/// first, the WAN last. Only running services are touched, and only as much
+/// as needed: unbound is reloaded with its cache unless a listening setting
+/// changed, dnsmasq gets a SIGHUP when only reservations changed. Enabling
+/// units is the deploy step's job.
+pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<String>> {
+    let mut a = config_actions(paths);
+    for u in affected_units(paths) {
+        match (u, change_kind(u, paths, unbound_restart)) {
+            ("unbound.service", Change::Reload) => a.push(cmd(&["sh", "-c", &unbound_reload()])),
+            (_, Change::Reload) => a.push(cmd(&["systemctl", "try-reload-or-restart", u])),
+            (_, Change::Restart) => a.push(cmd(&["systemctl", "try-restart", u])),
+        }
+    }
+    a
+}
+
+/// Rollback actions: load the restored configuration, then return every
+/// affected unit to its recorded state: restart what was active (it may have
+/// died against the new configuration), stop what was not. Units without a
+/// record (older transactions) get `try-restart`.
+pub fn restore_actions(
+    paths: &BTreeSet<String>,
+    services: &BTreeMap<String, bool>,
+    unbound_restart: bool,
+) -> Vec<Vec<String>> {
+    let mut a = config_actions(paths);
+    for u in affected_units(paths) {
+        match (services.get(u), change_kind(u, paths, unbound_restart)) {
+            // Was active: reload, but start it again if it died (the reload
+            // chain ends in a restart; reload-or-restart starts a dead unit).
+            (Some(true), Change::Reload) if u == "unbound.service" => {
+                a.push(cmd(&["sh", "-c", UNBOUND_RELOAD_CHAIN]))
+            }
+            (Some(true), Change::Reload) => a.push(cmd(&["systemctl", "reload-or-restart", u])),
+            (Some(true), Change::Restart) => a.push(cmd(&["systemctl", "restart", u])),
+            (Some(false), _) => a.push(cmd(&["systemctl", "stop", u])),
+            (None, _) => a.push(cmd(&["systemctl", "try-restart", u])),
+        }
+    }
+    a
+}
+
+/// Rollback at boot, ordered before the services: put the files back and
+/// load what is not owned by a service; the services then start normally.
+fn boot_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
+    config_actions(paths)
+        .into_iter()
+        .filter(|c| !c.iter().any(|w| w.contains("dhcp-event")))
+        .collect()
+}
+
+fn run_actions(root: &Path, actions: &[Vec<String>]) -> Result<()> {
+    for a in actions {
         if !is_live(root) {
             eprintln!(
                 "apply: (root {}) would run: {}",
                 root.display(),
                 a.join(" ")
             );
+            // Test hook, scratch roots only: make every action fail.
+            if root.join(".panoptikon-gw-fail-actions").exists() {
+                bail!("`{}` failed (test hook)", a.join(" "));
+            }
             continue;
         }
         let st = Command::new(&a[0])
@@ -367,6 +511,14 @@ fn run_actions(root: &Path, paths: &BTreeSet<String>, unbound_restart: bool) -> 
         }
     }
     Ok(())
+}
+
+fn unit_active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 // ------------------------------------------------------------------ apply
@@ -385,9 +537,20 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
             bail!("rendered tree fails validator {}:\n{e}", o.name);
         }
     }
+    let lock = lock(root)?;
     if let Some(id) = current_tx(root) {
-        if unresolved(root, &id) {
-            bail!("transaction {id} is still waiting for confirm or rollback; run `panoptikon-gw confirm` or wait");
+        let state = tx_state(root, &id);
+        if unresolved(&state) {
+            let deadline = load_tx(root, &id).map(|t| t.deadline).unwrap_or(0);
+            if now() < deadline + BACKSTOP_GRACE_SECS {
+                bail!("transaction {id} is {state} and waits for confirm or rollback until its deadline; run `panoptikon-gw confirm --tx {id}` or wait");
+            }
+            // Its guards are gone (reboot, killed units): finish it here.
+            eprintln!(
+                "apply: transaction {id} is {state} past its deadline; rolling it back first"
+            );
+            rollback(root, &id, false)
+                .with_context(|| format!("rolling back stale transaction {id}"))?;
         }
     }
     let new_files = manifest_files(rendered)?;
@@ -402,18 +565,19 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     for (p, mode) in &new_files {
         let src = std::fs::read(rendered.join(p)).with_context(|| format!("reading {p}"))?;
         let dst = root.join(p);
-        let same = std::fs::read(&dst).map(|b| b == src).unwrap_or(false) && mode_of(&dst) == *mode;
+        let same = !is_symlink(&dst)
+            && std::fs::read(&dst).map(|b| b == src).unwrap_or(false)
+            && mode_of(&dst) == *mode;
         if !same {
             changed.insert(p.clone());
         }
     }
     for p in old_paths.difference(&new_paths) {
-        if root.join(p).exists() {
+        if root.join(p).exists() || is_symlink(&root.join(p)) {
             changed.insert(p.clone());
         }
     }
     if changed.is_empty() {
-        std::fs::create_dir_all(state_dir(root))?;
         write_atomic(
             &state_dir(root).join("installed.json"),
             serde_json::to_string_pretty(&new_paths)?.as_bytes(),
@@ -422,51 +586,73 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         return Ok(ApplyResult::NothingToDo);
     }
 
-    // 3. Backup.
+    // 3. Boot recovery must be in place before anything else happens.
+    if arms_guards(opts) {
+        ensure_recovery().context("installing the boot recovery unit; nothing was changed")?;
+    }
+
+    // 4. Durable backup and service states.
     let created = now();
-    let id = format!("{created}-{}", std::process::id());
+    let id = new_tx_id(root, created)?;
     let dir = tx_dir(root, &id);
     std::fs::create_dir_all(dir.join("backup"))?;
     let mut files = Vec::new();
     for p in &changed {
         let dst = root.join(p);
-        let existed = dst.is_file();
-        let mode = if existed { mode_of(&dst) } else { 0 };
-        if existed {
-            let b = dir.join("backup").join(p);
-            std::fs::create_dir_all(b.parent().unwrap())?;
-            std::fs::copy(&dst, &b).with_context(|| format!("backing up {p}"))?;
+        let link = std::fs::read_link(&dst)
+            .ok()
+            .filter(|_| is_symlink(&dst))
+            .map(|t| t.to_string_lossy().into_owned());
+        let existed = link.is_some() || dst.is_file();
+        let mode = if existed && link.is_none() {
+            mode_of(&dst)
+        } else {
+            0
+        };
+        if existed && link.is_none() {
+            let bytes = std::fs::read(&dst).with_context(|| format!("backing up {p}"))?;
+            write_atomic(&dir.join("backup").join(p), &bytes, 0o600)?;
         }
         files.push(Backup {
             path: p.clone(),
             existed,
             mode,
+            symlink: link,
         });
     }
+    let services = if is_live(root) {
+        affected_units(&changed)
+            .into_iter()
+            .map(|u| (u.to_string(), unit_active(u)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let tx = Tx {
         id: id.clone(),
         created,
         deadline: created + opts.confirm_timeout,
         files,
         installed: new_paths.iter().cloned().collect(),
+        services,
     };
     write_atomic(
         &dir.join("tx.json"),
         serde_json::to_string_pretty(&tx)?.as_bytes(),
         0o600,
     )?;
+    set_state(root, &id, INSTALLING)?;
     write_atomic(&state_dir(root).join("current"), id.as_bytes(), 0o644)?;
 
-    // 4. Arm the guards before touching anything.
-    if !opts.foreground {
+    // 5. Arm the guards before touching anything.
+    if arms_guards(opts) {
         if let Err(e) = arm(&id, opts.confirm_timeout) {
-            let _ = decide(root, &id, "rollback");
-            let _ = std::fs::write(dir.join(ROLLED_BACK), b"not installed\n");
+            set_state(root, &id, ROLLED_BACK)?;
             return Err(e.context("could not arm the rollback guards; nothing was installed"));
         }
     }
 
-    // 5. Install and reload; any failure rolls back at once.
+    // 6. Install and reload; any failure rolls back at once.
     let unbound_restart = unbound_needs_restart(
         std::fs::read_to_string(root.join(UNBOUND_MAIN))
             .ok()
@@ -487,17 +673,17 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
                 std::fs::remove_file(root.join(p)).with_context(|| format!("removing {p}"))?;
             }
         }
-        run_actions(root, &changed, unbound_restart)
+        run_actions(root, &actions_for(&changed, unbound_restart))
     };
     if let Err(e) = install() {
         eprintln!("apply: {e:#}; rolling back");
-        if decide(root, &id, "rollback")? == "rollback" {
-            rollback(root, &id)?;
-        }
+        rollback(root, &id, false)?;
         return Err(e.context(format!("transaction {id} rolled back")));
     }
+    set_state(root, &id, INSTALLED)?;
+    drop(lock);
     eprintln!(
-        "apply: transaction {id} installed {} file(s); confirm within {} s with `panoptikon-gw confirm`",
+        "apply: transaction {id} installed {} file(s); confirm within {} s with `panoptikon-gw confirm --tx {id}`",
         changed.len(),
         opts.confirm_timeout
     );
@@ -505,6 +691,60 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         return watch(root, &id);
     }
     Ok(ApplyResult::Armed(id))
+}
+
+/// A transaction id that is unique even for several applies from one
+/// process within one second: seconds, pid, nanoseconds, and a counter; the
+/// directory is created exclusively, so an id is never reused.
+fn new_tx_id(root: &Path, created: u64) -> Result<String> {
+    let parent = state_dir(root).join("tx");
+    std::fs::create_dir_all(&parent)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for n in 0..1000u32 {
+        let id = format!("{created}-{}-{nanos:09}-{n}", std::process::id());
+        match std::fs::create_dir(parent.join(&id)) {
+            Ok(()) => return Ok(id),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("creating the transaction directory"),
+        }
+    }
+    bail!("could not allocate a transaction id")
+}
+
+fn recovery_unit_text() -> String {
+    format!(
+        "# managed by panoptikon-gw apply, do not edit\n[Unit]\nDescription=Panoptikon gateway: roll back an unconfirmed apply left by a crash or reboot\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/panoptikon-gw /etc\nAfter=local-fs.target\nBefore=sysinit.target network-pre.target nftables.service unbound.service dnsmasq.service chrony.service systemd-resolved.service ppp@wan.service\nConditionPathExists=/{STATE_DIR}/current\n\n[Service]\nType=oneshot\nExecStart={RECOVERY_BIN} _recover --root /\nTimeoutStartSec=300\n\n[Install]\nWantedBy=sysinit.target\n"
+    )
+}
+
+/// Install the recovery unit and its binary, and enable the unit.
+fn ensure_recovery() -> Result<()> {
+    let exe = std::env::current_exe().context("locating panoptikon-gw")?;
+    let bytes = std::fs::read(&exe).context("reading panoptikon-gw")?;
+    if std::fs::read(RECOVERY_BIN).ok().as_deref() != Some(bytes.as_slice()) {
+        write_atomic(Path::new(RECOVERY_BIN), &bytes, 0o755)?;
+    }
+    let unit = Path::new("/etc/systemd/system").join(RECOVERY_UNIT);
+    let text = recovery_unit_text();
+    if std::fs::read_to_string(&unit).ok().as_deref() != Some(text.as_str()) {
+        write_atomic(&unit, text.as_bytes(), 0o644)?;
+        run_actions(Path::new("/"), &[cmd(&["systemctl", "daemon-reload"])])?;
+    }
+    let enabled = Command::new("systemctl")
+        .args(["is-enabled", "--quiet", RECOVERY_UNIT])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !enabled {
+        run_actions(
+            Path::new("/"),
+            &[cmd(&["systemctl", "enable", "--quiet", RECOVERY_UNIT])],
+        )?;
+    }
+    Ok(())
 }
 
 /// Start the watcher unit (with its ExecStopPost) and the backstop timer.
@@ -516,7 +756,7 @@ fn arm(id: &str, timeout: u64) -> Result<()> {
             &format!("--unit=panoptikon-gw-apply-deadline-{id}"),
             "--collect",
             "--quiet",
-            &format!("--on-active={}", timeout + 60),
+            &format!("--on-active={}", timeout + BACKSTOP_GRACE_SECS),
             "-p",
             "TimeoutStartSec=600",
             &exe,
@@ -558,16 +798,14 @@ fn arm(id: &str, timeout: u64) -> Result<()> {
     Ok(())
 }
 
-/// Wait for a decision until the deadline; roll back unless confirmed.
+/// Wait until the transaction is decided or its deadline passes; then roll
+/// back unless it was confirmed.
 pub fn watch(root: &Path, id: &str) -> Result<ApplyResult> {
     let tx = load_tx(root, id)?;
     loop {
-        match decision(root, id).as_deref() {
-            Some("confirm") => return Ok(ApplyResult::Confirmed(id.into())),
-            Some("rollback") => {
-                rollback(root, id)?;
-                return Ok(ApplyResult::RolledBack(id.into()));
-            }
+        match tx_state(root, id).as_str() {
+            CONFIRMED => return Ok(ApplyResult::Confirmed(id.into())),
+            ROLLED_BACK => return Ok(ApplyResult::RolledBack(id.into())),
             _ => {}
         }
         if now() >= tx.deadline {
@@ -575,11 +813,13 @@ pub fn watch(root: &Path, id: &str) -> Result<ApplyResult> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    match decide(root, id, "rollback")?.as_str() {
-        "confirm" => Ok(ApplyResult::Confirmed(id.into())),
+    let _lock = lock(root)?;
+    match tx_state(root, id).as_str() {
+        CONFIRMED => Ok(ApplyResult::Confirmed(id.into())),
+        ROLLED_BACK => Ok(ApplyResult::RolledBack(id.into())),
         _ => {
             eprintln!("apply: transaction {id} not confirmed before the deadline; rolling back");
-            rollback(root, id)?;
+            rollback(root, id, false)?;
             Ok(ApplyResult::RolledBack(id.into()))
         }
     }
@@ -588,29 +828,46 @@ pub fn watch(root: &Path, id: &str) -> Result<ApplyResult> {
 /// ExecStopPost of the watcher and the backstop timer: roll back whatever is
 /// still unresolved. A no-op after confirm or a finished rollback.
 pub fn guard(root: &Path, id: &str) -> Result<()> {
-    if !unresolved(root, id) {
+    let _lock = lock(root)?;
+    let state = tx_state(root, id);
+    if !tx_dir(root, id).exists() || !unresolved(&state) {
         return Ok(());
     }
-    if decide(root, id, "rollback")? == "rollback" {
-        eprintln!("apply: transaction {id} unresolved (watcher gone); rolling back");
-        rollback(root, id)?;
-    }
-    Ok(())
+    eprintln!("apply: transaction {id} is {state} without a watcher; rolling back");
+    rollback(root, id, false)
 }
 
-/// Restore the backup of a transaction and reload. Idempotent.
-pub fn rollback(root: &Path, id: &str) -> Result<()> {
+/// Boot recovery, before the gateway services start: roll back the current
+/// transaction if it was never confirmed.
+pub fn recover(root: &Path) -> Result<()> {
+    let _lock = lock(root)?;
+    let Some(id) = current_tx(root) else {
+        return Ok(());
+    };
+    let state = tx_state(root, &id);
+    if !tx_dir(root, &id).exists() || !unresolved(&state) {
+        return Ok(());
+    }
+    eprintln!("apply: transaction {id} was {state} at boot; rolling back");
+    rollback(root, &id, true)
+}
+
+/// Restore the backup of a transaction and return the services to their
+/// recorded state. The caller holds the lock. Marks `rolled-back` only when
+/// every step succeeded; a failure leaves `rolling-back` for a retry.
+fn rollback(root: &Path, id: &str, boot: bool) -> Result<()> {
     let dir = tx_dir(root, id);
-    if dir.join(ROLLED_BACK).exists() {
+    if tx_state(root, id) == ROLLED_BACK {
         return Ok(());
     }
     let tx = load_tx(root, id)?;
+    // Compare the installed main unbound config with the one restored.
     let unbound_restart = unbound_needs_restart(
         std::fs::read_to_string(root.join(UNBOUND_MAIN))
             .ok()
             .as_deref(),
         match tx.files.iter().find(|b| b.path == UNBOUND_MAIN) {
-            Some(b) if b.existed => {
+            Some(b) if b.existed && b.symlink.is_none() => {
                 std::fs::read_to_string(dir.join("backup").join(UNBOUND_MAIN)).ok()
             }
             Some(_) => None,
@@ -618,46 +875,71 @@ pub fn rollback(root: &Path, id: &str) -> Result<()> {
         }
         .as_deref(),
     );
+    set_state(root, id, ROLLING_BACK)?;
     let mut paths = BTreeSet::new();
     for b in &tx.files {
         let dst = root.join(safe_rel(&b.path)?);
-        if b.existed {
-            let bytes = std::fs::read(dir.join("backup").join(&b.path))
-                .with_context(|| format!("reading backup of {}", b.path))?;
-            write_atomic(&dst, &bytes, b.mode)?;
-        } else if dst.exists() {
-            std::fs::remove_file(&dst).with_context(|| format!("removing {}", b.path))?;
+        match (&b.symlink, b.existed) {
+            (Some(target), _) => write_symlink(&dst, target)?,
+            (None, true) => {
+                let bytes = std::fs::read(dir.join("backup").join(&b.path))
+                    .with_context(|| format!("reading backup of {}", b.path))?;
+                write_atomic(&dst, &bytes, b.mode)?;
+            }
+            (None, false) => {
+                if dst.exists() || is_symlink(&dst) {
+                    std::fs::remove_file(&dst).with_context(|| format!("removing {}", b.path))?;
+                }
+            }
         }
         paths.insert(b.path.clone());
     }
-    // Restore files first, then reload; a failing reload still leaves the
-    // previous files in place and is reported.
-    let reload = run_actions(root, &paths, unbound_restart);
-    std::fs::write(dir.join(ROLLED_BACK), format!("{}\n", now()))?;
+    let actions = if boot {
+        boot_actions(&paths)
+    } else {
+        restore_actions(&paths, &tx.services, unbound_restart)
+    };
+    run_actions(root, &actions).context(format!(
+        "transaction {id}: previous files restored, but restoring the services failed; it stays {ROLLING_BACK} and is retried"
+    ))?;
+    set_state(root, id, ROLLED_BACK)?;
     if is_live(root) {
-        let _ = Command::new("systemctl")
-            .args(["stop", &format!("panoptikon-gw-apply-deadline-{id}.timer")])
-            .status();
+        for unit in [
+            format!("panoptikon-gw-apply-deadline-{id}.timer"),
+            format!("panoptikon-gw-apply-watch-{id}.service"),
+        ] {
+            // The watcher unit may be the caller; --no-block avoids waiting on it.
+            let _ = Command::new("systemctl")
+                .args(["stop", "--no-block", &unit])
+                .status();
+        }
     }
-    reload.context("previous files restored, but a reload failed")
+    Ok(())
 }
 
-/// Keep the pending transaction.
-pub fn confirm(root: &Path) -> Result<String> {
+/// Keep the pending transaction. Accepted only once it is fully installed
+/// (files in place, services reloaded), and only for `tx` if given.
+pub fn confirm(root: &Path, tx: Option<&str>) -> Result<String> {
+    let _lock = lock(root)?;
     let id = current_tx(root).ok_or_else(|| anyhow!("no apply transaction to confirm"))?;
-    match decision(root, &id).as_deref() {
-        Some("confirm") => return Ok(format!("transaction {id} was already confirmed")),
-        Some(_) => bail!("transaction {id} was rolled back; it cannot be confirmed"),
-        None => {}
+    if let Some(want) = tx {
+        if want != id {
+            bail!("transaction {want} is not the current one ({id})");
+        }
     }
-    match decide(root, &id, "confirm")?.as_str() {
-        "confirm" => {}
-        _ => bail!("transaction {id} was rolled back before the confirm arrived"),
+    match tx_state(root, &id).as_str() {
+        INSTALLED => {}
+        CONFIRMED => return Ok(format!("transaction {id} was already confirmed")),
+        INSTALLING => bail!(
+            "transaction {id} is still installing (or its apply died); it cannot be confirmed"
+        ),
+        s => bail!("transaction {id} is {s}; it cannot be confirmed"),
     }
-    let tx = load_tx(root, &id)?;
+    let t = load_tx(root, &id)?;
+    set_state(root, &id, CONFIRMED)?;
     write_atomic(
         &state_dir(root).join("installed.json"),
-        serde_json::to_string_pretty(&tx.installed)?.as_bytes(),
+        serde_json::to_string_pretty(&t.installed)?.as_bytes(),
         0o644,
     )?;
     if is_live(root) {
@@ -673,36 +955,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unbound_reload_unless_listening_changes() {
-        let base = "server:\n\tinterface: 10.0.0.1\n\tport: 53\n\tlocal-data: \"a. A 10.0.0.2\"\n";
-        let more_data = format!("{base}\tlocal-data: \"b. A 10.0.0.3\"\n");
-        assert!(!unbound_needs_restart(Some(base), Some(&more_data)));
-        let new_if = base.replace("10.0.0.1", "10.0.0.9");
-        assert!(unbound_needs_restart(Some(base), Some(&new_if)));
-        assert!(unbound_needs_restart(None, Some(base)));
-        let paths: BTreeSet<String> = [UNBOUND_MAIN.to_string()].into();
-        let a: Vec<String> = actions_for(&paths, false)
-            .iter()
-            .map(|v| v.join(" "))
-            .collect();
-        assert!(a
-            .iter()
-            .any(|c| c.contains("unbound-control reload_keep_cache")));
-        assert!(!a.iter().any(|c| c.contains("try-restart unbound")));
-        // Reservation-only DHCP change: reload (SIGHUP), not restart.
-        let paths: BTreeSet<String> = [
-            "etc/panoptikon-gw/dhcp-hosts".to_string(),
-            "usr/local/lib/panoptikon-gw/dhcp-event".to_string(),
-        ]
-        .into();
-        let a: Vec<String> = actions_for(&paths, false)
-            .iter()
-            .map(|v| v.join(" "))
-            .collect();
-        assert_eq!(a, vec!["systemctl try-reload-or-restart dnsmasq.service"]);
-    }
-
-    #[test]
     fn templates_are_not_installable() {
         assert!(is_template("etc/ppp/chap-secrets.template"));
         assert!(!is_template("etc/ppp/peers/wan"));
@@ -715,6 +967,56 @@ mod tests {
         assert!(safe_rel("etc/../../x").is_err());
         assert!(safe_rel("./etc/x").is_err());
         assert!(safe_rel("").is_err());
+    }
+
+    #[test]
+    fn transaction_ids_are_unique_within_a_second() {
+        let tmp = std::env::temp_dir().join(format!(
+            "panoptikon-gw-txid-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut ids = BTreeSet::new();
+        for _ in 0..50 {
+            assert!(ids.insert(new_tx_id(&tmp, 1_700_000_000).unwrap()));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn foreground_on_the_live_root_still_arms_guards() {
+        let live = ApplyOptions {
+            root: PathBuf::from("/"),
+            confirm_timeout: 60,
+            foreground: true,
+        };
+        assert!(arms_guards(&live));
+        let scratch = ApplyOptions {
+            root: PathBuf::from("/nonexistent/scratch"),
+            ..live
+        };
+        assert!(!arms_guards(&scratch));
+    }
+
+    #[test]
+    fn recovery_unit_runs_before_the_gateway_services() {
+        let u = recovery_unit_text();
+        for s in [
+            "nftables.service",
+            "unbound.service",
+            "dnsmasq.service",
+            "ppp@wan.service",
+        ] {
+            let before = u.lines().find(|l| l.starts_with("Before=")).unwrap();
+            assert!(before.contains(s), "{s}");
+        }
+        assert!(u.contains("\nDefaultDependencies=no\n"));
+        assert!(u.contains("\nRequiresMountsFor=/var/lib/panoptikon-gw /etc\n"));
+        assert!(u.contains(&format!("\nExecStart={RECOVERY_BIN} _recover --root /\n")));
+        assert!(u.contains("\nWantedBy=sysinit.target\n"));
     }
 
     #[test]
@@ -738,9 +1040,86 @@ mod tests {
                 "systemctl daemon-reload",
                 "sh -c [ ! -f /etc/tmpfiles.d/panoptikon-gw.conf ] || systemd-tmpfiles --create /etc/tmpfiles.d/panoptikon-gw.conf",
                 "nft -f /etc/nftables.conf",
+                "sh -c [ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event reconcile",
                 "systemctl try-restart unbound.service",
                 "systemctl try-restart ppp@wan.service",
             ]
         );
+    }
+
+    #[test]
+    fn unbound_reload_unless_listening_changes() {
+        let base = "server:\n\tinterface: 10.0.0.1\n\tport: 53\n\tlocal-data: \"a. A 10.0.0.2\"\n";
+        let more_data = format!("{base}\tlocal-data: \"b. A 10.0.0.3\"\n");
+        assert!(!unbound_needs_restart(Some(base), Some(&more_data)));
+        let new_if = base.replace("10.0.0.1", "10.0.0.9");
+        assert!(unbound_needs_restart(Some(base), Some(&new_if)));
+        assert!(unbound_needs_restart(None, Some(base)));
+        let paths: BTreeSet<String> = [UNBOUND_MAIN.to_string()].into();
+        let a: Vec<String> = actions_for(&paths, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert!(a
+            .iter()
+            .any(|c| c.contains("unbound-control reload_keep_cache")));
+        assert!(!a.iter().any(|c| c.contains("try-restart unbound")));
+        // Rollback of a data-only change, unbound active before: the reload
+        // chain without the is-active guard (a dead unbound is restarted).
+        let services: BTreeMap<String, bool> = [("unbound.service".to_string(), true)].into();
+        let r: Vec<String> = restore_actions(&paths, &services, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert!(r
+            .iter()
+            .any(|c| c.ends_with(UNBOUND_RELOAD_CHAIN) && !c.contains("is-active")));
+        // Reservation-only DHCP change: reload (SIGHUP), not restart.
+        let paths: BTreeSet<String> = [
+            DHCP_HOSTSFILE.to_string(),
+            "usr/local/lib/panoptikon-gw/dhcp-event".to_string(),
+        ]
+        .into();
+        let a: Vec<String> = actions_for(&paths, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert!(a.contains(&"systemctl try-reload-or-restart dnsmasq.service".to_string()));
+        assert!(!a.iter().any(|c| c.contains("try-restart dnsmasq")));
+    }
+
+    #[test]
+    fn rollback_restores_recorded_service_states() {
+        let paths: BTreeSet<String> = [
+            "etc/unbound/unbound.conf.d/panoptikon.conf",
+            "etc/chrony/conf.d/panoptikon.conf",
+            "etc/ppp/peers/wan",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let services: BTreeMap<String, bool> = [
+            ("unbound.service".to_string(), true),
+            ("ppp@wan.service".to_string(), false),
+        ]
+        .into();
+        let a: Vec<String> = restore_actions(&paths, &services, true)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        // Active before: restart (try-restart would not start a unit that
+        // died against the new configuration).
+        assert!(a.contains(&"systemctl restart unbound.service".to_string()));
+        assert!(!a
+            .iter()
+            .any(|c| c == "systemctl try-restart unbound.service"));
+        assert!(a.contains(&"systemctl stop ppp@wan.service".to_string()));
+        // No record: try-restart.
+        assert!(a.contains(&"systemctl try-restart chrony.service".to_string()));
+        // At boot nothing is started; the services start after recovery.
+        let b: Vec<String> = boot_actions(&paths).iter().map(|v| v.join(" ")).collect();
+        assert!(!b
+            .iter()
+            .any(|c| c.starts_with("systemctl restart") || c.contains("dhcp-event")));
     }
 }

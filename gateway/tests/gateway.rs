@@ -167,7 +167,8 @@ fn golden_leases() {
     )
     .unwrap_or_else(|i| panic!("{}", i.report()));
     assert_eq!(report.converted, 3);
-    assert_eq!(report.skipped_static, 2); // pfSense static + overlay camera's MAC
+    assert_eq!(report.skipped_static, 1); // pfSense static
+    assert_eq!(report.moved_to_reservation, 1); // overlay camera's MAC, lease elsewhere
     assert_eq!(report.skipped_expired, 2);
     assert_eq!(report.skipped_reserved, 2); // console IP + overlay camera IP
     check_golden_file("dnsmasq.leases", &text);
@@ -1809,6 +1810,429 @@ fn validate_catches_unbound_runtime_include_problems() {
         Status::Fail(e) => assert!(e.contains("AppArmor"), "{e}"),
         other => panic!("expected FAIL, got {other:?}"),
     }
+}
+
+// ------------------------------------------------------------------ review r1
+
+fn remove_rule_containing(xml: &str, needle: &str) -> String {
+    let at = xml.find(needle).expect("needle");
+    let start = xml[..at].rfind("<rule>").unwrap();
+    let end = at + xml[at..].find("</rule>").unwrap() + "</rule>".len();
+    format!("{}{}", &xml[..start], &xml[end..])
+}
+
+/// r1 #4: a forward is imported only if pfSense lets its traffic through:
+/// `associated-rule-id` = `pass`, or an enabled, matching, associated WAN
+/// pass rule.
+#[test]
+fn port_forward_filter_association_both_ways() {
+    let base = fixture_xml();
+    let (state, _) = import_str(&base).unwrap();
+    assert!(state
+        .nat
+        .port_forwards
+        .iter()
+        .all(|p| p.filter == panoptikon_gw::model::ForwardFilter::AssociatedRule));
+    // The associated pass rule is disabled: blocked in pfSense.
+    refused_with(
+        &base.replacen(
+            "<descr><![CDATA[NAT HTTPS to ingress]]></descr>",
+            "<descr><![CDATA[NAT HTTPS to ingress]]></descr>\n\t\t\t<disabled></disabled>",
+            1,
+        ),
+        "is disabled; pfSense blocks this forward",
+    );
+    // No associated rule at all.
+    refused_with(
+        &remove_rule_containing(&base, "<descr><![CDATA[NAT HTTPS to ingress]]></descr>"),
+        "does not exist; pfSense blocks this forward",
+    );
+    // "None" association: needs a separate rule, unsupported.
+    let none = remove_rule_containing(&base, "<descr><![CDATA[NAT HTTPS to ingress]]></descr>")
+        .replacen(
+            "<associated-rule-id>nat_000000000001</associated-rule-id>",
+            "",
+            1,
+        );
+    refused_with(&none, "no filter rule association");
+    // The rule passes something else.
+    refused_with(
+        &base.replacen(
+            "<address>10.99.0.30</address>\n\t\t\t\t<port>443</port>",
+            "<address>10.99.0.30</address>\n\t\t\t\t<port>444</port>",
+            1,
+        ),
+        "passes tcp 10.99.0.30:444",
+    );
+    // `pass` association: accepted without a filter rule.
+    let pass = remove_rule_containing(&base, "<descr><![CDATA[NAT STUN/TURN]]></descr>").replacen(
+        "<associated-rule-id>nat_000000000004</associated-rule-id>",
+        "<associated-rule-id>pass</associated-rule-id>",
+        1,
+    );
+    let (st, _) = import_str(&pass).unwrap_or_else(|i| panic!("{}", i.report()));
+    let stun = st
+        .nat
+        .port_forwards
+        .iter()
+        .find(|p| p.external_port == 3478)
+        .unwrap();
+    assert_eq!(stun.filter, panoptikon_gw::model::ForwardFilter::Pass);
+    // A state without the association does not load, so it cannot render.
+    let mut v: serde_json::Value = serde_json::from_str(&canonical_json(&state)).unwrap();
+    v["nat"]["port_forwards"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("filter")
+        .expect("filter key");
+    assert!(serde_json::from_value::<DesiredState>(v).is_err());
+}
+
+/// r1 #5: WAN NIC, LAN NIC and the PPP interface are three different names.
+#[test]
+fn wan_lan_and_ppp_interfaces_are_distinct() {
+    let base = import_fixture();
+    for (wan, lan) in [("ens18", "ppp0"), ("ppp0", "ens19"), ("ens18", "lo")] {
+        let o: Overlay = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "host": {"interfaces": {"wan_nic": wan, "lan_nic": lan}}
+        }))
+        .unwrap();
+        let e = render::render(&base, Some(&o))
+            .expect_err("must refuse")
+            .errors
+            .join("\n");
+        assert!(
+            e.contains("same interface") || e.contains("loopback"),
+            "{wan}/{lan}: {e}"
+        );
+    }
+}
+
+/// r1 #6: interface metadata cannot inject lines into rendered files.
+#[test]
+fn pfsense_nic_is_an_interface_identifier() {
+    let xml = fixture_xml().replacen(
+        "<ports>vtnet0</ports>",
+        "<ports>vtnet0\nplugin /tmp/evil.so</ports>",
+        1,
+    );
+    refused_with(&xml, "not an interface identifier");
+    let mut state = import_fixture();
+    state.wan.pfsense_nic = "vtnet0\nplugin x.so".into();
+    let e = render::render(&state, None)
+        .expect_err("must refuse")
+        .errors
+        .join("\n");
+    assert!(e.contains("wan.pfsense_nic"), "{e}");
+    let mut state = import_fixture();
+    state.lan.pfsense_nic = "vtnet1 x".into();
+    assert!(render::render(&state, None).is_err());
+}
+
+/// r1 #8: a DHCP DNS-update (TSIG) key is refused without being printed.
+#[test]
+fn secret_values_never_appear_in_errors() {
+    for (anchor, field) in [
+        (
+            "<ddnsdomainkey></ddnsdomainkey>\n\t\t\t<mac_allow>",
+            "<ddnsdomainkey>k3Y=</ddnsdomainkey>\n\t\t\t<mac_allow>",
+        ),
+        (
+            "<ddnsdomainkey></ddnsdomainkey>\n\t\t\t\t<tftp>",
+            "<ddnsdomainkey>k3Y=</ddnsdomainkey>\n\t\t\t\t<tftp>",
+        ),
+    ] {
+        let base = fixture_xml();
+        assert!(base.contains(anchor), "{anchor}");
+        let issues = import_str(&base.replacen(anchor, field, 1)).expect_err("must refuse");
+        let report = issues.report();
+        assert!(
+            report.contains("ddnsdomainkey: unsupported secret is set"),
+            "{report}"
+        );
+        assert!(!report.contains("k3Y"), "{report}");
+    }
+}
+
+/// r1 #7: runtime DHCP names that collide with configured names, addresses
+/// or PTR owners are dropped before unbound loads them.
+#[test]
+fn dhcp_event_reconcile_drops_colliding_runtime_records() {
+    if !["sh", "awk", "flock", "mktemp"].iter().all(|t| have(t)) {
+        eprintln!("SKIPPED dhcp_event_reconcile: tools missing");
+        return;
+    }
+    let files = rendered();
+    let dropin = content(
+        &files,
+        "etc/systemd/system/unbound.service.d/10-panoptikon-gw.conf",
+    );
+    assert!(dropin.contains("ExecStartPre=-/bin/sh -c '[ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event reconcile'"));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let names = dir.join("dhcp-dynamic.conf");
+    std::fs::write(
+        &names,
+        "# runtime DHCP registrations, written by dhcp-event only\nserver:\n\
+         \tlocal-data: \"laptop.home.example.test. A 10.99.0.120\"\n\
+         \tlocal-data-ptr: \"10.99.0.120 laptop.home.example.test.\"\n\
+         \tlocal-data: \"nas.home.example.test. A 10.99.0.123\"\n\
+         \tlocal-data-ptr: \"10.99.0.123 nas.home.example.test.\"\n\
+         \tlocal-data: \"guest.home.example.test. A 10.99.0.12\"\n\
+         \tlocal-data: \"webclient.home.example.test. A 10.99.0.124\"\n\
+         \tlocal-data-ptr: \"10.99.0.40 webclient.home.example.test.\"\n",
+    )
+    .unwrap();
+    let script = content(&files, "usr/local/lib/panoptikon-gw/dhcp-event")
+        .replace(
+            "NAMES_FILE=\"/var/lib/unbound/panoptikon/dhcp-dynamic.conf\"",
+            &format!("NAMES_FILE=\"{}\"", names.display()),
+        )
+        .replace(
+            "LOCK=\"/run/panoptikon-gw-dhcp-names.lock\"",
+            &format!("LOCK=\"{}/lock\"", dir.display()),
+        );
+    let script_path = dir.join("dhcp-event");
+    std::fs::write(&script_path, script).unwrap();
+    let path = stub_bin(
+        dir,
+        &[
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+            ("unbound-control", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let st = Command::new("sh")
+        .arg(&script_path)
+        .arg("reconcile")
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let t = std::fs::read_to_string(&names).unwrap();
+    // Kept: a free name on a free address.
+    assert!(t.contains("laptop.home.example.test. A 10.99.0.120"), "{t}");
+    assert!(t.contains("10.99.0.120 laptop.home.example.test."), "{t}");
+    assert!(
+        t.contains("webclient.home.example.test. A 10.99.0.124"),
+        "{t}"
+    );
+    // Dropped: a configured name, a reserved address, a configured PTR owner.
+    for gone in ["nas.home", "10.99.0.12\"", "10.99.0.40 "] {
+        assert!(!t.contains(gone), "{gone} kept:\n{t}");
+    }
+    // An event with a now-configured name still cleans up its address.
+    std::fs::write(
+        &names,
+        "server:\n\tlocal-data: \"oldname.home.example.test. A 10.99.0.125\"\n\tlocal-data-ptr: \"10.99.0.125 oldname.home.example.test.\"\n",
+    )
+    .unwrap();
+    let st = Command::new("sh")
+        .arg(&script_path)
+        .args(["old", "aa:bb:cc:00:05:01", "10.99.0.125", "nas"])
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let t = std::fs::read_to_string(&names).unwrap();
+    assert!(!t.contains("10.99.0.125"), "{t}");
+}
+
+fn apply_state(root: &Path, id: &str) -> String {
+    panoptikon_gw::apply::tx_state(root, id.trim())
+}
+
+fn start_apply(root: &Path, tree: &Path, timeout: &str) -> std::process::Child {
+    gw().args([
+        "apply",
+        "--foreground",
+        "--confirm-timeout",
+        timeout,
+        "--root",
+    ])
+    .arg(root)
+    .arg("--rendered")
+    .arg(tree)
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .unwrap()
+}
+
+/// r1 #1, #2, #3 and symlinks, on a scratch root.
+#[test]
+fn apply_state_machine_recovery_and_locking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    render::write_tree(&rendered(), &b).unwrap();
+    let state_dir = root.join("var/lib/panoptikon-gw/apply");
+    let current = || std::fs::read_to_string(state_dir.join("current")).unwrap_or_default();
+    let confirm = |tx: Option<&str>| {
+        let mut c = gw();
+        c.args(["confirm", "--root"]).arg(&root);
+        if let Some(t) = tx {
+            c.args(["--tx", t]);
+        }
+        c.output().unwrap()
+    };
+    // resolv.conf starts as a symlink (systemd-resolved stub on Debian).
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        "../run/systemd/resolve/stub-resolv.conf",
+        root.join("etc/resolv.conf"),
+    )
+    .unwrap();
+
+    // Install tree a, confirm with the right id only.
+    let mut child = start_apply(&root, &a, "30");
+    wait_for(
+        || apply_state(&root, &current()) == "installed",
+        "installed",
+    );
+    let id = current();
+    let wrong = confirm(Some("0-0"));
+    assert!(
+        !wrong.status.success(),
+        "a confirm for another transaction must fail"
+    );
+    let ok = confirm(Some(id.trim()));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(child.wait().unwrap().success());
+    assert_eq!(apply_state(&root, &id), "confirmed");
+    #[cfg(unix)]
+    assert!(!std::fs::symlink_metadata(root.join("etc/resolv.conf"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // #2: confirm waits for the lock and is refused while installing.
+    {
+        let lock = panoptikon_gw::apply::lock(&root).unwrap();
+        let mut waiting = gw()
+            .args(["confirm", "--root"])
+            .arg(&root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            waiting.try_wait().unwrap().is_none(),
+            "confirm must wait for the lock"
+        );
+        drop(lock);
+        waiting.wait().unwrap();
+    }
+
+    // #1: the apply process dies after installing tree b; boot recovery
+    // rolls it back before the services start.
+    let mut child = start_apply(&root, &b, "300");
+    wait_for(
+        || apply_state(&root, &current()) == "installed" && current() != id,
+        "installed b",
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let id_b = current();
+    std::fs::write(
+        state_dir.join("tx").join(id_b.trim()).join("state"),
+        "installing\n",
+    )
+    .unwrap();
+    let refused = confirm(None);
+    assert!(
+        !refused.status.success(),
+        "confirm while installing must fail"
+    );
+    let st = gw()
+        .args(["_recover", "--root"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(apply_state(&root, &id_b), "rolled-back");
+    assert_eq!(
+        tree_text(&root, "etc/panoptikon-gw/wan-monitor.conf"),
+        std::fs::read_to_string(a.join("etc/panoptikon-gw/wan-monitor.conf")).unwrap()
+    );
+
+    // #3: restoring the services fails: files are back, the transaction stays
+    // rolling-back, and the next guard retries.
+    let mut child = start_apply(&root, &b, "300");
+    wait_for(
+        || apply_state(&root, &current()) == "installed" && current() != id_b,
+        "installed b again",
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let id_c = current();
+    std::fs::write(root.join(".panoptikon-gw-fail-actions"), "").unwrap();
+    let st = gw()
+        .args(["_post", "--root"])
+        .arg(&root)
+        .args(["--tx", id_c.trim()])
+        .status()
+        .unwrap();
+    assert!(!st.success(), "a failed rollback must report failure");
+    assert_eq!(apply_state(&root, &id_c), "rolling-back");
+    std::fs::remove_file(root.join(".panoptikon-gw-fail-actions")).unwrap();
+    let st = gw()
+        .args(["_deadline", "--root"])
+        .arg(&root)
+        .args(["--tx", id_c.trim()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(apply_state(&root, &id_c), "rolled-back");
+
+    // #1: a stale undecided transaction (guards gone, deadline long past)
+    // does not block the next apply: it is rolled back first.
+    let mut child = start_apply(&root, &b, "300");
+    wait_for(
+        || apply_state(&root, &current()) == "installed" && current() != id_c,
+        "installed b once more",
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let id_d = current();
+    let txp = state_dir.join("tx").join(id_d.trim()).join("tx.json");
+    let mut txv: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&txp).unwrap()).unwrap();
+    txv["deadline"] = serde_json::json!(0);
+    std::fs::write(&txp, txv.to_string()).unwrap();
+    let mut child = start_apply(&root, &b, "2");
+    let st = child.wait().unwrap();
+    assert_eq!(st.code(), Some(1), "the new apply ran and timed out");
+    assert_eq!(apply_state(&root, &id_d), "rolled-back");
+}
+
+/// r1 non-blocking: a rollback restores a symlink as a symlink (Debian's
+/// /etc/resolv.conf -> systemd-resolved stub).
+#[cfg(unix)]
+#[test]
+fn rollback_restores_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    let a = tmp.path().join("a");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    let target = "../run/systemd/resolve/stub-resolv.conf";
+    std::os::unix::fs::symlink(target, root.join("etc/resolv.conf")).unwrap();
+    let st = start_apply(&root, &a, "2").wait().unwrap();
+    assert_eq!(st.code(), Some(1), "unconfirmed: rolled back");
+    let meta = std::fs::symlink_metadata(root.join("etc/resolv.conf")).unwrap();
+    assert!(meta.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_link(root.join("etc/resolv.conf")).unwrap(),
+        std::path::PathBuf::from(target)
+    );
 }
 
 /// Production finding: an apply that changes only DNS data (a host override)

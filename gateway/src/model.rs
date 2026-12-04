@@ -424,6 +424,21 @@ pub struct PortForward {
     pub target: Ipv4Addr,
     pub target_port: u16,
     pub description: Option<String>,
+    /// How pfSense lets the redirected traffic through.
+    pub filter: ForwardFilter,
+}
+
+/// pfSense port-forward filter rule association. Only these two pass
+/// traffic in pfSense without a separate, unsupported filter rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardFilter {
+    /// `associated-rule-id` = `pass`: the redirect itself passes (pf `rdr pass`).
+    #[serde(rename = "pass")]
+    Pass,
+    /// An enabled WAN pass rule associated with the redirect, matching its
+    /// protocol, target and port.
+    #[serde(rename = "associated_rule")]
+    AssociatedRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
