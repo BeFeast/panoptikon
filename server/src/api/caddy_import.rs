@@ -1471,7 +1471,7 @@ mod tests {
         let state = crate::api::AppState::new(pool.clone(), crate::config::AppConfig::default());
         let report = run_import(&state, &hosts, &redirects, &acls, 0, 0, true)
             .await
-            .unwrap();
+            .unwrap_or_else(|_| panic!("import failed"));
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM caddy_proxy_hosts")
             .fetch_one(&pool)
             .await
@@ -1481,7 +1481,7 @@ mod tests {
         // A real run, then generate the config with every imported host enabled.
         let report = run_import(&state, &hosts, &redirects, &acls, 0, 0, false)
             .await
-            .unwrap();
+            .unwrap_or_else(|_| panic!("import failed"));
         println!(
             "REAL_RUN created={} updated={} skipped={}",
             report.created,
@@ -1490,7 +1490,7 @@ mod tests {
         );
         let again = run_import(&state, &hosts, &redirects, &acls, 0, 0, false)
             .await
-            .unwrap();
+            .unwrap_or_else(|_| panic!("import failed"));
         println!(
             "RERUN created={} updated={} skipped={}",
             again.created,

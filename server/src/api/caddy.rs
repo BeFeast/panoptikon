@@ -530,18 +530,6 @@ async fn validate(
     })
 }
 
-/// Validate a body without writing it (test-before-save); returns the
-/// generator row it would produce.
-pub(crate) async fn validate_request(
-    state: &AppState,
-    body: &CaddyProxyHostRequest,
-    except_id: Option<&str>,
-) -> Result<ProxyHostRow, AppError> {
-    let mut row = validate(state, body, except_id).await?.row;
-    row.id = except_id.unwrap_or("candidate").to_string();
-    Ok(row)
-}
-
 fn to_json<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".into())
 }

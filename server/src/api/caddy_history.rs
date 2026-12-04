@@ -91,21 +91,23 @@ pub struct Revision {
     pub restorable: bool,
 }
 
+type RevisionRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
 /// GET /api/v1/caddy/proxy-hosts/{id}/history — newest first.
 pub async fn list(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Revision>>, AppError> {
-    let rows: Vec<(
-        i64,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-    )> = sqlx::query_as(
+    let rows: Vec<RevisionRow> = sqlx::query_as(
         "SELECT id, host_id, domain, action, actor, diff, created_at, before \
              FROM caddy_host_revisions WHERE host_id = ? ORDER BY id DESC LIMIT 100",
     )
