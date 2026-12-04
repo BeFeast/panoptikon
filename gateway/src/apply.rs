@@ -432,6 +432,43 @@ fn verify_generation(root: &Path, n: u64) -> Result<()> {
     verify_gen_files(&base).with_context(|| format!("generation {n} failed integrity verification"))
 }
 
+/// Compare the live links, immutable files and required services with the
+/// apply generation. Runtime policy contents need a module-specific probe.
+pub fn observe(root: &Path) -> Value {
+    let n = active_gen(root);
+    let mut drift = Vec::new();
+    if let Some(n) = n {
+        if verify_generation(root, n).is_err() {
+            drift.push(serde_json::json!({"component":"files","code":"generation_integrity","message":"The active rendered files differ from their manifest."}));
+        }
+        for rel in gen_paths(root, n) {
+            if !is_our_link(root, &rel) {
+                drift.push(serde_json::json!({"component":"configuration","code":"managed_link","message":format!("Managed link {rel} differs from the applied generation.")}));
+            }
+        }
+        if is_live(root) {
+            let units: Vec<String> = std::fs::read(gen_path(root, n).join(GEN_UNITS))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            for unit in units
+                .iter()
+                .filter(|unit| GATED_UNITS.contains(&unit.as_str()))
+            {
+                if !unit_active(unit) {
+                    drift.push(serde_json::json!({"component":unit,"code":"inactive_unit","message":"An expected service is inactive."}));
+                }
+            }
+        }
+    }
+    serde_json::json!({
+        "generation": n,
+        "checked_at": n.map(|_| now_epoch()),
+        "matches_applied": (!drift.is_empty()).then_some(false),
+        "drift": drift,
+    })
+}
+
 fn verify_gen_files(base: &Path) -> Result<()> {
     if !std::fs::symlink_metadata(base)?.is_dir() {
         bail!("generation directory is not a directory");
@@ -1091,13 +1128,23 @@ pub fn apply(
     opts: &ApplyOptions,
     lock_store: impl FnOnce() -> Result<File>,
 ) -> Result<ApplyResult> {
-    apply_inner(rendered, opts, false, || lock_store().map(Some))
+    apply_inner(
+        rendered,
+        opts,
+        false,
+        || lock_store().map(Some),
+        |_, _| Ok(()),
+    )
 }
 
 /// Desired-state changes need a decision even when the rendered files match.
 /// Scratch roots can be advanced explicitly by the store without a watcher.
-pub fn apply_state(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
-    apply_inner(rendered, opts, true, || Ok(None))
+pub fn apply_state(
+    rendered: &Path,
+    opts: &ApplyOptions,
+    record_candidate: impl FnOnce(u64, f64) -> Result<()>,
+) -> Result<ApplyResult> {
+    apply_inner(rendered, opts, true, || Ok(None), record_candidate)
 }
 
 /// Compare the candidate's installable files against the active generation.
@@ -1127,6 +1174,7 @@ fn apply_inner(
     opts: &ApplyOptions,
     track_state: bool,
     lock_store: impl FnOnce() -> Result<Option<File>>,
+    record_candidate: impl FnOnce(u64, f64) -> Result<()>,
 ) -> Result<ApplyResult> {
     let root = opts.root.as_path();
     if !is_live(root) && !opts.foreground && !track_state {
@@ -1256,6 +1304,17 @@ fn apply_inner(
             reconcile_links(root)?; // the candidate-only links
             return Err(e.context("could not arm the rollback guards; nothing was switched"));
         }
+    }
+    if let Err(e) = record_candidate(n, deadline) {
+        write_state(
+            root,
+            &State {
+                confirmed: Some(prev),
+                ..State::default()
+            },
+        )?;
+        reconcile_links(root)?;
+        return Err(e.context("could not record the candidate; nothing was switched"));
     }
     switch(root, n)?;
     if let Err(e) = run_actions(root, &actions_for(&changed)) {

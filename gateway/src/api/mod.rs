@@ -19,16 +19,17 @@ use axum::extract::{Path as UrlPath, Query, Request as HttpRequest, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::changes::{self, ChangeRequest, Reply};
 use crate::model::DesiredState;
 use crate::privileged::{self, Request};
-use crate::store::{self, ApplyOutcome, ApplyStatus, Caller, Store, StoreError};
+use crate::store::{self, Caller, Store, StoreError};
 
 pub const ACTOR_HEADER: &str = "x-panoptikon-actor";
 pub const GENERATION_HEADER: &str = "x-panoptikon-generation";
@@ -54,11 +55,13 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status =
             StatusCode::from_u16(self.0.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut body = json!({ "error": self.0.error, "message": self.0.message });
-        if !self.0.details.is_empty() {
-            body["details"] = json!(self.0.details);
-        }
+        let body = changes::error_body(&self.0);
+        let (name, value) = header(
+            "x-request-id",
+            body["request_id"].as_str().unwrap_or_default(),
+        );
         let mut resp = (status, Json(body)).into_response();
+        resp.headers_mut().insert(name, value);
         if self.0.audited {
             // Internal marker for `audit_refusals`; removed before sending.
             resp.headers_mut()
@@ -209,8 +212,6 @@ pub struct AppState {
     pub root: PathBuf,
     pub helper: Priv,
     pub allowed_cns: BTreeSet<String>,
-    /// One writer at a time inside this process (the helper also locks).
-    pub writer: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -219,7 +220,6 @@ impl AppState {
             root,
             helper,
             allowed_cns,
-            writer: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -290,27 +290,6 @@ fn actor(h: &HeaderMap) -> Option<String> {
     (!v.trim().is_empty()).then(|| v.trim().to_string())
 }
 
-/// Positional edits (outbound NAT by index) need the client's snapshot:
-/// exactly one strong ETag (no `*`, no weak tag, no list).
-fn need_if_match(h: &HeaderMap) -> ApiResult<()> {
-    let concrete = if_match(h).is_some_and(|v| {
-        let v = v.trim();
-        v.len() >= 2
-            && v.starts_with('"')
-            && v.ends_with('"')
-            && !v[1..v.len() - 1].contains(['"', ','])
-    });
-    if !concrete {
-        return Err(StoreError::new(
-            428,
-            "if_match_required",
-            "outbound NAT rules are addressed by position: send If-Match with the one strong ETag of the list you edited (no wildcard)",
-        )
-        .into());
-    }
-    Ok(())
-}
-
 fn caller(peer: &Peer, h: &HeaderMap, op: &str, target: Option<String>) -> Caller {
     Caller {
         by: peer.cn.clone().unwrap_or_default(),
@@ -326,18 +305,6 @@ fn if_match(h: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-#[derive(Deserialize, Default)]
-pub struct TimeoutQ {
-    confirm_timeout: Option<u64>,
-}
-
-impl TimeoutQ {
-    fn secs(&self) -> u64 {
-        self.confirm_timeout
-            .unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT)
-    }
-}
-
 fn no_state() -> StoreError {
     StoreError::not_found(
         "no desired state on this gateway yet; bootstrap with `panoptikon-gw apply-state`",
@@ -351,69 +318,6 @@ fn header(name: &'static str, v: &str) -> (HeaderName, HeaderValue) {
     )
 }
 
-fn apply_response(v: Value) -> ApiResult {
-    let out: ApplyOutcome =
-        serde_json::from_value(v.clone()).map_err(|e| StoreError::internal(e.into()))?;
-    let code = match out.status {
-        ApplyStatus::Pending => StatusCode::ACCEPTED,
-        _ => StatusCode::OK,
-    };
-    Ok((code, Json(v)).into_response())
-}
-
-async fn send_state(
-    st: &AppState,
-    state: DesiredState,
-    if_match: Option<String>,
-    q: &TimeoutQ,
-    caller: Caller,
-) -> ApiResult {
-    let v = st
-        .helper
-        .call(Request::ApplyState {
-            state,
-            if_match,
-            confirm_timeout: q.secs(),
-            caller,
-        })
-        .await?;
-    apply_response(v)
-}
-
-/// Read-modify-write of the current state under the writer lock. The ETag
-/// of the state that was edited goes along as If-Match, so a change that
-/// lands in between is refused instead of overwritten.
-async fn edit<F>(
-    st: &AppState,
-    peer: &Peer,
-    h: &HeaderMap,
-    q: &TimeoutQ,
-    op: &str,
-    target: Option<String>,
-    f: F,
-) -> ApiResult
-where
-    F: FnOnce(&mut DesiredState) -> Result<(), StoreError>,
-{
-    let _w = st.writer.lock().await;
-    st.synced().await?;
-    let (_, cur) = st.store().current()?.ok_or_else(no_state)?;
-    let tag = store::etag(&cur);
-    if let Some(m) = if_match(h) {
-        if !store::if_match_ok(&m, Some(&tag)) {
-            return Err(StoreError::new(
-                412,
-                "etag_mismatch",
-                "the desired state changed since it was read",
-            )
-            .into());
-        }
-    }
-    let mut new = cur;
-    f(&mut new)?;
-    send_state(st, new, Some(tag), q, caller(peer, h, op, target)).await
-}
-
 async fn current(st: &AppState) -> ApiResult<(u64, DesiredState)> {
     st.synced().await?;
     Ok(st.store().current()?.ok_or_else(no_state)?)
@@ -425,29 +329,25 @@ pub const PENDING_HEADER: &str = "x-panoptikon-pending";
 /// its (installed) generation, so a list shows what the gateway runs now;
 /// otherwise the current one. `GET /desired-state` stays on the confirmed
 /// state (the If-Match base).
-async fn shown(st: &AppState) -> ApiResult<(u64, DesiredState, Option<store::Pending>)> {
+async fn shown(st: &AppState) -> ApiResult<(u64, DesiredState)> {
     let (n, s) = current(st).await?;
     let store = st.store();
     match store.pending() {
         Some(p) => match store.load_generation(p.generation) {
-            Ok(ps) => Ok((p.generation, ps, Some(p))),
-            Err(_) => Ok((n, s, Some(p))),
+            Ok(ps) => Ok((p.generation, ps)),
+            Err(_) => Ok((n, s)),
         },
-        None => Ok((n, s, None)),
+        None => Ok((n, s)),
     }
 }
 
 /// `X-Panoptikon-Generation` of the shown state, and `X-Panoptikon-Pending:
 /// <transaction id>` while a transaction waits for confirm or rollback.
-fn mark(mut resp: Response, generation: u64, pending: &Option<store::Pending>) -> Response {
+fn mark(resp: Response, generation: u64, store: &Store) -> Response {
+    let mut resp = pending_response(resp, store);
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&generation.to_string()) {
         h.insert(GENERATION_HEADER, v);
-    }
-    if let Some(p) = pending {
-        if let Ok(v) = HeaderValue::from_str(&p.id) {
-            h.insert(PENDING_HEADER, v);
-        }
     }
     resp
 }
@@ -456,52 +356,39 @@ fn mark(mut resp: Response, generation: u64, pending: &Option<store::Pending>) -
 
 pub fn router(st: Arc<AppState>) -> Router {
     let v1 = Router::new()
+        .route(
+            "/capabilities",
+            get(|| async { Json(changes::capabilities()) }),
+        )
         .route("/status", get(status))
-        .route("/desired-state", get(get_state).put(put_state))
+        .route("/desired-state", get(get_state))
         .route("/dry-run", post(dry_run))
-        .route("/confirm", post(confirm))
-        .route("/rollback", post(rollback))
-        .route("/transactions", get(transactions))
+        .route("/changes", get(list_changes).post(submit_change))
+        .route("/changes/{id}", get(get_change))
+        .route("/changes/{id}/confirm", post(confirm_change))
+        .route("/changes/{id}/rollback", post(rollback_change))
+        .route("/generations", get(generations))
         .route("/generations/{generation}", get(generation))
-        .route("/generations/{generation}/restore", post(restore))
+        .route("/exports", get(exports))
         .route("/audit", get(audit))
-        .route("/dns/hosts", get(hosts_list).post(hosts_create))
-        .route(
-            "/dns/hosts/{fqdn}",
-            get(hosts_get).put(hosts_replace).delete(hosts_delete),
-        )
-        .route("/dns/zones", get(zones_list).post(zones_create))
-        .route("/dns/zones/{name}", put(zones_replace).delete(zones_delete))
-        .route(
-            "/dns/domain-overrides",
-            get(domains_list).post(domains_create),
-        )
-        .route(
-            "/dns/domain-overrides/{domain}",
-            put(domains_replace).delete(domains_delete),
-        )
-        .route("/dns/settings", get(dns_settings_get).put(dns_settings_put))
-        .route("/dhcp/scope", get(scope_get).put(scope_put))
-        .route("/dhcp/reservations", get(res_list).post(res_create))
-        .route(
-            "/dhcp/reservations/{mac}",
-            put(res_replace).delete(res_delete),
-        )
+        .route("/dns/hosts", get(hosts_list))
+        .route("/dns/hosts/{fqdn}", get(hosts_get))
+        .route("/dns/zones", get(zones_list))
+        .route("/dns/domain-overrides", get(domains_list))
+        .route("/dns/settings", get(dns_settings_get))
+        .route("/dhcp/scope", get(scope_get))
+        .route("/dhcp/reservations", get(res_list))
         .route("/dhcp/leases", get(leases))
-        .route("/nat/forwards", get(fwd_list).post(fwd_create))
-        .route("/nat/forwards/{id}", put(fwd_replace).delete(fwd_delete))
-        .route("/nat/outbound", get(out_get).put(out_put).post(out_append))
-        .route("/nat/outbound/{index}", put(out_replace).delete(out_delete))
+        .route("/nat/forwards", get(fwd_list))
+        .route("/nat/outbound", get(out_get))
         .route("/firewall/ruleset", get(ruleset))
         .route("/conntrack", get(conntrack))
         .route("/arp", get(arp))
         .route("/ddns", get(ddns))
-        .route("/ddns/update", post(ddns_update))
         .route("/logs", get(logs))
         .route("/diag/ping", post(diag_ping))
         .route("/diag/traceroute", post(diag_traceroute))
         .route("/diag/dns", post(diag_dns))
-        .route("/services/{name}/restart", post(service_restart))
         .method_not_allowed_fallback(|| async {
             ApiError(StoreError::new(
                 405,
@@ -519,6 +406,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         ))
         // Outermost: sees the CN refusals too.
         .layer(middleware::from_fn_with_state(st.clone(), audit_refusals))
+        .layer(middleware::from_fn(json_errors))
         .with_state(st)
 }
 
@@ -537,7 +425,9 @@ async fn status(State(st): S) -> ApiResult {
     st.synced().await?;
     let store = st.store();
     let cur = store.current()?;
-    let pending = store.pending();
+    let pending_id = store.pending().map(|p| changes::pending_id(&store, &p));
+    let applied = crate::apply::active_gen(&st.root);
+    let observed = st.helper.call(Request::Observe).await?;
     let root = st.root.clone();
     let state = cur.as_ref().map(|(_, s)| s.clone());
     let body = blocking(move || {
@@ -545,7 +435,7 @@ async fn status(State(st): S) -> ApiResult {
         json!({
             "hostname": live::hostname(&root),
             "version": env!("CARGO_PKG_VERSION"),
-            "time": store::now(),
+            "server_time": store::now(),
             "uptime_secs": live::uptime(&root),
             "wan": wan,
             "services": live::unit_states(&root, live::STATUS_UNITS),
@@ -554,55 +444,29 @@ async fn status(State(st): S) -> ApiResult {
     })
     .await?;
     let mut body = body;
-    body["generation"] = json!({
-        "current": cur.as_ref().map(|(n, _)| *n),
+    let engine = crate::apply::read_state(&st.root)?;
+    body["desired"] = json!({
+        "generation": engine.confirmed.or(engine.prev),
         "etag": cur.as_ref().map(|(_, s)| store::etag(s)),
     });
-    body["pending"] = json!(pending);
-    let mut response = Json(body).into_response();
-    if let Some(p) = pending {
-        let (name, value) = header(PENDING_HEADER, &p.id);
-        response.headers_mut().insert(name, value);
-    }
-    Ok(response)
+    body["applied"] = json!({
+        "generation": applied,
+        "ready": applied.is_some() && (engine.pending.is_none() || engine.applied) && engine.restore.is_none(),
+    });
+    body["observed"] = observed;
+    body["pending_change_id"] = json!(pending_id);
+    body["stale_since"] = Value::Null;
+    Ok(pending_response(Json(body).into_response(), &store))
 }
 
 async fn get_state(State(st): S) -> ApiResult {
     let (n, s) = current(&st).await?;
-    let pending = st.store().pending();
     let headers = [header("etag", &store::etag(&s))];
     Ok(mark(
         (headers, Json(store::redact(&s))).into_response(),
         n,
-        &pending,
+        &st.store(),
     ))
-}
-
-async fn put_state(
-    State(st): S,
-    Extension(peer): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    body: Bytes,
-) -> ApiResult {
-    let Some(m) = if_match(&h) else {
-        return Err(StoreError::new(
-            428,
-            "if_match_required",
-            "PUT /desired-state needs If-Match with the current ETag",
-        )
-        .into());
-    };
-    let state: DesiredState = parse(&body)?;
-    let _w = st.writer.lock().await;
-    send_state(
-        &st,
-        state,
-        Some(m),
-        &q,
-        caller(&peer, &h, "put_desired_state", None),
-    )
-    .await
 }
 
 async fn dry_run(State(st): S, body: Bytes) -> ApiResult {
@@ -612,103 +476,185 @@ async fn dry_run(State(st): S, body: Bytes) -> ApiResult {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DecisionReq {
-    transaction_id: String,
-}
-
-/// The transaction id from the body (required: the operator decides the
-/// transaction they reviewed, never whichever one is pending now).
-fn decision_tx(b: &Bytes) -> ApiResult<String> {
-    if b.is_empty() {
-        return Err(StoreError::bad_request(
-            "body {\"transaction_id\": ...} is required: name the transaction you reviewed",
-        )
-        .into());
-    }
-    Ok(parse::<DecisionReq>(b)?.transaction_id)
-}
-
-async fn confirm(State(st): S, Extension(peer): P, h: HeaderMap, b: Bytes) -> ApiResult {
-    let id = decision_tx(&b)?;
-    let _w = st.writer.lock().await;
-    let v = st
-        .helper
-        .call(Request::Confirm {
-            transaction_id: Some(id.clone()),
-            caller: caller(&peer, &h, "confirm", Some(id)),
-        })
-        .await?;
-    Ok(Json(v).into_response())
-}
-
-async fn rollback(State(st): S, Extension(peer): P, h: HeaderMap, b: Bytes) -> ApiResult {
-    let id = decision_tx(&b)?;
-    let _w = st.writer.lock().await;
-    let v = st
-        .helper
-        .call(Request::Rollback {
-            transaction_id: Some(id.clone()),
-            caller: caller(&peer, &h, "rollback", Some(id)),
-        })
-        .await?;
-    Ok(Json(v).into_response())
-}
-
-#[derive(Deserialize)]
 struct LimitQ {
     limit: Option<usize>,
 }
 
-async fn transactions(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
-    st.synced().await?;
-    let limit = q.limit.unwrap_or(100);
-    if !(1..=500).contains(&limit) {
+async fn json_errors(req: HttpRequest, next: Next) -> Response {
+    let response = next.run(req).await;
+    let status = response.status();
+    let json = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if (status.is_client_error() || status.is_server_error()) && !json {
+        return ApiError(StoreError::new(
+            status.as_u16(),
+            "bad_request",
+            "Invalid gateway request",
+        ))
+        .into_response();
+    }
+    response
+}
+
+fn pending_response(mut response: Response, store: &Store) -> Response {
+    let engine = crate::apply::read_state(store.root()).ok();
+    if let Some(pending) = store.pending().filter(|p| {
+        engine
+            .as_ref()
+            .is_some_and(|s| s.applied && s.pending == Some(p.generation))
+    }) {
+        let (name, value) = header(PENDING_HEADER, &changes::pending_id(store, &pending));
+        response.headers_mut().insert(name, value);
+    }
+    response
+}
+
+fn bounded_limit(value: Option<usize>) -> ApiResult<usize> {
+    let value = value.unwrap_or(100);
+    if !(1..=500).contains(&value) {
         return Err(StoreError::bad_request("limit must be 1..500").into());
     }
-    Ok(Json(st.store().list(limit)?).into_response())
+    Ok(value)
+}
+
+async fn list_changes(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
+    let limit = bounded_limit(q.limit)?;
+    Ok(pending_response(
+        Json(changes::list(&st.store(), limit)?).into_response(),
+        &st.store(),
+    ))
+}
+
+async fn get_change(State(st): S, UrlPath(id): UrlPath<String>) -> ApiResult {
+    st.synced().await?;
+    Ok(pending_response(
+        Json(changes::get(&st.store(), &id)?).into_response(),
+        &st.store(),
+    ))
+}
+
+fn idempotency_key(h: &HeaderMap) -> String {
+    h.get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn submit_change(
+    State(st): S,
+    Extension(peer): P,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let request = parse::<ChangeRequest>(&body)?;
+    let reply = st
+        .helper
+        .call(Request::SubmitChange {
+            request,
+            if_match: if_match(&headers),
+            key: idempotency_key(&headers),
+            caller: caller(&peer, &headers, "submitChange", None),
+        })
+        .await?;
+    change_reply(&st, reply)
+}
+
+async fn confirm_change(
+    State(st): S,
+    Extension(peer): P,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    decide_change(st, peer, id, headers, true).await
+}
+
+async fn rollback_change(
+    State(st): S,
+    Extension(peer): P,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    decide_change(st, peer, id, headers, false).await
+}
+
+async fn decide_change(
+    st: Arc<AppState>,
+    peer: Peer,
+    id: String,
+    headers: HeaderMap,
+    keep: bool,
+) -> ApiResult {
+    let op = if keep {
+        "confirmChange"
+    } else {
+        "rollbackChange"
+    };
+    let reply = st
+        .helper
+        .call(Request::DecideChange {
+            id: id.clone(),
+            key: idempotency_key(&headers),
+            keep,
+            caller: caller(&peer, &headers, op, Some(id)),
+        })
+        .await?;
+    change_reply(&st, reply)
+}
+
+fn change_reply(st: &AppState, value: Value) -> ApiResult {
+    let reply: Reply = serde_json::from_value(value).map_err(|e| StoreError::internal(e.into()))?;
+    let status = StatusCode::from_u16(reply.status).map_err(|e| StoreError::internal(e.into()))?;
+    let request_id = reply.body["request_id"].as_str().map(str::to_owned);
+    let mut response = (status, Json(reply.body)).into_response();
+    if let Some(location) = reply.location {
+        let (name, value) = header("location", &location);
+        response.headers_mut().insert(name, value);
+    }
+    if let Some(request_id) = request_id {
+        let (name, value) = header("x-request-id", &request_id);
+        response.headers_mut().insert(name, value);
+    }
+    Ok(pending_response(response, &st.store()))
+}
+
+async fn generations(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
+    st.synced().await?;
+    let store = st.store();
+    Ok(pending_response(
+        Json(json!({"generations": store.generation_history(bounded_limit(q.limit)?)?}))
+            .into_response(),
+        &store,
+    ))
 }
 
 async fn generation(State(st): S, UrlPath(n): UrlPath<u64>) -> ApiResult {
     st.synced().await?;
     let store = st.store();
-    let meta = store
-        .load_meta(n)
-        .map_err(|_| StoreError::not_found(format!("generation {n} does not exist")))?;
-    let state = store::redact(&store.load_generation(n)?);
-    let view = store::GenerationView {
-        current: store.current_generation() == Some(n),
-        meta,
+    let record = store.generation_record(n)?;
+    let state = if record["has_desired_state"] == true {
+        Some(store::redact(&store.load_generation(n)?))
+    } else {
+        None
     };
-    Ok(Json(json!({ "generation": view, "state": state })).into_response())
+    Ok(mark(
+        Json(json!({ "generation": record, "state": state })).into_response(),
+        n,
+        &store,
+    ))
 }
 
-async fn restore(
-    State(st): S,
-    Extension(peer): P,
-    h: HeaderMap,
-    UrlPath(n): UrlPath<u64>,
-    Query(q): Query<TimeoutQ>,
-) -> ApiResult {
-    let Some(m) = if_match(&h) else {
-        return Err(StoreError::new(
-            428,
-            "if_match_required",
-            "restore needs If-Match with the current ETag",
-        )
-        .into());
-    };
-    let _w = st.writer.lock().await;
-    let v = st
-        .helper
-        .call(Request::Restore {
-            generation: n,
-            if_match: Some(m),
-            confirm_timeout: q.secs(),
-            caller: caller(&peer, &h, "restore", Some(n.to_string())),
-        })
-        .await?;
-    apply_response(v)
+#[derive(Deserialize)]
+struct ExportQuery {
+    after_generation: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn exports(State(st): S, Query(q): Query<ExportQuery>) -> ApiResult {
+    st.synced().await?;
+    Ok(Json(json!({"exports": st.store().confirmed_exports(q.after_generation.unwrap_or(0), bounded_limit(q.limit)?)?})).into_response())
 }
 
 #[derive(Deserialize)]
@@ -727,65 +673,27 @@ async fn audit(State(st): S, Query(q): Query<LinesQ>) -> ApiResult {
 // ---------------------------------------------------------------- DNS
 
 async fn hosts_list(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
-    Ok(mark(Json(s.dns.host_overrides).into_response(), n, &pend))
+    let (n, s) = shown(&st).await?;
+    Ok(mark(
+        Json(s.dns.host_overrides).into_response(),
+        n,
+        &st.store(),
+    ))
 }
 
 async fn hosts_get(State(st): S, UrlPath(fqdn): UrlPath<String>) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
+    let (n, s) = shown(&st).await?;
     let key = fqdn.trim_end_matches('.').to_ascii_lowercase();
     s.dns
         .host_overrides
         .into_iter()
         .find(|h| h.fqdn() == key)
-        .map(|h| mark(Json(h).into_response(), n, &pend))
+        .map(|h| mark(Json(h).into_response(), n, &st.store()))
         .ok_or_else(|| StoreError::not_found(format!("host override {key} does not exist")).into())
 }
 
-async fn hosts_create(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dns_hosts.create", None, |s| {
-        edit::host_create(s, x)
-    })
-    .await
-}
-
-async fn hosts_replace(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dns_hosts.replace", Some(k.clone()), |s| {
-        edit::host_replace(s, &k, x)
-    })
-    .await
-}
-
-async fn hosts_delete(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-) -> ApiResult {
-    edit(&st, &p, &h, &q, "dns_hosts.delete", Some(k.clone()), |s| {
-        edit::host_delete(s, &k)
-    })
-    .await
-}
-
 async fn zones_list(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
+    let (n, s) = shown(&st).await?;
     let custom = s
         .dns
         .custom_options
@@ -795,217 +703,47 @@ async fn zones_list(State(st): S) -> ApiResult {
     Ok(mark(
         Json(json!({ "zones": s.dns.zones, "custom_options": custom })).into_response(),
         n,
-        &pend,
+        &st.store(),
     ))
-}
-
-async fn zones_create(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dns_zones.create", None, |s| {
-        edit::zone_create(s, x)
-    })
-    .await
-}
-
-async fn zones_replace(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dns_zones.replace", Some(k.clone()), |s| {
-        edit::zone_replace(s, &k, x)
-    })
-    .await
-}
-
-async fn zones_delete(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-) -> ApiResult {
-    edit(&st, &p, &h, &q, "dns_zones.delete", Some(k.clone()), |s| {
-        edit::zone_delete(s, &k)
-    })
-    .await
 }
 
 async fn domains_list(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
-    Ok(mark(Json(s.dns.domain_overrides).into_response(), n, &pend))
-}
-
-async fn domains_create(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dns_domain_overrides.create", None, |s| {
-        edit::domain_create(s, x)
-    })
-    .await
-}
-
-async fn domains_replace(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "dns_domain_overrides.replace",
-        Some(k.clone()),
-        |s| edit::domain_replace(s, &k, x),
-    )
-    .await
-}
-
-async fn domains_delete(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-) -> ApiResult {
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "dns_domain_overrides.delete",
-        Some(k.clone()),
-        |s| edit::domain_delete(s, &k),
-    )
-    .await
-}
-
-async fn dns_settings_get(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
+    let (n, s) = shown(&st).await?;
     Ok(mark(
-        Json(edit::dns_settings(&s.dns)).into_response(),
+        Json(s.dns.domain_overrides).into_response(),
         n,
-        &pend,
+        &st.store(),
     ))
 }
 
-async fn dns_settings_put(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dns_settings.put", None, |s| {
-        edit::set_dns_settings(s, x)
-    })
-    .await
+async fn dns_settings_get(State(st): S) -> ApiResult {
+    let (n, s) = shown(&st).await?;
+    Ok(mark(
+        Json(edit::dns_settings(&s.dns)).into_response(),
+        n,
+        &st.store(),
+    ))
 }
 
 // ---------------------------------------------------------------- DHCP
 
 async fn scope_get(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
+    let (n, s) = shown(&st).await?;
     let d = s
         .dhcp
         .as_ref()
         .ok_or_else(|| StoreError::not_found("DHCP is not enabled on this gateway"))?;
-    Ok(mark(Json(edit::dhcp_scope(d)).into_response(), n, &pend))
-}
-
-async fn scope_put(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dhcp_scope.put", None, |s| {
-        edit::set_dhcp_scope(s, x)
-    })
-    .await
+    Ok(mark(
+        Json(edit::dhcp_scope(d)).into_response(),
+        n,
+        &st.store(),
+    ))
 }
 
 async fn res_list(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
+    let (n, s) = shown(&st).await?;
     let r = s.dhcp.map(|d| d.reservations).unwrap_or_default();
-    Ok(mark(Json(r).into_response(), n, &pend))
-}
-
-async fn res_create(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "dhcp_reservations.create", None, |s| {
-        edit::reservation_create(s, x)
-    })
-    .await
-}
-
-async fn res_replace(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "dhcp_reservations.replace",
-        Some(k.clone()),
-        |s| edit::reservation_replace(s, &k, x),
-    )
-    .await
-}
-
-async fn res_delete(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-) -> ApiResult {
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "dhcp_reservations.delete",
-        Some(k.clone()),
-        |s| edit::reservation_delete(s, &k),
-    )
-    .await
+    Ok(mark(Json(r).into_response(), n, &st.store()))
 }
 
 async fn leases(State(st): S) -> ApiResult {
@@ -1019,66 +757,16 @@ async fn leases(State(st): S) -> ApiResult {
 // ---------------------------------------------------------------- NAT
 
 async fn fwd_list(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
-    Ok(mark(Json(s.nat.port_forwards).into_response(), n, &pend))
-}
-
-async fn fwd_create(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "nat_forwards.create", None, |s| {
-        edit::forward_create(s, x)
-    })
-    .await
-}
-
-async fn fwd_replace(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    let x = parse(&b)?;
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "nat_forwards.replace",
-        Some(k.clone()),
-        |s| edit::forward_replace(s, &k, x),
-    )
-    .await
-}
-
-async fn fwd_delete(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(k): UrlPath<String>,
-    Query(q): Query<TimeoutQ>,
-) -> ApiResult {
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "nat_forwards.delete",
-        Some(k.clone()),
-        |s| edit::forward_delete(s, &k),
-    )
-    .await
+    let (n, s) = shown(&st).await?;
+    Ok(mark(
+        Json(s.nat.port_forwards).into_response(),
+        n,
+        &st.store(),
+    ))
 }
 
 async fn out_get(State(st): S) -> ApiResult {
-    let (n, s, pend) = shown(&st).await?;
+    let (n, s) = shown(&st).await?;
     // The ETag of the very snapshot the mappings come from: positional
     // edits send it back as If-Match. While a transaction is pending that
     // is the pending generation (writes are refused until it is decided;
@@ -1087,80 +775,8 @@ async fn out_get(State(st): S) -> ApiResult {
     Ok(mark(
         (headers, Json(edit::outbound(&s.nat))).into_response(),
         n,
-        &pend,
+        &st.store(),
     ))
-}
-
-async fn out_put(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    need_if_match(&h)?;
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "nat_outbound.put", None, |s| {
-        edit::set_outbound(s, x)
-    })
-    .await
-}
-
-async fn out_append(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    need_if_match(&h)?;
-    let x = parse(&b)?;
-    edit(&st, &p, &h, &q, "nat_outbound.append", None, |s| {
-        edit::outbound_append(s, x)
-    })
-    .await
-}
-
-async fn out_replace(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(i): UrlPath<usize>,
-    Query(q): Query<TimeoutQ>,
-    b: Bytes,
-) -> ApiResult {
-    need_if_match(&h)?;
-    let x = parse(&b)?;
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "nat_outbound.replace",
-        Some(i.to_string()),
-        |s| edit::outbound_replace(s, i, x),
-    )
-    .await
-}
-
-async fn out_delete(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(i): UrlPath<usize>,
-    Query(q): Query<TimeoutQ>,
-) -> ApiResult {
-    need_if_match(&h)?;
-    edit(
-        &st,
-        &p,
-        &h,
-        &q,
-        "nat_outbound.delete",
-        Some(i.to_string()),
-        |s| edit::outbound_delete(s, i),
-    )
-    .await
 }
 
 // ---------------------------------------------------------------- live data
@@ -1193,16 +809,6 @@ async fn ddns(State(st): S) -> ApiResult {
     let state = st.store().current()?.map(|(_, s)| s);
     let root = st.root.clone();
     Ok(Json(blocking(move || live::ddns(&root, state.as_ref())).await?).into_response())
-}
-
-async fn ddns_update(State(st): S, Extension(p): P, h: HeaderMap) -> ApiResult {
-    let v = st
-        .helper
-        .call(Request::DdnsUpdate {
-            caller: caller(&p, &h, "ddns.update", None),
-        })
-        .await?;
-    Ok(Json(v).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1290,28 +896,4 @@ async fn diag_dns(b: Bytes) -> ApiResult {
         .await?
         .map_err(|e| StoreError::new(504, "timeout", format!("{e:#}")))?;
     Ok(Json(ans).into_response())
-}
-
-async fn service_restart(
-    State(st): S,
-    Extension(p): P,
-    h: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> ApiResult {
-    if !privileged::RESTARTABLE.contains(&name.as_str()) {
-        return Err(StoreError::bad_request(format!(
-            "service {name:?} is not restartable (allowed: {})",
-            privileged::RESTARTABLE.join(", ")
-        ))
-        .into());
-    }
-    let _w = st.writer.lock().await;
-    let v = st
-        .helper
-        .call(Request::RestartService {
-            name: name.clone(),
-            caller: caller(&p, &h, "service.restart", Some(name)),
-        })
-        .await?;
-    Ok(Json(v).into_response())
 }

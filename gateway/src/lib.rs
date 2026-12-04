@@ -6,6 +6,7 @@
 pub mod api;
 pub mod api_check;
 pub mod apply;
+pub mod changes;
 pub mod check;
 pub mod cmd;
 pub mod custom_options;

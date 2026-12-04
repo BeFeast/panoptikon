@@ -717,7 +717,12 @@ pub fn router(state: AppState) -> Router {
         .merge(metrics_route)
         .nest(
             "/api/v1",
-            public_routes.merge(agent_ws).merge(protected_routes),
+            public_routes
+                .merge(agent_ws)
+                .merge(protected_routes)
+                .fallback(|| async {
+                    gateway::err(StatusCode::NOT_FOUND, "not_found", "Unknown API route")
+                }),
         )
         .fallback(serve_static_asset)
         .layer(cors)

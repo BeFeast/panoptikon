@@ -19,9 +19,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::changes::{self, ChangeRequest};
 use crate::cmd::{self, CommandResult};
 use crate::model::DesiredState;
-use crate::store::{ApplyRequest, Caller, ChangeSource, Decision, SResult, Store, StoreError};
+use crate::store::{Caller, Decision, SResult, Store, StoreError};
 
 /// Largest request accepted on the socket.
 pub const MAX_REQUEST: u64 = 8 * 1024 * 1024;
@@ -41,34 +42,22 @@ pub const RESTARTABLE: &[&str] = &[
 pub enum Request {
     /// Resolve a decided transaction (cheap; called by readers).
     Sync,
-    ApplyState {
-        state: DesiredState,
-        #[serde(default)]
+    SubmitChange {
+        request: ChangeRequest,
         if_match: Option<String>,
-        confirm_timeout: u64,
+        key: String,
+        caller: Caller,
+    },
+    DecideChange {
+        id: String,
+        key: String,
+        keep: bool,
         caller: Caller,
     },
     DryRun {
         state: DesiredState,
     },
-    /// `transaction_id`: the transaction the client reviewed (required).
-    Confirm {
-        #[serde(default)]
-        transaction_id: Option<String>,
-        caller: Caller,
-    },
-    Rollback {
-        #[serde(default)]
-        transaction_id: Option<String>,
-        caller: Caller,
-    },
-    Restore {
-        generation: u64,
-        #[serde(default)]
-        if_match: Option<String>,
-        confirm_timeout: u64,
-        caller: Caller,
-    },
+    Observe,
     Ruleset,
     Logs {
         unit: String,
@@ -77,13 +66,6 @@ pub enum Request {
     },
     Conntrack {
         top: usize,
-    },
-    RestartService {
-        name: String,
-        caller: Caller,
-    },
-    DdnsUpdate {
-        caller: Caller,
     },
     /// Record a write the API refused itself (bad request, If-Match, CN, ...).
     Audit {
@@ -148,56 +130,33 @@ pub fn handle(root: &Path, req: Request) -> Response {
             .sync_locked()
             .map_err(StoreError::internal)
             .and_then(to_value),
-        Request::ApplyState {
-            state,
+        Request::SubmitChange {
+            request,
             if_match,
-            confirm_timeout,
+            key,
             caller,
-        } => store
-            .apply_state(
-                ApplyRequest {
-                    state,
-                    if_match,
-                    confirm_timeout,
-                    source: ChangeSource::Api,
-                    restored_from: None,
-                    // Forced: the socket is the API's only way in.
-                    enforce_protected: true,
-                },
-                &caller,
-            )
-            .and_then(to_value),
+        } => changes::submit(&store, request, if_match, &key, &caller),
+        Request::DecideChange {
+            id,
+            key,
+            keep,
+            caller,
+        } => {
+            let what = if keep {
+                Decision::Confirm
+            } else {
+                Decision::Rollback
+            };
+            changes::decide(&store, &id, &key, what, &caller)
+        }
         Request::DryRun { state } => store
             .dry_run(state, true)
             .map_err(StoreError::internal)
             .and_then(to_value),
-        // Remote decisions: the transaction id is required, and a local
-        // (CLI) transaction is never decided over the socket.
-        Request::Confirm {
-            transaction_id,
-            caller,
-        } => store
-            .decide(Decision::Confirm, transaction_id.as_deref(), true, &caller)
-            .and_then(to_value),
-        Request::Rollback {
-            transaction_id,
-            caller,
-        } => store
-            .decide(Decision::Rollback, transaction_id.as_deref(), true, &caller)
-            .and_then(to_value),
-        Request::Restore {
-            generation,
-            if_match,
-            confirm_timeout,
-            caller,
-        } => store
-            .restore(generation, if_match, confirm_timeout, &caller)
-            .and_then(to_value),
+        Request::Observe => Ok(crate::apply::observe(root)),
         Request::Ruleset => ruleset(root),
         Request::Logs { unit, since, lines } => logs(root, &unit, since.as_deref(), lines),
         Request::Conntrack { top } => conntrack(root, top.clamp(1, 100)).and_then(to_value),
-        Request::RestartService { name, caller } => restart(&store, &name, &caller),
-        Request::DdnsUpdate { caller } => ddns_update(&store, &caller),
         Request::Audit {
             caller,
             result,
@@ -358,7 +317,7 @@ fn refused(store: &Store, caller: &Caller, mut e: StoreError) -> StoreError {
     e
 }
 
-fn restart(store: &Store, name: &str, caller: &Caller) -> SResult<Value> {
+pub(crate) fn restart(store: &Store, name: &str, caller: &Caller) -> SResult<Value> {
     restart_inner(store, name, caller).map_err(|e| {
         if e.audited {
             e
@@ -401,7 +360,7 @@ fn lock_while_idle(store: &Store) -> SResult<std::fs::File> {
     Ok(lock)
 }
 
-fn ddns_update(store: &Store, caller: &Caller) -> SResult<Value> {
+pub(crate) fn ddns_update(store: &Store, caller: &Caller) -> SResult<Value> {
     ddns_update_inner(store, caller).map_err(|e| refused(store, caller, e))
 }
 
@@ -479,15 +438,8 @@ tcp      6 117 TIME_WAIT src=10.99.0.21 dst=198.51.100.7 sport=40000 dport=80 sr
     #[test]
     fn unknown_service_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let r = handle(
-            tmp.path(),
-            Request::RestartService {
-                name: "nftables".into(),
-                caller: Caller::default(),
-            },
-        );
-        assert!(!r.ok);
-        assert_eq!(r.error.unwrap().status, 400);
+        let r = restart(&Store::new(tmp.path()), "nftables", &Caller::default());
+        assert_eq!(r.unwrap_err().status, 400);
     }
 
     #[test]

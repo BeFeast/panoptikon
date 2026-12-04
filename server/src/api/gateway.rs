@@ -34,45 +34,42 @@ use crate::gateway_api::{GatewayError, GatewayRequest, GENERATION_HEADER, PENDIN
 const PREFIX: &str = "/api/v1/gateway";
 
 /// Query parameters the contract defines (all others are dropped).
-pub const FORWARDED_QUERY: &[&str] = &["confirm_timeout", "limit", "lines", "top", "unit", "since"];
+pub const FORWARDED_QUERY: &[&str] =
+    &["after_generation", "limit", "lines", "top", "unit", "since"];
 
 /// Segment kinds in [`ROUTES`] patterns: `{n}` = positive integer, `{s}` = one
 /// path segment of a name (FQDN, MAC, zone, `tcp-443`, `ppp@wan`).
 const ROUTES: &[(&str, &[&str])] = &[
+    ("capabilities", &["GET"]),
     ("status", &["GET"]),
-    ("desired-state", &["GET", "PUT"]),
+    ("desired-state", &["GET"]),
     ("dry-run", &["POST"]),
-    ("confirm", &["POST"]),
-    ("rollback", &["POST"]),
-    ("transactions", &["GET"]),
+    ("changes", &["GET", "POST"]),
+    ("changes/{s}", &["GET"]),
+    ("changes/{s}/confirm", &["POST"]),
+    ("changes/{s}/rollback", &["POST"]),
+    ("generations", &["GET"]),
     ("generations/{n}", &["GET"]),
-    ("generations/{n}/restore", &["POST"]),
+    ("exports", &["GET"]),
     ("audit", &["GET"]),
-    ("dns/hosts", &["GET", "POST"]),
-    ("dns/hosts/{s}", &["GET", "PUT", "DELETE"]),
-    ("dns/zones", &["GET", "POST"]),
-    ("dns/zones/{s}", &["PUT", "DELETE"]),
-    ("dns/domain-overrides", &["GET", "POST"]),
-    ("dns/domain-overrides/{s}", &["PUT", "DELETE"]),
-    ("dns/settings", &["GET", "PUT"]),
-    ("dhcp/scope", &["GET", "PUT"]),
-    ("dhcp/reservations", &["GET", "POST"]),
-    ("dhcp/reservations/{s}", &["PUT", "DELETE"]),
+    ("dns/hosts", &["GET"]),
+    ("dns/hosts/{s}", &["GET"]),
+    ("dns/zones", &["GET"]),
+    ("dns/domain-overrides", &["GET"]),
+    ("dns/settings", &["GET"]),
+    ("dhcp/scope", &["GET"]),
+    ("dhcp/reservations", &["GET"]),
     ("dhcp/leases", &["GET"]),
-    ("nat/forwards", &["GET", "POST"]),
-    ("nat/forwards/{s}", &["PUT", "DELETE"]),
-    ("nat/outbound", &["GET", "PUT", "POST"]),
-    ("nat/outbound/{n0}", &["PUT", "DELETE"]),
+    ("nat/forwards", &["GET"]),
+    ("nat/outbound", &["GET"]),
     ("firewall/ruleset", &["GET"]),
     ("conntrack", &["GET"]),
     ("arp", &["GET"]),
     ("ddns", &["GET"]),
-    ("ddns/update", &["POST"]),
     ("logs", &["GET"]),
     ("diag/ping", &["POST"]),
     ("diag/traceroute", &["POST"]),
     ("diag/dns", &["POST"]),
-    ("services/{s}/restart", &["POST"]),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,10 +182,16 @@ pub fn needs_write_role(method: &Method) -> bool {
     method != Method::GET
 }
 
-fn err(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+pub(crate) fn err(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let request_id = uuid::Uuid::new_v4().to_string();
     (
         status,
-        Json(json!({ "error": code, "message": message.into() })),
+        [("x-request-id", request_id.clone())],
+        Json(json!({
+            "code": code, "error": code, "message": message.into(), "details": [],
+            "source": "controller", "retryable": matches!(status.as_u16(), 502..=504),
+            "request_id": request_id,
+        })),
     )
         .into_response()
 }
@@ -324,6 +327,55 @@ pub async fn proxy(
         Ok(c) => c,
         Err(e) => return gateway_error_response(&e),
     };
+    if method == Method::POST && (path == "/changes" || path.starts_with("/changes/")) {
+        let caps = match client.capabilities().await {
+            Ok(caps) => caps,
+            Err(_) => {
+                return err(
+                    StatusCode::CONFLICT,
+                    "incompatible_contract",
+                    "The gateway change protocol version could not be verified.",
+                )
+            }
+        };
+        if caps["contract_version"]
+            .as_str()
+            .and_then(|v| v.split('.').next())
+            != Some("1")
+        {
+            return err(
+                StatusCode::CONFLICT,
+                "incompatible_contract",
+                "The gateway change protocol major version is incompatible.",
+            );
+        }
+        let operation = if path.ends_with("/confirm") {
+            Some("confirmChange".to_string())
+        } else if path.ends_with("/rollback") {
+            Some("rollbackChange".to_string())
+        } else {
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["operation"].as_str().map(str::to_owned))
+        };
+        if let Some(operation) = operation {
+            let allowed = caps["modules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|module| module["id"] == "gateway")
+                .flat_map(|module| module["operations"].as_array().into_iter().flatten())
+                .any(|available| available.as_str() == Some(operation.as_str()));
+            if !allowed {
+                return err(
+                    StatusCode::CONFLICT,
+                    "operation_unsupported",
+                    "The gateway does not advertise that operation.",
+                );
+            }
+        }
+    }
+
     let query = Query::<Vec<(String, String)>>::try_from_uri(&uri)
         .map(|q| filter_query(q.0))
         .unwrap_or_default();
@@ -335,6 +387,10 @@ pub async fn proxy(
         .if_match(if_match)
         .actor(Some(user.username.clone()));
     req.query = query;
+    req.idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     if !body.is_empty() && method != Method::GET {
         req.body = Some(body);
     }
@@ -342,9 +398,72 @@ pub async fn proxy(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, %method, %path, "gateway proxy call failed");
+            if method == Method::GET && path == "/status" {
+                if let Some(stale) = client.stale_status().await {
+                    return ([("cache-control", "no-store")], Json(stale)).into_response();
+                }
+            }
             return gateway_error_response(&e);
         }
     };
+    if method == Method::GET && path == "/status" {
+        if resp.status.is_success() {
+            if let Ok(status) = resp.json() {
+                client.remember_status(status).await;
+            }
+        } else if resp.status.is_server_error() {
+            if let Some(stale) = client.stale_status().await {
+                return ([("cache-control", "no-store")], Json(stale)).into_response();
+            }
+        }
+    }
+    // Older gateways may emit only the transitional error field. The proxy
+    // exposes the v1.1 envelope consistently on its public surface.
+    let mut response_body = resp.body;
+    if !resp.status.is_success() {
+        let Ok(mut error) = serde_json::from_slice::<serde_json::Value>(&response_body) else {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                "gateway_unreachable",
+                "Invalid gateway error response.",
+            );
+        };
+        if !error.is_object() {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                "gateway_unreachable",
+                "Invalid gateway error response.",
+            );
+        }
+        if error["code"].is_null() {
+            error["code"] = error["error"].clone();
+        }
+        if !error["code"].is_string() || !error["message"].is_string() {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                "gateway_unreachable",
+                "Invalid gateway error response.",
+            );
+        }
+        if !error["details"].is_array() {
+            error["details"] = json!([]);
+        }
+        if !error["request_id"].is_string() {
+            error["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+        }
+        if !error["retryable"].is_boolean() {
+            error["retryable"] = json!(false);
+        }
+        error["source"] = json!("gateway");
+        response_body = Bytes::from(error.to_string());
+    }
+    let location = resp
+        .location
+        .as_deref()
+        .and_then(|loc| loc.strip_prefix("/api/v1/"))
+        .and_then(|loc| loc.strip_prefix("changes/"))
+        .filter(|id| is_name_segment(id))
+        .map(|id| format!("{PREFIX}/changes/{id}"));
     if needs_write_role(&method) {
         tracing::info!(
             user = %user.username,
@@ -364,12 +483,14 @@ pub async fn proxy(
         (GENERATION_HEADER, resp.generation),
         (PENDING_HEADER, resp.pending),
         (header::DATE.as_str(), resp.date),
+        (header::LOCATION.as_str(), location),
+        ("x-request-id", resp.request_id),
     ] {
         if let Some(v) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
             out = out.header(name, v);
         }
     }
-    out.body(axum::body::Body::from(resp.body))
+    out.body(axum::body::Body::from(response_body))
         .unwrap_or_else(|_| {
             err(
                 StatusCode::BAD_GATEWAY,
@@ -388,34 +509,25 @@ mod tests {
     #[test]
     fn allow_list_matches_contract_paths() {
         let ok = |m: Method, p: &str| resolve(&m, p);
-        assert_eq!(ok(Method::GET, "/status"), Ok("/status".into()));
+        for path in [
+            "/status",
+            "/capabilities",
+            "/generations/12",
+            "/exports",
+            "/dns/hosts/nas.example.test",
+        ] {
+            assert_eq!(ok(Method::GET, path), Ok(path.into()));
+        }
+        for path in [
+            "/changes",
+            "/changes/chg-sample/confirm",
+            "/changes/chg-sample/rollback",
+        ] {
+            assert_eq!(ok(Method::POST, path), Ok(path.into()));
+        }
         assert_eq!(
             ok(Method::PUT, "/desired-state"),
-            Ok("/desired-state".into())
-        );
-        assert_eq!(
-            ok(Method::POST, "/generations/12/restore"),
-            Ok("/generations/12/restore".into())
-        );
-        assert_eq!(
-            ok(Method::DELETE, "/dhcp/reservations/aa:bb:cc:00:00:01"),
-            Ok("/dhcp/reservations/aa:bb:cc:00:00:01".into())
-        );
-        assert_eq!(
-            ok(Method::POST, "/services/ppp%40wan/restart"),
-            Ok("/services/ppp@wan/restart".into())
-        );
-        assert_eq!(
-            ok(Method::PUT, "/nat/forwards/tcp-443"),
-            Ok("/nat/forwards/tcp-443".into())
-        );
-        assert_eq!(
-            ok(Method::DELETE, "/nat/outbound/0"),
-            Ok("/nat/outbound/0".into())
-        );
-        assert_eq!(
-            ok(Method::GET, "/dns/hosts/nas.example.test"),
-            Ok("/dns/hosts/nas.example.test".into())
+            Err(RouteError::MethodNotAllowed)
         );
     }
 
@@ -449,10 +561,7 @@ mod tests {
             r(Method::DELETE, "/status"),
             Err(RouteError::MethodNotAllowed)
         );
-        assert_eq!(
-            r(Method::GET, "/confirm"),
-            Err(RouteError::MethodNotAllowed)
-        );
+        assert_eq!(r(Method::GET, "/confirm"), Err(RouteError::NotFound));
         assert_eq!(
             r(Method::PATCH, "/desired-state"),
             Err(RouteError::MethodNotAllowed)
@@ -462,7 +571,7 @@ mod tests {
     #[test]
     fn only_contract_query_params_are_forwarded() {
         let q = filter_query(vec![
-            ("confirm_timeout".into(), "120".into()),
+            ("after_generation".into(), "120".into()),
             ("unit".into(), "dnsmasq".into()),
             ("evil".into(), "1".into()),
             ("lines".into(), "x".repeat(65)),
@@ -471,7 +580,7 @@ mod tests {
         assert_eq!(
             q,
             vec![
-                ("confirm_timeout".to_string(), "120".to_string()),
+                ("after_generation".to_string(), "120".to_string()),
                 ("unit".to_string(), "dnsmasq".to_string()),
             ]
         );
@@ -507,9 +616,12 @@ mod tests {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string)
             };
-            let status = if uri.path() == "/api/v1/confirm" {
+            if uri.path() == "/api/v1/capabilities" {
+                return Json(json!({"contract_version":"1.1.0","modules":[{"id":"gateway","operations":["apply_desired_state","confirmChange"]}]})).into_response();
+            }
+            let status = if uri.path() == "/api/v1/changes/chg-test/confirm" {
                 StatusCode::CONFLICT
-            } else if method == Method::PUT {
+            } else if uri.path() == "/api/v1/changes" && method == Method::POST {
                 StatusCode::ACCEPTED
             } else {
                 StatusCode::OK
@@ -522,14 +634,17 @@ mod tests {
                 "actor": h("x-panoptikon-actor"),
                 "cookie": h("cookie"),
                 "body": String::from_utf8_lossy(&body),
-                "error": if status == StatusCode::CONFLICT { Some("no_pending_transaction") } else { None },
+                "idempotency_key": h("idempotency-key"),
+                "error": if status == StatusCode::CONFLICT { Some("transaction_decided") } else { None },
+                "message": "Mock gateway reply",
             });
             Response::builder()
                 .status(status)
                 .header("content-type", "application/json")
                 .header("etag", "\"abc123\"")
                 .header("x-panoptikon-generation", "7")
-                .header("x-panoptikon-pending", "8")
+                .header("x-panoptikon-pending", "chg-test")
+                .header("location", "/api/v1/changes/chg-test")
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap()
         }
@@ -637,7 +752,7 @@ mod tests {
         assert_eq!(r.status(), 200);
         assert_eq!(r.headers()["etag"], "\"abc123\"");
         assert_eq!(r.headers()["x-panoptikon-generation"], "7");
-        assert_eq!(r.headers()["x-panoptikon-pending"], "8");
+        assert_eq!(r.headers()["x-panoptikon-pending"], "chg-test");
         assert_eq!(r.headers()["cache-control"], "no-store");
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["path"], "/api/v1/logs");
@@ -647,7 +762,7 @@ mod tests {
 
         // Write by the read-only role: refused before the gateway is called.
         let r = http
-            .put(format!("{base}/api/v1/gateway/desired-state"))
+            .post(format!("{base}/api/v1/gateway/changes"))
             .header("cookie", cookie("ro-tok"))
             .header("if-match", "\"abc123\"")
             .body("{}")
@@ -660,27 +775,30 @@ mod tests {
 
         // Write by an operator: If-Match, body, actor and the status pass through.
         let r = http
-            .put(format!(
-                "{base}/api/v1/gateway/desired-state?confirm_timeout=120"
-            ))
+            .post(format!("{base}/api/v1/gateway/changes"))
             .header("cookie", cookie("op-tok"))
             .header("if-match", "\"abc123\"")
             .header("content-type", "application/json")
-            .body(r#"{"schema_version":1}"#)
+            .header("Idempotency-Key", "gateway-controller-test")
+            .body(r#"{"operation":"apply_desired_state","state":{"schema_version":1}}"#)
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 202);
+        assert_eq!(r.headers()["location"], "/api/v1/gateway/changes/chg-test");
         let v: serde_json::Value = r.json().await.unwrap();
-        assert_eq!(v["method"], "PUT");
+        assert_eq!(v["method"], "POST");
+        assert_eq!(v["idempotency_key"], "gateway-controller-test");
         assert_eq!(v["if_match"], "\"abc123\"");
-        assert_eq!(v["body"], r#"{"schema_version":1}"#);
-        assert_eq!(v["query"], "confirm_timeout=120");
+        assert_eq!(
+            v["body"],
+            r#"{"operation":"apply_desired_state","state":{"schema_version":1}}"#
+        );
         assert_eq!(v["actor"], "name-op-tok");
 
         // Gateway errors keep their status and body.
         let r = http
-            .post(format!("{base}/api/v1/gateway/confirm"))
+            .post(format!("{base}/api/v1/gateway/changes/chg-test/confirm"))
             .header("cookie", cookie("admin-tok"))
             .header("content-type", "application/json")
             .send()
@@ -688,11 +806,11 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 409);
         let v: serde_json::Value = r.json().await.unwrap();
-        assert_eq!(v["error"], "no_pending_transaction");
+        assert_eq!(v["code"], "transaction_decided");
         assert_eq!(v["actor"], "admin");
 
         let r = http
-            .post(format!("{base}/api/v1/gateway/ddns/update"))
+            .post(format!("{base}/api/v1/gateway/changes"))
             .header("cookie", cookie("admin-tok"))
             .header("content-type", "text/plain")
             .send()
@@ -724,7 +842,7 @@ mod tests {
         let client = reqwest::Client::new();
         for (method, path) in [
             (Method::GET, "/gateway/access"),
-            (Method::POST, "/gateway/confirm"),
+            (Method::POST, "/gateway/changes/chg-test/confirm"),
             (Method::PATCH, "/settings"),
             (Method::POST, "/users"),
         ] {

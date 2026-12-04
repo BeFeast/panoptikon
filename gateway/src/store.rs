@@ -85,6 +85,8 @@ pub struct GenerationMeta {
     #[serde(default)]
     pub transaction_id: Option<String>,
     #[serde(default)]
+    pub change_id: Option<String>,
+    #[serde(default)]
     pub deadline: Option<u64>,
     pub status: GenStatus,
     pub etag: String,
@@ -530,7 +532,7 @@ impl Store {
         self.root == Path::new("/")
     }
 
-    fn dir(&self) -> PathBuf {
+    pub(crate) fn dir(&self) -> PathBuf {
         self.root.join(STORE_REL)
     }
 
@@ -544,7 +546,7 @@ impl Store {
             .join(format!("{n}.meta.json"))
     }
 
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let dir = path.parent().ok_or_else(|| anyhow!("no parent"))?;
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let tmp = dir.join(format!(
@@ -623,6 +625,55 @@ impl Store {
         let p = self.meta_path(n);
         let raw = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
         serde_json::from_slice(&raw).with_context(|| format!("{} is not metadata", p.display()))
+    }
+
+    pub fn generation_record(&self, n: u64) -> SResult<Value> {
+        if let Ok(meta) = self.load_meta(n) {
+            return Ok(serde_json::json!({
+                "generation": n, "status": meta.status, "change_id": meta.change_id, "created_at": meta.created,
+                "restored_from": meta.restored_from, "etag": meta.etag, "has_desired_state": self.gen_path(n).is_file(),
+                "summary": meta.summary,
+            }));
+        }
+        if !apply::gen_path(&self.root, n).is_dir() {
+            return Err(StoreError::not_found("Unknown generation"));
+        }
+        let state = apply::read_state(&self.root)?;
+        let status = if state.confirmed.or(state.prev) == Some(n) {
+            "confirmed"
+        } else if state.pending == Some(n) {
+            "pending"
+        } else {
+            "unknown"
+        };
+        Ok(
+            serde_json::json!({"generation": n, "status": status, "change_id": null, "etag": null, "has_desired_state": false}),
+        )
+    }
+
+    pub fn generation_history(&self, limit: usize) -> SResult<Vec<Value>> {
+        let mut ids: std::collections::BTreeSet<_> =
+            self.generation_numbers().into_iter().collect();
+        ids.extend(
+            std::fs::read_dir(self.root.join(apply::GEN_DIR))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()),
+        );
+        ids.into_iter()
+            .rev()
+            .take(limit)
+            .map(|n| self.generation_record(n))
+            .collect()
+    }
+
+    pub fn change_generation(&self, id: &str) -> Result<Option<GenerationMeta>> {
+        Ok(self.generation_numbers().into_iter().rev().find_map(|n| {
+            self.load_meta(n)
+                .ok()
+                .filter(|meta| meta.change_id.as_deref() == Some(id))
+        }))
     }
 
     /// Current generation and state.
@@ -783,6 +834,54 @@ impl Store {
         )
     }
 
+    fn record_export(&self, generation: u64, tag: &str) -> Result<()> {
+        let path = self
+            .dir()
+            .join("exports")
+            .join(format!("{generation}.json"));
+        if !path.exists() {
+            self.write(
+                &path,
+                &serde_json::to_vec(&serde_json::json!({
+                    "generation": generation,
+                    "confirmed_at": now(),
+                    "etag": tag,
+                    "state": redact(&self.load_generation(generation)?),
+                }))?,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn confirmed_exports(&self, after: u64, limit: usize) -> Result<Vec<Value>> {
+        let path = self.dir().join("exports");
+        let files = match std::fs::read_dir(&path) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut ids: Vec<u64> = files
+            .flatten()
+            .filter_map(|f| {
+                f.file_name()
+                    .to_str()?
+                    .strip_suffix(".json")?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .filter(|n| *n > after)
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .take(limit)
+            .map(|n| {
+                Ok(serde_json::from_slice(&std::fs::read(
+                    path.join(format!("{n}.json")),
+                )?)?)
+            })
+            .collect()
+    }
+
     fn set_current(&self, n: u64) -> Result<()> {
         self.write(&self.dir().join("current"), format!("{n}\n").as_bytes())
     }
@@ -878,6 +977,7 @@ impl Store {
         if n.is_some() && st.confirmed == n {
             m.status = GenStatus::Confirmed;
             self.save_meta(&m)?;
+            self.record_export(p.generation, &m.etag)?;
             self.set_current(p.generation)?;
         } else {
             if let Some(n) = n {
@@ -996,6 +1096,7 @@ impl Store {
 
     /// The single write path: validate -> render -> apply with a deadline.
     pub fn apply_state(&self, req: ApplyRequest, caller: &Caller) -> SResult<ApplyOutcome> {
+        let validation_started = std::time::Instant::now();
         let _lock = self.lock()?;
         if let Some(p) = self.sync_under_writer_lock()? {
             return self.refuse(
@@ -1129,6 +1230,8 @@ impl Store {
         }
 
         // Render into a root-only scratch directory next to the store.
+        crate::changes::step(self, caller, "validate", validation_started)?;
+        let render_started = std::time::Instant::now();
         std::fs::create_dir_all(self.dir()).map_err(anyhow::Error::from)?;
         let tmp = tempfile::Builder::new()
             .prefix(".render-")
@@ -1143,95 +1246,77 @@ impl Store {
             .into_iter()
             .collect();
         let rdiff = rendered_diff(&tree, &self.root, &files_changed);
+        crate::changes::step(self, caller, "render", render_started)?;
 
-        let generation = self.generation_numbers().last().copied().unwrap_or(0) + 1;
         let created = now();
-        let mut meta = GenerationMeta {
-            generation,
-            created,
-            by: caller.by.clone(),
-            actor: caller.actor.clone(),
-            source: req.source,
-            restored_from: req.restored_from,
-            transaction_id: None,
-            deadline: None,
-            status: GenStatus::Pending,
-            etag: new_etag.clone(),
-            summary: summarize(&state_diff),
-            reason: None,
-        };
-        self.write(
-            &self.gen_path(generation),
-            render::canonical_json(&state).as_bytes(),
-        )?;
-        self.save_meta(&meta)?;
-
         let opts = apply::ApplyOptions {
             root: self.root.clone(),
             confirm_timeout: req.confirm_timeout,
             foreground: false,
         };
-        let result = apply::apply_state(&tree, &opts);
         let audit_diff = Some(state_diff.clone());
+        let mut staged = None;
+        let result = apply::apply_state(&tree, &opts, |generation, deadline| {
+            // The apply engine is the only allocator of generation numbers.
+            let id = generation.to_string();
+            let deadline =
+                now().saturating_add((deadline - apply::uptime()).ceil().max(0.0) as u64);
+            let pending = Pending {
+                id: id.clone(),
+                generation,
+                created,
+                deadline,
+                by: caller.by.clone(),
+                actor: caller.actor.clone(),
+                source: req.source,
+                state_diff: state_diff.clone(),
+                rendered_diff: rdiff.clone(),
+            };
+            let meta = GenerationMeta {
+                generation,
+                created,
+                by: caller.by.clone(),
+                actor: caller.actor.clone(),
+                source: req.source,
+                restored_from: req.restored_from,
+                transaction_id: Some(id),
+                change_id: caller
+                    .target
+                    .clone()
+                    .filter(|_| caller.op == "submitChange"),
+                deadline: Some(deadline),
+                status: GenStatus::Pending,
+                etag: new_etag.clone(),
+                summary: summarize(&state_diff),
+                reason: None,
+            };
+            staged = Some(pending.clone());
+            self.write(
+                &self.gen_path(generation),
+                render::canonical_json(&state).as_bytes(),
+            )?;
+            self.save_meta(&meta)?;
+            crate::changes::stage(self, caller, generation)?;
+            self.write(
+                &self.dir().join("pending.json"),
+                &serde_json::to_vec_pretty(&pending)?,
+            )
+        });
         match result {
-            Ok(apply::ApplyResult::Armed(n)) => {
-                let id = n.to_string();
+            Ok(apply::ApplyResult::Armed(generation)) => {
+                let pending = staged.context("apply returned without a staged generation")?;
                 let installed = apply::read_state(&self.root)?;
-                if installed.pending != Some(n) || !installed.applied {
-                    meta.status = GenStatus::RolledBack;
-                    meta.reason = Some("transaction ended while apply was returning".into());
-                    self.save_meta(&meta)?;
+                if installed.pending != Some(generation) || !installed.applied {
+                    self.sync_under_writer_lock()?;
                     return self.refuse(caller, StoreError::new(409, "transaction_decided", "the gateway rolled the change back before it could be offered for confirmation"));
                 }
-                // The engine's deadline stays monotonic. Translate it into
-                // epoch seconds only for the browser countdown and audit.
-                let deadline = now().saturating_add(
-                    (installed.deadline.unwrap_or_default() - apply::uptime())
-                        .ceil()
-                        .max(0.0) as u64,
+                self.audit_result(
+                    caller,
+                    "pending",
+                    Some(generation),
+                    Some(pending.id.clone()),
+                    audit_diff,
                 );
-                let pending = Pending {
-                    id: id.clone(),
-                    generation,
-                    created,
-                    deadline,
-                    by: caller.by.clone(),
-                    actor: caller.actor.clone(),
-                    source: req.source,
-                    state_diff: state_diff.clone(),
-                    rendered_diff: rdiff.clone(),
-                };
-                meta.transaction_id = Some(id.clone());
-                meta.deadline = Some(deadline);
-                let record = self.save_meta(&meta).and_then(|()| {
-                    serde_json::to_vec_pretty(&pending)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|b| self.write(&self.dir().join("pending.json"), &b))
-                });
-                if let Err(e) = record {
-                    // Without its record the API could neither show nor
-                    // decide this transaction: undo it now.
-                    let undo = apply::rollback_generation(&self.root, Some(n));
-                    meta.status = GenStatus::Failed;
-                    let (code, msg) = match &undo {
-                        Ok(_) => {
-                            let _ = self.clear_pending_if(&id);
-                            ("store_write_failed", format!(
-                                "transaction {id} was installed but its record could not be written ({e:#}); it was rolled back"
-                            ))
-                        }
-                        Err(u) => ("rollback_failed", format!(
-                            "transaction {id} could not be recorded ({e:#}); rollback reported an error ({u:#}). Check the active configuration on the gateway"
-                        )),
-                    };
-                    meta.reason = Some(reason_text(&msg));
-                    let _ = self.save_meta(&meta);
-                    self.audit_result(caller, code, Some(generation), Some(id), audit_diff);
-                    let mut err = StoreError::new(502, code, msg);
-                    err.audited = true;
-                    return Err(err);
-                }
-                self.audit_result(caller, "pending", Some(generation), Some(id), audit_diff);
                 Ok(ApplyOutcome {
                     status: ApplyStatus::Pending,
                     generation,
@@ -1247,19 +1332,30 @@ impl Store {
                 "unexpected apply result {other:?}"
             ))),
             Err(e) => {
-                let msg = format!("{e:#}");
-                meta.status = GenStatus::Failed;
-                meta.reason = Some(reason_text(&msg));
-                let _ = self.save_meta(&meta);
-                let code = if msg.contains("is pending until its deadline") {
-                    (409, "transaction_pending")
+                let message = format!("{e:#}");
+                let code = if message.contains("could not record the candidate") {
+                    "store_write_failed"
                 } else {
-                    (502, "apply_failed")
+                    "apply_failed"
                 };
-                self.audit_result(caller, code.1, Some(generation), None, audit_diff);
-                let mut e = StoreError::new(code.0, code.1, msg);
-                e.audited = true;
-                Err(e)
+                if let Some(pending) = staged.as_ref() {
+                    if let Ok(mut meta) = self.load_meta(pending.generation) {
+                        meta.status = GenStatus::Failed;
+                        meta.reason = Some(reason_text(&message));
+                        let _ = self.save_meta(&meta);
+                    }
+                    let _ = self.clear_pending_if(&pending.id);
+                }
+                self.audit_result(
+                    caller,
+                    code,
+                    staged.as_ref().map(|p| p.generation),
+                    None,
+                    audit_diff,
+                );
+                let mut error = StoreError::new(502, code, message);
+                error.audited = true;
+                Err(error)
             }
         }
     }

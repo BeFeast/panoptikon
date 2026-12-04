@@ -141,39 +141,10 @@ fn bootstrap(root: &Path) -> DesiredState {
             &caller,
         )
         .unwrap();
-    assert_eq!(out.generation, 1);
+    assert_eq!(Some(out.generation), panoptikon_gw::apply::active_gen(root));
     st.confirm(&caller).unwrap();
-    assert_eq!(st.current_generation(), Some(1));
+    assert_eq!(st.current_generation(), Some(out.generation));
     state
-}
-
-/// Id of the pending transaction (`GET /transactions`).
-async fn pending_tx(c: &reqwest::Client, b: &str) -> String {
-    let v: Value = c
-        .get(format!("{b}/transactions"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    v["pending"]["id"]
-        .as_str()
-        .expect("a pending transaction")
-        .to_string()
-}
-
-/// `POST /confirm` or `/rollback` for the pending transaction, by id.
-async fn decide(c: &reqwest::Client, b: &str, what: &str) -> (u16, Value) {
-    let id = pending_tx(c, b).await;
-    json_of(
-        c.post(format!("{b}/{what}"))
-            .json(&json!({ "transaction_id": id }))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await
 }
 
 async fn json_of(r: reqwest::Response) -> (u16, Value) {
@@ -225,8 +196,8 @@ async fn mtls_is_required_and_cn_is_checked() {
     )
     .await;
     assert_eq!(code, 200, "{v}");
-    assert_eq!(v["generation"]["current"], 1);
-    assert_eq!(v["pending"], Value::Null);
+    assert_eq!(v["desired"]["generation"], 2);
+    assert_eq!(v["pending_change_id"], Value::Null);
     assert_eq!(v["wan"]["ifname"], "ppp0");
     // Unknown path: JSON 404.
     let (code, v) = json_of(
@@ -239,347 +210,6 @@ async fn mtls_is_required_and_cn_is_checked() {
     .await;
     assert_eq!(code, 404);
     assert_eq!(v["error"], "not_found");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn writes_go_through_apply_confirm_and_rollback() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let base_state = bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-
-    // GET desired state with ETag and generation.
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    let etag1 = r.headers()["etag"].to_str().unwrap().to_string();
-    assert_eq!(r.headers()["x-panoptikon-generation"], "1");
-    assert_eq!(etag1, store::etag(&base_state));
-    let state: DesiredState = r.json().await.unwrap();
-    assert_eq!(state, store::redact(&base_state));
-
-    // PUT without If-Match: 428; with a stale one: 412.
-    let mut changed = state.clone();
-    changed
-        .dns
-        .host_overrides
-        .push(panoptikon_gw::model::HostOverride {
-            host: "api-test".into(),
-            domain: "example.test".into(),
-            ips: vec!["10.99.0.77".parse().unwrap()],
-            description: Some("added over the API".into()),
-            aliases: vec![],
-        });
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .json(&changed)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 428, "{v}");
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .header("If-Match", "\"0000\"")
-            .json(&changed)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 412, "{v}");
-    assert_eq!(v["error"], "etag_mismatch");
-
-    // Correct If-Match: installed, pending.
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state?confirm_timeout=600"))
-            .header("If-Match", &etag1)
-            .header("X-Panoptikon-Actor", "alice")
-            .json(&changed)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    assert_eq!(v["status"], "pending");
-    assert_eq!(v["generation"], 2);
-    let tx = v["transaction"]["id"].as_str().unwrap().to_string();
-    assert!(v["transaction"]["deadline"].as_u64().unwrap() > store::now() + 500);
-    assert!(v["state_diff"]
-        .as_str()
-        .unwrap()
-        .contains("api-test.example.test"));
-    assert!(v["files_changed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|f| f == "etc/unbound/unbound.conf.d/panoptikon.conf"));
-    assert!(v["rendered_diff"]
-        .as_str()
-        .unwrap()
-        .contains("+\tlocal-data: \"api-test.example.test. A 10.99.0.77\""));
-    let unbound =
-        std::fs::read_to_string(srv.root.join("etc/unbound/unbound.conf.d/panoptikon.conf"))
-            .unwrap();
-    assert!(unbound.contains("api-test.example.test"), "installed");
-
-    // Only one writer: everything else is refused while pending.
-    let (code, v) = json_of(
-        c.post(format!("{b}/dns/hosts"))
-            .json(&json!({"host": "x", "domain": "example.test", "ips": ["10.99.0.78"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 409, "{v}");
-    assert_eq!(v["error"], "transaction_pending");
-    let (code, v) = json_of(
-        c.post(format!("{b}/services/unbound/restart"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 409, "{v}");
-
-    // The current state is still generation 1 until confirm.
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    assert_eq!(r.headers()["etag"].to_str().unwrap(), etag1);
-    let (_, v) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
-    assert_eq!(v["pending"]["id"], tx.as_str());
-    assert_eq!(v["generations"][0]["status"], "pending");
-
-    // Confirm: generation 2 becomes current.
-    let (code, v) = decide(&c, b, "confirm").await;
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["status"], "confirmed");
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    assert_eq!(r.headers()["x-panoptikon-generation"], "2");
-    let etag2 = r.headers()["etag"].to_str().unwrap().to_string();
-    assert_ne!(etag2, etag1);
-    let (code, _) = json_of(
-        c.post(format!("{b}/confirm"))
-            .json(&json!({"transaction_id": "0-0"}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 409, "nothing left to confirm");
-
-    // Convenience endpoint: duplicate host -> 409, new reservation -> 202.
-    let (code, v) = json_of(
-        c.post(format!("{b}/dns/hosts"))
-            .json(&json!({"host": "api-test", "domain": "example.test", "ips": ["10.99.0.79"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 409, "{v}");
-    assert_eq!(v["error"], "already_exists");
-    let (code, v) = json_of(
-        c.get(format!("{b}/dns/hosts/api-test.example.test"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 200, "{v}");
-    let before = dnsmasq(&srv.root);
-    let (code, v) = json_of(
-        c.post(format!("{b}/dhcp/reservations"))
-            .header("If-Match", &etag2)
-            .json(&json!({"mac": "AA-BB-CC-00-09-01", "ip": "10.99.0.91", "hostname": "Printer-2"}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    assert!(dnsmasq(&srv.root).contains("aa:bb:cc:00:09:01"));
-
-    // Rollback restores the installed files and keeps generation 2.
-    let (code, v) = decide(&c, b, "rollback").await;
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["status"], "rolled_back");
-    assert_eq!(dnsmasq(&srv.root), before);
-    let (_, v) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
-    assert_eq!(v["current_generation"], 2);
-    assert_eq!(v["pending"], Value::Null);
-    assert_eq!(v["generations"][0]["generation"], 3);
-    assert_eq!(v["generations"][0]["status"], "rolled_back");
-    let (_, v) = json_of(
-        c.get(format!("{b}/dhcp/reservations"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert!(!v.to_string().contains("aa:bb:cc:00:09:01"));
-
-    // Protected fields cannot change over the API.
-    let mut prot = changed.clone();
-    prot.host.as_mut().unwrap().wan_monitor.alert_command = Some("touch /pwned".into());
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .header("If-Match", &etag2)
-            .json(&prot)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 422, "{v}");
-    assert_eq!(v["error"], "protected_field");
-    assert_eq!(v["details"][0], "host");
-    let (code, v) = json_of(
-        c.post(format!("{b}/dry-run"))
-            .json(&prot)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 200);
-    assert_eq!(v["valid"], false);
-    assert_eq!(v["protected_fields"][0], "host");
-
-    // Invalid state: carve-out outside any redirect zone.
-    let (code, v) = json_of(
-        c.post(format!("{b}/dns/zones"))
-            .json(&json!({"name": "lonely.other.test", "kind": "carve_out", "ips": []}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 422, "{v}");
-    assert_eq!(v["error"], "invalid_state");
-
-    // Zones: a redirect zone renders into unbound.
-    let (code, v) = json_of(
-        c.post(format!("{b}/dns/zones?confirm_timeout=60"))
-            .json(&json!({"name": "apps.example.test", "kind": "redirect", "ips": ["10.99.0.30"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    let (code, _) = decide(&c, b, "confirm").await;
-    assert_eq!(code, 200);
-    let unbound =
-        std::fs::read_to_string(srv.root.join("etc/unbound/unbound.conf.d/panoptikon.conf"))
-            .unwrap();
-    assert!(unbound.contains("local-zone: \"apps.example.test.\" redirect"));
-    let (_, v) = json_of(c.get(format!("{b}/dns/zones")).send().await.unwrap()).await;
-    assert_eq!(v["zones"][0]["name"], "apps.example.test");
-    assert!(!v["custom_options"].as_array().unwrap().is_empty());
-
-    // Restore generation 1 (needs If-Match), then confirm.
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    let etag = r.headers()["etag"].to_str().unwrap().to_string();
-    let (code, _) = json_of(
-        c.post(format!("{b}/generations/1/restore"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 428);
-    let (code, v) = json_of(
-        c.post(format!("{b}/generations/1/restore"))
-            .header("If-Match", &etag)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    let (code, _) = decide(&c, b, "confirm").await;
-    assert_eq!(code, 200);
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    assert_eq!(r.headers()["etag"].to_str().unwrap(), etag1);
-    let (_, v) = json_of(c.get(format!("{b}/generations/5")).send().await.unwrap()).await;
-    assert_eq!(v["generation"]["source"], "restore");
-    assert_eq!(v["generation"]["restored_from"], 1);
-    assert_eq!(v["generation"]["current"], true);
-
-    // Same state again: nothing recorded.
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .header("If-Match", &etag1)
-            .json(&base_state)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["status"], "unchanged");
-
-    // Audit: who (client CN), on whose behalf (actor), what.
-    let (_, v) = json_of(c.get(format!("{b}/audit?lines=100")).send().await.unwrap()).await;
-    let recs = v["records"].as_array().unwrap();
-    let put = recs
-        .iter()
-        .find(|r| r["op"] == "put_desired_state" && r["result"] == "pending")
-        .expect("audited put");
-    assert_eq!(put["by"], CN);
-    assert_eq!(put["actor"], "alice");
-    assert!(put["diff"].as_str().unwrap().contains("api-test"));
-    assert!(recs
-        .iter()
-        .any(|r| r["op"] == "put_desired_state" && r["result"] == "protected_field"));
-    assert!(recs
-        .iter()
-        .any(|r| r["op"] == "rollback" && r["result"] == "ok"));
-    assert!(recs.iter().any(|r| r["by"] == "cli:test"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unconfirmed_change_rolls_back_at_the_deadline() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-    let before = dnsmasq(&srv.root);
-    let (code, v) = json_of(
-        c.post(format!("{b}/dhcp/reservations?confirm_timeout=10"))
-            .json(&json!({"mac": "aa:bb:cc:00:09:02", "ip": "10.99.0.92"}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    assert_ne!(dnsmasq(&srv.root), before);
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    // Any read resolves the expired transaction (the watcher's job on a host).
-    let (_, v) = json_of(c.get(format!("{b}/status")).send().await.unwrap()).await;
-    assert_eq!(v["pending"], Value::Null, "{v}");
-    assert_eq!(v["generation"]["current"], 1);
-    assert_eq!(dnsmasq(&srv.root), before, "files restored");
-    let (code, v) = json_of(
-        c.post(format!("{b}/dns/hosts?confirm_timeout=5"))
-            .json(&json!({"host": "y", "domain": "example.test", "ips": ["10.99.0.80"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 400, "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -650,7 +280,9 @@ async fn read_only_endpoints_and_strict_arguments() {
         assert_eq!(code, 400, "{q}: {v}");
     }
     let (code, _) = json_of(
-        c.post(format!("{b}/services/nftables/restart"))
+        c.post(format!("{b}/changes"))
+            .header("Idempotency-Key", "forbidden-restart-01")
+            .json(&json!({"operation": "restart_service", "service": "nftables"}))
             .send()
             .await
             .unwrap(),
@@ -687,13 +319,7 @@ async fn read_only_endpoints_and_strict_arguments() {
     )
     .await;
     assert_eq!(code, 200, "{v}");
-    let (code, v) = json_of(
-        c.get(format!("{b}/transactions?limit=0"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (code, v) = json_of(c.get(format!("{b}/changes?limit=0")).send().await.unwrap()).await;
     assert_eq!(code, 400, "{v}");
     // Malformed body: 400 JSON error.
     let (code, v) = json_of(
@@ -706,256 +332,6 @@ async fn read_only_endpoints_and_strict_arguments() {
     .await;
     assert_eq!(code, 400);
     assert_eq!(v["error"], "bad_request");
-}
-
-/// Lab review of #945: B1 (lan protected and checked against the NIC),
-/// B3 (replace never renames), B4 (every refused write is audited),
-/// B5 (405 has the standard error body).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lab_review_fixes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let base = bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    let etag = r.headers()["etag"].to_str().unwrap().to_string();
-
-    // B1: lan is protected over the API.
-    let mut moved = base.clone();
-    moved.lan.address = "10.99.0.2".parse().unwrap();
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .header("If-Match", &etag)
-            .json(&moved)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 422, "{v}");
-    assert_eq!(v["error"], "protected_field");
-    assert!(v["details"].as_array().unwrap().iter().any(|d| d == "lan"));
-    let mut renamed_ppp = base.clone();
-    renamed_ppp.wan.ppp_ifname = "ppp9".into();
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .header("If-Match", &etag)
-            .json(&renamed_ppp)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 422, "{v}");
-    // ... and checked against the LAN NIC on every path (dry-run, CLI).
-    std::fs::write(
-        root.join(".panoptikon-gw-lan-addrs"),
-        "ens19 10.99.0.1/24\nens18 198.51.100.2/30\n",
-    )
-    .unwrap();
-    let (_, v) = json_of(
-        c.post(format!("{b}/dry-run"))
-            .json(&base)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(v["valid"], true, "{v}");
-    let (_, v) = json_of(
-        c.post(format!("{b}/dry-run"))
-            .json(&moved)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(v["valid"], false);
-    assert!(
-        v["errors"]
-            .to_string()
-            .contains("not configured on the LAN NIC"),
-        "{v}"
-    );
-    let cli = Caller {
-        by: "cli:test".into(),
-        op: "apply_state".into(),
-        ..Default::default()
-    };
-    let unbound_before =
-        std::fs::read_to_string(root.join("etc/unbound/unbound.conf.d/panoptikon.conf")).unwrap();
-    let e = Store::new(&root)
-        .apply_state(
-            ApplyRequest {
-                state: moved.clone(),
-                if_match: None,
-                confirm_timeout: 60,
-                source: ChangeSource::Cli,
-                restored_from: None,
-                enforce_protected: false,
-            },
-            &cli,
-        )
-        .unwrap_err();
-    assert_eq!((e.status, e.error.as_str()), (422, "invalid_state"));
-    assert!(e.details.iter().any(|d| d.contains("ens19")), "{e}");
-    assert_eq!(
-        std::fs::read_to_string(root.join("etc/unbound/unbound.conf.d/panoptikon.conf")).unwrap(),
-        unbound_before,
-        "nothing installed"
-    );
-    assert!(Store::new(&root).pending().is_none());
-
-    // B3: a replace whose body names another key is refused.
-    let (code, _) = json_of(
-        c.post(format!("{b}/dns/zones?confirm_timeout=60"))
-            .json(&json!({"name": "apps.example.test", "kind": "redirect", "ips": ["10.99.0.30"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202);
-    let (code, _) = decide(&c, b, "confirm").await;
-    assert_eq!(code, 200);
-    let (code, v) = json_of(
-        c.put(format!("{b}/dns/zones/apps.example.test"))
-            .json(&json!({"name": "other.example.test", "kind": "redirect", "ips": ["10.99.0.30"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 422, "{v}");
-    assert_eq!(v["error"], "key_mismatch");
-    let host = &base.dns.host_overrides[0];
-    let mut h = serde_json::to_value(host).unwrap();
-    h["host"] = json!("renamed");
-    let (code, v) = json_of(
-        c.put(format!("{b}/dns/hosts/{}", host.fqdn()))
-            .json(&h)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 422, "{v}");
-    assert_eq!(v["error"], "key_mismatch");
-
-    // B5: wrong method -> 405 with the standard body.
-    let (code, v) = json_of(c.delete(format!("{b}/status")).send().await.unwrap()).await;
-    assert_eq!(code, 405);
-    assert_eq!(v["error"], "method_not_allowed");
-    assert!(v["message"].is_string());
-
-    // B4: refusals decided by the API layer are audited too.
-    let (code, _) = json_of(
-        c.post(format!("{b}/dns/hosts"))
-            .header("If-Match", "\"stale\"")
-            .header("X-Panoptikon-Actor", "bob")
-            .json(&json!({"host": "z", "domain": "example.test", "ips": ["10.99.0.81"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 412);
-    let (code, _) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .json(&base)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 428);
-    let (code, _) = json_of(
-        c.post(format!("{b}/generations/1/restore"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 428);
-    let (code, _) = json_of(
-        c.delete(format!("{b}/dhcp/reservations/aa:bb:cc:99:99:99"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 404);
-    let (code, _) = json_of(
-        c.post(format!("{b}/services/nftables/restart"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 400);
-    let (code, _) = json_of(
-        c.post(format!("{b}/dns/hosts"))
-            .body("{broken")
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 400);
-    let (code, _) = json_of(
-        client(&p.server, Some(&p.intruder))
-            .post(format!("{b}/confirm"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 403);
-    let (_, v) = json_of(c.get(format!("{b}/audit?lines=200")).send().await.unwrap()).await;
-    let recs = v["records"].as_array().unwrap();
-    let has = |op: &str, result: &str| {
-        recs.iter()
-            .any(|r| r["op"].as_str().unwrap_or("").contains(op) && r["result"] == result)
-    };
-    assert!(has("POST /api/v1/dns/hosts", "etag_mismatch"), "{v}");
-    assert!(recs
-        .iter()
-        .any(|r| r["result"] == "etag_mismatch" && r["actor"] == "bob"));
-    assert!(has("PUT /api/v1/desired-state", "if_match_required"));
-    assert!(has(
-        "POST /api/v1/generations/1/restore",
-        "if_match_required"
-    ));
-    assert!(has("DELETE /api/v1/dhcp/reservations/", "not_found"));
-    assert!(has("POST /api/v1/services/nftables/restart", "bad_request"));
-    assert!(has("POST /api/v1/dns/hosts", "bad_request"));
-    assert!(has(
-        "PUT /api/v1/dns/zones/apps.example.test",
-        "key_mismatch"
-    ));
-    assert!(has("DELETE /api/v1/status", "method_not_allowed"));
-    assert!(recs
-        .iter()
-        .any(|r| r["result"] == "client_not_allowed" && r["by"] == "intruder"));
-    assert!(has("put_desired_state", "protected_field"));
-    // Store refusals are logged once, not twice.
-    assert_eq!(
-        recs.iter()
-            .filter(|r| r["result"] == "protected_field")
-            .count(),
-        2
-    );
-    // Reads are not audited.
-    assert!(!recs
-        .iter()
-        .any(|r| r["op"].as_str().unwrap_or("").starts_with("GET")));
-    // CLI confirm and rollback are audited.
-    let st = Store::new(&root);
-    assert!(st.audit_tail(500).iter().any(|r| r.by == "cli:test"));
 }
 
 fn cli() -> Caller {
@@ -978,220 +354,6 @@ fn cli_apply(root: &Path, state: DesiredState) -> Result<store::ApplyOutcome, st
         },
         &cli(),
     )
-}
-
-/// Review r1, findings 2 and 3: remote decisions name the transaction and
-/// never decide a local (CLI) transaction.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r1_remote_decisions_name_the_transaction_and_skip_local_ones() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let base = bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-
-    // Finding 3: confirm/rollback need the transaction id.
-    let (code, v) = json_of(
-        c.post(format!("{b}/dhcp/reservations"))
-            .json(&json!({"mac": "aa:bb:cc:00:0a:01", "ip": "10.99.0.93"}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    let tx = v["transaction"]["id"].as_str().unwrap().to_string();
-    for what in ["confirm", "rollback"] {
-        let (code, v) = json_of(c.post(format!("{b}/{what}")).send().await.unwrap()).await;
-        assert_eq!(code, 400, "{what} without a transaction id: {v}");
-        let (code, v) = json_of(
-            c.post(format!("{b}/{what}"))
-                .json(&json!({"transaction_id": "1-1"}))
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(code, 409, "{what} of another transaction: {v}");
-        assert_eq!(v["error"], "transaction_mismatch");
-    }
-    assert_eq!(pending_tx(&c, b).await, tx, "still pending");
-    let (code, v) = decide(&c, b, "confirm").await;
-    assert_eq!(code, 200, "{v}");
-
-    // Finding 2: a pending CLI transaction is decided locally only.
-    let mut local = base.clone();
-    local.host.as_mut().unwrap().wan_monitor.consecutive = Some(5);
-    let out = cli_apply(&root, local).unwrap();
-    let ltx = out.transaction.unwrap().id;
-    for what in ["confirm", "rollback"] {
-        let (code, v) = decide(&c, b, what).await;
-        assert_eq!(code, 409, "remote {what} of a CLI transaction: {v}");
-        assert_eq!(v["error"], "local_transaction");
-    }
-    assert_eq!(pending_tx(&c, b).await, ltx);
-    Store::new(&root).confirm(&cli()).unwrap();
-}
-
-/// Review r1, finding 6: positional outbound NAT edits need the snapshot ETag.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r1_outbound_edits_need_if_match() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-    let (_, out) = json_of(c.get(format!("{b}/nat/outbound")).send().await.unwrap()).await;
-    let m = out["mappings"][0].clone();
-    assert!(m.is_object(), "fixture has an outbound mapping: {out}");
-    for r in [
-        c.put(format!("{b}/nat/outbound/0")).json(&m),
-        c.delete(format!("{b}/nat/outbound/0")),
-        c.put(format!("{b}/nat/outbound")).json(&out),
-        c.post(format!("{b}/nat/outbound")).json(&m),
-    ] {
-        let (code, v) = json_of(r.send().await.unwrap()).await;
-        assert_eq!(code, 428, "{v}");
-        assert_eq!(v["error"], "if_match_required");
-    }
-    assert!(Store::new(&root).pending().is_none());
-}
-
-/// Review r1, finding 7: executable configuration never leaves the gateway,
-/// and a redacted value sent back keeps the stored one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r1_alert_command_is_redacted_and_preserved() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let base = bootstrap(&root);
-    let secret = base
-        .host
-        .as_ref()
-        .unwrap()
-        .wan_monitor
-        .alert_command
-        .clone()
-        .unwrap();
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    let etag = r.headers()["etag"].to_str().unwrap().to_string();
-    let text = r.text().await.unwrap();
-    assert!(!text.contains(&secret), "alert command leaked");
-    let mut state: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(state["host"]["wan_monitor"]["alert_command"], "<redacted>");
-    let g = c
-        .get(format!("{b}/generations/1"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(!g.contains(&secret), "alert command leaked in generations");
-
-    // The redacted state round-trips: other edits go through.
-    state["dns"]["host_overrides"][0]["description"] = json!("edited remotely");
-    let (code, v) = json_of(
-        c.post(format!("{b}/dry-run"))
-            .json(&state)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(v["valid"], true, "{code} {v}");
-    let (code, v) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .header("If-Match", &etag)
-            .json(&state)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    assert!(!v.to_string().contains(&secret));
-    let (code, _) = decide(&c, b, "confirm").await;
-    assert_eq!(code, 200);
-    let (_, cur) = Store::new(&root).current().unwrap().unwrap();
-    assert_eq!(
-        cur.host.unwrap().wan_monitor.alert_command.as_deref(),
-        Some(secret.as_str()),
-        "stored command kept"
-    );
-
-    // A local change of the command does not reach remote diff views.
-    let mut local = Store::new(&root).current().unwrap().unwrap().1;
-    local.host.as_mut().unwrap().wan_monitor.alert_command =
-        Some("curl -s https://hooks.example.test/T0K3N".into());
-    cli_apply(&root, local).unwrap();
-    Store::new(&root).confirm(&cli()).unwrap();
-    for path in ["audit?lines=200", "transactions"] {
-        let t = c
-            .get(format!("{b}/{path}"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(!t.contains("T0K3N"), "{path} leaks the command");
-        assert!(!t.contains(&secret), "{path} leaks the old command");
-    }
-}
-
-/// Review r1, non-blocking: refusal audit follows the contract (only GET and
-/// HEAD are reads; only the real dry-run and diagnostics routes are exempt),
-/// and the delegated actor is recorded losslessly.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r1_refusal_audit_coverage_and_actor_encoding() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-    let r = c
-        .request(reqwest::Method::OPTIONS, format!("{b}/dns/hosts"))
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_client_error());
-    let (code, _) = json_of(c.post(format!("{b}/nope/dry-run")).send().await.unwrap()).await;
-    assert_eq!(code, 404);
-    let (code, _) = json_of(c.post(format!("{b}/diag/nope")).send().await.unwrap()).await;
-    assert_eq!(code, 404);
-    let (code, _) = json_of(
-        c.post(format!("{b}/dns/hosts"))
-            .header("X-Panoptikon-Actor", "J%C3%BCrgen")
-            .body("{broken")
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 400);
-    let recs = Store::new(&root).audit_tail(200);
-    let has = |op: &str| recs.iter().any(|r| r.op == op);
-    assert!(has("OPTIONS /api/v1/dns/hosts"), "{recs:?}");
-    assert!(has("POST /api/v1/nope/dry-run"), "{recs:?}");
-    assert!(has("POST /api/v1/diag/nope"), "{recs:?}");
-    assert!(
-        recs.iter().any(|r| r.actor.as_deref() == Some("Jürgen")),
-        "{recs:?}"
-    );
 }
 
 /// Review r1, finding 4: reader reconciliation runs under the store lock.
@@ -1263,47 +425,6 @@ fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
     assert_eq!(applied.confirmed, panoptikon_gw::apply::active_gen(&root));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn state_only_edits_also_need_confirmation() {
-    let dir = tempfile::tempdir().unwrap();
-    let pki = make_pki(dir.path());
-    let root = dir.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let mut state = bootstrap(&root);
-    state.dns.host_overrides[0].description = Some("Label !".into());
-    cli_apply(&root, state).unwrap();
-    Store::new(&root).confirm(&cli()).unwrap();
-
-    let server = start(&root, &pki.server).await;
-    let c = client(&pki.server, Some(&pki.client));
-    let b = &server.base;
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    let etag = r.headers()["etag"].clone();
-    let mut state: Value = r.json().await.unwrap();
-    state["dns"]["host_overrides"][0]["description"] = json!("Label ?");
-    let (code, result) = json_of(
-        c.put(format!("{b}/desired-state"))
-            .header("if-match", etag)
-            .json(&state)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{result}");
-    assert_eq!(result["files_changed"], json!([]));
-    let st = Store::new(&root);
-    assert_eq!(st.current_generation(), Some(2));
-    assert_eq!(decide(&c, b, "rollback").await.0, 200);
-    assert_eq!(st.current_generation(), Some(2));
-    assert_eq!(
-        st.current().unwrap().unwrap().1.dns.host_overrides[0]
-            .description
-            .as_deref(),
-        Some("Label !")
-    );
-}
-
 /// Review r2 of #945, finding 1: a raw CLI `apply` starts only under the
 /// store lock, so it never interleaves with a store decision.
 #[test]
@@ -1358,61 +479,6 @@ fn r2_raw_apply_waits_for_the_store_lock() {
     assert!(child.wait().unwrap().success());
 }
 
-/// Review r2 of #945, finding 2: outbound edits need a concrete strong ETag
-/// (no wildcard), and the outbound list carries the ETag of its snapshot.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r2_outbound_needs_a_concrete_etag() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-    let r = c.get(format!("{b}/nat/outbound")).send().await.unwrap();
-    let tag = r
-        .headers()
-        .get("etag")
-        .map(|v| v.to_str().unwrap().to_string())
-        .expect("outbound list has an ETag");
-    let state_tag = c
-        .get(format!("{b}/desired-state"))
-        .send()
-        .await
-        .unwrap()
-        .headers()["etag"]
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(tag, state_tag);
-    let out: Value = r.json().await.unwrap();
-    let m = out["mappings"][0].clone();
-    for bad in ["*", &format!("W/{tag}"), &format!("{tag}, *")] {
-        let (code, v) = json_of(
-            c.put(format!("{b}/nat/outbound/0"))
-                .header("If-Match", bad)
-                .json(&m)
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(code, 428, "If-Match {bad}: {v}");
-    }
-    assert!(Store::new(&root).pending().is_none());
-    let (code, v) = json_of(
-        c.put(format!("{b}/nat/outbound/0"))
-            .header("If-Match", &tag)
-            .json(&m)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert!(code == 200 || code == 202, "{v}");
-}
-
 /// UI-B (#948): `Status.wan.mtu` and `Status.wan.connected_since`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_reports_wan_mtu_and_session_start() {
@@ -1440,99 +506,145 @@ async fn status_reports_wan_mtu_and_session_start() {
     assert_eq!(v["wan"]["mtu"], 1492);
 }
 
-/// UI-A (#951): a pending transaction carries its diffs, generations say
-/// why they ended, and list GETs show the installed (pending) state with a
-/// marker while `GET /desired-state` stays on the confirmed one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pending_views_diffs_and_reasons() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let root = tmp.path().join("root");
+async fn change_retry_confirm_and_export_share_the_apply_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
     std::fs::create_dir(&root).unwrap();
     bootstrap(&root);
-    let srv = start(&root, &p.server).await;
-    let c = client(&p.server, Some(&p.client));
-    let b = &srv.base;
-    let (code, v) = json_of(
-        c.post(format!("{b}/dns/hosts?confirm_timeout=600"))
-            .header("X-Panoptikon-Actor", "alice")
-            .json(&json!({"host": "pend", "domain": "example.test", "ips": ["10.99.0.95"]}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 202, "{v}");
-    let tx = v["transaction"]["id"].as_str().unwrap().to_string();
-
-    // The pending transaction carries its diffs (also after a reload).
-    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
-    assert_eq!(l["pending"]["id"], tx.as_str());
-    assert!(
-        l["pending"]["state_diff"]
-            .as_str()
-            .unwrap()
-            .contains("pend.example.test"),
-        "{l}"
-    );
-    assert!(l["pending"]["rendered_diff"]
-        .as_str()
+    let old = Store::new(&root).current_generation().unwrap();
+    let server = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let base = &server.base;
+    let capabilities: Value = c
+        .get(format!("{base}/capabilities"))
+        .send()
+        .await
         .unwrap()
-        .contains("local-data: \"pend.example.test. A 10.99.0.95\""));
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capabilities["contract_version"], "1.1.0");
+    let r = c.get(format!("{base}/desired-state")).send().await.unwrap();
+    let tag = r.headers()["etag"].clone();
+    let mut state: Value = r.json().await.unwrap();
+    assert_eq!(state["host"]["wan_monitor"]["alert_command"], "<redacted>");
+    state["dns"]["host_overrides"][0]["description"] = json!("Changed with v1.1");
+    let body = json!({"operation": "apply_desired_state", "state": state});
+    let submit = |body: &Value| {
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "config-change-key-01")
+            .header("If-Match", tag.clone())
+            .json(body)
+    };
+    let r = submit(&body).send().await.unwrap();
+    assert_eq!(r.status(), 202);
+    let location = r.headers()["location"].to_str().unwrap().to_string();
+    let change: Value = r.json().await.unwrap();
+    let n = change["generation"].as_u64().unwrap();
+    let id = change["id"].as_str().unwrap();
+    assert_eq!(location, format!("/api/v1/changes/{id}"));
+    assert_eq!(Some(n), panoptikon_gw::apply::active_gen(&root));
+    assert_eq!(change["status"], "pending");
+    assert!(change["steps"].as_array().unwrap().len() >= 2);
+    assert_eq!(Store::new(&root).current_generation(), Some(old));
+    assert!(Store::new(&root)
+        .confirmed_exports(old, 10)
+        .unwrap()
+        .is_empty());
+    let r = c.get(format!("{base}/dns/hosts")).send().await.unwrap();
+    assert_eq!(r.headers()["x-panoptikon-pending"], id);
+    assert_eq!(r.headers()["x-panoptikon-generation"], n.to_string());
+    let r = c.get(format!("{base}/desired-state")).send().await.unwrap();
+    assert_eq!(r.headers()["etag"], tag);
+    let status: Value = c
+        .get(format!("{base}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["desired"]["generation"], old);
+    assert_eq!(status["applied"]["generation"], n);
+    assert_eq!(status["observed"]["generation"], n);
 
-    // Lists show the installed (pending) state, marked.
-    let r = c.get(format!("{b}/dns/hosts")).send().await.unwrap();
-    assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str());
-    assert_eq!(r.headers()["x-panoptikon-generation"], "2");
-    let hosts: Value = r.json().await.unwrap();
-    assert!(hosts.to_string().contains("pend"), "{hosts}");
-    for path in [
-        "dhcp/reservations",
-        "nat/forwards",
-        "nat/outbound",
-        "dns/zones",
-        "dns/settings",
-        "dhcp/scope",
-        "dns/domain-overrides",
-    ] {
-        let r = c.get(format!("{b}/{path}")).send().await.unwrap();
-        assert_eq!(r.status(), 200, "{path}");
-        assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str(), "{path}");
-    }
-    // The desired state stays the confirmed one (If-Match base), marked.
-    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
-    assert_eq!(r.headers()["x-panoptikon-generation"], "1");
-    assert_eq!(r.headers()["x-panoptikon-pending"], tx.as_str());
-    assert!(!r.text().await.unwrap().contains("pend.example.test"));
-
-    // Rolled back by an operator: the reason names them.
-    let (code, _) = decide(&c, b, "rollback").await;
-    assert_eq!(code, 200);
-    let r = c.get(format!("{b}/dns/hosts")).send().await.unwrap();
-    assert!(r.headers().get("x-panoptikon-pending").is_none());
-    assert!(!r.text().await.unwrap().contains("pend"));
-    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
-    let g = &l["generations"][0];
-    assert_eq!(g["status"], "rolled_back");
-    let reason = g["reason"].as_str().unwrap_or_default();
-    assert!(reason.starts_with("rolled back by"), "{g}");
-    assert!(reason.contains(CN), "{g}");
-
-    // Not confirmed in time: the reason says so.
-    let (code, _) = json_of(
-        c.post(format!("{b}/dns/hosts?confirm_timeout=10"))
-            .json(&json!({"host": "late", "domain": "example.test", "ips": ["10.99.0.96"]}))
+    let (_, replay) = json_of(submit(&body).send().await.unwrap()).await;
+    assert_eq!(replay, change);
+    let (http, conflict) = json_of(
+        submit(&json!({"operation":"update_ddns"}))
             .send()
             .await
             .unwrap(),
     )
     .await;
-    assert_eq!(code, 202);
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    let (_, l) = json_of(c.get(format!("{b}/transactions")).send().await.unwrap()).await;
-    let g = &l["generations"][0];
-    assert_eq!(g["status"], "rolled_back", "{l}");
-    assert_eq!(g["reason"], "confirm deadline expired");
-    // Confirmed generations have no reason.
-    assert_eq!(l["generations"][2]["reason"], Value::Null, "{l}");
+    assert_eq!(http, 409);
+    assert_eq!(conflict["code"], "idempotency_conflict");
+
+    let decide = || {
+        c.post(format!("{base}/changes/{id}/confirm"))
+            .header("Idempotency-Key", "decision-change-key-01")
+    };
+    let (http, confirmed) = json_of(decide().send().await.unwrap()).await;
+    assert_eq!(http, 200, "{confirmed}");
+    assert_eq!(confirmed["status"], "confirmed");
+    let (_, decision_replay) = json_of(decide().send().await.unwrap()).await;
+    assert_eq!(decision_replay, confirmed);
+    let old_submission = submit(&body).send().await.unwrap();
+    assert!(!old_submission
+        .headers()
+        .contains_key("x-panoptikon-pending"));
+    assert_eq!(old_submission.json::<Value>().await.unwrap(), change);
+    let exported: Value = c
+        .get(format!("{base}/exports?after_generation={old}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exported["exports"].as_array().unwrap().len(), 1);
+    assert_eq!(exported["exports"][0]["generation"], n);
+    assert_eq!(
+        exported["exports"][0]["state"]["host"]["wan_monitor"]["alert_command"],
+        "<redacted>"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_and_stale_writes_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let state = bootstrap(&root);
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let base = &s.base;
+    assert_eq!(
+        c.put(format!("{base}/desired-state"))
+            .json(&state)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    let (http, error) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "stale-key-gateway-001")
+            .header("If-Match", "\"stale\"")
+            .json(&json!({"operation":"apply_desired_state","state":state}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 412);
+    assert_eq!(error["code"], "etag_mismatch");
+    assert_eq!(error["source"], "gateway");
+    assert_eq!(error["retryable"], false);
+    assert!(error["request_id"].is_string());
+    assert!(Store::new(&root).pending().is_none());
 }

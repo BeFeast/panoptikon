@@ -437,7 +437,11 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
 
     if session_row.is_none() {
         debug!("Auth middleware rejected request (no valid session)");
-        return StatusCode::UNAUTHORIZED.into_response();
+        return super::gateway::err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authentication required",
+        );
     }
 
     // These routes expose gateway management or control who can use it.
@@ -454,10 +458,11 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
         || path.starts_with("/users/"))
         && !same_origin_browser_request(&req)
     {
-        return (
+        return super::gateway::err(
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "forbidden_origin", "message": "Use the Controller origin for this request"})),
-        ).into_response();
+            "forbidden_origin",
+            "Use the Controller origin for this request",
+        );
     }
 
     next.run(req).await
