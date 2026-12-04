@@ -122,6 +122,20 @@ change it):
   3 s later from a transient timer, never inside the request, so the client
   always gets its transaction id; helper instances are
   `CollectMode=inactive-or-failed`.
+- **Decisions:** `POST /confirm` and `/rollback` name the reviewed
+  transaction (`{"transaction_id": ...}`); another pending transaction is
+  `409 transaction_mismatch`. A transaction started with the CLI is decided
+  on the gateway only (`409 local_transaction` over the API). Every
+  decision and the reader reconciliation run under the store lock. If the
+  pending record cannot be written after an install, that transaction is
+  rolled back at once (`502 store_write_failed`).
+- **Redaction:** the WAN monitor alert command is `<redacted>` in every
+  remote state, generation, diff and audit view (its rendered file is
+  withheld from rendered diffs); sending `<redacted>` back keeps it.
+- **Outbound NAT** rules are addressed by position, so every outbound write
+  needs `If-Match`.
+- **LAN check:** on the gateway the LAN address check fails closed: if
+  `ip -j -4 addr` cannot verify the address, the change is refused.
 - **Generations:** every accepted change is a numbered generation in
   `/var/lib/panoptikon-gw/store/`; it becomes current on confirm (or at once
   when the rendered files do not change). `GET /transactions` lists them;
