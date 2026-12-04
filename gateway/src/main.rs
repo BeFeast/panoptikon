@@ -467,7 +467,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             foreground,
         } => {
             let store = store::Store::new(&root);
-            let _lock = store.writer_lock()?;
+            let lock = store.writer_lock()?;
             if let Some(p) = store.sync_under_writer_lock()? {
                 bail!(
                     "store transaction {} is pending; confirm or roll it back first",
@@ -479,7 +479,15 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 confirm_timeout,
                 foreground,
             };
-            Ok(match apply::apply(&rendered, &opts)? {
+            let result = apply::apply(&rendered, &opts)?;
+            // Confirm and rollback also serialize with store operations.
+            // Release this lock before foreground apply waits for them.
+            drop(lock);
+            let result = match result {
+                apply::ApplyResult::Armed(n) if foreground => apply::watch(&opts.root, n)?,
+                result => result,
+            };
+            Ok(match result {
                 apply::ApplyResult::NothingToDo => {
                     eprintln!("apply: nothing changed");
                     ExitCode::SUCCESS

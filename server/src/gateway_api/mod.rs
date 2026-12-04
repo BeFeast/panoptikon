@@ -94,14 +94,6 @@ fn non_empty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-async fn setting(db: &sqlx::SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
-    let v: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(key)
-        .fetch_optional(db)
-        .await?;
-    Ok(non_empty(v))
-}
-
 /// `https://` always; plain `http://` only in this crate's unit tests.
 fn scheme_allowed(url: &str) -> bool {
     url.starts_with("https://") || (cfg!(test) && url.starts_with("http://"))
@@ -110,14 +102,23 @@ fn scheme_allowed(url: &str) -> bool {
 impl GatewaySettings {
     /// Read the settings; `None` when no gateway URL is set.
     pub async fn load(db: &sqlx::SqlitePool) -> Result<Option<Self>, sqlx::Error> {
-        let Some(base_url) = setting(db, SETTING_URL).await? else {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?)")
+                .bind(SETTING_URL)
+                .bind(SETTING_CLIENT_CERT)
+                .bind(SETTING_CLIENT_KEY)
+                .bind(SETTING_CA_CERT)
+                .fetch_all(db)
+                .await?;
+        let mut values: std::collections::HashMap<_, _> = rows.into_iter().collect();
+        let Some(base_url) = non_empty(values.remove(SETTING_URL)) else {
             return Ok(None);
         };
         Ok(Some(GatewaySettings {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client_cert_path: setting(db, SETTING_CLIENT_CERT).await?,
-            client_key_path: setting(db, SETTING_CLIENT_KEY).await?,
-            ca_cert_path: setting(db, SETTING_CA_CERT).await?,
+            client_cert_path: non_empty(values.remove(SETTING_CLIENT_CERT)),
+            client_key_path: non_empty(values.remove(SETTING_CLIENT_KEY)),
+            ca_cert_path: non_empty(values.remove(SETTING_CA_CERT)),
         }))
     }
 

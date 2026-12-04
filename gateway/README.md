@@ -224,7 +224,7 @@ change it):
   it runs as the system user `panoptikon-gw-api` with no capabilities,
   `NoNewPrivileges`, `ProtectSystem=strict`, private `/tmp` and a syscall
   filter. Whatever needs root (apply, confirm, rollback, `nft -j list
-  ruleset`, conntrack, service restarts, the forced DDNS run) is one JSON
+  ruleset`, conntrack, allow-listed journal queries, service restarts, the forced DDNS run) is one JSON
   request to `panoptikon-gw _priv` over `/run/panoptikon-gw/priv.sock`
   (`panoptikon-gw-priv.socket`, mode 0660, group `panoptikon-gw-api`, one
   root process per connection). The helper accepts a closed set of
@@ -249,8 +249,9 @@ change it):
   `GET /transactions` shows the pending transaction and its id; without a
   decision it is rolled back at its deadline.
 - **Raw `apply`:** the CLI `apply` starts under the store lock and refuses
-  while a store transaction is pending; decisions name their transaction
-  down to the apply layer, so a decision never lands on another one.
+  while a store transaction is pending. After a raw apply changes the
+  active generation, use `apply-state` to register it before remote writes.
+  Decisions name the apply generation they act on.
 - **Decisions:** `POST /confirm` and `/rollback` name the reviewed
   transaction (`{"transaction_id": ...}`); another pending transaction is
   `409 transaction_mismatch`. A transaction started with the CLI is decided
@@ -259,13 +260,12 @@ change it):
   pending record cannot be written after an install, that transaction is
   rolled back at once (`502 store_write_failed`).
 - **Redaction:** the WAN monitor alert command is `<redacted>` in every
-  remote state, generation, diff and audit view (its rendered file is
+  remote state, generation, diff and audit view (the WAN and LAN monitor configuration files are
   withheld from rendered diffs); sending `<redacted>` back keeps it.
 - **Outbound NAT** rules are addressed by position, so every outbound write
   needs `If-Match` with the one strong ETag of the list that was edited
   (`GET /nat/outbound` returns it); `*` is refused.
-- **Alert command output** goes to `/dev/null`: the WAN monitor journal,
-  which the API can read, never sees what the command prints.
+- **Alert command output** goes to `/dev/null`: both monitor scripts discard the command’s output before it can reach the journal.
 - **LAN check:** on the gateway the LAN address check fails closed: if
   `ip -j -4 addr` cannot verify the address, the change is refused.
 - **Pending reads:** while a transaction is pending, the `/dns`, `/dhcp`
@@ -274,8 +274,7 @@ change it):
   confirmed state. The pending transaction carries its `state_diff` and
   `rendered_diff`, and every rolled-back or failed generation a `reason`.
 - **Generations:** every accepted change is a numbered generation in
-  `/var/lib/panoptikon-gw/store/`; it becomes current on confirm (or at once
-  when the rendered files do not change). `GET /transactions` lists them;
+  `/var/lib/panoptikon-gw/store/`; it becomes current on confirm, including changes that leave the rendered files identical. `GET /transactions` lists them;
   `POST /generations/{n}/restore` applies an old one again.
 - **Audit:** `/var/lib/panoptikon-gw/audit.jsonl`, one JSON line per write
   attempt, accepted or refused for any reason (including If-Match, unknown

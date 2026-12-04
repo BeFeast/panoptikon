@@ -1787,7 +1787,7 @@ pub const AUDIT_LOG: &str = "/var/lib/panoptikon-gw/audit.jsonl";
 
 fn api_sysusers() -> String {
     format!(
-        "# {HEADER}\n# Unprivileged user of panoptikon-gw serve (mTLS API); reads the journal.\nu {API_USER} - \"Panoptikon gateway API\" /nonexistent /usr/sbin/nologin\nm {API_USER} systemd-journal\n"
+        "# {HEADER}\n# Unprivileged user of panoptikon-gw serve (mTLS API).\nu {API_USER} - \"Panoptikon gateway API\" /nonexistent /usr/sbin/nologin\n"
     )
 }
 
@@ -1803,7 +1803,7 @@ fn api_service(s: &DesiredState, api: &ManagementApi) -> String {
         let _ = write!(args, " --allow-cn {cn}");
     }
     format!(
-        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway management API (mTLS)\nWants=network-online.target\nAfter=network-online.target {PRIV_SOCKET_UNIT} nftables.service\nRequires={PRIV_SOCKET_UNIT}\n\n[Service]\nType=simple\nUser={API_USER}\nGroup={API_USER}\nSupplementaryGroups=systemd-journal\nExecStart={GW_BINARY} {args}\nRestart=on-failure\nRestartSec=5\n# Hardening: no privileges at all; writes go through the helper.\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nProtectClock=yes\nProtectHostname=yes\nRestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK\nRestrictNamespaces=yes\nRestrictRealtime=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\nSystemCallArchitectures=native\nSystemCallFilter=@system-service\nSystemCallErrorNumber=EPERM\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n"
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway management API (mTLS)\nWants=network-online.target\nAfter=network-online.target {PRIV_SOCKET_UNIT} nftables.service\nRequires={PRIV_SOCKET_UNIT}\n\n[Service]\nType=simple\nUser={API_USER}\nGroup={API_USER}\nExecStart={GW_BINARY} {args}\nRestart=on-failure\nRestartSec=5\n# Hardening: no privileges at all; writes go through the helper.\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nProtectClock=yes\nProtectHostname=yes\nRestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK\nRestrictNamespaces=yes\nRestrictRealtime=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\nSystemCallArchitectures=native\nSystemCallFilter=@system-service\nSystemCallErrorNumber=EPERM\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 

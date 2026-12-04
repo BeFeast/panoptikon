@@ -1216,15 +1216,15 @@ async fn logs(State(st): S, Query(q): Query<LogsQ>) -> ApiResult {
     let unit = q
         .unit
         .ok_or_else(|| StoreError::bad_request("unit is required"))?;
-    let argv = live::journal_argv(&unit, q.since.as_deref(), q.lines.unwrap_or(200))?;
-    if st.root != std::path::Path::new("/") {
-        return Err(StoreError::new(503, "unavailable", "not available on a scratch root").into());
-    }
-    let r = blocking(move || crate::cmd::run(&argv, Duration::from_secs(20))).await?;
-    if r.exit_code.is_none() && !r.timed_out {
-        return Err(StoreError::new(502, "helper_failed", r.output).into());
-    }
-    Ok(Json(json!({ "unit": unit, "lines": live::parse_journal(&r.output) })).into_response())
+    let result = st
+        .helper
+        .call(Request::Logs {
+            unit,
+            since: q.since,
+            lines: q.lines.unwrap_or(200),
+        })
+        .await?;
+    Ok(Json(result).into_response())
 }
 
 #[derive(Deserialize)]

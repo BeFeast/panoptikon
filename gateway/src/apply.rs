@@ -54,7 +54,7 @@ pub struct ApplyOptions {
     /// for tests: no service actions and no systemd units.
     pub root: PathBuf,
     pub confirm_timeout: u64,
-    /// Also wait for the decision in this process (live: guards still armed).
+    /// The CLI will also watch for the decision (live: guards still armed).
     pub foreground: bool,
 }
 
@@ -1263,9 +1263,6 @@ fn apply_inner(rendered: &Path, opts: &ApplyOptions, track_state: bool) -> Resul
         changed.len(),
         opts.confirm_timeout
     );
-    if opts.foreground {
-        return watch(root, n);
-    }
     Ok(ApplyResult::Armed(n))
 }
 

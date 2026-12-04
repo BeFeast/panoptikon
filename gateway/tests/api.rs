@@ -1263,6 +1263,47 @@ fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
     assert_eq!(applied.confirmed, panoptikon_gw::apply::active_gen(&root));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_only_edits_also_need_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut state = bootstrap(&root);
+    state.dns.host_overrides[0].description = Some("Label !".into());
+    cli_apply(&root, state).unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+
+    let server = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let b = &server.base;
+    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
+    let etag = r.headers()["etag"].clone();
+    let mut state: Value = r.json().await.unwrap();
+    state["dns"]["host_overrides"][0]["description"] = json!("Label ?");
+    let (code, result) = json_of(
+        c.put(format!("{b}/desired-state"))
+            .header("if-match", etag)
+            .json(&state)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202, "{result}");
+    assert_eq!(result["files_changed"], json!([]));
+    let st = Store::new(&root);
+    assert_eq!(st.current_generation(), Some(2));
+    assert_eq!(decide(&c, b, "rollback").await.0, 200);
+    assert_eq!(st.current_generation(), Some(2));
+    assert_eq!(
+        st.current().unwrap().unwrap().1.dns.host_overrides[0]
+            .description
+            .as_deref(),
+        Some("Label !")
+    );
+}
+
 /// Review r2 of #945, finding 1: a raw CLI `apply` starts only under the
 /// store lock, so it never interleaves with a store decision.
 #[test]

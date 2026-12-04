@@ -504,6 +504,7 @@ mod tests {
                 .header("content-type", "application/json")
                 .header("etag", "\"abc123\"")
                 .header("x-panoptikon-generation", "7")
+                .header("x-panoptikon-pending", "8")
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap()
         }
@@ -611,6 +612,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         assert_eq!(r.headers()["etag"], "\"abc123\"");
         assert_eq!(r.headers()["x-panoptikon-generation"], "7");
+        assert_eq!(r.headers()["x-panoptikon-pending"], "8");
+        assert_eq!(r.headers()["cache-control"], "no-store");
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["path"], "/api/v1/logs");
         assert_eq!(v["query"], "unit=dnsmasq&lines=50");
@@ -677,6 +680,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 405);
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_cross_origin_browser_sessions() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        let client = reqwest::Client::new();
+        for (method, path) in [
+            (Method::GET, "/gateway/access"),
+            (Method::POST, "/gateway/confirm"),
+            (Method::PATCH, "/settings"),
+            (Method::POST, "/users"),
+        ] {
+            let response = client
+                .request(method, format!("{base}/api/v1{path}"))
+                .header("cookie", cookie("admin-tok"))
+                .header("origin", "https://other.example")
+                .header("content-type", "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403, "{path}");
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"], "forbidden_origin", "{path}");
+        }
+        let request = || {
+            client
+                .get(format!("{base}/api/v1/gateway/access"))
+                .header("cookie", cookie("admin-tok"))
+                .header("origin", &base)
+        };
+        assert_eq!(
+            request()
+                .header("sec-fetch-site", "same-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            request()
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
     }
 
     #[tokio::test]

@@ -559,7 +559,13 @@ impl Store {
             f.sync_all()?;
             self.share(&f)?;
         }
-        std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("renaming to {}", path.display()))
+            .and_then(|()| {
+                std::fs::File::open(dir)?
+                    .sync_all()
+                    .context("syncing store directory")
+            })
     }
 
     /// Mode 0640 and the API user's group (when it exists).
@@ -851,7 +857,7 @@ impl Store {
         // a generation in the new engine.
         let n = p.id.parse::<u64>().ok();
         let mut st = apply::read_state(&self.root)?;
-        if n.is_some() && st.pending == n {
+        if let Some(n) = n.filter(|n| st.pending == Some(*n)) {
             let expired = st.boot_id != apply::boot_id()
                 || apply::uptime()
                     >= st.deadline.unwrap_or_default()
@@ -863,22 +869,20 @@ impl Store {
             if !expired {
                 return Ok(Some(p));
             }
-            apply::guard(&self.root, n.unwrap())?;
+            apply::guard(&self.root, n)?;
             st = apply::read_state(&self.root)?;
         }
         let mut m = self.load_meta(p.generation)?;
+        m.transaction_id = Some(p.id.clone());
+        m.deadline = Some(p.deadline);
         if n.is_some() && st.confirmed == n {
             m.status = GenStatus::Confirmed;
             self.save_meta(&m)?;
             self.set_current(p.generation)?;
         } else {
-            if n.is_none() {
-                m.status = GenStatus::Failed;
-                m.reason
-                    .get_or_insert_with(|| "transaction uses the former apply format".into());
-            } else {
+            if let Some(n) = n {
                 if st.restore.is_some() {
-                    apply::guard(&self.root, n.unwrap())?;
+                    apply::guard(&self.root, n)?;
                 }
                 m.status = GenStatus::RolledBack;
                 m.reason.get_or_insert_with(|| {
@@ -888,6 +892,10 @@ impl Store {
                         "rolled back on the gateway".into()
                     }
                 });
+            } else {
+                m.status = GenStatus::Failed;
+                m.reason
+                    .get_or_insert_with(|| "transaction uses the former apply format".into());
             }
             self.save_meta(&m)?;
         }

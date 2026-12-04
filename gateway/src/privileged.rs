@@ -70,6 +70,11 @@ pub enum Request {
         caller: Caller,
     },
     Ruleset,
+    Logs {
+        unit: String,
+        since: Option<String>,
+        lines: u32,
+    },
     Conntrack {
         top: usize,
     },
@@ -189,6 +194,7 @@ pub fn handle(root: &Path, req: Request) -> Response {
             .restore(generation, if_match, confirm_timeout, &caller)
             .and_then(to_value),
         Request::Ruleset => ruleset(root),
+        Request::Logs { unit, since, lines } => logs(root, &unit, since.as_deref(), lines),
         Request::Conntrack { top } => conntrack(root, top.clamp(1, 100)).and_then(to_value),
         Request::RestartService { name, caller } => restart(&store, &name, &caller),
         Request::DdnsUpdate { caller } => ddns_update(&store, &caller),
@@ -203,6 +209,20 @@ pub fn handle(root: &Path, req: Request) -> Response {
             Ok(Value::Null)
         }
     })
+}
+
+fn logs(root: &Path, unit: &str, since: Option<&str>, lines: u32) -> SResult<Value> {
+    use crate::api::live;
+    let argv = live::journal_argv(unit, since, lines)?;
+    need_live(root)?;
+    let result = cmd::run(&argv, Duration::from_secs(20));
+    if result.timed_out {
+        return Err(StoreError::new(504, "timeout", "journal query timed out"));
+    }
+    if result.exit_code.is_none() {
+        return Err(StoreError::new(502, "helper_failed", result.output));
+    }
+    Ok(serde_json::json!({ "unit": unit, "lines": live::parse_journal(&result.output) }))
 }
 
 fn ruleset(root: &Path) -> SResult<Value> {
