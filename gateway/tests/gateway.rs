@@ -683,7 +683,7 @@ fn services_are_not_reachable_from_wan() {
     for l in ["port=0", "interface=ens19", "bind-interfaces"] {
         assert!(dnsmasq.lines().any(|x| x == l), "{l}");
     }
-    assert!(!dnsmasq.lines().any(|l| l.trim() == "no-ping"));
+    assert!(dnsmasq.lines().any(|l| l.trim() == "no-ping"));
     // systemd-resolved gives up port 53, LLMNR and mDNS; the host asks unbound.
     let resolved = content(&files, "etc/systemd/resolved.conf.d/panoptikon.conf");
     for l in [
@@ -1397,7 +1397,7 @@ fn systemd_ordering_units_and_pppd() {
     let nftc = content(&files, "etc/nftables.conf");
     assert!(nftc.contains("ip saddr 10.99.0.0/24 udp sport 500 udp dport 500 masquerade comment"));
     let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
-    assert!(dnsmasq.contains("pings only before an OFFER"));
+    assert!(dnsmasq.contains("blocks other DHCP replies"));
 }
 
 #[test]
@@ -1981,11 +1981,13 @@ fn apply_refuses_unmanaged_paths_and_switches_atomically() {
         std::fs::read(root.join(NFT)).unwrap(),
         std::fs::read(a.join(NFT)).unwrap()
     );
-    // The first previous generation is empty.
-    assert!(std::fs::read_dir(gwapply::gen_path(&root, n - 1))
-        .unwrap()
-        .next()
-        .is_none());
+    // The first previous generation contains only an empty manifest.
+    let first = gwapply::gen_path(&root, n - 1);
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(first.join(".manifest.json")).unwrap(),
+        "{}"
+    );
     assert!(!root.join("etc/ppp/chap-secrets.template").exists());
     let st = start_apply(&root, &a, "30").wait().unwrap();
     assert!(st.success());
@@ -2023,7 +2025,7 @@ fn pending_generation_of_an_earlier_boot_is_switched_back_at_boot() {
     let (a, b) = trees(tmp.path());
     let na = apply_confirmed(&root, &a);
     let mut child = start_apply(&root, &b, "300");
-    let nb = wait_pending(&root);
+    let nb = wait_for_applied(&root);
     child.kill().unwrap(); // power loss: no watcher, no backstop
     child.wait().unwrap();
     assert_eq!(gwapply::active_gen(&root), Some(nb));
@@ -2054,7 +2056,7 @@ fn pending_generation_of_an_earlier_boot_is_switched_back_at_boot() {
     // r5 #2: the switch back fails at boot: no marker, the gated services
     // stay down (fail closed) instead of starting on the candidate.
     let mut child = start_apply(&root, &b, "300");
-    let nb2 = wait_pending(&root);
+    let nb2 = wait_for_applied(&root);
     child.kill().unwrap();
     child.wait().unwrap();
     let act_dir = root.join("etc/panoptikon-gw");
@@ -2075,6 +2077,139 @@ fn pending_generation_of_an_earlier_boot_is_switched_back_at_boot() {
     assert_eq!(state_of(&root).pending, Some(nb2));
     std::fs::remove_file(&act_dir).unwrap();
     std::fs::rename(&saved, &act_dir).unwrap();
+}
+
+#[test]
+fn damaged_rollback_target_is_refused_at_runtime_and_boot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let previous = apply_confirmed(&root, &a);
+    let mut child = start_apply(&root, &b, "300");
+    let pending = wait_for_applied(&root);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(gwapply::gen_path(&root, previous).join(NFT), "damaged\n").unwrap();
+    let state = state_of(&root);
+    let rollback = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(rollback.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&rollback.stderr);
+    assert!(
+        err.contains(&format!(
+            "generation {previous} failed integrity verification"
+        )),
+        "{err}"
+    );
+    assert!(err.contains("etc/nftables.conf: sha256 mismatch"), "{err}");
+    assert_eq!(gwapply::active_gen(&root), Some(pending));
+    assert_eq!(state_of(&root), state);
+
+    let marker = root.join(gwapply::BOOT_OK);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "old marker\n").unwrap();
+    let boot = gw()
+        .args(["_boot", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "a-later-boot")
+        .output()
+        .unwrap();
+    assert_eq!(boot.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&boot.stderr).contains("sha256 mismatch"));
+    assert!(!marker.exists());
+    assert_eq!(gwapply::active_gen(&root), Some(pending));
+    assert_eq!(state_of(&root), state);
+
+    std::fs::remove_file(gwapply::gen_path(&root, previous).join(".manifest.json")).unwrap();
+    let rollback = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(rollback.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rollback.stderr)
+        .contains("missing or unreadable generation manifest"));
+    assert_eq!(gwapply::active_gen(&root), Some(pending));
+}
+
+#[test]
+fn rollback_retries_pre_apply_sysctl_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, _) = trees(tmp.path());
+    let previous = apply_confirmed(&root, &a);
+    let mut files = render::render(&import_fixture(), None).unwrap();
+    let sysctl = files
+        .iter_mut()
+        .find(|f| f.path == "etc/sysctl.d/90-panoptikon-gw.conf")
+        .unwrap();
+    sysctl
+        .content
+        .push_str("net/ipv4/conf/all/log_martians = 1\n");
+    let hash = panoptikon_gw::import::sha256_hex(sysctl.content.as_bytes());
+    let path = sysctl.path.clone();
+    let manifest = files
+        .iter_mut()
+        .find(|f| f.path == "MANIFEST.json")
+        .unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&manifest.content).unwrap();
+    for entry in json["files"].as_array_mut().unwrap() {
+        if entry["path"] == path {
+            entry["sha256"] = hash.clone().into();
+        }
+    }
+    manifest.content = serde_json::to_string(&json).unwrap();
+    let candidate = tmp.path().join("with-new-sysctl");
+    render::write_tree(&files, &candidate).unwrap();
+
+    let proc = root.join("proc/sys/net/ipv4/conf/all");
+    std::fs::create_dir_all(&proc).unwrap();
+    std::fs::write(proc.join("log_martians"), "0\n").unwrap();
+    std::fs::write(proc.join("rp_filter"), "2\n").unwrap();
+    let mut child = start_apply(&root, &candidate, "300");
+    let pending = wait_for_applied(&root);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let saved = [("net/ipv4/conf/all/log_martians".into(), "0".into())].into();
+    assert_eq!(state_of(&root).sysctls, saved);
+
+    let fail = root.join(".panoptikon-gw-fail-actions");
+    std::fs::write(&fail, "").unwrap();
+    let rollback = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(rollback.status.code(), Some(2));
+    assert_eq!(gwapply::active_gen(&root), Some(previous));
+    assert_eq!(state_of(&root).restore.unwrap().sysctls, saved);
+
+    std::fs::remove_file(fail).unwrap();
+    let retry = gw()
+        .args(["_deadline", "--root"])
+        .arg(&root)
+        .args(["--gen", &pending.to_string()])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&retry.stderr);
+    assert!(retry.status.success(), "{log}");
+    assert!(log.contains("sysctl --system"), "{log}");
+    assert!(
+        log.contains("sysctl -w -- net/ipv4/conf/all/log_martians=0"),
+        "{log}"
+    );
+    assert!(state_of(&root).restore.is_none());
+}
+
+#[test]
+fn apparmor_grants_socket_buffer_capability_only_to_unbound() {
+    let unbound = gwapply::merge_apparmor_local("usr.sbin.unbound", "");
+    assert!(unbound.lines().any(|line| line == "capability net_admin,"));
+    let chrony = gwapply::merge_apparmor_local("usr.sbin.chronyd", "");
+    assert!(!chrony.contains("net_admin"));
 }
 
 #[test]
@@ -2169,7 +2304,7 @@ fn failed_service_restore_is_retried() {
     let (a, b) = trees(tmp.path());
     let na = apply_confirmed(&root, &a);
     let mut child = start_apply(&root, &b, "300");
-    let nb = wait_pending(&root);
+    let nb = wait_for_applied(&root);
     child.kill().unwrap();
     child.wait().unwrap();
     std::fs::write(root.join(".panoptikon-gw-fail-actions"), "").unwrap();

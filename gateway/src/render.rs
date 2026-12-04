@@ -859,9 +859,10 @@ fn dnsmasq(s: &DesiredState, d: &Dhcp) -> String {
     let _ = writeln!(o, "interface={}", s.interfaces().lan_nic);
     o.push_str("bind-interfaces\n");
     o.push_str("dhcp-authoritative\n");
-    o.push_str("# Ping check before offering an address stays on (no `no-ping`). dnsmasq\n");
-    o.push_str("# pings only before an OFFER: a REQUEST for a free address is ACKed without\n");
-    o.push_str("# one, so import the active pfSense leases (import-leases) at cutover.\n");
+    o.push_str("# A ping before offering a new address blocks other DHCP replies for\n");
+    o.push_str("# several seconds per allocation. Import active leases at cutover and\n");
+    o.push_str("# keep manually assigned addresses outside the dynamic pool.\n");
+    o.push_str("no-ping\n");
     let _ = writeln!(o, "dhcp-leasefile={DNSMASQ_LEASES}");
     let _ = writeln!(o, "dhcp-script={DHCP_EVENT_PATH}");
     let _ = writeln!(

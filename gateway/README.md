@@ -59,14 +59,15 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
 `apply` uses generations and one atomic switch:
 
 - `/var/lib/panoptikon-gw/gen/<N>/` holds the complete rendered tree of one
-  apply (secret templates excluded), written once and fsynced.
+  apply (secret templates excluded), written once and fsynced. Its private
+  `.manifest.json` records installed paths, modes and SHA-256 checksums.
 - `/etc/panoptikon-gw/active` is a relative symlink to the active
   generation. Every rendered path (for example
   `/etc/unbound/unbound.conf.d/panoptikon.conf`) is a relative symlink to
   `/etc/panoptikon-gw/active/<path>`.
 - `/var/lib/panoptikon-gw/state.json` is the only state, replaced atomically:
   `{"confirmed": N}` or `{"pending": N, "prev": M, "deadline": <uptime>,
-  "boot_id": .., "services": {..}, "applied": true}`.
+  "boot_id": .., "services": {..}, "sysctls": {..}, "applied": true}`.
 
 Nothing is adopted. The first apply needs a clean host: a rendered path that
 exists and is not one of these links (a distro file such as the `nftables`
@@ -82,20 +83,24 @@ confirm it, then cut over. Do not delete the rendered files on a live router
 to make it "clean": until the first apply is confirmed, a rollback (timeout,
 failed reload, reboot) returns to the empty first generation, which leaves no
 firewall, WAN, DNS or DHCP configuration (console and LAN SSH stay up).
+Use a fresh VM for sandboxes created by builds that did not write generation
+manifests. Those generations cannot be verified for boot or rollback.
 
 `apply` takes one `flock` (shared with `confirm`, `rollback`, the watcher
 and the guards; boot code and service units never take it). It writes
 `gen/N`, records `pending`, arms a transient watcher (its `ExecStopPost`
-rolls back) and a backstop timer, renames a new `active` symlink into place,
-reloads the affected services (firewall first, WAN last, only running
-services; the DHCP-name steps are optional and cannot block the others), and
-only then records `applied`. `confirm [--gen N]` checks, under the lock,
+rolls back) and a backstop timer tied to the original uptime deadline,
+renames a new `active` symlink into place, reloads the firewall and
+restarts affected, required services (including failed or inactive units,
+WAN last). The DHCP-name steps are optional. The apply is then recorded as
+`applied`. `confirm [--gen N]` checks, under the lock,
 that the named generation is the pending one, is active, is `applied`, and
 is confirmed in the same boot before its deadline (boot-scoped monotonic
 seconds). Without it, the watcher, the backstop or the next apply switches
-`active` back, then returns every affected service to its recorded state; a
-failed service restore is recorded and retried by the next guard or CLI
-call.
+`active` back after verifying the target generation against its manifest.
+Rollback reloads the previous configuration, restores the recorded service
+states, and resets new sysctl keys to the values captured before apply.
+The next guard or CLI call retries a failed restore.
 
 Links are reconciled, not tracked: `apply` (before anything else),
 `confirm` and every rollback compute the paths of all generations on disk
@@ -116,10 +121,55 @@ skipped (fail closed, no WAN, no firewall reload) while the console and sshd
 on LAN still come up for recovery. The marker lives in `/run`, so every boot
 starts without it.
 
+### Manual recovery from a failed boot unit
+
+From the out-of-band console, log in as root and inspect the failure with
+`journalctl -b -u panoptikon-gw-boot.service`. Identify the last known-good
+generation from the apply log or recovery records. The boot unit checks the
+selected generation against its manifest before it allows services to start.
+If it reports an integrity error, select another known-good generation or
+restore a verified backup of that generation.
+
+Enter the known-good generation number when prompted. The commands replace
+the active link and confirmed state with separate atomic renames before
+starting the gated services.
+
+```bash
+(
+    set -eu
+    read -r -p 'Known-good generation number: ' generation
+    case "$generation" in ''|*[!0-9]*) exit 1 ;; esac
+    db=/var/lib/panoptikon-gw
+    cd /etc/panoptikon-gw
+    test -f "$db/gen/$generation/.manifest.json"
+    link_tmp=$(mktemp -d .recovery.XXXXXX)
+    state_tmp=$(mktemp "$db/.recovery.XXXXXX")
+    ln -s "../../var/lib/panoptikon-gw/gen/$generation" "$link_tmp/active"
+    printf '{"confirmed": %s}\n' "$generation" > "$state_tmp"
+    chmod 0644 "$state_tmp"
+    mv -T "$link_tmp/active" active
+    mv -T "$state_tmp" "$db/state.json"
+    rmdir "$link_tmp"
+    systemctl daemon-reload
+    systemctl restart panoptikon-gw-boot.service
+    test -f /run/panoptikon-gw/boot-ok
+    systemctl start systemd-sysctl.service nftables.service unbound.service chrony.service ppp@wan.service
+    if test -f /etc/dnsmasq.d/panoptikon-dhcp.conf; then
+        systemctl start dnsmasq.service
+    fi
+)
+```
+
+Verify the selected generation with `readlink /etc/panoptikon-gw/active`.
+From a LAN client, check DNS, DHCP if configured, and WAN reachability.
+
+### Bootstrap and runtime DHCP names
+
 Bootstrap (every live apply, idempotent): a copy of the binary in
 `/var/lib/panoptikon-gw/bin/`, the boot unit, started once to create the
 marker before the gate drop-ins are installed, and an AppArmor block for
 unbound and chronyd (they read the generations through the resolved path).
+The unbound block also grants `net_admin` for its configured socket buffers.
 The block is appended between markers to the existing
 `/etc/apparmor.d/local/` file, keeping administrator rules, and the profile
 is reloaded until a marker records the loaded content. The r2–r4 recovery
@@ -244,7 +294,7 @@ and `MANIFEST.json` records the overlay hash.
 | `etc/nftables.conf` | one atomic ruleset: input (LAN services only, WAN dropped), forward (LAN→WAN, DNAT'ed WAN→LAN, IPv6 dropped, MSS 1452), NAT |
 | `etc/sysctl.d/90-panoptikon-gw.conf`, `etc/modules-load.d/panoptikon-gw.conf` | forwarding on, IPv6 off, conntrack sizing, LAN rp_filter |
 | `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-static}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, DNS rebinding protection (`private-address` for RFC 1918, link-local, loopback, IPv4-mapped, ULA, IPv6 link-local; `private-domain` only for domain overrides, as pfSense), domain override forward zones, host overrides, one PTR per address (gateway, then overrides by FQDN, then static DHCP names, like pfSense), pfSense custom options verbatim |
-| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script owns the runtime file `/var/lib/unbound/panoptikon/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. The directory sits below `/var/lib/unbound`, which Debian's stock AppArmor profile of unbound already reads, and is created at boot by `etc/tmpfiles.d/panoptikon-gw.conf` (a missing directory fails unbound's include glob; `validate` checks both). dnsmasq pings only before an OFFER, so import the active leases at cutover; pfSense's max lease time has no dnsmasq equivalent |
+| `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`). `no-ping` prevents new allocations from blocking other DHCP replies for several seconds each. Import active leases at cutover and keep manually assigned addresses outside the dynamic pool. The script owns the runtime file `/var/lib/unbound/panoptikon/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. The directory sits below `/var/lib/unbound`, which Debian's stock AppArmor profile of unbound already reads, and is created at boot by `etc/tmpfiles.d/panoptikon-gw.conf` (a missing directory fails unbound's include glob; `validate` checks both). pfSense's max lease time has no dnsmasq equivalent |
 | `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily; `ddns-update --dry-run` only reads |
 | `usr/local/lib/panoptikon-gw/wan-monitor`, `etc/panoptikon-gw/wan-monitor.conf`, `etc/systemd/system/panoptikon-gw-wan-monitor.{service,timer}` | dpinger replacement: every 30 s, 10 pings via `ppp0` to the monitor IP (default the PPPoE peer) and an optional second target; up / degraded (loss ≥ 10 % or RTT ≥ 200 ms) / down (≥ 20 % or ≥ 500 ms), the worse target wins; a change needs `consecutive` rounds in a row (default 3); state in `/var/lib/panoptikon-gw/wan-monitor.json`; alert command on change, naming the failed target |
 | `etc/systemd/system/ppp@wan.service.d/`, `etc/systemd/system/nftables.service.d/` | the WAN never runs without the firewall (`BindsTo=`/`After=nftables.service`: no start without it, stops with it); nftables before networking, and starting nftables starts `ppp@wan` again (`Wants=`) |

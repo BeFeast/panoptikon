@@ -24,7 +24,7 @@
     {
       "path": "etc/dnsmasq.d/panoptikon-dhcp.conf",
       "mode": "0644",
-      "sha256": "9bbe6d19a4d6103abec1766d120d53bced24f1706ecf9e34f0e139dba90a89ca"
+      "sha256": "71faac85396b69d0eafb1afbfe1177c5733fc22321fbf67424424202cd974b4a"
     },
     {
       "path": "etc/modules-load.d/panoptikon-gw.conf",
