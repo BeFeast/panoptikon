@@ -208,7 +208,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/TransactionOutcome' }
         '409':
-          description: '`no_pending_transaction`, `transaction_mismatch` (another transaction is pending), `local_transaction` (started with the CLI on the gateway; decided there only) or `transaction_decided`.' 
+          description: '`no_pending_transaction`, `transaction_mismatch` (another transaction is pending), `local_transaction` (started with the CLI on the gateway; decided there only) or `transaction_decided`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -234,7 +234,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/TransactionOutcome' }
         '409':
-          description: '`no_pending_transaction`, `transaction_mismatch`, `local_transaction` or `transaction_decided`.' 
+          description: '`no_pending_transaction`, `transaction_mismatch`, `local_transaction` or `transaction_decided`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
