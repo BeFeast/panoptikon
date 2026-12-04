@@ -80,7 +80,7 @@ export async function gwRequest<T>(
     : "";
   const url = `${GATEWAY_API}${path}${qs ? (path.includes("?") ? "&" : "?") + qs : ""}`;
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (init.body !== undefined) headers["Content-Type"] = "application/json";
+  if (init.method && init.method !== "GET") headers["Content-Type"] = "application/json";
   if (init.ifMatch) headers["If-Match"] = init.ifMatch;
 
   let res: Response;

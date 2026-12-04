@@ -201,13 +201,21 @@ pub fn gateway_error_response(e: &GatewayError) -> Response {
             "gateway_not_configured",
             "The gateway API is not configured (Settings: gateway API URL and certificate paths).",
         ),
-        GatewayError::Config(m) => err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "gateway_misconfigured",
-            m.clone(),
-        ),
+        GatewayError::Config(m) => {
+            tracing::warn!(error = %m, "gateway API misconfigured");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_misconfigured",
+                "The gateway API connection is misconfigured. Check the Controller settings.",
+            )
+        }
         GatewayError::Unreachable(m) => {
-            err(StatusCode::BAD_GATEWAY, "gateway_unreachable", m.clone())
+            tracing::warn!(error = %m, "gateway API unreachable");
+            err(
+                StatusCode::BAD_GATEWAY,
+                "gateway_unreachable",
+                "The Controller could not reach the gateway API.",
+            )
         }
         GatewayError::Timeout => err(
             StatusCode::GATEWAY_TIMEOUT,
@@ -293,6 +301,23 @@ pub async fn proxy(
                 "role {} may only read gateway data; changes need the operator or admin role",
                 user.role
             ),
+        );
+    }
+    // Older browsers may send neither Origin nor Fetch Metadata for a
+    // form POST. Require the JSON media type when those signals are absent.
+    if needs_write_role(&method)
+        && !headers.contains_key(header::ORIGIN)
+        && !headers.contains_key("sec-fetch-site")
+        && !headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "json_required",
+            "Send Content-Type: application/json when request origin headers are absent.",
         );
     }
     let client = match state.gateway_clients.get(&state.db).await {
@@ -657,6 +682,7 @@ mod tests {
         let r = http
             .post(format!("{base}/api/v1/gateway/confirm"))
             .header("cookie", cookie("admin-tok"))
+            .header("content-type", "application/json")
             .send()
             .await
             .unwrap();
@@ -664,6 +690,15 @@ mod tests {
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["error"], "no_pending_transaction");
         assert_eq!(v["actor"], "admin");
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/ddns/update"))
+            .header("cookie", cookie("admin-tok"))
+            .header("content-type", "text/plain")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 415, "originless form writes must be refused");
 
         // Paths outside the allow-list never reach the gateway.
         let r = http
