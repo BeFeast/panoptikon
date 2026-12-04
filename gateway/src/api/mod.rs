@@ -698,8 +698,24 @@ struct ExportQuery {
 }
 
 async fn exports(State(st): S, Query(q): Query<ExportQuery>) -> ApiResult {
-    st.synced().await?;
-    Ok(Json(json!({"exports": st.store().confirmed_exports(q.after_generation.unwrap_or(0), bounded_limit(q.limit)?)?})).into_response())
+    let page = st
+        .helper
+        .call(Request::ExportPage {
+            after: q.after_generation.unwrap_or(0),
+            limit: bounded_limit(q.limit)?,
+        })
+        .await?;
+    let generations: Vec<u64> =
+        serde_json::from_value(page).map_err(|e| StoreError::internal(e.into()))?;
+    let store = st.store();
+    let exports = blocking(move || {
+        generations
+            .into_iter()
+            .map(|n| store.load_export(n))
+            .collect::<anyhow::Result<Vec<_>>>()
+    })
+    .await??;
+    Ok(Json(json!({"exports": exports})).into_response())
 }
 
 #[derive(Deserialize)]

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use panoptikon_gw::api::{self, AppState, Priv};
+use panoptikon_gw::apply;
 use panoptikon_gw::import::{import_pfsense, ImportOptions};
 use panoptikon_gw::model::DesiredState;
 use panoptikon_gw::overlay::{self, Overlay};
@@ -151,6 +152,83 @@ async fn json_of(r: reqwest::Response) -> (u16, Value) {
     let code = r.status().as_u16();
     let v = r.json::<Value>().await.unwrap_or(Value::Null);
     (code, v)
+}
+
+fn protocol_lock(root: &Path) -> std::fs::File {
+    let path = root.join(store::STORE_REL).join("protocol.lock");
+    let lock = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+async fn submit_configuration(c: &reqwest::Client, server: &Server, key: &str) -> Value {
+    let r = c
+        .get(format!("{}/desired-state", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let tag = r.headers()["etag"].clone();
+    let mut state: Value = r.json().await.unwrap();
+    state["dns"]["host_overrides"][0]["description"] = json!(key);
+    let (status, change) = json_of(
+        c.post(format!("{}/changes", server.base))
+            .header("Idempotency-Key", key)
+            .header("If-Match", tag)
+            .json(&json!({"operation": "apply_desired_state", "state": state}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 202, "{change}");
+    // The accepted response is durable before installation finishes.
+    drop(protocol_lock(&server.root));
+    assert!(apply::read_state(&server.root).unwrap().applied);
+    change
+}
+
+async fn decision(
+    c: &reqwest::Client,
+    server: &Server,
+    id: &str,
+    verb: &str,
+    key: &str,
+) -> (u16, Value) {
+    json_of(
+        c.post(format!("{}/changes/{id}/{verb}", server.base))
+            .header("Idempotency-Key", key)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+async fn export_ids(c: &reqwest::Client, server: &Server, after: u64, limit: usize) -> Vec<u64> {
+    let (status, page) = json_of(
+        c.get(format!(
+            "{}/exports?after_generation={after}&limit={limit}",
+            server.base
+        ))
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    page["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|snapshot| snapshot["generation"].as_u64().unwrap())
+        .collect()
+}
+
+fn update_apply_state(root: &Path, update: impl FnOnce(&mut apply::State)) {
+    let mut state = apply::read_state(root).unwrap();
+    update(&mut state);
+    std::fs::write(root.join(apply::STATE), serde_json::to_vec(&state).unwrap()).unwrap();
 }
 
 fn dnsmasq(root: &Path) -> String {
@@ -604,6 +682,26 @@ async fn change_retry_confirm_and_export_share_the_apply_generation() {
     assert_eq!(confirmed["status"], "confirmed");
     let (_, decision_replay) = json_of(decide().send().await.unwrap()).await;
     assert_eq!(decision_replay, confirmed);
+    let (http, conflict) = decision(&c, &server, id, "confirm", "different-confirm-key").await;
+    assert_eq!(http, 409, "{conflict}");
+    assert_eq!(conflict["code"], "transaction_decided");
+
+    // Simulate a crash after committing the generation but before the
+    // decision receipt was published. Replay must recover the committed result.
+    let principal = serde_json::to_vec(&(CN, None::<&str>, "decision-change-key-01")).unwrap();
+    let receipt_id = panoptikon_gw::import::sha256_hex(&principal);
+    let receipt_path = root
+        .join(store::STORE_REL)
+        .join("receipts")
+        .join(format!("chg-{receipt_id}.json"));
+    let mut receipt: Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    receipt["reply"] = Value::Null;
+    std::fs::write(receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let (http, recovered) = json_of(decide().send().await.unwrap()).await;
+    assert_eq!(http, 200, "{recovered}");
+    assert_eq!(recovered["status"], "confirmed");
+    assert_eq!(recovered["generation"], n);
     let old_submission = submit(&body).send().await.unwrap();
     assert!(!old_submission
         .headers()
@@ -672,22 +770,19 @@ async fn expired_generation_reverts_and_is_never_exported() {
     let old = Store::new(&root).current_generation().unwrap();
     let s = start(&root, &pki.server).await;
     let c = client(&pki.server, Some(&pki.client));
-    let base = &s.base;
-    let r = c.get(format!("{base}/desired-state")).send().await.unwrap();
-    let tag = r.headers()["etag"].clone();
-    let mut state: Value = r.json().await.unwrap();
-    state["dns"]["host_overrides"][0]["description"] = json!("Unconfirmed");
-    let (http, response) = json_of(
-        c.post(format!("{base}/changes"))
-            .header("Idempotency-Key", "timeout-change-key-01")
-            .header("If-Match", tag)
-            .json(&json!({"operation":"apply_desired_state", "confirm_timeout_seconds":10, "state":state}))
-            .send().await.unwrap()
-    ).await;
-    assert_eq!(http, 202, "{response}");
+    let response = submit_configuration(&c, &s, "timeout-change-key-01").await;
     let id = response["id"].as_str().unwrap();
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    let (http, change) = json_of(c.get(format!("{base}/changes/{id}")).send().await.unwrap()).await;
+    update_apply_state(&root, |state| state.deadline = Some(apply::uptime() - 1.0));
+    let (http, conflict) = decision(&c, &s, id, "confirm", "expired-confirm-key").await;
+    assert_eq!(http, 409, "{conflict}");
+    assert_eq!(conflict["code"], "transaction_decided");
+    let (http, change) = json_of(
+        c.get(format!("{}/changes/{id}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(http, 200, "{change}");
     assert_eq!(change["status"], "rolled_back");
     assert_eq!(panoptikon_gw::apply::active_gen(&root), Some(old));
@@ -695,4 +790,164 @@ async fn expired_generation_reverts_and_is_never_exported() {
         .confirmed_exports(old, 10)
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_replays_and_recovers_an_interrupted_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let old = Store::new(&root).current_generation().unwrap();
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+
+    let submitted = submit_configuration(&c, &s, "ordinary-rollback-change").await;
+    let id = submitted["id"].as_str().unwrap();
+    let rolled_back = decision(&c, &s, id, "rollback", "ordinary-rollback-decision").await;
+    assert_eq!(rolled_back.0, 202, "{rolled_back:?}");
+    assert_eq!(rolled_back.1["status"], "rolled_back");
+    assert_eq!(
+        decision(&c, &s, id, "rollback", "ordinary-rollback-decision").await,
+        rolled_back
+    );
+    assert_eq!(apply::active_gen(&root), Some(old));
+
+    let submitted = submit_configuration(&c, &s, "interrupted-apply-change").await;
+    let id = submitted["id"].as_str().unwrap();
+    let writer = protocol_lock(&root);
+    update_apply_state(&root, |state| state.applied = false);
+    for (verb, key) in [
+        ("confirm", "interrupt-confirm-key"),
+        ("rollback", "interrupt-rollback-key"),
+    ] {
+        let (http, busy) = decision(&c, &s, id, verb, key).await;
+        assert_eq!(http, 409, "{busy}");
+        assert_eq!(busy["code"], "change_in_progress");
+        assert_eq!(busy["retryable"], true);
+    }
+    drop(writer);
+    // The helper disappeared without marking the generation fully applied.
+    let (http, conflict) = decision(&c, &s, id, "confirm", "interrupt-confirm-key").await;
+    assert_eq!(http, 409, "{conflict}");
+    assert_eq!(conflict["code"], "change_in_progress");
+    let (http, rolled_back) = decision(&c, &s, id, "rollback", "interrupt-rollback-key").await;
+    assert_eq!(http, 202, "{rolled_back}");
+    assert_eq!(rolled_back["status"], "rolled_back");
+    assert_eq!(apply::active_gen(&root), Some(old));
+    assert!(export_ids(&c, &s, old, 2).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn api_cannot_decide_a_local_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut state = bootstrap(&root);
+    state.dns.host_overrides[0].description = Some("Local change".into());
+    let applied = cli_apply(&root, state).unwrap();
+    let id = format!("local-{}", applied.generation);
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    for (verb, key) in [
+        ("confirm", "local-confirm-attempt"),
+        ("rollback", "local-rollback-attempt"),
+    ] {
+        let (http, conflict) = decision(&c, &s, &id, verb, key).await;
+        assert_eq!(http, 409, "{conflict}");
+        assert_eq!(conflict["code"], "local_transaction");
+    }
+    assert_eq!(
+        apply::read_state(&root).unwrap().pending,
+        Some(applied.generation)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirm_replay_succeeds_through_export_failure_and_cursor_keeps_every_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let old = Store::new(&root).current_generation().unwrap();
+    let export_dir = root.join(store::STORE_REL).join("exports");
+    let saved_exports = export_dir.with_extension("saved");
+    std::fs::rename(&export_dir, &saved_exports).unwrap();
+    std::fs::write(&export_dir, b"export sink unavailable").unwrap();
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+
+    let first = submit_configuration(&c, &s, "first-export-test-change").await;
+    let id = first["id"].as_str().unwrap();
+    let generation = first["generation"].as_u64().unwrap();
+    let confirmed = decision(&c, &s, id, "confirm", "first-export-test-confirm").await;
+    assert_eq!(confirmed.0, 200, "{confirmed:?}");
+    assert_eq!(confirmed.1["status"], "confirmed");
+    assert_eq!(Store::new(&root).current_generation(), Some(generation));
+    assert_eq!(
+        decision(&c, &s, id, "confirm", "first-export-test-confirm").await,
+        confirmed
+    );
+    let (http, unavailable) = json_of(
+        c.get(format!("{}/exports?after_generation={old}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 503, "{unavailable}");
+    assert_eq!(unavailable["retryable"], true);
+
+    std::fs::remove_file(&export_dir).unwrap();
+    std::fs::rename(&saved_exports, &export_dir).unwrap();
+    let second = submit_configuration(&c, &s, "second-export-test-change").await;
+    let newest = second["generation"].as_u64().unwrap();
+    let (http, latest) = decision(
+        &c,
+        &s,
+        second["id"].as_str().unwrap(),
+        "confirm",
+        "second-export-test-confirm",
+    )
+    .await;
+    assert_eq!(http, 200, "{latest}");
+    assert!(!export_dir.join(format!("{generation}.json")).exists());
+    assert_eq!(export_ids(&c, &s, 0, 1).await, vec![old]);
+    assert_eq!(export_ids(&c, &s, old, 1).await, vec![generation]);
+    assert_eq!(export_ids(&c, &s, generation, 1).await, vec![newest]);
+    assert!(export_ids(&c, &s, newest, 1).await.is_empty());
+    assert_eq!(export_ids(&c, &s, old, 10).await, vec![generation, newest]);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exports_created_before_the_api_group_are_reshared() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let generation = Store::new(&root).current_generation().unwrap();
+    let export = root
+        .join(store::STORE_REL)
+        .join("exports")
+        .join(format!("{generation}.json"));
+    let group = root.join("etc/group");
+    assert!(!group.exists());
+    let gid = std::fs::metadata(&export).unwrap().gid();
+    std::fs::set_permissions(&export, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        &group,
+        format!("{}:x:{gid}:\n", panoptikon_gw::render::API_USER),
+    )
+    .unwrap();
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    assert_eq!(export_ids(&c, &s, 0, 10).await, vec![generation]);
+    assert_eq!(std::fs::metadata(&export).unwrap().mode() & 0o777, 0o640);
 }

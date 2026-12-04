@@ -210,6 +210,9 @@ paths:
         whether restoration finished or failed. The armed deadline rollback
         follows the same outcome rules. A stale decision cannot affect
         another generation, and a local recovery change cannot be decided remotely.
+        A change interrupted after rollback was armed may also be rolled back
+        before the deadline. A decision submitted during a running apply can
+        be retried with the same key after the apply releases its lock.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/Actor'
@@ -275,10 +278,10 @@ paths:
       operationId: listConfirmedExports
       summary: Read the confirmed desired-state snapshots queued for an external mirror.
       description: |
-        Acceptance of confirm durably publishes one immutable, redacted
-        snapshot per generation. The feed is independent of the retention
-        of rendered trees. A consumer advances its cursor only after saving
-        the copy. Retrying a page does not create a new export.
+        Confirm durably queues one immutable, redacted snapshot per generation.
+        The Gateway retries a publication failure before serving a page that
+        contains the generation. The feed is independent of the retention of
+        rendered trees. A consumer advances its cursor only after saving the copy.
       parameters:
         - name: after_generation
           in: query
@@ -905,13 +908,12 @@ components:
         - incompatible_contract
         - operation_unsupported
         - idempotency_conflict
-        - idempotency_in_progress
+        - change_in_progress
         - transaction_pending
         - transaction_decided
         - no_pending_transaction
         - transaction_mismatch
         - local_transaction
-        - deadline_expired
         - state_out_of_sync
         - etag_mismatch
         - json_required

@@ -42,6 +42,10 @@ pub const RESTARTABLE: &[&str] = &[
 pub enum Request {
     /// Resolve a decided transaction (cheap; called by readers).
     Sync,
+    ExportPage {
+        after: u64,
+        limit: usize,
+    },
     SubmitChange {
         request: ChangeRequest,
         if_match: Option<String>,
@@ -129,6 +133,9 @@ pub fn handle(root: &Path, req: Request) -> Response {
         Request::Sync => store
             .sync_locked()
             .map_err(StoreError::internal)
+            .and_then(to_value),
+        Request::ExportPage { after, limit } => store
+            .prepare_export_page(after, limit.clamp(1, 500))
             .and_then(to_value),
         Request::SubmitChange {
             request,

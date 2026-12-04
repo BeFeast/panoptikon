@@ -1820,7 +1820,7 @@ fn priv_socket() -> String {
 /// /home and /boot read-only.
 fn priv_service() -> String {
     format!(
-        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway privileged helper (one request)\n# A failed instance (client gone mid-request) is unloaded, not left failed.\nCollectMode=inactive-or-failed\n\n[Service]\nType=oneshot\nExecStart={GW_BINARY} _priv\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nTimeoutStartSec=120\nProtectSystem=yes\nReadWritePaths=-/usr/local/lib/panoptikon-gw\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nNoNewPrivileges=yes\nRestrictNamespaces=yes\nRestrictRealtime=yes\nLockPersonality=yes\nSystemCallArchitectures=native\nUMask=0022\n"
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway privileged helper (one request)\n# A failed instance (client gone mid-request) is unloaded, not left failed.\nCollectMode=inactive-or-failed\n\n[Service]\nType=oneshot\nExecStart={GW_BINARY} _priv\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nTimeoutStartSec=15min\nProtectSystem=yes\nReadWritePaths=-/usr/local/lib/panoptikon-gw\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nNoNewPrivileges=yes\nRestrictNamespaces=yes\nRestrictRealtime=yes\nLockPersonality=yes\nSystemCallArchitectures=native\nUMask=0022\n"
     )
 }
 

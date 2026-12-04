@@ -104,7 +104,7 @@ pub fn error_body(error: &StoreError) -> Value {
         "message": error.message,
         "details": error.details,
         "source": "gateway",
-        "retryable": matches!(error.error.as_str(), "timeout" | "unavailable" | "idempotency_in_progress" | "transaction_pending"),
+        "retryable": matches!(error.error.as_str(), "timeout" | "unavailable" | "change_in_progress"),
         "request_id": id
     })
 }
@@ -139,8 +139,8 @@ fn lock(store: &Store) -> SResult<File> {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::new(
             409,
-            "idempotency_in_progress",
-            "A request is already being processed. Retry with the same key.",
+            "change_in_progress",
+            "A gateway write is already in progress.",
         )),
         Err(std::fs::TryLockError::Error(e)) => Err(StoreError::internal(e.into())),
     }
@@ -395,6 +395,7 @@ fn once(
     caller: &store::Caller,
     key: &str,
     fingerprint: Value,
+    retry_decision: bool,
     execute: impl FnOnce(&str, bool) -> SResult<Reply>,
 ) -> SResult<Value> {
     let id = key_id(caller, key)?;
@@ -426,7 +427,17 @@ fn once(
         )?;
         false
     };
-    let result = execute(&id, replay).unwrap_or_else(failure);
+    let result = match execute(&id, replay) {
+        Ok(reply) => reply,
+        // A decision may have committed before the helper lost its reply.
+        // Keep the intent and reconcile it on replay.
+        Err(error)
+            if retry_decision && (error.status >= 500 || error.error == "change_in_progress") =>
+        {
+            return Err(error);
+        }
+        Err(error) => failure(error),
+    };
     let reply = load_receipt(store, &id)?
         .and_then(|entry| entry.reply)
         .unwrap_or(result);
@@ -449,7 +460,7 @@ pub fn submit(
     caller: &store::Caller,
 ) -> SResult<Value> {
     let fingerprint = submit_fingerprint(&request, &tag);
-    once(store, caller, key, fingerprint, |id, replay| {
+    once(store, caller, key, fingerprint, false, |id, replay| {
         if replay {
             store.sync_locked()?;
             let mut change = get(store, id)?;
@@ -596,7 +607,7 @@ pub fn decide(
     } else {
         "rollbackChange"
     };
-    once(store, caller, key, json!([op, id]), |_, replay| {
+    once(store, caller, key, json!([op, id]), true, |_, replay| {
         store.sync_locked()?;
         let mut change = get(store, id)?;
         if change["decision_scope"] == "local" {
@@ -611,14 +622,28 @@ pub fn decide(
         } else {
             "rolled_back"
         };
-        if change["status"] != "pending" && !(replay && change["status"] == wanted) {
+        let status = change["status"].as_str();
+        // The protocol lock excludes an active submit helper. An applying
+        // generation can therefore be rolled back here after it lost its helper.
+        let can_decide = status == Some("pending")
+            || (decision == Decision::Rollback
+                && status == Some("applying")
+                && change["generation"].is_u64());
+        if !can_decide && matches!(status, Some("validating" | "applying")) {
+            return Err(StoreError::new(
+                409,
+                "change_in_progress",
+                "The change has not finished applying.",
+            ));
+        }
+        if !(can_decide || replay && status == Some(wanted)) {
             return Err(StoreError::new(
                 409,
                 "transaction_decided",
                 "This change is no longer pending.",
             ));
         }
-        if change["status"] == "pending" {
+        if can_decide {
             let generation = change["generation"]
                 .as_u64()
                 .ok_or_else(|| StoreError::bad_request("No apply generation"))?;

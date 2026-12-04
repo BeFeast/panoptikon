@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -47,6 +47,7 @@ pub const BOOT_OK: &str = "run/panoptikon-gw/boot-ok";
 /// Units recorded in each generation for the boot unit to (re)start.
 const GEN_UNITS: &str = ".units_to_enable.json";
 const GEN_MANIFEST: &str = ".manifest.json";
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct ApplyOptions {
@@ -876,21 +877,41 @@ pub fn restore_actions(
 /// Run actions in order. An action whose program starts with `-` is
 /// optional: its failure is reported but does not stop the others.
 fn run_actions(root: &Path, actions: &[Vec<String>]) -> Result<()> {
+    run_actions_until(root, actions, None)
+}
+
+fn run_actions_until(root: &Path, actions: &[Vec<String>], deadline: Option<f64>) -> Result<()> {
     for a in actions {
         let (optional, prog) = match a[0].strip_prefix('-') {
             Some(p) => (true, p.to_string()),
             None => (false, a[0].clone()),
         };
         let line = format!("{prog} {}", a[1..].join(" "));
+        let timeout = match deadline {
+            Some(deadline) => {
+                let remaining = deadline - uptime();
+                if remaining <= 0.0 {
+                    bail!("the confirmation deadline expired during apply");
+                }
+                Duration::from_secs_f64(remaining).min(ACTION_TIMEOUT)
+            }
+            None => ACTION_TIMEOUT,
+        };
         let ok = if !is_live(root) {
             eprintln!("apply: (root {}) would run: {line}", root.display());
             !root.join(".panoptikon-gw-fail-actions").exists()
         } else {
-            Command::new(&prog)
-                .args(&a[1..])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+            match action_status(&prog, &a[1..], timeout) {
+                Ok(status) if status.success() => true,
+                Ok(status) => {
+                    eprintln!("apply: `{line}` exited with {status}");
+                    false
+                }
+                Err(error) => {
+                    eprintln!("apply: could not run `{line}`: {error}");
+                    false
+                }
+            }
         };
         if !ok {
             if optional {
@@ -903,12 +924,26 @@ fn run_actions(root: &Path, actions: &[Vec<String>]) -> Result<()> {
     Ok(())
 }
 
-fn unit_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
+/// GNU timeout limits the command and its process group, including shell
+/// children. Keep stdout reserved for the helper's JSON response.
+fn action_status(prog: &str, args: &[String], timeout: Duration) -> std::io::Result<ExitStatus> {
+    let seconds = format!("{:.3}s", timeout.as_secs_f64().max(0.001));
+    Command::new("timeout")
+        .args(["--kill-after=2s", "--", &seconds, prog])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+}
+
+fn unit_active(unit: &str) -> bool {
+    action_status(
+        "systemctl",
+        &cmd(&["is-active", "--quiet", unit]),
+        ACTION_TIMEOUT,
+    )
+    .map(|s| s.success())
+    .unwrap_or(false)
 }
 
 // ------------------------------------------------------------------ bootstrap
@@ -1317,7 +1352,14 @@ fn apply_inner(
         return Err(e.context("could not record the candidate; nothing was switched"));
     }
     switch(root, n)?;
-    if let Err(e) = run_actions(root, &actions_for(&changed)) {
+    let activated =
+        run_actions_until(root, &actions_for(&changed), Some(deadline)).and_then(|()| {
+            if uptime() >= deadline {
+                bail!("the confirmation deadline expired during apply");
+            }
+            Ok(())
+        });
+    if let Err(e) = activated {
         eprintln!("apply: {e:#}; rolling back");
         rollback_locked(root, false)?;
         return Err(e.context(format!("generation {n} rolled back")));
@@ -1550,15 +1592,18 @@ pub fn confirm(root: &Path, expected: Option<u64>) -> Result<String> {
         ..State::default()
     };
     write_state(root, &new)?;
-    reconcile_links(root)?;
-    gc(root, &new);
+    match reconcile_links(root) {
+        Ok(()) => gc(root, &new),
+        Err(error) => {
+            eprintln!("apply: generation {n} confirmed; link cleanup needs retry: {error:#}")
+        }
+    }
     if is_live(root) {
-        let _ = Command::new("sh")
-            .args([
-                "-c",
-                &format!("systemctl stop 'panoptikon-gw-apply-deadline-{n}-*.timer' 2>/dev/null"),
-            ])
-            .status();
+        let _ = action_status(
+            "systemctl",
+            &cmd(&["stop", &format!("panoptikon-gw-apply-deadline-{n}-*.timer")]),
+            ACTION_TIMEOUT,
+        );
     }
     Ok(format!("generation {n} confirmed"))
 }
@@ -1633,6 +1678,19 @@ pub fn boot(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_apply_action_is_terminated() {
+        let started = std::time::Instant::now();
+        let status = action_status(
+            "sh",
+            &cmd(&["-c", "sleep 30 & wait"]),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(status.code(), Some(124));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn templates_are_not_part_of_a_generation() {

@@ -342,7 +342,7 @@ pub async fn proxy(
             || headers.get_all(header::IF_MATCH).iter().count() > 1
         {
             return err(
-                StatusCode::PRECONDITION_REQUIRED,
+                StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Use a single Idempotency-Key and If-Match.",
             );

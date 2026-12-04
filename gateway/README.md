@@ -215,15 +215,19 @@ to a group-restricted systemd socket.
   `Location` while the helper continues applying. Before deciding, read the
   change and its steps at that location. Confirm and rollback name the change
   in the URL and use their own keys. Reuse the same key to retry an ambiguous
-  submission or decision.
+  submission or decision. Service actions have bounded run times and apply
+  respects the confirmation deadline. If the helper is interrupted after the
+  rollback is armed, the same change ID can be used to roll back early.
 - A desired-state snapshot and its rendered tree share the apply generation
   number. `GET /status` reports desired, applied and observed state. Fine-grained
   configuration reads describe applied state. `GET /desired-state` supplies
   confirmed state. The Controller forwards `X-Panoptikon-Pending` for the current
   confirmation window.
-- Confirm publishes a redacted snapshot in the durable `GET /exports` feed.
-  A mirror consumer advances `after_generation` after saving the copy. Pending
-  and rolled-back generations never enter that feed.
+- Confirm durably queues a redacted snapshot in the `GET /exports` feed.
+  A publication error leaves confirmation committed. Reading the feed retries
+  missing snapshots in order. A mirror consumer advances `after_generation`
+  after saving the copy. Pending and rolled-back generations never enter that
+  feed.
 
 Bootstrap and recovery still require local access. The automated rollback
 guards and the gateway console remain part of the rollout checklist. A raw

@@ -88,6 +88,8 @@ pub struct GenerationMeta {
     pub change_id: Option<String>,
     #[serde(default)]
     pub deadline: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<u64>,
     pub status: GenStatus,
     pub etag: String,
     #[serde(default)]
@@ -834,23 +836,56 @@ impl Store {
         )
     }
 
-    fn record_export(&self, generation: u64, tag: &str) -> Result<()> {
+    fn record_export(&self, meta: &GenerationMeta) -> Result<()> {
+        let generation = meta.generation;
         let path = self
             .dir()
             .join("exports")
             .join(format!("{generation}.json"));
-        if !path.exists() {
+        if !path.is_file() {
             self.write(
                 &path,
                 &serde_json::to_vec(&serde_json::json!({
                     "generation": generation,
-                    "confirmed_at": now(),
-                    "etag": tag,
+                    "confirmed_at": meta.confirmed_at.unwrap_or(meta.created),
+                    "etag": meta.etag,
                     "state": redact(&self.load_generation(generation)?),
                 }))?,
             )?;
         }
         Ok(())
+    }
+
+    /// The confirmed metadata is the durable export queue. Fill any gap
+    /// before serving a page so a consumer cannot advance past it.
+    pub(crate) fn prepare_export_page(&self, after: u64, limit: usize) -> SResult<Vec<u64>> {
+        let _lock = self.lock()?;
+        self.sync_under_writer_lock()?;
+        let mut remaining = limit;
+        for generation in self.generation_numbers().into_iter().filter(|n| *n > after) {
+            let meta = self.load_meta(generation)?;
+            if meta.status == GenStatus::Confirmed {
+                self.record_export(&meta).map_err(|error| {
+                    eprintln!(
+                        "panoptikon-gw: generation {generation} export needs retry: {error:#}"
+                    );
+                    StoreError::new(
+                        503,
+                        "unavailable",
+                        "The confirmed export is temporarily unavailable.",
+                    )
+                })?;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(self
+            .export_numbers(after)?
+            .into_iter()
+            .take(limit)
+            .collect())
     }
 
     fn record_firewall_observation(&self, generation: u64) {
@@ -871,6 +906,22 @@ impl Store {
     }
 
     pub fn confirmed_exports(&self, after: u64, limit: usize) -> Result<Vec<Value>> {
+        self.export_numbers(after)?
+            .into_iter()
+            .take(limit)
+            .map(|n| self.load_export(n))
+            .collect()
+    }
+
+    pub(crate) fn load_export(&self, generation: u64) -> Result<Value> {
+        let path = self
+            .dir()
+            .join("exports")
+            .join(format!("{generation}.json"));
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    }
+
+    fn export_numbers(&self, after: u64) -> Result<Vec<u64>> {
         let path = self.dir().join("exports");
         let files = match std::fs::read_dir(&path) {
             Ok(files) => files,
@@ -889,14 +940,7 @@ impl Store {
             .filter(|n| *n > after)
             .collect();
         ids.sort_unstable();
-        ids.into_iter()
-            .take(limit)
-            .map(|n| {
-                Ok(serde_json::from_slice(&std::fs::read(
-                    path.join(format!("{n}.json")),
-                )?)?)
-            })
-            .collect()
+        Ok(ids)
     }
 
     fn set_current(&self, n: u64) -> Result<()> {
@@ -925,12 +969,16 @@ impl Store {
     /// group (sysusers.d), so this runs again on every sync.
     #[cfg(unix)]
     fn reshare(&self) {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let Some(gid) = api_gid(&self.root) else {
             return;
         };
         let mut paths = vec![self.root.join(AUDIT_REL)];
-        for d in [self.dir(), self.dir().join("generations")] {
+        for d in [
+            self.dir(),
+            self.dir().join("generations"),
+            self.dir().join("exports"),
+        ] {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 paths.push(e.path());
             }
@@ -939,11 +987,11 @@ impl Store {
             let Ok(m) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if !m.is_file() || m.gid() == gid || p.ends_with("lock") {
+            if !m.is_file() || p.ends_with("lock") {
                 continue;
             }
-            if std::os::unix::fs::lchown(&p, None, Some(gid)).is_ok() {
-                use std::os::unix::fs::PermissionsExt;
+            let group_ok = m.gid() == gid || std::os::unix::fs::lchown(&p, None, Some(gid)).is_ok();
+            if group_ok && m.permissions().mode() & 0o777 != 0o640 {
                 let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640));
             }
         }
@@ -993,9 +1041,15 @@ impl Store {
         m.deadline = Some(p.deadline);
         if n.is_some() && st.confirmed == n {
             m.status = GenStatus::Confirmed;
+            m.confirmed_at.get_or_insert_with(now);
             self.save_meta(&m)?;
-            self.record_export(p.generation, &m.etag)?;
             self.set_current(p.generation)?;
+            if let Err(error) = self.record_export(&m) {
+                eprintln!(
+                    "panoptikon-gw: generation {} export needs retry: {error:#}",
+                    p.generation
+                );
+            }
         } else {
             if let Some(n) = n {
                 if st.restore.is_some() {
@@ -1302,6 +1356,7 @@ impl Store {
                     .clone()
                     .filter(|_| caller.op == "submitChange"),
                 deadline: Some(deadline),
+                confirmed_at: None,
                 status: GenStatus::Pending,
                 etag: new_etag.clone(),
                 summary: summarize(&state_diff),
