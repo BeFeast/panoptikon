@@ -147,6 +147,32 @@ fn bootstrap(root: &Path) -> DesiredState {
     state
 }
 
+/// Id of the pending transaction (`GET /transactions`).
+async fn pending_tx(c: &reqwest::Client, b: &str) -> String {
+    let v: Value = c
+        .get(format!("{b}/transactions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["pending"]["id"].as_str().expect("a pending transaction").to_string()
+}
+
+/// `POST /confirm` or `/rollback` for the pending transaction, by id.
+async fn decide(c: &reqwest::Client, b: &str, what: &str) -> (u16, Value) {
+    let id = pending_tx(c, b).await;
+    json_of(
+        c.post(format!("{b}/{what}"))
+            .json(&json!({ "transaction_id": id }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
 async fn json_of(r: reqwest::Response) -> (u16, Value) {
     let code = r.status().as_u16();
     let v = r.json::<Value>().await.unwrap_or(Value::Null);
@@ -327,14 +353,21 @@ async fn writes_go_through_apply_confirm_and_rollback() {
     assert_eq!(v["generations"][0]["status"], "pending");
 
     // Confirm: generation 2 becomes current.
-    let (code, v) = json_of(c.post(format!("{b}/confirm")).send().await.unwrap()).await;
+    let (code, v) = decide(&c, b, "confirm").await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["status"], "confirmed");
     let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
     assert_eq!(r.headers()["x-panoptikon-generation"], "2");
     let etag2 = r.headers()["etag"].to_str().unwrap().to_string();
     assert_ne!(etag2, etag1);
-    let (code, _) = json_of(c.post(format!("{b}/confirm")).send().await.unwrap()).await;
+    let (code, _) = json_of(
+        c.post(format!("{b}/confirm"))
+            .json(&json!({"transaction_id": "0-0"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(code, 409, "nothing left to confirm");
 
     // Convenience endpoint: duplicate host -> 409, new reservation -> 202.
@@ -370,7 +403,7 @@ async fn writes_go_through_apply_confirm_and_rollback() {
     assert!(dnsmasq(&srv.root).contains("aa:bb:cc:00:09:01"));
 
     // Rollback restores the installed files and keeps generation 2.
-    let (code, v) = json_of(c.post(format!("{b}/rollback")).send().await.unwrap()).await;
+    let (code, v) = decide(&c, b, "rollback").await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["status"], "rolled_back");
     assert_eq!(dnsmasq(&srv.root), before);
@@ -437,7 +470,7 @@ async fn writes_go_through_apply_confirm_and_rollback() {
     )
     .await;
     assert_eq!(code, 202, "{v}");
-    let (code, _) = json_of(c.post(format!("{b}/confirm")).send().await.unwrap()).await;
+    let (code, _) = decide(&c, b, "confirm").await;
     assert_eq!(code, 200);
     let unbound =
         std::fs::read_to_string(srv.root.join("etc/unbound/unbound.conf.d/panoptikon.conf"))
@@ -467,7 +500,7 @@ async fn writes_go_through_apply_confirm_and_rollback() {
     )
     .await;
     assert_eq!(code, 202, "{v}");
-    let (code, _) = json_of(c.post(format!("{b}/confirm")).send().await.unwrap()).await;
+    let (code, _) = decide(&c, b, "confirm").await;
     assert_eq!(code, 200);
     let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
     assert_eq!(r.headers()["etag"].to_str().unwrap(), etag1);
@@ -784,7 +817,7 @@ async fn lab_review_fixes() {
     )
     .await;
     assert_eq!(code, 202);
-    let (code, _) = json_of(c.post(format!("{b}/confirm")).send().await.unwrap()).await;
+    let (code, _) = decide(&c, b, "confirm").await;
     assert_eq!(code, 200);
     let (code, v) = json_of(
         c.put(format!("{b}/dns/zones/apps.example.test"))
@@ -920,4 +953,282 @@ async fn lab_review_fixes() {
     // CLI confirm and rollback are audited.
     let st = Store::new(&root);
     assert!(st.audit_tail(500).iter().any(|r| r.by == "cli:test"));
+}
+
+fn cli() -> Caller {
+    Caller {
+        by: "cli:test".into(),
+        op: "apply_state".into(),
+        ..Default::default()
+    }
+}
+
+fn cli_apply(root: &Path, state: DesiredState) -> Result<store::ApplyOutcome, store::StoreError> {
+    Store::new(root).apply_state(
+        ApplyRequest {
+            state,
+            if_match: None,
+            confirm_timeout: 600,
+            source: ChangeSource::Cli,
+            restored_from: None,
+            enforce_protected: false,
+        },
+        &cli(),
+    )
+}
+
+/// Review r1, findings 2 and 3: remote decisions name the transaction and
+/// never decide a local (CLI) transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_remote_decisions_name_the_transaction_and_skip_local_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+
+    // Finding 3: confirm/rollback need the transaction id.
+    let (code, v) = json_of(
+        c.post(format!("{b}/dhcp/reservations"))
+            .json(&json!({"mac": "aa:bb:cc:00:0a:01", "ip": "10.99.0.93"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202, "{v}");
+    let tx = v["transaction"]["id"].as_str().unwrap().to_string();
+    for what in ["confirm", "rollback"] {
+        let (code, v) = json_of(c.post(format!("{b}/{what}")).send().await.unwrap()).await;
+        assert_eq!(code, 400, "{what} without a transaction id: {v}");
+        let (code, v) = json_of(
+            c.post(format!("{b}/{what}"))
+                .json(&json!({"transaction_id": "1-1"}))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 409, "{what} of another transaction: {v}");
+        assert_eq!(v["error"], "transaction_mismatch");
+    }
+    assert_eq!(pending_tx(&c, b).await, tx, "still pending");
+    let (code, v) = decide(&c, b, "confirm").await;
+    assert_eq!(code, 200, "{v}");
+
+    // Finding 2: a pending CLI transaction is decided locally only.
+    let mut local = base.clone();
+    local.host.as_mut().unwrap().wan_monitor.consecutive = Some(5);
+    let out = cli_apply(&root, local).unwrap();
+    let ltx = out.transaction.unwrap().id;
+    for what in ["confirm", "rollback"] {
+        let (code, v) = decide(&c, b, what).await;
+        assert_eq!(code, 409, "remote {what} of a CLI transaction: {v}");
+        assert_eq!(v["error"], "local_transaction");
+    }
+    assert_eq!(pending_tx(&c, b).await, ltx);
+    Store::new(&root).confirm(&cli()).unwrap();
+}
+
+/// Review r1, finding 6: positional outbound NAT edits need the snapshot ETag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_outbound_edits_need_if_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let (_, out) = json_of(c.get(format!("{b}/nat/outbound")).send().await.unwrap()).await;
+    let m = out["mappings"][0].clone();
+    assert!(m.is_object(), "fixture has an outbound mapping: {out}");
+    for r in [
+        c.put(format!("{b}/nat/outbound/0")).json(&m),
+        c.delete(format!("{b}/nat/outbound/0")),
+        c.put(format!("{b}/nat/outbound")).json(&out),
+        c.post(format!("{b}/nat/outbound")).json(&m),
+    ] {
+        let (code, v) = json_of(r.send().await.unwrap()).await;
+        assert_eq!(code, 428, "{v}");
+        assert_eq!(v["error"], "if_match_required");
+    }
+    assert!(Store::new(&root).pending().is_none());
+}
+
+/// Review r1, finding 7: executable configuration never leaves the gateway,
+/// and a redacted value sent back keeps the stored one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_alert_command_is_redacted_and_preserved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let secret = base
+        .host
+        .as_ref()
+        .unwrap()
+        .wan_monitor
+        .alert_command
+        .clone()
+        .unwrap();
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let r = c.get(format!("{b}/desired-state")).send().await.unwrap();
+    let etag = r.headers()["etag"].to_str().unwrap().to_string();
+    let text = r.text().await.unwrap();
+    assert!(!text.contains(&secret), "alert command leaked");
+    let mut state: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(state["host"]["wan_monitor"]["alert_command"], "<redacted>");
+    let g = c.get(format!("{b}/generations/1")).send().await.unwrap().text().await.unwrap();
+    assert!(!g.contains(&secret), "alert command leaked in generations");
+
+    // The redacted state round-trips: other edits go through.
+    state["dns"]["host_overrides"][0]["description"] = json!("edited remotely");
+    let (code, v) = json_of(
+        c.post(format!("{b}/dry-run")).json(&state).send().await.unwrap(),
+    )
+    .await;
+    assert_eq!(v["valid"], true, "{code} {v}");
+    let (code, v) = json_of(
+        c.put(format!("{b}/desired-state"))
+            .header("If-Match", &etag)
+            .json(&state)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 202, "{v}");
+    assert!(!v.to_string().contains(&secret));
+    let (code, _) = decide(&c, b, "confirm").await;
+    assert_eq!(code, 200);
+    let (_, cur) = Store::new(&root).current().unwrap().unwrap();
+    assert_eq!(
+        cur.host.unwrap().wan_monitor.alert_command.as_deref(),
+        Some(secret.as_str()),
+        "stored command kept"
+    );
+
+    // A local change of the command does not reach remote diff views.
+    let mut local = Store::new(&root).current().unwrap().unwrap().1;
+    local.host.as_mut().unwrap().wan_monitor.alert_command =
+        Some("curl -s https://hooks.example.test/T0K3N".into());
+    cli_apply(&root, local).unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+    for path in ["audit?lines=200", "transactions"] {
+        let t = c.get(format!("{b}/{path}")).send().await.unwrap().text().await.unwrap();
+        assert!(!t.contains("T0K3N"), "{path} leaks the command");
+        assert!(!t.contains(&secret), "{path} leaks the old command");
+    }
+}
+
+/// Review r1, non-blocking: refusal audit follows the contract (only GET and
+/// HEAD are reads; only the real dry-run and diagnostics routes are exempt),
+/// and the delegated actor is recorded losslessly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_refusal_audit_coverage_and_actor_encoding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let b = &srv.base;
+    let r = c
+        .request(reqwest::Method::OPTIONS, format!("{b}/dns/hosts"))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_client_error());
+    let (code, _) = json_of(c.post(format!("{b}/nope/dry-run")).send().await.unwrap()).await;
+    assert_eq!(code, 404);
+    let (code, _) = json_of(c.post(format!("{b}/diag/nope")).send().await.unwrap()).await;
+    assert_eq!(code, 404);
+    let (code, _) = json_of(
+        c.post(format!("{b}/dns/hosts"))
+            .header("X-Panoptikon-Actor", "J%C3%BCrgen")
+            .body("{broken")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 400);
+    let recs = Store::new(&root).audit_tail(200);
+    let has = |op: &str| recs.iter().any(|r| r.op == op);
+    assert!(has("OPTIONS /api/v1/dns/hosts"), "{recs:?}");
+    assert!(has("POST /api/v1/nope/dry-run"), "{recs:?}");
+    assert!(has("POST /api/v1/diag/nope"), "{recs:?}");
+    assert!(
+        recs.iter().any(|r| r.actor.as_deref() == Some("Jürgen")),
+        "{recs:?}"
+    );
+}
+
+/// Review r1, finding 4: reader reconciliation runs under the store lock.
+#[test]
+fn r1_sync_waits_for_the_store_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let mut next = base.clone();
+    next.dns.host_overrides[0].description = Some("pending".into());
+    cli_apply(&root, next).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(store::STORE_REL).join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r2 = root.clone();
+    std::thread::spawn(move || {
+        let resp = panoptikon_gw::privileged::handle(&r2, panoptikon_gw::privileged::Request::Sync);
+        tx.send(resp.ok).unwrap();
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "sync ran while another process held the store lock"
+    );
+    drop(lock);
+    assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+}
+
+/// Review r1, finding 5: when the pending record cannot be written after the
+/// install, that exact transaction is rolled back at once.
+#[test]
+fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let before = dnsmasq(&root);
+    // pending.json cannot be created: a non-empty directory is in its way.
+    let blocker = root.join(store::STORE_REL).join("pending.json");
+    std::fs::create_dir_all(blocker.join("x")).unwrap();
+    let mut next = base.clone();
+    next.dhcp.as_mut().unwrap().reservations.push(panoptikon_gw::model::Reservation {
+        mac: "aa:bb:cc:00:0b:01".into(),
+        ip: "10.99.0.94".parse().unwrap(),
+        hostname: None,
+        description: None,
+        default_lease_secs: None,
+        max_lease_secs: None,
+        from_overlay: false,
+    });
+    let e = cli_apply(&root, next).unwrap_err();
+    assert_eq!(e.status, 502, "{e}");
+    assert_eq!(dnsmasq(&root), before, "the installed change was rolled back");
+    let (tx, st) = panoptikon_gw::apply::latest(&root).unwrap();
+    assert_eq!(st, panoptikon_gw::apply::TxState::RolledBack, "{}", tx.id);
 }
