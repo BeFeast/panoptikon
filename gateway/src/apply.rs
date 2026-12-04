@@ -791,3 +791,39 @@ mod tests {
         );
     }
 }
+
+/// Review r2 of #945, finding 1: decisions name their transaction down to
+/// the apply layer; a different current transaction is never decided.
+#[cfg(test)]
+mod named_decision_tests {
+    use super::*;
+
+    #[test]
+    fn confirm_and_rollback_refuse_another_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("x.conf"), "x\n").unwrap();
+        std::fs::write(
+            tree.join("MANIFEST.json"),
+            r#"{"files":[{"path":"x.conf","mode":"0644"}]}"#,
+        )
+        .unwrap();
+        let opts = ApplyOptions {
+            root: root.clone(),
+            confirm_timeout: 60,
+            foreground: false,
+            no_guards: true,
+        };
+        let ApplyResult::Armed(id) = apply(&tree, &opts).unwrap() else {
+            panic!("not armed");
+        };
+        assert!(confirm_id(&root, Some("0-other")).is_err());
+        assert!(request_rollback_id(&root, Some("0-other"), Duration::from_secs(1)).is_err());
+        assert_eq!(tx_state(&root, &id), TxState::Pending);
+        confirm_id(&root, Some(&id)).unwrap();
+        assert_eq!(tx_state(&root, &id), TxState::Confirmed);
+    }
+}

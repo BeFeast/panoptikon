@@ -683,3 +683,59 @@ mod actor_tests {
         assert_eq!(super::encode_actor("Jürgen K"), "J%C3%BCrgen%20K");
     }
 }
+
+/// Review r2 of #945, finding 3: the typed decision methods send the
+/// transaction id the gateway requires.
+#[cfg(test)]
+mod decision_body_tests {
+    use super::*;
+
+    async fn mock() -> String {
+        use axum::routing::post;
+        async fn decide(uri: axum::http::Uri, body: Bytes) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            match v["transaction_id"].as_str() {
+                Some(id) => axum::Json(serde_json::json!({
+                    "transaction_id": id,
+                    "generation": 2,
+                    "status": if uri.path().ends_with("confirm") { "confirmed" } else { "rolled_back" },
+                }))
+                .into_response(),
+                None => (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({"error": "bad_request", "message": "transaction_id"})),
+                )
+                    .into_response(),
+            }
+        }
+        let app = axum::Router::new()
+            .route("/api/v1/confirm", post(decide))
+            .route("/api/v1/rollback", post(decide));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn confirm_and_rollback_send_the_transaction_id() {
+        let base = mock().await;
+        let c = GatewayClient::build(&GatewaySettings {
+            base_url: base,
+            client_cert_path: None,
+            client_key_path: None,
+            ca_cert_path: None,
+        })
+        .unwrap();
+        let out = c.confirm("1700000000-42", None).await.unwrap();
+        assert_eq!(out.transaction_id, "1700000000-42");
+        assert_eq!(out.status, "confirmed");
+        let out = c
+            .rollback("1700000000-43", Some("alice".into()))
+            .await
+            .unwrap();
+        assert_eq!(out.transaction_id, "1700000000-43");
+        assert_eq!(out.status, "rolled_back");
+    }
+}
