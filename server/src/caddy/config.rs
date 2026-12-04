@@ -22,6 +22,9 @@ use std::net::{IpAddr, SocketAddr};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+pub use super::routes::ProxyHostRow;
+use super::routes::{host_route, validate_host};
+
 /// Server names inside `apps.http.servers`. They match the production
 /// bootstrap so a first push does not rename anything.
 pub const GATE_SERVER: &str = "admin-gate";
@@ -44,17 +47,6 @@ pub const PRIVATE_TLDS: &[&str] = &[
     "test",
     "invalid",
 ];
-
-/// One enabled proxy host, as loaded from `caddy_proxy_hosts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyHostRow {
-    pub id: String,
-    pub domain: String,
-    pub forward_host: String,
-    pub forward_port: u16,
-    pub forward_scheme: String,
-    pub tls_enabled: bool,
-}
 
 /// Everything the generator needs. Built by `api::caddy` from the settings
 /// table; kept free of DB/HTTP types so it can be unit-tested.
@@ -308,53 +300,6 @@ fn validate_gate(input: &CaddyConfigInput) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_host(h: &ProxyHostRow) -> Result<(), ConfigError> {
-    let err = |reason: &str| ConfigError::Host {
-        domain: h.domain.clone(),
-        reason: reason.to_string(),
-    };
-    if !valid_hostname(&norm(&h.domain)) {
-        return Err(err("domain is not a valid hostname"));
-    }
-    if h.forward_host.trim().is_empty() || h.forward_host.contains(['/', ' ']) {
-        return Err(err("forward host must be a bare host or IP"));
-    }
-    if h.forward_port == 0 {
-        return Err(err("forward port must be 1-65535"));
-    }
-    if h.forward_scheme != "http" && h.forward_scheme != "https" {
-        return Err(err("forward scheme must be http or https"));
-    }
-    Ok(())
-}
-
-fn dial(host: &str, port: u16) -> String {
-    match host.trim().parse::<IpAddr>() {
-        Ok(ip) => SocketAddr::new(ip, port).to_string(),
-        Err(_) => format!("{}:{port}", host.trim()),
-    }
-}
-
-/// The `reverse_proxy` handler for a host's default upstream.
-fn reverse_proxy(h: &ProxyHostRow) -> Value {
-    let mut rp = json!({
-        "handler": "reverse_proxy",
-        "upstreams": [{ "dial": dial(&h.forward_host, h.forward_port) }],
-    });
-    if h.forward_scheme == "https" {
-        rp["transport"] = json!({ "protocol": "http", "tls": {} });
-    }
-    rp
-}
-
-fn host_route(hosts: Vec<String>, h: &ProxyHostRow) -> Value {
-    json!({
-        "match": [{ "host": hosts }],
-        "handle": [reverse_proxy(h)],
-        "terminal": true,
-    })
-}
-
 /// Routes with a wildcard host go last so a `terminal` wildcard never shadows
 /// an exact name; inside each group the order is by first host.
 fn sort_routes(routes: &mut [(Vec<String>, Value)]) {
@@ -469,26 +414,41 @@ pub fn build_caddy_config(input: &CaddyConfigInput) -> Result<Value, ConfigError
     for h in &hosts {
         validate_host(h)?;
         let domain = norm(&h.domain);
-        claim(&domain, &domain)?;
+        let mut names = vec![domain.clone()];
+        for a in &h.aliases {
+            let a = norm(a);
+            if !names.contains(&a) {
+                names.push(a);
+            }
+        }
+        for n in &names {
+            claim(n, &domain)?;
+        }
         let lane = lane_alias(&domain, &input.lane_zone);
         if let Some(ref l) = lane {
             claim(l, &domain)?;
         }
 
         if h.tls_enabled {
-            let mut names = vec![domain.clone()];
-            if is_private_tld(&domain) {
-                internal_names.insert(domain.clone());
-            } else {
-                acme_names.push(domain.clone());
+            for n in &names {
+                if is_private_tld(n) {
+                    internal_names.insert(n.clone());
+                } else {
+                    acme_names.push(n.clone());
+                }
             }
+            if h.http_also {
+                // NPM `ssl_forced = false`: plain HTTP is served as well.
+                http_routes.push((names.clone(), host_route(names.clone(), h)));
+            }
+            let mut tls_names = names;
             if let Some(l) = lane {
                 acme_names.push(l.clone());
-                names.push(l);
+                tls_names.push(l);
             }
-            tls_routes.push((names.clone(), host_route(names, h)));
+            tls_routes.push((tls_names.clone(), host_route(tls_names, h)));
         } else {
-            http_routes.push((vec![domain.clone()], host_route(vec![domain.clone()], h)));
+            http_routes.push((names.clone(), host_route(names, h)));
             if let Some(l) = lane {
                 // The lane is always TLS, so a plain-HTTP host can be checked
                 // through Caddy before its canonical name moves.
@@ -662,6 +622,7 @@ mod tests {
             forward_port: 24010,
             forward_scheme: "http".into(),
             tls_enabled: tls,
+            ..Default::default()
         }
     }
 

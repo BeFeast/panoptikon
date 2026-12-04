@@ -78,6 +78,9 @@ import {
 import { CaddySettingsCard } from "@/components/caddy/CaddySettingsCard";
 import { CaddySyncStatusBadge } from "@/components/caddy/CaddySyncStatusBadge";
 import { CaddyPlanDialog } from "@/components/caddy/CaddyPlanDialog";
+import { NpmImportDialog } from "@/components/caddy/NpmImportDialog";
+import { Textarea } from "@/components/ui/textarea";
+import { hostToRequest } from "@/lib/types";
 import type { CaddyProxyHost, CaddyStatus } from "@/lib/types";
 import { toast } from "sonner";
 
@@ -93,6 +96,7 @@ export default function CaddyPage() {
   const [syncing, setSyncing] = useState(false);
   const [testing, setTesting] = useState(false);
   const [showPlan, setShowPlan] = useState(false);
+  const [showImport, setShowImport] = useState(false);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -279,6 +283,13 @@ export default function CaddyPage() {
                 Review the generated config against what Caddy runs, then push it atomically
               </TooltipContent>
             </Tooltip>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setShowImport(true)}
+            >
+              Import from NPM
+            </Button>
             <Button size="sm" onClick={() => setShowAdd(true)}>
               <Plus className="mr-1.5 h-3.5 w-3.5" />
               Add Host
@@ -369,6 +380,7 @@ export default function CaddyPage() {
                         >
                           {host.domain}
                         </a>
+                        <HostBadges host={host} />
                       </TableCell>
                       <TableCell className="text-mesh-text-dim">
                         {host.forward_scheme}://{host.forward_host}:
@@ -433,6 +445,12 @@ export default function CaddyPage() {
           onSaved={handleSaved}
         />
 
+        <NpmImportDialog
+          open={showImport}
+          onOpenChange={setShowImport}
+          onImported={load}
+        />
+
         <CaddyPlanDialog
           open={showPlan}
           onOpenChange={setShowPlan}
@@ -475,6 +493,62 @@ export default function CaddyPage() {
   );
 }
 
+// ─── Row badges ─────────────────────────────────────────────
+
+function HostBadges({ host }: { host: CaddyProxyHost }) {
+  const paths = host.path_routes.length;
+  const aliases = host.aliases.length;
+  const cls = "ml-1.5 px-1.5 py-0 text-[10px]";
+  return (
+    <span className="ml-1 inline-flex flex-wrap gap-0.5 align-middle">
+      {aliases > 0 && (
+        <Badge variant="outline" data-testid="badge-aliases" className={cls}>
+          {aliases === 1 ? "+1 alias" : `+${aliases} aliases`}
+        </Badge>
+      )}
+      {paths > 0 && (
+        <Badge variant="outline" data-testid="badge-paths" className={cls}>
+          {paths === 1 ? "1 path" : `${paths} paths`}
+        </Badge>
+      )}
+      {host.fallback_upstream && (
+        <Badge variant="outline" data-testid="badge-fallback" className={cls}>
+          fallback
+        </Badge>
+      )}
+      {host.hsts && (
+        <Badge variant="outline" data-testid="badge-hsts" className={cls}>
+          HSTS
+        </Badge>
+      )}
+      {host.forward_scheme === "https" && host.upstream_tls_insecure && (
+        <Badge variant="outline" data-testid="badge-insecure-upstream" className={cls}>
+          insecure upstream
+        </Badge>
+      )}
+      {host.kind === "redirect" && (
+        <Badge variant="outline" data-testid="badge-redirect" className={cls}>
+          redirect
+        </Badge>
+      )}
+      {host.source === "npm-import" && (
+        <Badge variant="outline" data-testid="badge-source-npm" className={cls}>
+          NPM
+        </Badge>
+      )}
+      {host.needs_review && (
+        <Badge
+          variant="outline"
+          data-testid="badge-needs-review"
+          className={`${cls} border-[#fbbf24]/40 text-[#fbbf24]`}
+        >
+          needs review
+        </Badge>
+      )}
+    </span>
+  );
+}
+
 // ─── Add/Edit Form Dialog ───────────────────────────────────
 
 function ProxyHostFormDialog({
@@ -494,6 +568,10 @@ function ProxyHostFormDialog({
   const [forwardPort, setForwardPort] = useState("80");
   const [forwardScheme, setForwardScheme] = useState("http");
   const [tlsEnabled, setTlsEnabled] = useState(false);
+  const [aliases, setAliases] = useState("");
+  const [hsts, setHsts] = useState(false);
+  const [notes, setNotes] = useState("");
+  const [needsReview, setNeedsReview] = useState(false);
   const [loading, setLoading] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -505,12 +583,20 @@ function ProxyHostFormDialog({
         setForwardPort(String(existing.forward_port));
         setForwardScheme(existing.forward_scheme);
         setTlsEnabled(existing.tls_enabled);
+        setAliases(existing.aliases.join(", "));
+        setHsts(existing.hsts);
+        setNotes(existing.notes ?? "");
+        setNeedsReview(existing.needs_review);
       } else {
         setDomain("");
         setForwardHost("");
         setForwardPort("80");
         setForwardScheme("http");
         setTlsEnabled(false);
+        setAliases("");
+        setHsts(false);
+        setNotes("");
+        setNeedsReview(false);
       }
       setFormError(null);
     }
@@ -536,15 +622,27 @@ function ProxyHostFormDialog({
 
     setLoading(true);
     try {
+      // PUT replaces the whole definition: start from the stored host so
+      // fields this dialog does not show are kept.
       const body = {
+        ...(existing ? hostToRequest(existing) : {}),
         domain: domain.trim(),
         forward_host: forwardHost.trim(),
         forward_port: port,
         forward_scheme: forwardScheme,
         tls_enabled: tlsEnabled,
+        aliases: aliases
+          .split(/[\s,]+/)
+          .map((a) => a.trim())
+          .filter(Boolean),
+        hsts,
+        notes: notes.trim() || null,
       };
       if (isEdit) {
-        await updateCaddyProxyHost(existing.id, body);
+        await updateCaddyProxyHost(existing.id, {
+          ...body,
+          ...(existing.source === "npm-import" ? { needs_review: needsReview } : {}),
+        });
         toast.success(`Updated ${body.domain}`);
       } else {
         await createCaddyProxyHost(body);
@@ -645,6 +743,70 @@ function ProxyHostFormDialog({
               Enable TLS (auto HTTPS via Caddy)
             </Label>
           </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="aliases" className="text-xs text-mesh-text-dim">
+              Aliases
+            </Label>
+            <Input
+              id="aliases"
+              value={aliases}
+              onChange={(e) => setAliases(e.target.value)}
+              placeholder="www.app.example.com, app.c.example.com"
+            />
+            <p className="text-[11px] text-mesh-text-mute">
+              Extra hostnames for the same route. `*.` matches exactly one label.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <Switch id="hsts" checked={hsts} onCheckedChange={setHsts} />
+            <Label htmlFor="hsts" className="text-sm text-mesh-text">
+              HSTS (Strict-Transport-Security)
+            </Label>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="notes" className="text-xs text-mesh-text-dim">
+              Notes
+            </Label>
+            <Textarea
+              id="notes"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              rows={3}
+            />
+          </div>
+
+          {existing?.source === "npm-import" && (
+            <div className="space-y-2">
+              {existing.npm_advanced_config && (
+                <pre
+                  data-testid="npm-advanced-config"
+                  className="mesh-card-2 max-h-40 overflow-auto rounded-md p-2 font-mono text-[11px] text-mesh-text-dim"
+                >
+                  {existing.npm_advanced_config}
+                </pre>
+              )}
+              {existing.review_reasons.length > 0 && (
+                <ul className="list-disc pl-4 text-[11px] text-[#fbbf24]">
+                  {existing.review_reasons.map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex items-center gap-3">
+                <Switch
+                  id="needs-review"
+                  checked={needsReview}
+                  onCheckedChange={setNeedsReview}
+                />
+                <Label htmlFor="needs-review" className="text-sm text-mesh-text">
+                  Needs review
+                </Label>
+              </div>
+            </div>
+          )}
 
           {formError && (
             <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">

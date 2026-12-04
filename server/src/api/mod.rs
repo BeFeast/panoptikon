@@ -27,6 +27,8 @@ pub mod audit;
 pub mod auth;
 pub mod caddy;
 pub mod caddy_admin;
+pub mod caddy_history;
+pub mod caddy_import;
 pub mod cloudflare_tunnel;
 pub mod config_backups;
 pub mod dashboard;
@@ -295,6 +297,23 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/adopt-live", post(caddy_admin::adopt_live))
         .route("/caddy/proxy-hosts", get(caddy::list))
         .route("/caddy/proxy-hosts", post(caddy::create))
+        .route("/caddy/proxy-hosts/{id}", get(caddy::get_one))
+        .route("/caddy/proxy-hosts/{id}/history", get(caddy_history::list))
+        .route(
+            "/caddy/proxy-hosts/{id}/history/{rev}/restore",
+            post(caddy_history::restore),
+        )
+        .route("/caddy/access-lists", get(caddy::list_access_lists))
+        .route("/caddy/access-lists", post(caddy::create_access_list))
+        .route("/caddy/access-lists/{id}", put(caddy::update_access_list))
+        .route(
+            "/caddy/access-lists/{id}",
+            delete(caddy::delete_access_list),
+        )
+        .route(
+            "/caddy/import-from-npm",
+            post(caddy_import::import_from_npm),
+        )
         .route("/caddy/proxy-hosts/{id}", put(caddy::update))
         .route("/caddy/proxy-hosts/{id}", delete(caddy::delete))
         .route("/caddy/proxy-hosts/{id}/toggle", post(caddy::toggle))

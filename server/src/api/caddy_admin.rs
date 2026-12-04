@@ -307,26 +307,51 @@ pub(crate) async fn fetch_live_config(
 // ─── Hosts ──────────────────────────────────────────────────
 
 pub(crate) async fn load_enabled_hosts(state: &AppState) -> Result<Vec<ProxyHostRow>, String> {
-    let rows: Vec<(String, String, String, i64, String, i64)> = sqlx::query_as(
-        "SELECT id, domain, forward_host, forward_port, forward_scheme, tls_enabled \
-         FROM caddy_proxy_hosts WHERE enabled = 1 ORDER BY domain",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| format!("failed to load proxy hosts: {e}"))?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, domain, forward_host, forward_port, forward_scheme, tls)| ProxyHostRow {
-                id,
-                domain,
-                forward_host,
-                forward_port: u16::try_from(forward_port).unwrap_or(0),
-                forward_scheme,
-                tls_enabled: tls != 0,
-            },
-        )
-        .collect())
+    super::caddy::load_generator_rows(state).await
+}
+
+/// Would the config still generate with `row` replacing host `id` (or added)?
+/// Only host-level problems are reported (duplicate names, zones the DNS
+/// token does not cover, invalid fields); a gate that is not configured yet
+/// is not the host's fault, so neutral gate values are used for the check.
+pub(crate) async fn check_host_generates(
+    state: &AppState,
+    id: Option<&str>,
+    row: Option<ProxyHostRow>,
+) -> Result<(), AppError> {
+    let s = CaddySettings::load(state).await;
+    let mut rows = load_enabled_hosts(state)
+        .await
+        .map_err(AppError::Internal)?;
+    if let Some(id) = id {
+        rows.retain(|r| r.id != id);
+    }
+    rows.extend(row);
+    let mut input = s.input(rows);
+    input.admin_listen = DEFAULT_ADMIN_LISTEN.into();
+    input.lan_ip = "127.0.0.1".into();
+    input.gate_port = 2019;
+    input.gate_host = String::new();
+    input.allowed_ranges = vec!["127.0.0.1/32".into()];
+    input.admin_user = "check".into();
+    input.admin_password_hash = "$2b$04$check".into();
+    if input.acme_email.trim().is_empty() {
+        input.acme_email = "check@example.invalid".into();
+    }
+    if !valid_token_placeholder(&input.dns_token_placeholder) {
+        input.dns_token_placeholder = DEFAULT_TOKEN_PLACEHOLDER.into();
+    }
+    input.dns_provider = "cloudflare".into();
+    if input.dns_resolvers.is_empty() {
+        input.dns_resolvers = split_list(DEFAULT_RESOLVERS);
+    }
+    match build_caddy_config(&input) {
+        Err(
+            e @ (crate::caddy::ConfigError::Host { .. }
+            | crate::caddy::ConfigError::ZoneNotAllowed(_)),
+        ) => Err(AppError::Validation(e.to_string())),
+        _ => Ok(()),
+    }
 }
 
 // ─── Sync state & errors ────────────────────────────────────

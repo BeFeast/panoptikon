@@ -24,6 +24,9 @@ import type {
   CaddySyncReport,
   CaddyPlan,
   CaddyAdoptResponse,
+  CaddyAccessList,
+  CaddyHostRevision,
+  CaddyNpmImportReport,
   ConfigActionResponse,
   ConfigBackup,
   ConfigBackupListResponse,
@@ -1543,6 +1546,38 @@ export function syncCaddyConfig(body?: {
     method: "POST",
     body: JSON.stringify(body ?? {}),
     // Reads the live config, loads the new one and probes the gate.
+    timeoutMs: 60_000,
+  });
+}
+
+export function fetchCaddyProxyHost(id: string): Promise<CaddyProxyHost> {
+  return apiGet<CaddyProxyHost>(`/api/v1/caddy/proxy-hosts/${id}`);
+}
+
+export function fetchCaddyHostHistory(id: string): Promise<CaddyHostRevision[]> {
+  return apiGet<CaddyHostRevision[]>(`/api/v1/caddy/proxy-hosts/${id}/history`);
+}
+
+export function restoreCaddyHostRevision(
+  id: string,
+  rev: number,
+): Promise<CaddyProxyHost> {
+  return request<CaddyProxyHost>(
+    `/api/v1/caddy/proxy-hosts/${id}/history/${rev}/restore`,
+    { method: "POST", timeoutMs: 60_000 },
+  );
+}
+
+export function fetchCaddyAccessLists(): Promise<CaddyAccessList[]> {
+  return apiGet<CaddyAccessList[]>("/api/v1/caddy/access-lists");
+}
+
+export function importCaddyHostsFromNpm(
+  dryRun: boolean,
+): Promise<CaddyNpmImportReport> {
+  return request<CaddyNpmImportReport>("/api/v1/caddy/import-from-npm", {
+    method: "POST",
+    body: JSON.stringify({ dry_run: dryRun }),
     timeoutMs: 60_000,
   });
 }

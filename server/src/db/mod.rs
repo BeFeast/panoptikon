@@ -105,6 +105,8 @@ const FASTFETCH_DATA_MIGRATION: &str = include_str!("migrations/031_fastfetch_da
 
 /// Migration 032: RBAC multi-user, SMTP email notifications, SNMP management.
 const RBAC_SMTP_SNMP_MIGRATION: &str = include_str!("migrations/032_rbac_smtp_snmp.sql");
+const CADDY_PROXY_HOSTS_V2_MIGRATION: &str =
+    include_str!("migrations/033_caddy_proxy_hosts_v2.sql");
 
 /// Initialize the SQLite database pool and run migrations.
 pub async fn init(database_url: &str) -> Result<SqlitePool> {
@@ -126,6 +128,39 @@ pub async fn init(database_url: &str) -> Result<SqlitePool> {
 }
 
 /// Apply migrations using a simple version-tracking approach.
+/// Apply a `;`-separated migration once, guarded by its `_migrations`
+/// version (SQLite `ALTER TABLE ADD COLUMN` is not idempotent).
+async fn apply_versioned(pool: &SqlitePool, version: i64, sql: &str) -> Result<(), sqlx::Error> {
+    let applied = sqlx::query("SELECT 1 FROM _migrations WHERE version = ?")
+        .bind(version)
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+    if applied {
+        return Ok(());
+    }
+    for statement in sql.split(';') {
+        let code = statement
+            .lines()
+            .skip_while(|l| {
+                let t = l.trim();
+                t.is_empty() || t.starts_with("--")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stmt = code.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        sqlx::query(stmt).execute(pool).await?;
+    }
+    sqlx::query("INSERT INTO _migrations (version) VALUES (?)")
+        .bind(version)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     // Create migrations tracking table if it doesn't exist.
     sqlx::query(
@@ -813,6 +848,8 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         info!("Applied migration 032_rbac_smtp_snmp.sql");
     }
 
+    apply_versioned(pool, 33, CADDY_PROXY_HOSTS_V2_MIGRATION).await?;
+
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
         .execute(pool)
@@ -845,6 +882,9 @@ mod tests {
 
         // Verify all expected tables exist after migration.
         let expected_tables = [
+            "caddy_access_lists",
+            "caddy_npm_import_seen",
+            "caddy_host_revisions",
             "settings",
             "devices",
             "device_ips",

@@ -1645,6 +1645,16 @@ export interface UpdateAlertRuleRequest {
 
 // ─── Caddy Reverse Proxy ─────────────────────────────────
 
+export interface CaddyPathRoute {
+  path: string;
+  kind: "proxy" | "redirect";
+  upstream?: string;
+  scheme?: "http" | "https";
+  strip_prefix?: boolean;
+  redirect_to?: string;
+  status_code?: number | null;
+}
+
 export interface CaddyProxyHost {
   id: string;
   domain: string;
@@ -1653,16 +1663,161 @@ export interface CaddyProxyHost {
   forward_scheme: string;
   enabled: boolean;
   tls_enabled: boolean;
+  kind: "proxy" | "redirect";
+  aliases: string[];
+  path_routes: CaddyPathRoute[];
+  force_https: boolean;
+  hsts: boolean;
+  hsts_subdomains: boolean;
+  upstream_tls_insecure: boolean;
+  upstream_sni: string | null;
+  upstream_host_header: string | null;
+  fallback_upstream: string | null;
+  fallback_host_header: string | null;
+  request_headers: Record<string, string>;
+  request_headers_delete: string[];
+  extra_headers: Record<string, string>;
+  response_headers_delete: string[];
+  max_body_bytes: number | null;
+  flush_immediately: boolean;
+  block_exploits: boolean;
+  access_list_id: string | null;
+  redirect_to: string | null;
+  redirect_code: number;
+  redirect_preserve_path: boolean;
+  custom_routes: unknown[];
+  tags: string[];
+  notes: string | null;
+  source: "manual" | "npm-import" | string;
+  npm_id: number | null;
+  npm_kind: string | null;
+  npm_advanced_config: string | null;
+  needs_review: boolean;
+  review_reasons: string[];
   created_at: string;
   updated_at: string;
 }
 
-export interface CaddyProxyHostRequest {
+/** Create/update body. Only domain + upstream are required (v1 shape). */
+export type CaddyProxyHostRequest = {
   domain: string;
   forward_host: string;
   forward_port: number;
   forward_scheme: string;
   tls_enabled: boolean;
+} & Partial<
+  Omit<
+    CaddyProxyHost,
+    | "id"
+    | "domain"
+    | "forward_host"
+    | "forward_port"
+    | "forward_scheme"
+    | "tls_enabled"
+    | "enabled"
+    | "source"
+    | "npm_id"
+    | "npm_kind"
+    | "npm_advanced_config"
+    | "review_reasons"
+    | "created_at"
+    | "updated_at"
+  >
+>;
+
+/** Full PUT body from a stored host (PUT replaces the whole definition). */
+export function hostToRequest(h: CaddyProxyHost): CaddyProxyHostRequest {
+  return {
+    domain: h.domain,
+    forward_host: h.forward_host,
+    forward_port: h.forward_port,
+    forward_scheme: h.forward_scheme,
+    tls_enabled: h.tls_enabled,
+    kind: h.kind,
+    aliases: h.aliases,
+    path_routes: h.path_routes,
+    force_https: h.force_https,
+    hsts: h.hsts,
+    hsts_subdomains: h.hsts_subdomains,
+    upstream_tls_insecure: h.upstream_tls_insecure,
+    upstream_sni: h.upstream_sni,
+    upstream_host_header: h.upstream_host_header,
+    fallback_upstream: h.fallback_upstream,
+    fallback_host_header: h.fallback_host_header,
+    request_headers: h.request_headers,
+    request_headers_delete: h.request_headers_delete,
+    extra_headers: h.extra_headers,
+    response_headers_delete: h.response_headers_delete,
+    max_body_bytes: h.max_body_bytes,
+    flush_immediately: h.flush_immediately,
+    block_exploits: h.block_exploits,
+    access_list_id: h.access_list_id,
+    redirect_to: h.redirect_to,
+    redirect_code: h.redirect_code,
+    redirect_preserve_path: h.redirect_preserve_path,
+    custom_routes: h.custom_routes,
+    tags: h.tags,
+    notes: h.notes,
+  };
+}
+
+export interface CaddyAccessList {
+  id: string;
+  name: string;
+  allow_cidrs: string[];
+  deny_cidrs: string[];
+  users: string[];
+  satisfy_any: boolean;
+  npm_id: number | null;
+  host_count: number;
+}
+
+export interface CaddyHostRevision {
+  id: number;
+  host_id: string;
+  domain: string;
+  action: string;
+  actor: string;
+  diff: string;
+  created_at: string;
+  restorable: boolean;
+}
+
+export interface CaddyImportCoverageRow {
+  feature: string;
+  caddy: string;
+  hosts: number;
+  status: "mapped" | "caddy-default" | "dropped" | "review" | "blocker";
+}
+
+export interface CaddyNpmImportReport {
+  dry_run: boolean;
+  npm_proxy_hosts: number;
+  npm_redirection_hosts: number;
+  npm_access_lists: number;
+  npm_streams: number;
+  npm_dead_hosts: number;
+  created: number;
+  updated: number;
+  recreated: { npm_kind: string; npm_id: number; domain: string }[];
+  skipped: {
+    npm_kind: string;
+    npm_id: number;
+    domain: string;
+    reason: string;
+    existing_forward: string | null;
+  }[];
+  needs_review: {
+    npm_kind: string;
+    npm_id: number;
+    domain: string;
+    reasons: string[];
+  }[];
+  access_lists_created: number;
+  access_lists_updated: number;
+  coverage: CaddyImportCoverageRow[];
+  blockers: string[];
+  zones_missing: string[];
 }
 
 export interface CaddyStatus {
