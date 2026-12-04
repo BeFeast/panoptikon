@@ -323,6 +323,11 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/proxy-hosts/{id}/toggle", post(caddy::toggle))
         .route("/caddy/sync", post(caddy_admin::sync))
         .route("/caddy/test-connection", post(caddy_admin::test_connection))
+        .route("/caddy/certificates", get(caddy_certificates::list))
+        .route(
+            "/caddy/certificates/probe",
+            post(caddy_certificates::probe_now),
+        )
         // Unbound DNS
         .route("/unbound/dns-records", get(unbound::list))
         .route("/unbound/dns-records", post(unbound::create))
