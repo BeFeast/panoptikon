@@ -344,6 +344,30 @@ fn validate_dhcp(s: &DesiredState, d: &Dhcp, i: &mut Issues) {
 
 fn validate_dns(s: &DesiredState, i: &mut Issues) {
     let d = &s.dns;
+    let mut seen_domains = BTreeSet::new();
+    for o in &d.domain_overrides {
+        if !is_dns_name(&o.domain) {
+            i.error(format!(
+                "dns domain override {:?}: not a DNS name",
+                o.domain
+            ));
+        }
+        if o.domain.ends_with(".arpa") {
+            i.error(format!(
+                "dns domain override {}: reverse zones are not supported",
+                o.domain
+            ));
+        }
+        if o.servers.is_empty() {
+            i.error(format!("dns domain override {}: no server", o.domain));
+        }
+        if o.servers.iter().any(|f| f.port == Some(0)) {
+            i.error(format!("dns domain override {}: port 0", o.domain));
+        }
+        if !seen_domains.insert(o.domain.clone()) {
+            i.error(format!("dns domain override {} is listed twice", o.domain));
+        }
+    }
     if !custom_options::LOCAL_ZONE_TYPES.contains(&d.system_domain_local_zone_type.as_str()) {
         i.error(format!(
             "dns.system_domain_local_zone_type {:?} is not an unbound local-zone type",

@@ -1277,31 +1277,56 @@ fn dns_rebinding_protection() {
             "{a}"
         );
     }
-    // Direction 2, pfSense semantics: the system domain and the host override
-    // domains keep private answers from upstream (split horizon).
-    let domains: Vec<&str> = lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("private-domain: "))
-        .collect();
-    assert_eq!(
-        domains,
-        vec![
-            "\"example.test.\"",
-            "\"home.example.test.\"",
-            "\"iot.example.test.\""
-        ]
+    // Direction 2, pfSense semantics: without domain overrides nothing is
+    // exempted. The system domain, host override domains and redirect zones
+    // are answered from local data, which private-address never strips.
+    assert!(!unbound.contains("private-domain:"), "{unbound}");
+    assert!(unbound.contains("local-data: \"nas.home.example.test. A 10.99.0.10\""));
+    assert!(unbound.contains("local-data: \"ingress.example.test. A 10.99.0.30\""));
+    assert!(unbound.contains("local-zone: \"home.example.test.\" transparent"));
+
+    // A domain override (and only it) gets the exemption, plus its forward
+    // zone and, with DNSSEC on, domain-insecure.
+    let xml = fixture_xml().replacen(
+        "\t</unbound>",
+        "\t\t<domainoverrides>\n\t\t\t<domain>Corp.Example.Test</domain>\n\t\t\t<ip>10.99.0.53</ip>\n\t\t\t<descr><![CDATA[Office DNS &amp; AD]]></descr>\n\t\t</domainoverrides>\n\t\t<domainoverrides>\n\t\t\t<domain>corp.example.test</domain>\n\t\t\t<ip>10.99.0.54@5353</ip>\n\t\t\t<descr></descr>\n\t\t</domainoverrides>\n\t</unbound>",
+        1,
     );
-    // Redirect zones and carve-outs are not exempted: redirect zones are
-    // answered from local data, which unbound never strips.
-    for z in [
-        "lab.example.test.",
-        "media.example.test.",
-        "direct.lab.example.test.",
+    let (state, _) = import_str(&xml).unwrap_or_else(|i| panic!("{}", i.report()));
+    assert_eq!(state.dns.domain_overrides.len(), 1);
+    assert_eq!(state.dns.domain_overrides[0].servers.len(), 2);
+    let with = render::render(&state, None).unwrap();
+    let u = content(&with, "etc/unbound/unbound.conf.d/panoptikon.conf");
+    let exempt: Vec<&str> = u
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("private-domain: "))
+        .collect();
+    assert_eq!(exempt, vec!["\"corp.example.test.\""]);
+    assert!(u.contains("\tdomain-insecure: \"corp.example.test.\"\n"));
+    assert!(u.contains(
+        "# Domain override corp.example.test: Office DNS & AD\nforward-zone:\n\tname: \"corp.example.test.\"\n\tforward-addr: 10.99.0.53@53\n\tforward-addr: 10.99.0.54@5353\n"
+    ));
+    assert!(u.contains("private-address: 10.0.0.0/8"));
+    assert!(u.contains("local-data: \"nas.home.example.test. A 10.99.0.10\""));
+    // Reverse zones and per-override TLS stay refused.
+    for (from, to, needle) in [
+        (
+            "<domain>Corp.Example.Test</domain>",
+            "<domain>99.10.in-addr.arpa</domain>",
+            "reverse-zone",
+        ),
+        (
+            "<descr><![CDATA[Office DNS &amp; AD]]></descr>",
+            "<forward_tls_upstream></forward_tls_upstream>",
+            "forward_tls_upstream",
+        ),
+        (
+            "<ip>10.99.0.53</ip>",
+            "<ip>2001:db8::53</ip>",
+            "IPv6 is not supported",
+        ),
     ] {
-        assert!(
-            !unbound.contains(&format!("private-domain: \"{z}\"")),
-            "{z}"
-        );
+        refused_with(&xml.replacen(from, to, 1), needle);
     }
     let custom = content(&files, "etc/unbound/panoptikon/custom-options.conf");
     assert!(custom.contains("local-zone: \"lab.example.test.\" redirect"));

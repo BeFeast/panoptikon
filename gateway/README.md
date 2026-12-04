@@ -100,9 +100,14 @@ confirm never races a rollback. State: `/var/lib/panoptikon-gw/apply/`.
   Linux NIC names are render parameters from the overlay (`host.interfaces`,
   default `ens18` = WAN/PPPoE, `ens19` = LAN).
 - DNS rebinding protection follows pfSense (`system/webgui/nodnsrebindcheck`
-  turns it off): `private-domain` exemptions for the system domain, domain
-  overrides (none: unsupported) and host override domains; redirect zones
-  are answered from local data, which unbound never strips.
+  turns it off). As in pfSense's `unbound.inc`, only domain overrides get a
+  `private-domain` exemption; everything the gateway answers itself (host
+  overrides, system domain, redirect zones, DHCP names) is local data, which
+  `private-address` never strips.
+- Domain overrides (`unbound/domainoverrides`, IPv4 server with optional
+  `@port`) become a `forward-zone` per domain, plus `domain-insecure` when
+  DNSSEC is on. Reverse-zone (`.arpa`) overrides, IPv6 servers and
+  per-override DNS-over-TLS are refused.
 - Descriptions are stored with pfSense's HTML entities decoded.
 - Secrets are never read beyond a presence check. The state holds Infisical
   references (`infisical://infrastructure/prod/pfsense/pppoe-user`,
@@ -143,7 +148,7 @@ and `MANIFEST.json` records the overlay hash.
 | `etc/ppp/peers/wan`, `etc/ppp/panoptikon/wan-user.template`, `etc/ppp/{chap,pap}-secrets.template` | pppd PPPoE (credentials only as `{{infisical://...}}` placeholders) |
 | `etc/nftables.conf` | one atomic ruleset: input (LAN services only, WAN dropped), forward (LAN→WAN, DNAT'ed WAN→LAN, IPv6 dropped, MSS 1452), NAT |
 | `etc/sysctl.d/90-panoptikon-gw.conf`, `etc/modules-load.d/panoptikon-gw.conf` | forwarding on, IPv6 off, conntrack sizing, LAN rp_filter |
-| `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-static}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, DNS rebinding protection (`private-address` for RFC 1918, link-local, loopback, IPv4-mapped, ULA, IPv6 link-local; `private-domain` for the system domain and host override domains, as pfSense), host overrides, one PTR per address (gateway, then overrides by FQDN, then static DHCP names, like pfSense), pfSense custom options verbatim |
+| `etc/unbound/unbound.conf.d/panoptikon.conf`, `etc/unbound/panoptikon/{custom-options,dhcp-static}.conf` | unbound on LAN + localhost, DNS-over-TLS forwarding, DNS rebinding protection (`private-address` for RFC 1918, link-local, loopback, IPv4-mapped, ULA, IPv6 link-local; `private-domain` only for domain overrides, as pfSense), domain override forward zones, host overrides, one PTR per address (gateway, then overrides by FQDN, then static DHCP names, like pfSense), pfSense custom options verbatim |
 | `etc/dnsmasq.d/panoptikon-dhcp.conf`, `usr/local/lib/panoptikon-gw/dhcp-event` | DHCP only (`port=0`); the script owns the runtime file `/var/lib/unbound/panoptikon/dhcp-dynamic.conf` (included by glob, never rendered), registers A + PTR and leaves configured PTRs alone. The directory sits below `/var/lib/unbound`, which Debian's stock AppArmor profile of unbound already reads, and is created at boot by `etc/tmpfiles.d/panoptikon-gw.conf` (a missing directory fails unbound's include glob; `validate` checks both). dnsmasq pings only before an OFFER, so import the active leases at cutover; pfSense's max lease time has no dnsmasq equivalent |
 | `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily; `ddns-update --dry-run` only reads |
 | `usr/local/lib/panoptikon-gw/wan-monitor`, `etc/panoptikon-gw/wan-monitor.conf`, `etc/systemd/system/panoptikon-gw-wan-monitor.{service,timer}` | dpinger replacement: every 30 s, 10 pings via `ppp0` to the monitor IP (default the PPPoE peer) and an optional second target; up / degraded (loss ≥ 10 % or RTT ≥ 200 ms) / down (≥ 20 % or ≥ 500 ms), the worse target wins; a change needs `consecutive` rounds in a row (default 3); state in `/var/lib/panoptikon-gw/wan-monitor.json`; alert command on change, naming the failed target |

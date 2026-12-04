@@ -143,7 +143,7 @@
     {
       "path": "etc/unbound/unbound.conf.d/panoptikon.conf",
       "mode": "0644",
-      "sha256": "82107fc15be48bb78695f42c68bf579f583673ffa4ad414949ac8e1ce154b999"
+      "sha256": "6f44a95a32a38d762c83eec00d439c04f35410547c6fb339e4d37fe1189dc800"
     },
     {
       "path": "usr/local/lib/panoptikon-gw/ddns-update",

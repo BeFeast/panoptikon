@@ -1223,6 +1223,7 @@ impl<'a> Importer<'a, '_> {
             system_domain_local_zone_type: "transparent".into(),
             upstream_servers: upstream.clone(),
             host_overrides: Vec::new(),
+            domain_overrides: Vec::new(),
             custom_options: None,
         };
         let Some(u) = self.section("unbound") else {
@@ -1270,7 +1271,7 @@ impl<'a> Importer<'a, '_> {
                 ("dns64", P::Flag),
                 ("dns64prefix", P::Value),
                 ("dns64netbits", P::Value),
-                ("domainoverrides", P::Value),
+                ("domainoverrides", P::Many),
                 ("acls", P::Value),
                 ("disable_auto_added_access_control", P::Flag),
                 ("always_add_short_names", P::Flag),
@@ -1324,6 +1325,7 @@ impl<'a> Importer<'a, '_> {
         }
         host_overrides.sort_by_key(|h| h.fqdn());
 
+        let domain_overrides = self.domain_overrides(u);
         let custom_options = match opt_txt(u, "custom_options") {
             None => None,
             Some(b64) => self.custom_options(&b64, system),
@@ -1346,8 +1348,73 @@ impl<'a> Importer<'a, '_> {
             system_domain_local_zone_type: zone_type,
             upstream_servers: upstream,
             host_overrides,
+            domain_overrides,
             custom_options,
         }
+    }
+
+    /// pfSense `unbound/domainoverrides` (one element per domain + server).
+    fn domain_overrides(&mut self, u: XNode<'a>) -> Vec<DomainOverride> {
+        let mut by_domain: BTreeMap<String, DomainOverride> = BTreeMap::new();
+        for (idx, x) in els(u, "domainoverrides").enumerate() {
+            if crate::xml::is_blank(x) {
+                continue;
+            }
+            let domain = txt(x, "domain").to_ascii_lowercase();
+            let domain = domain.trim_end_matches('.').to_string();
+            let who = format!("unbound/domainoverrides[{idx}] ({domain})");
+            check_children(
+                x,
+                &who,
+                &[
+                    ("domain", P::One),
+                    ("ip", P::One),
+                    ("descr", P::One),
+                    ("forward_tls_upstream", P::Flag),
+                    ("tls_hostname", P::Value),
+                ],
+                true,
+                self.issues,
+            );
+            if domain.ends_with(".arpa") || domain == "arpa" {
+                self.err(format!(
+                    "{who}: reverse-zone domain overrides are not supported"
+                ));
+                continue;
+            }
+            let raw = txt(x, "ip");
+            let (ip_s, port) = match raw.split_once('@') {
+                Some((ip, p)) => match p.parse::<u16>() {
+                    Ok(p) if p > 0 => (ip.to_string(), Some(p)),
+                    _ => {
+                        self.err(format!("{who}: port in {raw:?} is not valid"));
+                        continue;
+                    }
+                },
+                None => (raw.clone(), None),
+            };
+            let ip = match ip_s.parse::<Ipv4Addr>() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    self.err(format!(
+                        "{who}: server {raw:?} is not an IPv4 address (IPv6 is not supported)"
+                    ));
+                    continue;
+                }
+            };
+            let entry = by_domain
+                .entry(domain.clone())
+                .or_insert_with(|| DomainOverride {
+                    domain: domain.clone(),
+                    servers: Vec::new(),
+                    description: None,
+                });
+            entry.servers.push(ForwardServer { ip, port });
+            if entry.description.is_none() {
+                entry.description = descr(x, "descr");
+            }
+        }
+        by_domain.into_values().collect()
     }
 
     fn host_override(&mut self, h: XNode<'a>, idx: usize) -> Option<HostOverride> {

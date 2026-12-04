@@ -272,7 +272,29 @@ pub struct Dns {
     pub upstream_servers: Vec<Ipv4Addr>,
     /// Sorted by FQDN.
     pub host_overrides: Vec<HostOverride>,
+    /// pfSense domain overrides: queries below `domain` go to these servers.
+    /// Sorted by domain. The only zones exempted from rebinding protection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_overrides: Vec<DomainOverride>,
     pub custom_options: Option<CustomOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainOverride {
+    pub domain: String,
+    /// In pfSense order.
+    pub servers: Vec<ForwardServer>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardServer {
+    pub ip: Ipv4Addr,
+    /// `None` = 53.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

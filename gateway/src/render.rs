@@ -594,20 +594,17 @@ pub fn ptr_owners(s: &DesiredState) -> BTreeMap<IpAddr, String> {
     owners
 }
 
-/// Rebinding protection exceptions, with pfSense's semantics: the system
-/// domain, domain overrides (not supported by the importer, so none) and
-/// host override domains. Redirect zones are answered locally (local data is
-/// never stripped), so they need no exception.
+/// Rebinding protection exceptions, with pfSense's semantics (`unbound.inc`):
+/// only domain overrides, whose servers legitimately answer with private
+/// addresses. Everything this gateway answers itself (host overrides, the
+/// system domain, redirect zones, DHCP names) is local data, which
+/// `private-address` never strips, so it needs no exception.
 pub fn private_domains(s: &DesiredState) -> BTreeSet<String> {
-    let mut d = BTreeSet::new();
-    d.insert(s.system.domain.clone());
-    for h in &s.dns.host_overrides {
-        d.insert(h.domain.clone());
-        for a in &h.aliases {
-            d.insert(a.domain.clone());
-        }
-    }
-    d
+    s.dns
+        .domain_overrides
+        .iter()
+        .map(|o| o.domain.clone())
+        .collect()
 }
 
 /// pfSense's rebinding list plus IPv4-mapped, ULA and link-local IPv6.
@@ -664,8 +661,9 @@ fn unbound(s: &DesiredState) -> String {
     }
     if d.rebind_protection {
         o.push_str("\n\t# DNS rebinding protection (pfSense default): private addresses are\n");
-        o.push_str("\t# stripped from upstream answers, except below the zones this gateway\n");
-        o.push_str("\t# answers itself. Local data (overrides, redirects) is never stripped.\n");
+        o.push_str("\t# stripped from upstream answers. Local data (host overrides, redirect\n");
+        o.push_str("\t# zones, DHCP names) is never stripped; as in pfSense, only domain\n");
+        o.push_str("\t# overrides are exempted (private-domain).\n");
         for a in PRIVATE_ADDRESSES {
             let _ = writeln!(o, "\tprivate-address: {a}");
         }
@@ -674,6 +672,12 @@ fn unbound(s: &DesiredState) -> String {
         }
     } else {
         o.push_str("\n\t# DNS rebinding protection is off (pfSense nodnsrebindcheck).\n");
+    }
+    if d.dnssec && !d.domain_overrides.is_empty() {
+        o.push_str("\t# Domain overrides point at internal servers whose zones are not signed.\n");
+        for ov in &d.domain_overrides {
+            let _ = writeln!(o, "\tdomain-insecure: \"{}.\"", ov.domain);
+        }
     }
     let ptrs = ptr_owners(s);
     let ptr_line = |o: &mut String, ip: &IpAddr, name: &str| {
@@ -723,6 +727,18 @@ fn unbound(s: &DesiredState) -> String {
     );
     o.push_str("# glob; an empty one is fine) and is readable under unbound's AppArmor profile.\n");
     let _ = writeln!(o, "include-toplevel: \"{DHCP_DYNAMIC_DIR}/*.conf\"");
+    for ov in &d.domain_overrides {
+        o.push('\n');
+        if let Some(desc) = &ov.description {
+            let _ = writeln!(o, "# Domain override {}: {}", ov.domain, clean(desc));
+        } else {
+            let _ = writeln!(o, "# Domain override {}", ov.domain);
+        }
+        let _ = writeln!(o, "forward-zone:\n\tname: \"{}.\"", ov.domain);
+        for f in &ov.servers {
+            let _ = writeln!(o, "\tforward-addr: {}@{}", f.ip, f.port.unwrap_or(53));
+        }
+    }
     if d.forwarding {
         o.push('\n');
         o.push_str("forward-zone:\n\tname: \".\"\n");
