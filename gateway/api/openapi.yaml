@@ -1225,7 +1225,7 @@ components:
                 - type: 'null'
             checked_at: { type: [integer, 'null'], minimum: 0 }
             matches_applied: { type: [boolean, 'null'], description: Null when comparison is unavailable or incomplete without a known mismatch. }
-            checks: { type: array, items: { type: string }, description: File integrity, service state and the loaded firewall ruleset when a baseline is available. }
+            checks: { type: array, items: { type: string }, description: 'File integrity, service state and the loaded firewall ruleset when a baseline is available.' }
             drift:
               type: array
               items:

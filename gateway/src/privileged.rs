@@ -208,8 +208,10 @@ pub(crate) fn firewall_fingerprint() -> Option<String> {
                 }
             }
             Value::Object(fields) => {
-                for key in ["handle", "packets", "bytes"] {
-                    fields.remove(key);
+                fields.remove("handle");
+                if let Some(Value::Object(counter)) = fields.get_mut("counter") {
+                    counter.remove("packets");
+                    counter.remove("bytes");
                 }
                 for item in fields.values_mut() {
                     remove_counters(item);

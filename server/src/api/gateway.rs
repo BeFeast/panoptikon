@@ -429,6 +429,7 @@ pub async fn proxy(
     // Older gateways may emit only the transitional error field. The proxy
     // exposes the v1.1 envelope consistently on its public surface.
     let mut response_body = resp.body;
+    let mut request_id = resp.request_id;
     if !resp.status.is_success() {
         let Ok(mut error) = serde_json::from_slice::<serde_json::Value>(&response_body) else {
             return err(
@@ -464,6 +465,7 @@ pub async fn proxy(
             error["retryable"] = json!(false);
         }
         error["source"] = json!("gateway");
+        request_id = error["request_id"].as_str().map(str::to_owned);
         response_body = Bytes::from(error.to_string());
     }
     let location = resp
@@ -493,7 +495,7 @@ pub async fn proxy(
         (PENDING_HEADER, resp.pending),
         (header::DATE.as_str(), resp.date),
         (header::LOCATION.as_str(), location),
-        ("x-request-id", resp.request_id),
+        ("x-request-id", request_id),
     ] {
         if let Some(v) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
             out = out.header(name, v);

@@ -661,3 +661,38 @@ async fn unsupported_and_stale_writes_are_rejected() {
     assert!(error["request_id"].is_string());
     assert!(Store::new(&root).pending().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_generation_reverts_and_is_never_exported() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let old = Store::new(&root).current_generation().unwrap();
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let base = &s.base;
+    let r = c.get(format!("{base}/desired-state")).send().await.unwrap();
+    let tag = r.headers()["etag"].clone();
+    let mut state: Value = r.json().await.unwrap();
+    state["dns"]["host_overrides"][0]["description"] = json!("Unconfirmed");
+    let (http, response) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "timeout-change-key-01")
+            .header("If-Match", tag)
+            .json(&json!({"operation":"apply_desired_state", "confirm_timeout_seconds":10, "state":state}))
+            .send().await.unwrap()
+    ).await;
+    assert_eq!(http, 202, "{response}");
+    let id = response["id"].as_str().unwrap();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let (http, change) = json_of(c.get(format!("{base}/changes/{id}")).send().await.unwrap()).await;
+    assert_eq!(http, 200, "{change}");
+    assert_eq!(change["status"], "rolled_back");
+    assert_eq!(panoptikon_gw::apply::active_gen(&root), Some(old));
+    assert!(Store::new(&root)
+        .confirmed_exports(old, 10)
+        .unwrap()
+        .is_empty());
+}

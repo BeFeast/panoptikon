@@ -445,14 +445,22 @@ pub fn submit(
     once(store, caller, key, fingerprint, |id, replay| {
         if replay {
             store.sync_locked()?;
-            let change = get(store, id)?;
+            let mut change = get(store, id)?;
             return match change["status"].as_str() {
                 Some("pending" | "confirmed" | "rolled_back") => Ok(accepted(id, change)),
-                _ => Err(StoreError::new(
-                    502,
-                    "apply_failed",
-                    "The previous request was interrupted. Check the change and live status.",
-                )),
+                _ => {
+                    let error = StoreError::new(
+                        502,
+                        "apply_failed",
+                        "The previous request was interrupted. Check the change and live status.",
+                    );
+                    if matches!(change["status"].as_str(), Some("validating" | "applying")) {
+                        change["status"] = json!("failed");
+                        change["failure"] = error_body(&error);
+                        write(store, change_file(store, id), &change)?;
+                    }
+                    Err(error)
+                }
             };
         }
         if request.modifies_state()
