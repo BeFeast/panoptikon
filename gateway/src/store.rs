@@ -90,6 +90,9 @@ pub struct GenerationMeta {
     pub etag: String,
     #[serde(default)]
     pub summary: String,
+    /// Why it ended `rolled_back` or `failed`; `None` otherwise.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// The transaction waiting for confirm or rollback.
@@ -103,6 +106,13 @@ pub struct Pending {
     #[serde(default)]
     pub actor: Option<String>,
     pub source: ChangeSource,
+    /// What waits for confirm (redacted state diff), for clients that
+    /// reload while the transaction is pending.
+    #[serde(default)]
+    pub state_diff: String,
+    /// Unified diff of the rendered files (cut at 256 KiB).
+    #[serde(default)]
+    pub rendered_diff: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +462,12 @@ fn rendered_diff(rendered: &Path, root: &Path, changed: &[String]) -> String {
         }
     }
     out
+}
+
+/// An error message as a generation reason (one line, at most 500 chars).
+fn reason_text(msg: &str) -> String {
+    let one: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars().take(500).collect()
 }
 
 /// First lines of a state diff, for the generation list.
@@ -812,6 +828,8 @@ impl Store {
             _ => {
                 let mut m = self.load_meta(p.generation)?;
                 m.status = GenStatus::Failed;
+                m.reason
+                    .get_or_insert_with(|| "transaction not found in the apply state".into());
                 self.save_meta(&m)?;
                 self.clear_pending_if(&p.id)?;
                 return Ok(None);
@@ -843,6 +861,14 @@ impl Store {
             TxState::RolledBack => {
                 let mut m = self.load_meta(p.generation)?;
                 m.status = GenStatus::RolledBack;
+                // A decision over the store records its own reason first.
+                m.reason.get_or_insert_with(|| {
+                    if now() >= p.deadline {
+                        "confirm deadline expired".into()
+                    } else {
+                        "rolled back on the gateway".into()
+                    }
+                });
                 self.save_meta(&m)?;
                 self.clear_pending_if(&p.id)?;
                 Ok(None)
@@ -1071,6 +1097,7 @@ impl Store {
             status: GenStatus::Pending,
             etag: new_etag.clone(),
             summary: summarize(&state_diff),
+            reason: None,
         };
         self.write(
             &self.gen_path(generation),
@@ -1116,6 +1143,8 @@ impl Store {
                     by: caller.by.clone(),
                     actor: caller.actor.clone(),
                     source: req.source,
+                    state_diff: state_diff.clone(),
+                    rendered_diff: rdiff.clone(),
                 };
                 let record = serde_json::to_vec_pretty(&pending)
                     .map_err(anyhow::Error::from)
@@ -1127,7 +1156,6 @@ impl Store {
                         apply::request_rollback_id(&self.root, Some(&id), Duration::from_secs(60));
                     meta.status = GenStatus::Failed;
                     meta.transaction_id = Some(id.clone());
-                    let _ = self.save_meta(&meta);
                     let msg = match &undo {
                         Ok(_) => format!(
                             "transaction {id} was installed but its record could not be written ({e:#}); it was rolled back"
@@ -1136,6 +1164,8 @@ impl Store {
                             "transaction {id} was installed but its record could not be written ({e:#}); the rollback failed too ({u:#}); its guards roll it back at the deadline"
                         ),
                     };
+                    meta.reason = Some(reason_text(&msg));
+                    let _ = self.save_meta(&meta);
                     self.audit_result(
                         caller,
                         "store_write_failed",
@@ -1166,9 +1196,10 @@ impl Store {
                 "unexpected apply result {other:?}"
             ))),
             Err(e) => {
-                meta.status = GenStatus::Failed;
-                let _ = self.save_meta(&meta);
                 let msg = format!("{e:#}");
+                meta.status = GenStatus::Failed;
+                meta.reason = Some(reason_text(&msg));
+                let _ = self.save_meta(&meta);
                 let code = if msg.contains("still waiting for confirm") {
                     (409, "transaction_pending")
                 } else {
@@ -1267,6 +1298,16 @@ impl Store {
                 Decision::Rollback => StoreError::new(502, "rollback_failed", msg),
             };
             return self.refuse(caller, e);
+        }
+        if what == Decision::Rollback {
+            if let Ok(mut m) = self.load_meta(p.generation) {
+                let who = match &caller.actor {
+                    Some(a) => format!("{a} ({})", caller.by),
+                    None => caller.by.clone(),
+                };
+                m.reason = Some(format!("rolled back by {who}"));
+                let _ = self.save_meta(&m);
+            }
         }
         self.sync()?;
         self.audit_result(caller, "ok", Some(p.generation), Some(p.id.clone()), None);
