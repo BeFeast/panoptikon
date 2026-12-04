@@ -20,12 +20,21 @@ export const RESOURCE_LABEL: Record<GatewayResource, string> = {
   port_forward: "Port forward",
 };
 
+// Resource responses and the desired document can serialize the same entry
+// with different property order. Arrays retain their order for this check.
+function orderedJson(value: unknown) {
+  return JSON.stringify(value, (_, item: unknown) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+    return Object.fromEntries(Object.entries(item).sort(([left], [right]) => left.localeCompare(right)));
+  });
+}
+
 function applyTo<T>(list: T[], keyOf: (item: T) => string, op: StagedOp): T[] {
   const value = op.value as T;
   const key = (item: T) => keyOf(item).toLowerCase();
   const oldKey = op.key?.toLowerCase();
   const index = list.findIndex((item) => key(item) === oldKey);
-  if (op.action !== "create" && (index === -1 || JSON.stringify(list[index]) !== JSON.stringify(op.original))) {
+  if (op.action !== "create" && (index === -1 || orderedJson(list[index]) !== orderedJson(op.original))) {
     throw new Error(`${op.label} changed since it was opened. Discard that edit and reload the entry.`);
   }
   if (op.action === "delete") return list.filter((_, i) => i !== index);
