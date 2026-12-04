@@ -20,12 +20,15 @@ pub mod store;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::xiaomi::client::{XiaomiClient, XiaomiClients};
-use crate::xiaomi::ledger::DEFAULT_DAILY_LOGIN_BUDGET;
+use crate::xiaomi::ledger::{
+    DEFAULT_DAILY_LOGIN_BUDGET, LIMIT_SETTING_KEY, MAX_DAILY_LOGIN_BUDGET, MIN_DAILY_LOGIN_BUDGET,
+};
 use desired::{DesiredState, DriftItem, RadioActual, RadioTarget};
 use guards::{NodeClass, QuietWindow};
 
@@ -34,15 +37,16 @@ use guards::{NodeClass, QuietWindow};
 pub const KEY_MANAGE_ENABLED: &str = "xiaomi_mesh_manage_enabled";
 pub const KEY_MONITOR_ENABLED: &str = "xiaomi_mesh_monitor_enabled";
 pub const KEY_POLL_MINUTES: &str = "xiaomi_mesh_health_interval_minutes";
-pub const KEY_LOGIN_BUDGET: &str = "xiaomi_mesh_login_budget_per_day";
+pub const KEY_LOGIN_BUDGET: &str = LIMIT_SETTING_KEY;
 pub const KEY_QUIET_WINDOW: &str = "xiaomi_mesh_quiet_window";
+pub const KEY_SATELLITE_MACS: &str = "xiaomi_mesh_satellite_macs";
 pub const KEY_DESIRED_STATE: &str = "xiaomi_mesh_desired_state";
 
 pub const DEFAULT_POLL_MINUTES: u32 = 15;
 pub const MIN_POLL_MINUTES: u32 = 5;
 pub const MAX_POLL_MINUTES: u32 = 120;
-pub const MIN_LOGIN_BUDGET: u32 = 10;
-pub const MAX_LOGIN_BUDGET: u32 = 500;
+pub const MIN_LOGIN_BUDGET: u32 = MIN_DAILY_LOGIN_BUDGET;
+pub const MAX_LOGIN_BUDGET: u32 = MAX_DAILY_LOGIN_BUDGET;
 
 /// Primary IP used by the rest of the Xiaomi integration when unset.
 const DEFAULT_PRIMARY_IP: &str = "10.10.0.199";
@@ -60,6 +64,7 @@ pub struct MeshConfig {
     pub login_budget_per_day: u32,
     pub quiet_window: QuietWindow,
     pub desired: DesiredState,
+    pub(crate) satellite_macs: BTreeMap<String, String>,
 }
 
 async fn setting(db: &SqlitePool, key: &str) -> Option<String> {
@@ -116,6 +121,17 @@ impl MeshConfig {
             .await
             .and_then(|v| serde_json::from_str::<DesiredState>(&v).ok())
             .unwrap_or_default();
+        let satellite_macs = setting(db, KEY_SATELLITE_MACS)
+            .await
+            .map(|value| {
+                serde_json::from_str(&value).unwrap_or_else(|_| {
+                    tracing::warn!(
+                        "Invalid Xiaomi satellite MAC map; using topology identities only"
+                    );
+                    BTreeMap::new()
+                })
+            })
+            .unwrap_or_default();
         Self {
             integration_enabled,
             primary_ip,
@@ -127,6 +143,7 @@ impl MeshConfig {
             login_budget_per_day,
             quiet_window,
             desired,
+            satellite_macs,
         }
     }
 

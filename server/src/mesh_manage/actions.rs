@@ -157,6 +157,7 @@ fn dispatch_check(
                     if cfg.primary_ip != planned.primary_ip
                         || cfg.password != planned.password
                         || cfg.proxy_host != planned.proxy_host
+                        || cfg.satellite_macs != planned.satellite_macs
                         || cfg.desired != planned.desired
                     {
                         return Err(Refusal::TargetChanged);
@@ -1661,6 +1662,103 @@ mod tests {
     }
 
     // ── Review r2 (read path), written before the fixes ─────
+
+    #[tokio::test]
+    async fn mesh_rd15_satellites_without_topology_macs_use_verified_pins() {
+        let m = mesh(false).await;
+        let client = MockMiwifi::start().await;
+        m.primary.set_topology(json!({
+            "ip": m.primary.addr, "hardware": "RD15", "mode": 2, "onlines": "5",
+            "leafs": [
+                {"ip": m.sat_a.addr, "hardware": "RD15", "mode": 3, "link_type": "wired", "onlines": 2},
+                {"ip": m.sat_b.addr, "hardware": "RD15", "mode": 3, "link_type": "wired", "onlines": 3},
+                {"ip": client.addr, "name": "Client"}
+            ]
+        }));
+        for _ in 0..2 {
+            let snap = poll(&m).await;
+            assert_eq!(snap.satellites_seen, 0);
+            assert_eq!(snap.untrusted.len(), 2);
+        }
+        assert_eq!(m.sat_a.login_attempts(), 0);
+        assert_eq!(m.sat_b.login_attempts(), 0);
+        let unverified_alerts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alerts WHERE type = 'mesh_drift' AND severity = 'CRITICAL'
+             AND message LIKE '%2 unverified%'",
+        )
+        .fetch_one(&m.db)
+        .await
+        .unwrap();
+        assert_eq!(unverified_alerts, 1);
+
+        set(
+            &m.db,
+            crate::mesh_manage::KEY_SATELLITE_MACS,
+            &json!({
+                m.sat_a.addr.clone(): "02-00-00-00-00-02",
+                m.sat_b.addr.clone(): "02:00:00:00:00:03",
+                client.addr.clone(): "02:00:00:00:00:04"
+            })
+            .to_string(),
+        )
+        .await;
+
+        let snap = poll(&m).await;
+        assert_eq!(snap.satellites_seen, 2);
+        assert!(snap.untrusted.is_empty());
+        for satellite in [&m.sat_a, &m.sat_b] {
+            let node = snap.node(&satellite.addr).unwrap();
+            assert!(node.api_ok);
+            assert_eq!(node.backhaul.as_deref(), Some("wired"));
+            let recorded: String =
+                sqlx::query_scalar("SELECT node_mac FROM mesh_node_observations WHERE node_ip = ?")
+                    .bind(&satellite.addr)
+                    .fetch_one(&m.db)
+                    .await
+                    .unwrap();
+            assert_eq!(node.mac.as_deref(), Some(recorded.as_str()));
+        }
+        assert_eq!(client.login_attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn mesh_unverified_satellites_do_not_get_credentials_and_raise_an_alert() {
+        let m = mesh(false).await;
+        m.primary.set_topology(json!({
+            "ip": m.primary.addr,
+            "leafs": [
+                {"ip": m.sat_a.addr, "link_type": "wired"},
+                {"ip": m.sat_b.addr, "link_type": "wired", "mac": "02:00:00:00:00:03"}
+            ]
+        }));
+        set(&m.db, KEY_DESIRED_STATE, r#"{"expected_satellites":0}"#).await;
+        set(
+            &m.db,
+            crate::mesh_manage::KEY_SATELLITE_MACS,
+            &json!({
+                m.sat_a.addr.clone(): "02:00:00:00:00:99",
+                m.sat_b.addr.clone(): "02:00:00:00:00:98"
+            })
+            .to_string(),
+        )
+        .await;
+        for _ in 0..3 {
+            let snap = poll(&m).await;
+            assert!(snap.topology_ok);
+            assert_eq!(snap.satellites_seen, 0);
+            assert_eq!(snap.untrusted.len(), 2);
+        }
+        assert_eq!(m.sat_a.login_attempts(), 0);
+        assert_eq!(m.sat_b.login_attempts(), 0);
+        let messages: Vec<String> = sqlx::query_scalar(
+            "SELECT message FROM alerts WHERE type = 'mesh_drift' AND severity = 'CRITICAL'",
+        )
+        .fetch_all(&m.db)
+        .await
+        .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("2 unverified"));
+    }
 
     /// A second manager on the same DB, as after a restart (empty tokens).
     fn restarted(macs: FakeMacs) -> Arc<MeshManager> {

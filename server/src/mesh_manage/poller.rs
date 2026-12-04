@@ -286,8 +286,9 @@ pub async fn poll_once(
 /// Keep the primary and only those satellites bound to this mesh.
 ///
 /// The primary (configured, credentialed) is the trust anchor: its topology
-/// names each satellite with an IP and a MAC. A satellite gets credentials
-/// only when the device answering on that IP right now has that MAC, so a
+/// names each satellite by IP. The expected MAC comes from topology or an
+/// operator pin. A satellite gets credentials only when the device answering
+/// on that IP right now has that MAC, so a
 /// stale entry, a reassigned address or another router of the same model is
 /// skipped. The unauthenticated `init_info` request refreshes the neighbour
 /// entry before the lookup; nothing secret is sent to an unverified address.
@@ -298,24 +299,27 @@ async fn trusted_satellites(
 ) -> (Vec<NodeRef>, Vec<UntrustedNode>) {
     let mut trusted = Vec::new();
     let mut untrusted = Vec::new();
-    for r in refs {
+    for mut r in refs {
         if r.is_primary {
             trusted.push(r);
             continue;
         }
-        let reason = match r.mac.as_deref().and_then(super::normalize_mac) {
-            None => Some("topology entry has no MAC address".to_string()),
-            Some(expected) => {
+        let reason = match expected_satellite_mac(cfg, &r) {
+            Err(reason) => Some(reason.to_string()),
+            Ok(expected) => {
                 if let Some(client) = manager.client_for(cfg, &r.ip) {
                     // No credentials: only makes the node answer (ARP entry).
                     let _ = client.init_info_no_auth().await;
                 }
                 match manager.mac_lookup.mac_of(&r.ip) {
                     None => Some("MAC address of this IP is unknown".to_string()),
-                    Some(actual) if actual != expected => Some(format!(
-                        "answers with MAC {actual}, topology says {expected}"
-                    )),
-                    Some(_) => None,
+                    Some(actual) if actual != expected => {
+                        Some(format!("answers with MAC {actual}, expected {expected}"))
+                    }
+                    Some(_) => {
+                        r.mac = Some(expected);
+                        None
+                    }
                 }
             }
         };
@@ -328,6 +332,19 @@ async fn trusted_satellites(
         }
     }
     (trusted, untrusted)
+}
+
+/// A pin fills in missing firmware data. A conflicting identity refuses polling.
+fn expected_satellite_mac(cfg: &MeshConfig, node: &NodeRef) -> Result<String, &'static str> {
+    let reported = node.mac.as_deref().and_then(super::normalize_mac);
+    let Some(pin) = cfg.satellite_macs.get(&node.ip) else {
+        return reported.ok_or("topology entry has no MAC address and no pin is configured");
+    };
+    let pin = super::normalize_mac(pin).ok_or("configured MAC pin is invalid")?;
+    if reported.is_some_and(|mac| mac != pin) {
+        return Err("topology MAC does not match the configured pin");
+    }
+    Ok(pin)
 }
 
 // ── Alerts ──────────────────────────────────────────────────
@@ -446,20 +463,30 @@ async fn raise_alerts(db: &SqlitePool, manager: &MeshManager, snap: &MeshSnapsho
                 ));
             }
         }
-        match tracker.update("satellites", !snap.mesh_drift.is_empty(), 2) {
+        // An unreadable topology cannot confirm that missing nodes returned.
+        let edge = if snap.topology_ok {
+            let missing_or_unverified = !snap.mesh_drift.is_empty() || !snap.untrusted.is_empty();
+            tracker.update("satellites", missing_or_unverified, 2)
+        } else {
+            tracker.streak.remove("satellites");
+            Edge::None
+        };
+        match edge {
             Edge::Fire => pending.push((
                 "mesh_drift",
                 "CRITICAL",
                 format!(
-                    "Mesh topology shows {} of {} satellites",
-                    snap.satellites_seen, snap.expected_satellites
+                    "Xiaomi mesh has {} verified satellites ({} expected, {} unverified)",
+                    snap.satellites_seen,
+                    snap.expected_satellites,
+                    snap.untrusted.len()
                 ),
-                json!({"drift": snap.mesh_drift}),
+                json!({"drift": snap.mesh_drift, "untrusted_nodes": snap.untrusted}),
             )),
             Edge::Resolve => pending.push((
                 "mesh_drift",
                 "INFO",
-                "All mesh satellites are back in the topology".to_string(),
+                "All expected Xiaomi mesh satellites are verified".to_string(),
                 json!({}),
             )),
             Edge::None => {}
