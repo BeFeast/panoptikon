@@ -1019,6 +1019,12 @@ impl Store {
                 )),
             );
         }
+        if req.enforce_protected && req.if_match.is_none() {
+            return self.refuse(
+                caller,
+                StoreError::new(428, "if_match_required", "remote writes require If-Match"),
+            );
+        }
         let current = self.current()?;
         let applied = apply::read_state(&self.root)?;
         if applied.pending.is_some() {
