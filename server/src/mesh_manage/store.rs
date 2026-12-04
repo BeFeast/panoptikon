@@ -6,73 +6,11 @@ use sqlx::{Row, SqlitePool};
 
 use super::guards::NodeClass;
 use super::{ts, NodeSnapshot};
-use crate::xiaomi::ledger::{LoginLedger, NodeUsage};
 
 fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|t| t.with_timezone(&Utc))
-}
-
-/// Write the ledger's pending login events to `mesh_login_events`.
-pub async fn flush_ledger(db: &SqlitePool, ledger: &LoginLedger) {
-    let events = ledger.drain_events();
-    if events.is_empty() {
-        return;
-    }
-    let mut tx = match db.begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            tracing::warn!("mesh login events not saved: {e}");
-            return;
-        }
-    };
-    for e in &events {
-        let res = sqlx::query(
-            "INSERT INTO mesh_login_events (at, node_ip, outcome, duration_ms) VALUES (?, ?, ?, ?)",
-        )
-        .bind(ts(e.at))
-        .bind(&e.node)
-        .bind(e.outcome.as_str())
-        .bind(e.duration.map(|d| d.as_millis() as i64))
-        .execute(&mut *tx)
-        .await;
-        if let Err(err) = res {
-            tracing::warn!("mesh login event not saved: {err}");
-        }
-    }
-    if let Err(e) = tx.commit().await {
-        tracing::warn!("mesh login events not committed: {e}");
-    }
-}
-
-/// Restore today's login counters (so a restart does not reset the budget).
-pub async fn seed_ledger(db: &SqlitePool, ledger: &LoginLedger) {
-    let today = Utc::now().date_naive();
-    let since = format!("{}T00:00:00Z", today.format("%Y-%m-%d"));
-    let rows = sqlx::query(
-        "SELECT node_ip, \
-                SUM(CASE WHEN outcome != 'refused' THEN 1 ELSE 0 END) AS attempts, \
-                SUM(CASE WHEN outcome = 'refused' THEN 1 ELSE 0 END) AS refused \
-         FROM mesh_login_events WHERE at >= ? GROUP BY node_ip",
-    )
-    .bind(&since)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
-    for row in rows {
-        let node: String = row.get("node_ip");
-        let attempts: i64 = row.try_get("attempts").unwrap_or(0);
-        let refused: i64 = row.try_get("refused").unwrap_or(0);
-        ledger.seed(
-            &node,
-            today,
-            NodeUsage {
-                attempts: attempts as u32,
-                refused: refused as u32,
-            },
-        );
-    }
 }
 
 pub async fn insert_observation(db: &SqlitePool, at: DateTime<Utc>, n: &NodeSnapshot) {
@@ -178,15 +116,17 @@ pub async fn insert_action(
     Ok(res.last_insert_rowid())
 }
 
-/// Mark that the reboot request of an action was (possibly) sent.
-pub async fn mark_reboot_sent(db: &SqlitePool, id: i64) {
-    if let Err(e) = sqlx::query("UPDATE mesh_actions SET reboot_sent = 1 WHERE id = ?")
+/// Mark that the reboot request of an action is about to be sent. The
+/// caller must not send it when this fails (the cooldown would be lost).
+pub async fn mark_reboot_sent(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    let res = sqlx::query("UPDATE mesh_actions SET reboot_sent = 1 WHERE id = ?")
         .bind(id)
         .execute(db)
-        .await
-    {
-        tracing::error!(id, "mesh action not updated: {e}");
+        .await?;
+    if res.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
     }
+    Ok(())
 }
 
 pub async fn finish_action(db: &SqlitePool, id: i64, state: &str, note: &str) {
@@ -216,17 +156,24 @@ pub async fn mark_interrupted(db: &SqlitePool) {
 }
 
 /// When a reboot request was last sent to the node (cooldown start).
-pub async fn last_reboot_sent(db: &SqlitePool, ip: &str) -> Option<DateTime<Utc>> {
+/// An error must be treated as "unknown", never as "no reboot".
+pub async fn last_reboot_sent(
+    db: &SqlitePool,
+    ip: &str,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
     let at: Option<String> = sqlx::query_scalar(
         "SELECT MAX(requested_at) FROM mesh_actions \
          WHERE kind = 'reboot' AND node_ip = ? AND reboot_sent = 1",
     )
     .bind(ip)
     .fetch_one(db)
-    .await
-    .ok()
-    .flatten();
-    at.as_deref().and_then(parse_ts)
+    .await?;
+    match at {
+        None => Ok(None),
+        Some(s) => parse_ts(&s)
+            .map(Some)
+            .ok_or_else(|| sqlx::Error::Decode("bad reboot timestamp".into())),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -299,7 +246,7 @@ pub async fn latency_history(
     let mut out: std::collections::BTreeMap<String, Vec<LoginSample>> = Default::default();
     let rows = sqlx::query(
         "SELECT at, node_ip, outcome, duration_ms FROM mesh_login_events \
-         WHERE at >= ? AND outcome != 'refused' ORDER BY at",
+         WHERE at >= ? AND outcome IN ('ok', 'failed') ORDER BY at",
     )
     .bind(since)
     .fetch_all(db)

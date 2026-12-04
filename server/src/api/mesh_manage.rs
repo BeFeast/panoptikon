@@ -10,7 +10,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -26,6 +26,37 @@ use crate::mesh_manage::{
     KEY_LOGIN_BUDGET, KEY_MANAGE_ENABLED, KEY_MONITOR_ENABLED, KEY_POLL_MINUTES, KEY_QUIET_WINDOW,
     MAX_LOGIN_BUDGET, MAX_POLL_MINUTES, MIN_LOGIN_BUDGET, MIN_POLL_MINUTES,
 };
+
+// ── Roles ───────────────────────────────────────────────────
+
+/// Server-side role check for the mutating mesh endpoints. Configuration
+/// (including the management switch) needs `admin`; Fix and Reboot need
+/// `admin` or `operator`. `read-only` sessions get 403.
+async fn require_role(
+    state: &AppState,
+    headers: &HeaderMap,
+    allowed: &[&str],
+) -> Result<(), Response> {
+    let role = super::auth::session_role(&state.db, headers).await;
+    match role.as_deref() {
+        Some(r) if allowed.contains(&r) => Ok(()),
+        Some(r) => {
+            tracing::warn!(role = r, "mesh management request refused for role");
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "forbidden",
+                    "message": format!("Role '{r}' may not change mesh management."),
+                })),
+            )
+                .into_response())
+        }
+        None => Err(AppError::Unauthorized.into_response()),
+    }
+}
+
+const CONFIG_ROLES: &[&str] = &["admin"];
+const ACTION_ROLES: &[&str] = &["admin", "operator"];
 
 // ── Config ──────────────────────────────────────────────────
 
@@ -92,8 +123,23 @@ pub async fn get_config(State(state): State<AppState>) -> Json<MeshManageConfig>
 /// PUT /api/v1/mesh/manage/config
 pub async fn update_config(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<UpdateMeshManageConfig>,
-) -> Result<Json<MeshManageConfig>, AppError> {
+) -> Response {
+    if let Err(resp) = require_role(&state, &headers, CONFIG_ROLES).await {
+        return resp;
+    }
+    match save_config(&state, body).await {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn save_config(
+    state: &AppState,
+    body: UpdateMeshManageConfig,
+) -> Result<MeshManageConfig, AppError> {
+    let state = state.clone();
     // Validate everything before writing anything.
     if let Some(m) = body.poll_interval_minutes {
         if !(MIN_POLL_MINUTES..=MAX_POLL_MINUTES).contains(&m) {
@@ -117,10 +163,21 @@ pub async fn update_config(
         d.validate().map_err(AppError::Validation)?;
     }
 
+    // Changing the switch or the quiet window waits for any router write in
+    // flight, and no write starts until the new values are saved.
+    let gate = if body.manage_enabled.is_some() || window.is_some() {
+        Some(state.mesh_manager.lock_writes().await)
+    } else {
+        None
+    };
     if let Some(v) = body.manage_enabled {
         upsert(&state, KEY_MANAGE_ENABLED, flag(v)).await?;
         tracing::info!(manage_enabled = v, "Mesh management toggled");
     }
+    if let Some(w) = window {
+        upsert(&state, KEY_QUIET_WINDOW, &w.to_string()).await?;
+    }
+    drop(gate);
     if let Some(v) = body.monitor_enabled {
         upsert(&state, KEY_MONITOR_ENABLED, flag(v)).await?;
     }
@@ -131,16 +188,11 @@ pub async fn update_config(
         upsert(&state, KEY_LOGIN_BUDGET, &b.to_string()).await?;
         state.xiaomi_clients.ledger().set_limit(b);
     }
-    if let Some(w) = window {
-        upsert(&state, KEY_QUIET_WINDOW, &w.to_string()).await?;
-    }
     if let Some(d) = &body.desired {
         let json = serde_json::to_string(d).map_err(|e| AppError::Internal(e.to_string()))?;
         upsert(&state, KEY_DESIRED_STATE, &json).await?;
     }
-    Ok(Json(MeshManageConfig::from(
-        &MeshConfig::load(&state.db).await,
-    )))
+    Ok(MeshManageConfig::from(&MeshConfig::load(&state.db).await))
 }
 
 // ── State ───────────────────────────────────────────────────
@@ -182,6 +234,8 @@ pub struct MeshManageState {
     pub mesh_drift: Vec<crate::mesh_manage::desired::DriftItem>,
     pub nodes: Vec<NodeView>,
     pub fixable_nodes: Vec<String>,
+    /// Topology entries that failed the identity check (never polled).
+    pub untrusted_nodes: Vec<crate::mesh_manage::UntrustedNode>,
     pub fix: RebootGuardView,
     pub running_action: Option<RunningAction>,
     pub recent_actions: Vec<store::ActionRow>,
@@ -220,7 +274,10 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
     for n in snapshot.iter().flat_map(|s| s.nodes.iter()) {
         let usage = ledger.usage(&n.ip);
         let guard = actions::reboot_guard(&state.db, manager, &cfg, &n.ip, busy).await;
-        let last_reboot_at = store::last_reboot_sent(&state.db, &n.ip).await;
+        let last_reboot_at = store::last_reboot_sent(&state.db, &n.ip)
+            .await
+            .ok()
+            .flatten();
         // Show the cooldown even when another refusal comes first.
         let mut view = guard_view(guard);
         if view.cooldown_until.is_none() {
@@ -265,6 +322,10 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
             .unwrap_or_default(),
         nodes,
         fixable_nodes,
+        untrusted_nodes: snapshot
+            .as_ref()
+            .map(|s| s.untrusted.clone())
+            .unwrap_or_default(),
         fix,
         running_action: manager.running_action(),
         recent_actions: store::recent_actions(&state.db, 20).await,
@@ -289,8 +350,6 @@ pub async fn latency(
     State(state): State<AppState>,
     Query(q): Query<LatencyQuery>,
 ) -> Json<LatencyResponse> {
-    // Write pending login events first so the chart is current.
-    store::flush_ledger(&state.db, &state.xiaomi_clients.ledger()).await;
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 30);
     Json(LatencyResponse {
         hours,
@@ -346,7 +405,14 @@ pub struct ActionStarted {
 }
 
 /// POST /api/v1/mesh/manage/fix
-pub async fn fix(State(state): State<AppState>, body: Option<Json<FixRequest>>) -> Response {
+pub async fn fix(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<FixRequest>>,
+) -> Response {
+    if let Err(resp) = require_role(&state, &headers, ACTION_ROLES).await {
+        return resp;
+    }
     let only = body.and_then(|Json(b)| b.nodes);
     match actions::start_fix(&state.db, &state.mesh_manager, only).await {
         Ok(ids) if ids.is_empty() => (
@@ -370,7 +436,14 @@ pub async fn fix(State(state): State<AppState>, body: Option<Json<FixRequest>>) 
 }
 
 /// POST /api/v1/mesh/manage/nodes/{ip}/reboot
-pub async fn reboot(State(state): State<AppState>, Path(ip): Path<String>) -> Response {
+pub async fn reboot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ip): Path<String>,
+) -> Response {
+    if let Err(resp) = require_role(&state, &headers, ACTION_ROLES).await {
+        return resp;
+    }
     let known = state
         .mesh_manager
         .snapshot()

@@ -80,7 +80,7 @@ pub struct TopoNode {
     pub locale: Option<String>,
     #[serde(default)]
     pub ip: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_from_any")]
     pub online: Option<i32>,
     #[serde(default)]
     pub hardware: Option<String>,
@@ -98,7 +98,8 @@ pub struct TopoLeaf {
     pub name: Option<String>,
     /// Number of online devices. The BE3600 (RD15) sends `"onlines"` while
     /// other models send `"online"`.
-    #[serde(default, alias = "onlines")]
+    /// May be a number or a numeric string depending on firmware.
+    #[serde(default, alias = "onlines", deserialize_with = "de_opt_i32_from_any")]
     pub online: Option<i32>,
     #[serde(default, rename = "parentId")]
     pub parent_id: Option<String>,

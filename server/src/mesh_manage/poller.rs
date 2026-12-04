@@ -1,5 +1,8 @@
 //! Periodic read-only poll of every mesh node: health class, radio state,
-//! drift, alerts. Also persists the login ledger.
+//! drift, alerts.
+//!
+//! Credentials go only to the configured primary and to satellites that
+//! prove to be mesh routers (see [`trusted_satellites`]).
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::json;
@@ -10,11 +13,9 @@ use std::time::{Duration, Instant};
 
 use super::desired::{backhaul_drift, mlo_drift, radio_drift, DriftItem, RadioActual};
 use super::guards::{classify, degraded_twice, NodeClass};
-use super::{store, MeshConfig, MeshManager, MeshSnapshot, NodeSnapshot};
+use super::{redact, store, MeshConfig, MeshManager, MeshSnapshot, NodeSnapshot, UntrustedNode};
 use crate::xiaomi::ledger::BudgetExhausted;
 
-/// How often the login ledger is written to SQLite.
-const LEDGER_FLUSH_EVERY: Duration = Duration::from_secs(20);
 /// First poll after startup (lets the rest of the server settle).
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
 /// A login sample older than this no longer describes the node's state.
@@ -22,23 +23,8 @@ const LOGIN_SAMPLE_MAX_AGE_MIN: i64 = 45;
 /// History kept in the mesh tables.
 const RETENTION_DAYS: i64 = 30;
 
-/// Spawn the poll loop and the ledger flusher.
+/// Spawn the poll loop (call [`super::init`] first).
 pub fn start(db: SqlitePool, manager: Arc<MeshManager>) {
-    {
-        let db = db.clone();
-        let manager = manager.clone();
-        tokio::spawn(async move {
-            let ledger = manager.clients.ledger();
-            store::seed_ledger(&db, &ledger).await;
-            store::mark_interrupted(&db).await;
-            let mut tick = tokio::time::interval(LEDGER_FLUSH_EVERY);
-            loop {
-                tick.tick().await;
-                store::flush_ledger(&db, &ledger).await;
-            }
-        });
-    }
-
     tokio::spawn(async move {
         tokio::time::sleep(STARTUP_DELAY).await;
         loop {
@@ -82,6 +68,8 @@ struct NodeRef {
     name: Option<String>,
     is_primary: bool,
     backhaul: Option<String>,
+    /// Hardware model the topology reports for this node.
+    hardware: Option<String>,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -140,7 +128,7 @@ async fn observe(
             snap.uptime_s = st.uptime.as_deref().and_then(|u| u.trim().parse().ok());
             match client.wifi_radios().await {
                 Ok(ifaces) => snap.radio = Some(RadioActual::from_ifaces(&ifaces)),
-                Err(e) => snap.error = Some(format!("radio state: {e}")),
+                Err(e) => snap.error = Some(redact(&format!("radio state: {e}"))),
             }
             if node.is_primary {
                 match client.hostap_mlo().await {
@@ -151,10 +139,10 @@ async fn observe(
         }
         Err(e) => {
             if e.downcast_ref::<BudgetExhausted>().is_some() {
-                snap.error = Some(e.to_string());
+                snap.error = Some(redact(&e.to_string()));
                 return snap;
             }
-            snap.error = Some(e.to_string());
+            snap.error = Some(redact(&e.to_string()));
             let probe_target = if node.is_primary {
                 cfg.proxy_host.clone().unwrap_or_else(|| node.ip.clone())
             } else {
@@ -222,12 +210,15 @@ pub async fn poll_once(
                 name: graph.as_ref().and_then(|g| non_empty(g.name.clone())),
                 is_primary: true,
                 backhaul: None,
+                hardware: graph.as_ref().and_then(|g| non_empty(g.hardware.clone())),
             });
             for leaf in graph.map(|g| g.leafs).unwrap_or_default() {
                 let Some(ip) = non_empty(leaf.ip.clone()) else {
                     continue;
                 };
-                if ip == cfg.primary_ip {
+                // Only satellites carry a backhaul link type; every other
+                // leaf is a client device and never gets credentials.
+                if ip == cfg.primary_ip || non_empty(leaf.link_type.clone()).is_none() {
                     continue;
                 }
                 refs.push(NodeRef {
@@ -236,6 +227,7 @@ pub async fn poll_once(
                     name: non_empty(leaf.name),
                     is_primary: false,
                     backhaul: normalize_backhaul(leaf.link_type),
+                    hardware: non_empty(leaf.hardware),
                 });
             }
             (true, None)
@@ -247,8 +239,10 @@ pub async fn poll_once(
                 name: None,
                 is_primary: true,
                 backhaul: None,
+                hardware: None,
             });
-            // Keep checking the satellites seen recently.
+            // Keep checking the satellites seen recently (they still have to
+            // pass the identity check below).
             for (ip, mac, name) in store::recent_satellites(db, &cfg.primary_ip).await {
                 refs.push(NodeRef {
                     ip,
@@ -256,11 +250,13 @@ pub async fn poll_once(
                     name,
                     is_primary: false,
                     backhaul: None,
+                    hardware: None,
                 });
             }
-            (false, Some(e.to_string()))
+            (false, Some(redact(&e.to_string())))
         }
     };
+    let (refs, untrusted) = trusted_satellites(manager, cfg, refs).await;
 
     let max_gap = ChronoDuration::minutes(i64::from(cfg.poll_interval_minutes) * 3)
         .max(ChronoDuration::minutes(45));
@@ -292,12 +288,60 @@ pub async fn poll_once(
         satellites_seen,
         mesh_drift,
         nodes,
+        untrusted,
     };
 
     raise_alerts(db, manager, &snapshot).await;
-    store::flush_ledger(db, &ledger).await;
+    ledger.refresh_usage().await;
     manager.set_snapshot(Some(snapshot.clone()));
     Ok(Some(snapshot))
+}
+
+/// Keep the primary and only those satellites that prove to be routers of
+/// this mesh before any credential is sent to them: the unauthenticated
+/// `xqsystem/init_info` of the satellite must report the same hardware model
+/// as the primary's (and as the topology says, when it says). An ordinary,
+/// stale or reassigned address does not answer that way and is skipped.
+async fn trusted_satellites(
+    manager: &MeshManager,
+    cfg: &MeshConfig,
+    refs: Vec<NodeRef>,
+) -> (Vec<NodeRef>, Vec<UntrustedNode>) {
+    let mut trusted = Vec::new();
+    let mut untrusted = Vec::new();
+    let hardware_of = |ip: &str| {
+        let client = manager.client_for(cfg, ip);
+        async move {
+            let info = client?.init_info_no_auth().await.ok()?;
+            non_empty(info.hardware)
+        }
+    };
+    let primary_hw = hardware_of(&cfg.primary_ip).await;
+    for r in refs {
+        if r.is_primary {
+            trusted.push(r);
+            continue;
+        }
+        let reason = match (&primary_hw, hardware_of(&r.ip).await) {
+            (None, _) => Some("primary did not report its hardware model".to_string()),
+            (Some(_), None) => Some("does not identify as a mesh router".to_string()),
+            (Some(p), Some(h)) if &h != p => {
+                Some(format!("hardware {h} differs from the primary ({p})"))
+            }
+            (Some(_), Some(h)) if r.hardware.as_ref().is_some_and(|t| t != &h) => {
+                Some(format!("hardware {h} differs from the topology entry"))
+            }
+            _ => None,
+        };
+        match reason {
+            None => trusted.push(r),
+            Some(reason) => {
+                tracing::warn!(node = %r.ip, "{reason}; not polled, no credentials sent");
+                untrusted.push(UntrustedNode { ip: r.ip, reason });
+            }
+        }
+    }
+    (trusted, untrusted)
 }
 
 // ── Alerts ──────────────────────────────────────────────────

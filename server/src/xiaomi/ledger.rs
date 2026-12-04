@@ -1,66 +1,48 @@
 //! Per-node daily login budget for Xiaomi MiWiFi routers.
 //!
-//! Every login flow against a router goes through [`LoginLedger::try_acquire`]
-//! first. Once a node has used its daily budget (UTC day), further logins are
-//! refused until midnight UTC, so a bug in any caller cannot turn into a login
-//! storm against the router again (#933).
+//! Every login **POST** against a router needs a permit from
+//! [`LoginLedger::reserve`] first. Once a node has used its daily budget
+//! (UTC day), further logins are refused until midnight UTC, so a bug in any
+//! caller cannot turn into a login storm against the router again (#933).
 //!
-//! The ledger is in memory; the mesh manager persists its events to SQLite and
-//! seeds the counters back on startup, so a restart does not reset the budget.
+//! With a store attached (production), the permit is a row in
+//! `mesh_login_events` written **before** the POST, by one atomic
+//! check-and-insert. A crash right after the POST therefore still counts, a
+//! restart cannot reset the budget, and an unavailable store refuses the
+//! login (fail closed). Without a store (unit tests) the count is in memory.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// Default number of login flows allowed per node per UTC day.
+/// Default number of login POSTs allowed per node per UTC day.
 ///
 /// One long-lived client per node renews its token every 30 minutes, i.e. at
 /// most 48 logins a day; the rest is headroom for retries and reboot checks.
 pub const DEFAULT_DAILY_LOGIN_BUDGET: u32 = 60;
 
-/// Upper bound on events kept in memory between two flushes.
-const MAX_PENDING_EVENTS: usize = 10_000;
-
-/// Outcome of one login attempt as recorded in the ledger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginOutcome {
-    Ok,
-    Failed,
-    /// Not attempted: the daily budget was used up.
-    Refused,
-}
-
-impl LoginOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Failed => "failed",
-            Self::Refused => "refused",
-        }
-    }
-}
-
-/// One login attempt (or refusal) for a node.
-#[derive(Debug, Clone)]
-pub struct LoginEvent {
-    pub at: DateTime<Utc>,
-    pub node: String,
-    pub outcome: LoginOutcome,
-    pub duration: Option<Duration>,
-}
-
-/// Error returned when a node has no login left today.
+/// Why a login POST was not allowed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetExhausted {
     pub node: String,
     pub used: u32,
     pub limit: u32,
+    /// The budget store could not be read or written (fail closed).
+    pub store_unavailable: bool,
 }
 
 impl std::fmt::Display for BudgetExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.store_unavailable {
+            return write!(
+                f,
+                "MiWiFi login for {} refused: login budget store unavailable",
+                self.node
+            );
+        }
         write!(
             f,
             "daily MiWiFi login budget exhausted for {} ({}/{} today, resets 00:00 UTC)",
@@ -74,25 +56,33 @@ impl std::error::Error for BudgetExhausted {}
 /// Today's usage for one node.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NodeUsage {
-    /// Login flows started today (successful or not).
+    /// Login POSTs reserved today (sent, in flight, or interrupted).
     pub attempts: u32,
     /// Logins refused today because the budget was used up.
     pub refused: u32,
 }
 
+/// A reserved login slot; hand it back with [`LoginLedger::complete`].
+#[derive(Debug)]
+pub struct LoginPermit {
+    node: String,
+    row_id: Option<i64>,
+}
+
 #[derive(Debug)]
 struct Inner {
     day: NaiveDate,
+    /// Mirror of today's usage (authoritative only without a store).
     usage: HashMap<String, NodeUsage>,
     /// Most recent successful login per node (time, duration).
     last_ok: HashMap<String, (DateTime<Utc>, Duration)>,
-    pending: Vec<LoginEvent>,
 }
 
 /// Shared per-node login counter with a hard daily limit.
 #[derive(Debug)]
 pub struct LoginLedger {
     limit: AtomicU32,
+    store: OnceLock<SqlitePool>,
     inner: Mutex<Inner>,
 }
 
@@ -102,15 +92,23 @@ impl Default for LoginLedger {
     }
 }
 
+fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn day_start(t: DateTime<Utc>) -> String {
+    format!("{}T00:00:00Z", t.date_naive().format("%Y-%m-%d"))
+}
+
 impl LoginLedger {
     pub fn new(limit: u32) -> Self {
         Self {
             limit: AtomicU32::new(limit),
+            store: OnceLock::new(),
             inner: Mutex::new(Inner {
                 day: Utc::now().date_naive(),
                 usage: HashMap::new(),
                 last_ok: HashMap::new(),
-                pending: Vec::new(),
             }),
         }
     }
@@ -121,6 +119,17 @@ impl LoginLedger {
 
     pub fn set_limit(&self, limit: u32) {
         self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Make SQLite the authoritative budget store and load today's counts.
+    /// Call once at startup, before any router client is used.
+    pub async fn attach_store(&self, db: SqlitePool) {
+        let _ = self.store.set(db);
+        self.refresh_usage().await;
+    }
+
+    pub fn has_store(&self) -> bool {
+        self.store.get().is_some()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -135,82 +144,172 @@ impl LoginLedger {
         }
     }
 
-    fn push(inner: &mut Inner, event: LoginEvent) {
-        if inner.pending.len() < MAX_PENDING_EVENTS {
-            inner.pending.push(event);
+    /// Reload today's usage mirror from the store.
+    pub async fn refresh_usage(&self) {
+        let Some(db) = self.store.get() else {
+            return;
+        };
+        let now = Utc::now();
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT node_ip, \
+                    SUM(CASE WHEN outcome != 'refused' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN outcome = 'refused' THEN 1 ELSE 0 END) \
+             FROM mesh_login_events WHERE at >= ? GROUP BY node_ip",
+        )
+        .bind(day_start(now))
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        let mut inner = self.lock();
+        Self::roll_day(&mut inner, now);
+        inner.usage.clear();
+        for (node, attempts, refused) in rows {
+            inner.usage.insert(
+                node,
+                NodeUsage {
+                    attempts: attempts.max(0) as u32,
+                    refused: refused.max(0) as u32,
+                },
+            );
         }
     }
 
-    /// Reserve one login for `node`, or refuse it when the budget is used up.
-    pub fn try_acquire(&self, node: &str) -> Result<(), BudgetExhausted> {
-        self.try_acquire_at(node, Utc::now())
+    /// Reserve one login POST for `node`, or refuse it.
+    pub async fn reserve(&self, node: &str) -> Result<LoginPermit, BudgetExhausted> {
+        let now = Utc::now();
+        let limit = self.limit();
+        match self.store.get() {
+            Some(db) => self.reserve_durable(db, node, now, limit).await,
+            None => self.reserve_in_memory(node, now, limit),
+        }
     }
 
-    pub(crate) fn try_acquire_at(
+    async fn reserve_durable(
+        &self,
+        db: &SqlitePool,
+        node: &str,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<LoginPermit, BudgetExhausted> {
+        let since = day_start(now);
+        let refused = |used: u32, store_unavailable: bool| BudgetExhausted {
+            node: node.to_string(),
+            used,
+            limit,
+            store_unavailable,
+        };
+        // One statement: count today's reservations and insert only below the
+        // limit. SQLite serializes writers, so concurrent callers cannot both
+        // take the last slot.
+        let res = sqlx::query(
+            "INSERT INTO mesh_login_events (at, node_ip, outcome) \
+             SELECT ?, ?, 'pending' WHERE \
+               (SELECT COUNT(*) FROM mesh_login_events \
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < ?",
+        )
+        .bind(ts(now))
+        .bind(node)
+        .bind(node)
+        .bind(&since)
+        .bind(i64::from(limit))
+        .execute(db)
+        .await;
+        let res = match res {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(node, "login budget store unavailable: {e}; refusing login");
+                return Err(refused(0, true));
+            }
+        };
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mesh_login_events \
+             WHERE node_ip = ? AND at >= ? AND outcome != 'refused'",
+        )
+        .bind(node)
+        .bind(&since)
+        .fetch_one(db)
+        .await
+        .unwrap_or(i64::from(limit));
+        let used = used.max(0) as u32;
+
+        if res.rows_affected() == 1 {
+            {
+                let mut inner = self.lock();
+                Self::roll_day(&mut inner, now);
+                inner.usage.entry(node.to_string()).or_default().attempts = used;
+            }
+            return Ok(LoginPermit {
+                node: node.to_string(),
+                row_id: Some(res.last_insert_rowid()),
+            });
+        }
+
+        // Over budget: record the refusal (best effort) and refuse.
+        let _ = sqlx::query(
+            "INSERT INTO mesh_login_events (at, node_ip, outcome) VALUES (?, ?, 'refused')",
+        )
+        .bind(ts(now))
+        .bind(node)
+        .execute(db)
+        .await;
+        {
+            let mut inner = self.lock();
+            Self::roll_day(&mut inner, now);
+            let u = inner.usage.entry(node.to_string()).or_default();
+            u.attempts = used;
+            u.refused = u.refused.saturating_add(1);
+        }
+        tracing::warn!(node, used, limit, "daily MiWiFi login budget exhausted");
+        Err(refused(used, false))
+    }
+
+    fn reserve_in_memory(
         &self,
         node: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), BudgetExhausted> {
-        let limit = self.limit();
+        limit: u32,
+    ) -> Result<LoginPermit, BudgetExhausted> {
         let mut inner = self.lock();
         Self::roll_day(&mut inner, now);
         let usage = inner.usage.entry(node.to_string()).or_default();
         if usage.attempts >= limit {
             usage.refused = usage.refused.saturating_add(1);
-            let used = usage.attempts;
-            Self::push(
-                &mut inner,
-                LoginEvent {
-                    at: now,
-                    node: node.to_string(),
-                    outcome: LoginOutcome::Refused,
-                    duration: None,
-                },
-            );
             return Err(BudgetExhausted {
                 node: node.to_string(),
-                used,
+                used: usage.attempts,
                 limit,
+                store_unavailable: false,
             });
         }
         usage.attempts += 1;
-        Ok(())
+        Ok(LoginPermit {
+            node: node.to_string(),
+            row_id: None,
+        })
     }
 
-    /// Record the result of a login that [`Self::try_acquire`] allowed.
-    pub fn record(&self, node: &str, ok: bool, duration: Duration) {
+    /// Record the result of a reserved login POST.
+    pub async fn complete(&self, permit: LoginPermit, ok: bool, duration: Duration) {
         let now = Utc::now();
-        let mut inner = self.lock();
         if ok {
-            inner.last_ok.insert(node.to_string(), (now, duration));
+            self.lock()
+                .last_ok
+                .insert(permit.node.clone(), (now, duration));
         }
-        Self::push(
-            &mut inner,
-            LoginEvent {
-                at: now,
-                node: node.to_string(),
-                outcome: if ok {
-                    LoginOutcome::Ok
-                } else {
-                    LoginOutcome::Failed
-                },
-                duration: Some(duration),
-            },
-        );
-    }
-
-    /// Restore today's counters after a restart (from persisted events).
-    ///
-    /// Keeps the larger value, so seeding never lowers a live counter.
-    pub fn seed(&self, node: &str, day: NaiveDate, usage: NodeUsage) {
-        let mut inner = self.lock();
-        Self::roll_day(&mut inner, Utc::now());
-        if inner.day != day {
-            return;
+        if let (Some(db), Some(id)) = (self.store.get(), permit.row_id) {
+            let res = sqlx::query(
+                "UPDATE mesh_login_events SET outcome = ?, duration_ms = ? WHERE id = ?",
+            )
+            .bind(if ok { "ok" } else { "failed" })
+            .bind(duration.as_millis() as i64)
+            .bind(id)
+            .execute(db)
+            .await;
+            // The reservation already counts; only the latency sample is lost.
+            if let Err(e) = res {
+                tracing::warn!(node = %permit.node, "login result not saved: {e}");
+            }
         }
-        let entry = inner.usage.entry(node.to_string()).or_default();
-        entry.attempts = entry.attempts.max(usage.attempts);
-        entry.refused = entry.refused.max(usage.refused);
     }
 
     /// Most recent successful login of `node` (when, how long it took).
@@ -218,7 +317,7 @@ impl LoginLedger {
         self.lock().last_ok.get(node).copied()
     }
 
-    /// Today's usage of one node.
+    /// Today's usage of one node (mirror of the store).
     pub fn usage(&self, node: &str) -> NodeUsage {
         let mut inner = self.lock();
         Self::roll_day(&mut inner, Utc::now());
@@ -230,78 +329,95 @@ impl LoginLedger {
         self.limit().saturating_sub(self.usage(node).attempts)
     }
 
-    /// Take the events recorded since the last call (for persistence).
-    pub fn drain_events(&self) -> Vec<LoginEvent> {
-        std::mem::take(&mut self.lock().pending)
+    /// Test helper: use up `n` slots of `node` in memory and in the store.
+    #[cfg(test)]
+    pub(crate) async fn consume_for_test(&self, node: &str, n: u32) {
+        for _ in 0..n {
+            let p = self.reserve(node).await.expect("slot");
+            self.complete(p, true, Duration::from_millis(1)).await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    #[test]
-    fn refuses_after_limit_and_counts_refusals() {
-        let ledger = LoginLedger::new(3);
-        let now = Utc.with_ymd_and_hms(2026, 1, 10, 12, 0, 0).unwrap();
-        for _ in 0..3 {
-            ledger.try_acquire_at("node-a", now).expect("within budget");
+    async fn store() -> (SqlitePool, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "panoptikon-ledger-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = crate::db::init(path.to_str().unwrap()).await.unwrap();
+        (db, path)
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
         }
-        let err = ledger.try_acquire_at("node-a", now).unwrap_err();
-        assert_eq!(err.used, 3);
-        assert_eq!(err.limit, 3);
-        // Other nodes have their own budget.
-        ledger
-            .try_acquire_at("node-b", now)
-            .expect("separate budget");
-
-        let events = ledger.drain_events();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.outcome == LoginOutcome::Refused)
-                .count(),
-            1
-        );
     }
 
-    #[test]
-    fn budget_resets_on_new_utc_day() {
-        let ledger = LoginLedger::new(1);
-        let day1 = Utc.with_ymd_and_hms(2026, 1, 10, 23, 59, 0).unwrap();
-        let day2 = Utc.with_ymd_and_hms(2026, 1, 11, 0, 0, 1).unwrap();
-        ledger.try_acquire_at("n", day1).unwrap();
-        assert!(ledger.try_acquire_at("n", day1).is_err());
-        ledger
-            .try_acquire_at("n", day2)
-            .expect("new day, new budget");
+    #[tokio::test]
+    async fn in_memory_refuses_after_limit_per_node() {
+        let ledger = LoginLedger::new(3);
+        for _ in 0..3 {
+            ledger.reserve("node-a").await.expect("within budget");
+        }
+        let err = ledger.reserve("node-a").await.unwrap_err();
+        assert_eq!((err.used, err.limit), (3, 3));
+        assert_eq!(ledger.usage("node-a").refused, 1);
+        ledger.reserve("node-b").await.expect("separate budget");
     }
 
-    #[test]
-    fn seed_never_lowers_live_counter() {
+    #[tokio::test]
+    async fn reservation_is_durable_before_the_login_completes() {
+        let (db, path) = store().await;
+        let ledger = LoginLedger::new(2);
+        ledger.attach_store(db.clone()).await;
+        // Two POSTs reserved, the process dies before either completes.
+        let _a = ledger.reserve("n").await.unwrap();
+        let _b = ledger.reserve("n").await.unwrap();
+        drop(ledger);
+
+        // "Restart": a fresh ledger on the same store refuses the third.
+        let restarted = LoginLedger::new(2);
+        restarted.attach_store(db.clone()).await;
+        assert_eq!(restarted.usage("n").attempts, 2);
+        let err = restarted.reserve("n").await.unwrap_err();
+        assert!(!err.store_unavailable);
+        assert_eq!(err.used, 2);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn unavailable_store_fails_closed() {
+        let (db, path) = store().await;
+        let ledger = LoginLedger::new(60);
+        ledger.attach_store(db.clone()).await;
+        db.close().await;
+        let err = ledger.reserve("n").await.unwrap_err();
+        assert!(err.store_unavailable);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn completion_records_outcome_and_latency() {
+        let (db, path) = store().await;
         let ledger = LoginLedger::new(10);
-        let today = Utc::now().date_naive();
-        ledger.try_acquire("n").unwrap();
-        ledger.try_acquire("n").unwrap();
-        ledger.seed(
-            "n",
-            today,
-            NodeUsage {
-                attempts: 1,
-                refused: 0,
-            },
-        );
-        assert_eq!(ledger.usage("n").attempts, 2);
-        ledger.seed(
-            "n",
-            today,
-            NodeUsage {
-                attempts: 7,
-                refused: 1,
-            },
-        );
-        assert_eq!(ledger.usage("n").attempts, 7);
-        assert_eq!(ledger.remaining("n"), 3);
+        ledger.attach_store(db.clone()).await;
+        let p = ledger.reserve("n").await.unwrap();
+        ledger.complete(p, true, Duration::from_millis(321)).await;
+        let (outcome, ms): (String, Option<i64>) =
+            sqlx::query_as("SELECT outcome, duration_ms FROM mesh_login_events")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(outcome, "ok");
+        assert_eq!(ms, Some(321));
+        assert!(ledger.last_login("n").is_some());
+        cleanup(&path);
     }
 }

@@ -17,6 +17,9 @@ pub const REBOOT_COOLDOWN: Duration = Duration::hours(12);
 pub const REBOOT_LOGIN_RESERVE: u32 = 6;
 /// Logins a fix of one node may need.
 pub const FIX_LOGIN_RESERVE: u32 = 2;
+/// A reboot needs an observation of the whole mesh no older than one poll
+/// interval plus this many minutes.
+pub const OBSERVATION_GRACE_MIN: i64 = 5;
 
 /// Health class of a node in one observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +160,10 @@ pub enum Refusal {
     RecentlyBooted { uptime_s: f64 },
     NodeUnreachable,
     NotObserved,
+    StaleObservation { age_min: i64 },
+    PeerHealthUnknown { nodes: Vec<String> },
+    UptimeUnknown,
+    StateUnavailable,
     LoginBudgetLow { remaining: u32, needed: u32 },
 }
 
@@ -173,6 +180,10 @@ impl Refusal {
             Self::RecentlyBooted { .. } => "recently_booted",
             Self::NodeUnreachable => "node_unreachable",
             Self::NotObserved => "not_observed",
+            Self::StaleObservation { .. } => "stale_observation",
+            Self::PeerHealthUnknown { .. } => "peer_health_unknown",
+            Self::UptimeUnknown => "uptime_unknown",
+            Self::StateUnavailable => "state_unavailable",
             Self::LoginBudgetLow { .. } => "login_budget_low",
         }
     }
@@ -217,6 +228,23 @@ impl std::fmt::Display for Refusal {
                 "Node does not answer at all; an API reboot cannot reach it. Power-cycle it by hand."
             ),
             Self::NotObserved => write!(f, "No recent observation of this node yet."),
+            Self::StaleObservation { age_min } => write!(
+                f,
+                "Last observation of the mesh is {age_min} min old; wait for a fresh poll."
+            ),
+            Self::PeerHealthUnknown { nodes } => write!(
+                f,
+                "Health of other node(s) unknown ({}); no reboot without evidence the rest of the mesh is fine.",
+                nodes.join(", ")
+            ),
+            Self::UptimeUnknown => write!(
+                f,
+                "Node did not report its uptime; cannot rule out that it just booted."
+            ),
+            Self::StateUnavailable => write!(
+                f,
+                "Reboot history could not be read; refusing rather than ignoring the cooldown."
+            ),
             Self::LoginBudgetLow { remaining, needed } => write!(
                 f,
                 "Only {remaining} login(s) left in today's budget for this node; the action needs {needed}."
@@ -234,12 +262,17 @@ pub struct RebootContext {
     pub quiet: QuietWindow,
     /// Last time a reboot request was actually sent to this node.
     pub last_reboot_at: Option<DateTime<Utc>>,
+    /// Age of the latest mesh observation (`None`: never observed).
+    pub observation_age: Option<Duration>,
+    pub max_observation_age: Duration,
     /// `None` when the node was never observed.
     pub target_class: Option<NodeClass>,
     pub target_prev_class: Option<NodeClass>,
     pub target_uptime_s: Option<f64>,
     /// Other nodes degraded in the latest observation.
     pub others_degraded: Vec<String>,
+    /// Other nodes whose health is unknown (not polled).
+    pub others_unknown: Vec<String>,
     pub login_budget_remaining: u32,
 }
 
@@ -268,6 +301,15 @@ pub fn check_reboot(ctx: &RebootContext) -> Result<(), Refusal> {
     if class == NodeClass::Unknown {
         return Err(Refusal::NotObserved);
     }
+    match ctx.observation_age {
+        None => return Err(Refusal::NotObserved),
+        Some(age) if age > ctx.max_observation_age => {
+            return Err(Refusal::StaleObservation {
+                age_min: age.num_minutes(),
+            })
+        }
+        Some(_) => {}
+    }
     if !ctx.others_degraded.is_empty() {
         if class.is_degraded() {
             let mut nodes = ctx.others_degraded.clone();
@@ -283,16 +325,22 @@ pub fn check_reboot(ctx: &RebootContext) -> Result<(), Refusal> {
             nodes: ctx.others_degraded.clone(),
         });
     }
+    if !ctx.others_unknown.is_empty() {
+        return Err(Refusal::PeerHealthUnknown {
+            nodes: ctx.others_unknown.clone(),
+        });
+    }
     if ctx.target_prev_class == Some(NodeClass::Dead) && class == NodeClass::Alive {
         return Err(Refusal::NodeBooting);
     }
     if class == NodeClass::Dead {
         return Err(Refusal::NodeUnreachable);
     }
-    if let Some(up) = ctx.target_uptime_s {
-        if up < MIN_UPTIME_S {
-            return Err(Refusal::RecentlyBooted { uptime_s: up });
-        }
+    match ctx.target_uptime_s {
+        None => return Err(Refusal::UptimeUnknown),
+        Some(up) if !up.is_finite() => return Err(Refusal::UptimeUnknown),
+        Some(up) if up < MIN_UPTIME_S => return Err(Refusal::RecentlyBooted { uptime_s: up }),
+        Some(_) => {}
     }
     if ctx.login_budget_remaining < REBOOT_LOGIN_RESERVE {
         return Err(Refusal::LoginBudgetLow {
@@ -340,10 +388,13 @@ mod tests {
             action_running: false,
             quiet: QuietWindow::default(),
             last_reboot_at: None,
+            observation_age: Some(Duration::minutes(3)),
+            max_observation_age: Duration::minutes(20),
             target_class: Some(NodeClass::Slow),
             target_prev_class: Some(NodeClass::Slow),
             target_uptime_s: Some(3.0 * 86_400.0),
             others_degraded: vec![],
+            others_unknown: vec![],
             login_budget_remaining: 40,
         }
     }
@@ -512,6 +563,47 @@ mod tests {
             check_reboot(&c),
             Err(Refusal::LoginBudgetLow { .. })
         ));
+    }
+
+    #[test]
+    fn reboot_refused_without_fresh_evidence() {
+        let c = RebootContext {
+            observation_age: Some(Duration::minutes(45)),
+            ..ctx()
+        };
+        assert_eq!(
+            check_reboot(&c),
+            Err(Refusal::StaleObservation { age_min: 45 })
+        );
+        let c = RebootContext {
+            observation_age: None,
+            ..ctx()
+        };
+        assert_eq!(check_reboot(&c), Err(Refusal::NotObserved));
+        // A peer that was not polled is not evidence of health.
+        let c = RebootContext {
+            target_class: Some(NodeClass::Ok),
+            others_unknown: vec!["192.0.2.4".into()],
+            ..ctx()
+        };
+        assert!(matches!(
+            check_reboot(&c),
+            Err(Refusal::PeerHealthUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn reboot_refused_when_uptime_unknown() {
+        let c = RebootContext {
+            target_uptime_s: None,
+            ..ctx()
+        };
+        assert_eq!(check_reboot(&c), Err(Refusal::UptimeUnknown));
+        let c = RebootContext {
+            target_uptime_s: Some(f64::NAN),
+            ..ctx()
+        };
+        assert_eq!(check_reboot(&c), Err(Refusal::UptimeUnknown));
     }
 
     #[test]

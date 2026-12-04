@@ -170,6 +170,15 @@ pub struct MeshSnapshot {
     /// Mesh-level drift (missing satellites).
     pub mesh_drift: Vec<DriftItem>,
     pub nodes: Vec<NodeSnapshot>,
+    /// Topology entries that failed the identity check (no credentials sent).
+    pub untrusted: Vec<UntrustedNode>,
+}
+
+/// A topology entry that is not treated as a mesh node.
+#[derive(Debug, Clone, Serialize)]
+pub struct UntrustedNode {
+    pub ip: String,
+    pub reason: String,
 }
 
 impl MeshSnapshot {
@@ -191,6 +200,8 @@ pub struct Timing {
     pub fix_band_gap: Duration,
     /// Wait after `set_wifi` before reading the result back.
     pub fix_settle: Duration,
+    /// Pause right before each router write (tests only; 0 in production).
+    pub before_write: Duration,
 }
 
 impl Default for Timing {
@@ -203,6 +214,7 @@ impl Default for Timing {
             reboot_deadline: Duration::from_secs(10 * 60),
             fix_band_gap: Duration::from_secs(5),
             fix_settle: Duration::from_secs(10),
+            before_write: Duration::ZERO,
         }
     }
 }
@@ -219,6 +231,9 @@ pub struct RunningAction {
 pub struct MeshManager {
     pub clients: Arc<XiaomiClients>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a router write is sent and while the management switch or
+    /// quiet window is changed, so the two are serialized.
+    write_gate: tokio::sync::Mutex<()>,
     running: Mutex<Option<RunningAction>>,
     poll_now: Notify,
     snapshot: RwLock<Option<MeshSnapshot>>,
@@ -235,6 +250,7 @@ impl MeshManager {
         Self {
             clients,
             action_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_gate: tokio::sync::Mutex::new(()),
             running: Mutex::new(None),
             poll_now: Notify::new(),
             snapshot: RwLock::new(None),
@@ -265,6 +281,12 @@ impl MeshManager {
         self.action_lock.try_lock().is_err()
     }
 
+    /// Take the write gate (see [`actions::write_permit`]). The settings
+    /// endpoint holds it while it changes the switch or the quiet window.
+    pub async fn lock_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_gate.lock().await
+    }
+
     /// Ask the poller for an immediate poll (after an action).
     pub fn request_poll(&self) {
         self.poll_now.notify_one();
@@ -288,7 +310,53 @@ pub fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// Start the background poller and ledger persistence.
+/// Prepare mesh management before any router client is used: make SQLite
+/// the login budget store, apply the configured daily limit and close
+/// actions a restart interrupted. Call before the scanner starts.
+pub async fn init(db: &SqlitePool, manager: &MeshManager) {
+    let ledger = manager.clients.ledger();
+    let cfg = MeshConfig::load(db).await;
+    ledger.set_limit(cfg.login_budget_per_day);
+    ledger.attach_store(db.clone()).await;
+    store::mark_interrupted(db).await;
+}
+
+/// Start the background poller.
 pub fn start(db: SqlitePool, manager: Arc<MeshManager>) {
     poller::start(db, manager);
+}
+
+/// Strip what must never reach the API, logs or action history from an
+/// error text: URLs (they can carry the session token) and `stok=` values.
+pub fn redact(text: &str) -> String {
+    let mut out = Vec::new();
+    for word in text.split(' ') {
+        let lower = word.to_ascii_lowercase();
+        if lower.contains("://") {
+            out.push("<url>".to_string());
+        } else if let Some(pos) = lower.find("stok=") {
+            out.push(format!("{}stok=<redacted>", &word[..pos]));
+        } else if lower.contains("token=") || lower.contains("password=") || lower.contains("pwd=")
+        {
+            out.push("<redacted>".to_string());
+        } else {
+            out.push(word.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    #[test]
+    fn redact_strips_urls_and_session_tokens() {
+        let s = redact(
+            "HTTP 500 at http://192.0.2.1/cgi-bin/luci/;stok=SECRET123/api/x body /;stok=SECRET456/api token=abc pwd=xyz",
+        );
+        assert!(!s.contains("SECRET"), "{s}");
+        assert!(!s.contains("abc") && !s.contains("xyz"), "{s}");
+        assert!(s.contains("HTTP 500"));
+    }
 }

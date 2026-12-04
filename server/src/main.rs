@@ -65,6 +65,10 @@ async fn main() -> Result<()> {
     // Build shared application state (contains WsHub, session store, etc.).
     let state = api::AppState::new(pool, app_config.clone());
 
+    // Mesh management: attach the durable login budget and load its limit
+    // before anything (scanner, API) can talk to a Xiaomi router.
+    panoptikon_server::mesh_manage::init(&state.db, &state.mesh_manager).await;
+
     // Start periodic maintenance task (every hour): purge expired sessions + stale rate-limit entries.
     {
         let cleanup_pool = state.db.clone();

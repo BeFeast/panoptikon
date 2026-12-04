@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS mesh_login_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     at          TEXT NOT NULL,
     node_ip     TEXT NOT NULL,
-    outcome     TEXT NOT NULL CHECK (outcome IN ('ok', 'failed', 'refused')),
+    outcome     TEXT NOT NULL CHECK (outcome IN ('pending', 'ok', 'failed', 'refused')),
     duration_ms INTEGER
 );
 

@@ -1,12 +1,16 @@
 //! Write actions: "Fix" (re-apply radio settings on drifted nodes) and the
 //! guarded node reboot. Both run as background jobs, one at a time.
+//!
+//! Every router write passes [`write_permit`] right before it is sent: the
+//! management switch and the quiet window are re-read under the write gate,
+//! which the settings endpoint also holds while it changes them.
 
 use chrono::Utc;
 use serde_json::json;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{MutexGuard, OwnedMutexGuard};
 
 use super::desired::{
     needs_24g_fix, needs_5g_fix, radio_drift, RadioActual, IFACE_24G, IFACE_5G, WIFI_INDEX_24G,
@@ -16,7 +20,7 @@ use super::guards::{
     check_fix, check_reboot, RebootContext, Refusal, FIX_LOGIN_RESERVE, MIN_UPTIME_S,
     VERIFY_LOGIN_S,
 };
-use super::{store, MeshConfig, MeshManager, RunningAction};
+use super::{redact, store, MeshConfig, MeshManager, RunningAction};
 use crate::api::audit;
 use crate::xiaomi::client::{SetWifiRequest, XiaomiClient};
 use crate::xiaomi::types::WifiRadioIface;
@@ -63,6 +67,42 @@ fn acquire(manager: &Arc<MeshManager>, kind: &str, nodes: Vec<String>) -> Option
     })
 }
 
+/// Re-check, right before a router write, that writes are still allowed.
+///
+/// Returns the write gate, to be held while the request is sent: the
+/// settings endpoint takes the same gate to change the management switch or
+/// the quiet window, so disabling management and sending a write are
+/// serialized.
+pub(crate) async fn write_permit<'a>(
+    db: &SqlitePool,
+    manager: &'a MeshManager,
+) -> Result<MutexGuard<'a, ()>, Refusal> {
+    if !manager.timing.before_write.is_zero() {
+        tokio::time::sleep(manager.timing.before_write).await;
+    }
+    let gate = manager.write_gate.lock().await;
+    let cfg = MeshConfig::load(db).await;
+    check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)?;
+    Ok(gate)
+}
+
+/// Keep a refused request in the action history and the audit log.
+async fn record_refusal(db: &SqlitePool, kind: &str, node: &str, refusal: &Refusal) -> Option<i64> {
+    let note = refusal.to_string();
+    let id = store::insert_action(db, kind, node, "refused", Some(&note))
+        .await
+        .ok();
+    audit::log_failure(
+        db,
+        &format!("mesh_{kind}"),
+        &format!("Mesh {kind} {node} refused"),
+        &[],
+        &note,
+    )
+    .await;
+    id
+}
+
 // ── Fix ─────────────────────────────────────────────────────
 
 /// Start "Fix" for every drifted node of the latest poll (or only `only`).
@@ -75,15 +115,24 @@ pub async fn start_fix(
     only: Option<Vec<String>>,
 ) -> Result<Vec<i64>, StartError> {
     let cfg = MeshConfig::load(db).await;
-    check_fix(
+    let admitted = check_fix(
         Utc::now(),
         cfg.manage_enabled,
         manager.action_busy(),
         cfg.quiet_window,
-    )?;
-    let snapshot = manager.snapshot().ok_or(Refusal::NotObserved)?;
+    )
+    .and_then(|()| manager.snapshot().ok_or(Refusal::NotObserved));
+    let snapshot = match admitted {
+        Ok(s) => s,
+        Err(refusal) => {
+            record_refusal(db, "fix", "mesh", &refusal).await;
+            return Err(refusal.into());
+        }
+    };
     let ledger = manager.clients.ledger();
 
+    // Only nodes of the latest poll are targets: they passed the identity
+    // check before any credential was sent to them.
     let targets: Vec<String> = snapshot
         .nodes
         .iter()
@@ -105,10 +154,7 @@ pub async fn start_fix(
                 remaining,
                 needed: FIX_LOGIN_RESERVE,
             };
-            let id = store::insert_action(db, "fix", ip, "refused", Some(&refusal.to_string()))
-                .await
-                .map_err(|e| StartError::Internal(e.to_string()))?;
-            ids.push(id);
+            ids.extend(record_refusal(db, "fix", ip, &refusal).await);
         } else {
             runnable.push(ip.clone());
         }
@@ -117,7 +163,10 @@ pub async fn start_fix(
         return Ok(ids);
     }
 
-    let guard = acquire(manager, "fix", runnable.clone()).ok_or(Refusal::ActionInProgress)?;
+    let Some(guard) = acquire(manager, "fix", runnable.clone()) else {
+        record_refusal(db, "fix", "mesh", &Refusal::ActionInProgress).await;
+        return Err(Refusal::ActionInProgress.into());
+    };
     let mut jobs = Vec::new();
     for ip in runnable {
         let id = store::insert_action(db, "fix", &ip, "running", None)
@@ -131,14 +180,23 @@ pub async fn start_fix(
     let manager = manager.clone();
     tokio::spawn(async move {
         let _guard = guard;
+        let mut stopped: Option<Refusal> = None;
         for (id, ip) in jobs {
-            let result = match manager.client_for(&cfg, &ip) {
-                Some(client) => fix_node(&manager, &cfg, &client, &ip).await,
-                None => Err("no router password configured".to_string()),
+            let result = if let Some(refusal) = &stopped {
+                Err(FixError::Stopped(refusal.clone()))
+            } else {
+                match manager.client_for(&cfg, &ip) {
+                    Some(client) => fix_node(&db, &manager, &cfg, &client, &ip).await,
+                    None => Err(FixError::Failed("no router password configured".into())),
+                }
             };
+            if let Err(FixError::Stopped(r)) = &result {
+                stopped = Some(r.clone());
+            }
             let (state, note) = match &result {
-                Ok(note) => ("ok", note.clone()),
-                Err(e) => ("failed", e.clone()),
+                Ok(note) => ("ok", redact(note)),
+                Err(FixError::Stopped(r)) => ("refused", format!("not sent: {r}")),
+                Err(FixError::Failed(e)) => ("failed", redact(e)),
             };
             store::finish_action(&db, id, state, &note).await;
             let desc = format!("Mesh fix {ip}: {note}");
@@ -150,7 +208,7 @@ pub async fn start_fix(
                     &db,
                     "mesh_action",
                     "WARNING",
-                    &format!("Mesh fix of {ip} failed: {note}"),
+                    &format!("Mesh fix of {ip} {state}: {note}"),
                     json!({"node_ip": ip, "action_id": id}),
                 )
                 .await;
@@ -161,22 +219,35 @@ pub async fn start_fix(
     Ok(ids)
 }
 
+/// Why a node's fix did not succeed.
+enum FixError {
+    /// Writes were disabled (switch off or quiet window) before a send.
+    Stopped(Refusal),
+    Failed(String),
+}
+
+impl From<String> for FixError {
+    fn from(s: String) -> Self {
+        Self::Failed(s)
+    }
+}
+
 fn iface<'a>(ifaces: &'a [WifiRadioIface], name: &str) -> Option<&'a WifiRadioIface> {
     ifaces.iter().find(|i| i.ifname.as_deref() == Some(name))
 }
 
-/// SSID/password/encryption to send back unchanged.
+/// SSID, password and encryption to send back unchanged. Any of them missing
+/// means the band is not touched (a default could change the security mode).
 fn credentials(i: &WifiRadioIface, band: &str) -> Result<(String, String, String), String> {
-    let ssid = i.ssid.clone().filter(|s| !s.is_empty());
-    let pwd = i.password.clone().filter(|s| !s.is_empty());
-    match (ssid, pwd) {
-        (Some(s), Some(p)) => Ok((
-            s,
-            p,
-            i.encryption.clone().unwrap_or_else(|| "psk2".to_string()),
-        )),
+    let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
+    match (
+        non_empty(&i.ssid),
+        non_empty(&i.password),
+        non_empty(&i.encryption),
+    ) {
+        (Some(s), Some(p), Some(e)) => Ok((s, p, e)),
         _ => Err(format!(
-            "could not read the current SSID/password of {band}; not touching it"
+            "could not read the current SSID, password and encryption of {band}; not touching it"
         )),
     }
 }
@@ -194,20 +265,62 @@ struct BandPlan {
     txpwr: String,
 }
 
+impl BandPlan {
+    /// Fields of this plan that the read-back does not positively confirm.
+    fn unconfirmed(&self, actual: &RadioActual) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut check = |field: &str, want: &str, got: Option<&str>| {
+            if got.map(str::trim) != Some(want.trim()) {
+                out.push(format!(
+                    "{field}={} (want {want})",
+                    got.unwrap_or("unknown")
+                ));
+            }
+        };
+        let on_off = |v: bool| if v { "on" } else { "off" };
+        if self.wifi_index == WIFI_INDEX_5G {
+            check("band5_on", on_off(self.on), actual.band5_on.map(on_off));
+            if self.on {
+                check(
+                    "band5_bandwidth",
+                    &self.bandwidth,
+                    actual.band5_bandwidth.as_deref(),
+                );
+                check(
+                    "band5_channel",
+                    &self.channel,
+                    actual.band5_channel.as_deref(),
+                );
+                check("band5_txpwr", &self.txpwr, actual.band5_txpwr.as_deref());
+            }
+        } else {
+            check("band24_on", on_off(self.on), actual.band24_on.map(on_off));
+        }
+        out
+    }
+}
+
 /// Re-apply the desired radio settings on one node, then read them back.
 async fn fix_node(
+    db: &SqlitePool,
     manager: &MeshManager,
     cfg: &MeshConfig,
     client: &XiaomiClient,
     ip: &str,
-) -> Result<String, String> {
+) -> Result<String, FixError> {
     let timing = manager.timing;
     let ifaces = client
         .wifi_radios()
         .await
         .map_err(|e| format!("reading radio state: {e}"))?;
     let target = cfg.desired.radio_for(ip);
-    let drift = radio_drift(&target, &RadioActual::from_ifaces(&ifaces));
+    let actual = RadioActual::from_ifaces(&ifaces);
+    if actual == RadioActual::default() {
+        return Err(FixError::Failed(
+            "radio state unreadable (no 2.4/5 GHz interface reported); nothing sent".into(),
+        ));
+    }
+    let drift = radio_drift(&target, &actual);
     if drift.is_empty() {
         return Ok("already in the desired state; nothing sent".to_string());
     }
@@ -274,7 +387,7 @@ async fn fix_node(
         );
     }
 
-    let mut applied: Vec<String> = Vec::new();
+    let mut applied: Vec<BandPlan> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for plan in plans {
         let plan = match plan {
@@ -288,6 +401,7 @@ async fn fix_node(
             // The router restarts Wi-Fi after each set_wifi.
             tokio::time::sleep(timing.fix_band_gap).await;
         }
+        let gate = write_permit(db, manager).await.map_err(FixError::Stopped)?;
         let res = client
             .set_wifi(&SetWifiRequest {
                 wifi_index: plan.wifi_index,
@@ -300,45 +414,51 @@ async fn fix_node(
                 txpwr: &plan.txpwr,
             })
             .await;
+        drop(gate);
         match res {
-            Ok(()) => applied.push(plan.label),
+            Ok(()) => applied.push(plan),
             Err(e) => errors.push(format!("set_wifi {}: {e}", plan.label)),
         }
     }
     if applied.is_empty() {
-        return Err(errors.join("; "));
+        return Err(FixError::Failed(errors.join("; ")));
     }
+    let labels = applied
+        .iter()
+        .map(|p| p.label.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
 
-    // Read back; the Wi-Fi restart can make the first read fail.
+    // Read back until every changed field is positively confirmed; the
+    // Wi-Fi restart can make the first reads fail or come back empty.
     let mut last_err = String::new();
     for _ in 0..3 {
         tokio::time::sleep(timing.fix_settle).await;
         match client.wifi_radios().await {
             Ok(after) => {
-                let left = radio_drift(&target, &RadioActual::from_ifaces(&after));
-                if left.is_empty() {
-                    return Ok(format!("applied {}", applied.join("; ")));
-                }
-                if !errors.is_empty() {
-                    return Err(format!(
-                        "applied {}; not applied: {}",
-                        applied.join("; "),
+                let actual = RadioActual::from_ifaces(&after);
+                let open: Vec<String> = applied
+                    .iter()
+                    .flat_map(|p| p.unconfirmed(&actual))
+                    .collect();
+                if open.is_empty() {
+                    if errors.is_empty() {
+                        return Ok(format!("applied {labels}"));
+                    }
+                    return Err(FixError::Failed(format!(
+                        "applied {labels}; not applied: {}",
                         errors.join("; ")
-                    ));
+                    )));
                 }
-                last_err = format!(
-                    "applied {} but still drifted: {}",
-                    applied.join("; "),
-                    left.iter()
-                        .map(|d| format!("{}={} (want {})", d.field, d.got, d.want))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                last_err = format!("applied {labels} but not confirmed: {}", open.join(", "));
             }
-            Err(e) => last_err = format!("applied {}; read-back failed: {e}", applied.join("; ")),
+            Err(e) => last_err = format!("applied {labels}; read-back failed: {e}"),
         }
     }
-    Err(last_err)
+    if !errors.is_empty() {
+        last_err = format!("{last_err}; not applied: {}", errors.join("; "));
+    }
+    Err(FixError::Failed(last_err))
 }
 
 // ── Reboot ──────────────────────────────────────────────────
@@ -353,16 +473,20 @@ pub async fn reboot_guard(
 ) -> Result<(), Refusal> {
     let snapshot = manager.snapshot();
     let node = snapshot.as_ref().and_then(|s| s.node(ip));
-    let mut others_degraded: Vec<String> = snapshot
-        .as_ref()
-        .map(|s| {
-            s.nodes
-                .iter()
-                .filter(|n| n.ip != ip && n.class.is_degraded())
-                .map(|n| n.ip.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let others = || {
+        snapshot
+            .iter()
+            .flat_map(|s| s.nodes.iter())
+            .filter(|n| n.ip != ip)
+    };
+    let mut others_degraded: Vec<String> = others()
+        .filter(|n| n.class.is_degraded())
+        .map(|n| n.ip.clone())
+        .collect();
+    let others_unknown: Vec<String> = others()
+        .filter(|n| n.class == super::guards::NodeClass::Unknown)
+        .map(|n| n.ip.clone())
+        .collect();
     // A satellite reboot while the topology is incomplete or unreadable
     // could hide the real problem; the primary is exempt (a sick primary is
     // the usual cause of "missing" satellites).
@@ -371,16 +495,26 @@ pub async fn reboot_guard(
             others_degraded.push("topology".to_string());
         }
     }
+    // Cooldown state must be readable: fail closed.
+    let last_reboot_at = store::last_reboot_sent(db, ip)
+        .await
+        .map_err(|_| Refusal::StateUnavailable)?;
+    let now = Utc::now();
     let ctx = RebootContext {
-        now: Utc::now(),
+        now,
         management_enabled: cfg.manage_enabled,
         action_running,
         quiet: cfg.quiet_window,
-        last_reboot_at: store::last_reboot_sent(db, ip).await,
+        last_reboot_at,
+        observation_age: snapshot.as_ref().map(|s| now - s.polled_at),
+        max_observation_age: chrono::Duration::minutes(
+            i64::from(cfg.poll_interval_minutes) + super::guards::OBSERVATION_GRACE_MIN,
+        ),
         target_class: node.map(|n| n.class),
         target_prev_class: node.and_then(|n| n.prev_class),
         target_uptime_s: node.and_then(|n| n.uptime_s),
         others_degraded,
+        others_unknown,
         login_budget_remaining: manager.clients.ledger().remaining(ip),
     };
     check_reboot(&ctx)
@@ -403,8 +537,7 @@ pub async fn start_reboot(
     let guard = match guard {
         Ok(g) => g,
         Err(refusal) => {
-            let note = refusal.to_string();
-            let _ = store::insert_action(db, "reboot", ip, "refused", Some(&note)).await;
+            record_refusal(db, "reboot", ip, &refusal).await;
             return Err(refusal.into());
         }
     };
@@ -418,17 +551,14 @@ pub async fn start_reboot(
     tokio::spawn(async move {
         let _guard = guard;
         let (state, note) = match manager.client_for(&cfg, &ip) {
-            Some(client) => reboot_job(&db, &manager, &client, &ip, id).await,
+            Some(client) => reboot_job(&db, &manager, &cfg, &client, &ip, id).await,
             None => ("failed", "no router password configured".to_string()),
         };
+        let note = redact(&note);
         store::finish_action(&db, id, state, &note).await;
         let desc = format!("Mesh reboot {ip}: {state} ({note})");
         let severity = match state {
-            "ok" => {
-                audit::log_success(&db, "mesh_reboot", &desc, &[]).await;
-                "INFO"
-            }
-            "skipped" => {
+            "ok" | "skipped" => {
                 audit::log_success(&db, "mesh_reboot", &desc, &[]).await;
                 "INFO"
             }
@@ -450,22 +580,54 @@ pub async fn start_reboot(
     Ok(id)
 }
 
+/// Uptime in seconds, only when the router reported a finite number.
 fn parse_uptime(v: Option<&str>) -> Option<f64> {
-    v.and_then(|u| u.trim().parse().ok())
+    v.and_then(|u| u.trim().parse::<f64>().ok())
+        .filter(|u| u.is_finite() && *u >= 0.0)
 }
 
 const NO_API_REBOOT: &str = "API reboot impossible, power-cycle by hand";
 
-/// Pre-check, reboot request, verification. Returns (state, note).
+/// Every other node must answer right now: the last poll may be minutes old.
+async fn peers_answer_now(manager: &MeshManager, cfg: &MeshConfig, ip: &str) -> Result<(), String> {
+    let Some(snapshot) = manager.snapshot() else {
+        return Err("no observation of the mesh".into());
+    };
+    let mut silent = Vec::new();
+    for peer in snapshot.nodes.iter().filter(|n| n.ip != ip) {
+        let ok = match manager.client_for(cfg, &peer.ip) {
+            Some(c) => c.system_status().await.is_ok(),
+            None => false,
+        };
+        if !ok {
+            silent.push(peer.ip.clone());
+        }
+    }
+    if silent.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "other node(s) did not answer just now ({}); not rebooting",
+            silent.join(", ")
+        ))
+    }
+}
+
+/// Peer check, pre-check, reboot request, verification. Returns (state, note).
 async fn reboot_job(
     db: &SqlitePool,
     manager: &MeshManager,
+    cfg: &MeshConfig,
     client: &XiaomiClient,
     ip: &str,
     id: i64,
 ) -> (&'static str, String) {
     let timing = manager.timing;
     let ledger = manager.clients.ledger();
+
+    if let Err(note) = peers_answer_now(manager, cfg, ip).await {
+        return ("refused", note);
+    }
 
     // Pre-check also makes sure we hold a valid token, so the reboot request
     // itself cannot fail on login.
@@ -476,24 +638,40 @@ async fn reboot_job(
             return ("failed", note);
         }
     };
-    let pre_up = parse_uptime(pre.uptime.as_deref());
-    if let Some(up) = pre_up {
-        if up < MIN_UPTIME_S {
-            return (
-                "skipped",
-                format!(
-                    "node booted {} min ago; no reboot sent",
-                    (up / 60.0).floor()
-                ),
+    let pre_up = match parse_uptime(pre.uptime.as_deref()) {
+        Some(up) if up >= MIN_UPTIME_S => up,
+        Some(up) => {
+            let note = format!(
+                "node booted {} min ago; no reboot sent",
+                (up / 60.0).floor()
             );
+            return ("skipped", note);
         }
-    }
+        None => {
+            return (
+                "refused",
+                "node did not report its uptime; no reboot sent".into(),
+            )
+        }
+    };
 
-    // Count the cooldown from now on even if the process dies mid-way.
-    store::mark_reboot_sent(db, id).await;
+    // Writes still allowed? Hold the gate while recording and sending.
+    let gate = match write_permit(db, manager).await {
+        Ok(g) => g,
+        Err(r) => return ("refused", format!("not sent: {r}")),
+    };
+    // The cooldown must be on disk before the request leaves.
+    if let Err(e) = store::mark_reboot_sent(db, id).await {
+        return (
+            "failed",
+            format!("could not record the reboot ({e}); not sent"),
+        );
+    }
     let sent_at = Utc::now();
     let sent = Instant::now();
-    match client.reboot().await {
+    let answer = client.reboot().await;
+    drop(gate);
+    match answer {
         Ok(v) => {
             let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
             if code != 0 {
@@ -505,6 +683,8 @@ async fn reboot_job(
     }
     client.invalidate_session().await;
 
+    // Verify until both signals are present (fast login after the request,
+    // uptime reset) or the deadline passes.
     tokio::time::sleep(timing.reboot_first_check).await;
     let mut last = "no answer yet".to_string();
     while sent.elapsed() < timing.reboot_deadline {
@@ -520,23 +700,14 @@ async fn reboot_job(
                     login.map_or("n/a".into(), |s| format!("{s:.2} s")),
                     up.map_or("n/a".into(), |u| format!("{u:.0} s"))
                 );
-                if login.is_some_and(|s| s < VERIFY_LOGIN_S) {
-                    // Rebooted: uptime is below the time since the request, or at
-                    // least went down compared to the pre-check.
-                    let since = sent.elapsed().as_secs_f64();
-                    let reset =
-                        up.is_some_and(|u| u < since + 60.0 || pre_up.is_some_and(|p| u < p));
-                    return if reset {
-                        (
-                            "ok",
-                            format!("back after {} s ({last})", sent.elapsed().as_secs()),
-                        )
-                    } else {
-                        (
-                            "failed",
-                            format!("node answers ({last}) but uptime did not reset; reboot not confirmed"),
-                        )
-                    };
+                let since = sent.elapsed().as_secs_f64();
+                let fast = login.is_some_and(|s| s < VERIFY_LOGIN_S);
+                let reset = up.is_some_and(|u| u < since + 60.0 || u < pre_up);
+                if fast && reset {
+                    return (
+                        "ok",
+                        format!("back after {} s ({last})", sent.elapsed().as_secs()),
+                    );
                 }
             }
             Err(e) => last = e.to_string(),
@@ -546,7 +717,7 @@ async fn reboot_job(
     (
         "failed",
         format!(
-            "node did not recover within {} min (last: {last}); power-cycle by hand",
+            "reboot not confirmed within {} min (last: {last}); check the node, power-cycle by hand if it is down",
             timing.reboot_deadline.as_secs() / 60
         ),
     )
@@ -602,6 +773,11 @@ mod tests {
     }
 
     async fn mesh(manage_enabled: bool) -> Mesh {
+        mesh_timed(manage_enabled, Duration::ZERO).await
+    }
+
+    /// Mesh whose jobs pause `before_write` right before each router write.
+    async fn mesh_timed(manage_enabled: bool, before_write: Duration) -> Mesh {
         let db_path =
             std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
         let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
@@ -641,11 +817,13 @@ mod tests {
             reboot_deadline: Duration::from_secs(5),
             fix_band_gap: Duration::from_millis(1),
             fix_settle: Duration::from_millis(1),
+            before_write,
         };
         let manager = Arc::new(MeshManager::with_timing(
             Arc::new(XiaomiClients::new()),
             timing,
         ));
+        crate::mesh_manage::init(&db, &manager).await;
         Mesh {
             db,
             db_path,
@@ -835,9 +1013,7 @@ mod tests {
         set(&m.db, KEY_LOGIN_BUDGET, "10").await;
         let ledger = m.manager.clients.ledger();
         ledger.set_limit(10);
-        for _ in 0..10 {
-            ledger.try_acquire(&m.sat_a.addr).unwrap();
-        }
+        ledger.consume_for_test(&m.sat_a.addr, 10).await;
         let snap = poll(&m).await;
         let a = snap.node(&m.sat_a.addr).unwrap();
         assert_eq!(a.class, NodeClass::Unknown);
@@ -867,7 +1043,7 @@ mod tests {
         let m = mesh(false).await;
         poll(&m).await;
         let fresh = crate::xiaomi::ledger::LoginLedger::new(60);
-        store::seed_ledger(&m.db, &fresh).await;
+        fresh.attach_store(m.db.clone()).await;
         assert_eq!(fresh.usage(&m.sat_a.addr).attempts, 1);
     }
 
@@ -887,5 +1063,318 @@ mod tests {
         assert_eq!(count().await, 1);
         poll(&m).await;
         assert_eq!(count().await, 1, "alert once per episode");
+    }
+
+    // ── Review r1 regressions ───────────────────────────────
+
+    async fn wait_idle(m: &Mesh) {
+        for _ in 0..250 {
+            if !m.manager.action_busy() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("action did not finish");
+    }
+
+    async fn audit_rows(db: &SqlitePool, action: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = ?")
+            .bind(action)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// r1 #2: the configured limit applies before any caller logs in.
+    #[tokio::test]
+    async fn init_applies_configured_limit_before_any_login() {
+        let db_path =
+            std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
+        let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
+        set(&db, KEY_LOGIN_BUDGET, "12").await;
+        let manager = MeshManager::new(Arc::new(XiaomiClients::new()));
+        crate::mesh_manage::init(&db, &manager).await;
+        let ledger = manager.clients.ledger();
+        assert_eq!(ledger.limit(), 12);
+        assert!(ledger.has_store());
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = db_path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// r1 #3: credentials only go to nodes that prove to be mesh routers.
+    #[tokio::test]
+    async fn no_credentials_for_unverified_topology_entries() {
+        let m = mesh(false).await;
+        let impostor = MockMiwifi::start().await; // claims to be a satellite
+        impostor.set_hardware(Some("OTHER"));
+        let client_dev = MockMiwifi::start().await; // ordinary client leaf
+        m.primary.set_topology(serde_json::json!({
+            "ip": m.primary.addr, "hardware": "RD15",
+            "leafs": [
+                {"ip": m.sat_a.addr, "link_type": "wired", "hardware": "RD15"},
+                {"ip": m.sat_b.addr, "link_type": "wired"},
+                {"ip": impostor.addr, "link_type": "wired"},
+                {"ip": client_dev.addr, "name": "Laptop", "onlines": 1}
+            ]
+        }));
+        let snap = poll(&m).await;
+        assert_eq!(impostor.login_attempts(), 0);
+        assert_eq!(client_dev.login_attempts(), 0);
+        assert!(snap.node(&impostor.addr).is_none());
+        assert!(snap.node(&client_dev.addr).is_none());
+        assert!(snap.untrusted.iter().any(|u| u.ip == impostor.addr));
+        assert_eq!(snap.satellites_seen, 2);
+        assert_eq!(m.sat_a.logins(), 1);
+    }
+
+    /// r1 #4: string and numeric `onlines` on leafs both parse.
+    #[tokio::test]
+    async fn poll_accepts_string_online_counts() {
+        let m = mesh(false).await;
+        m.primary.set_topology(serde_json::json!({
+            "ip": m.primary.addr, "onlines": "8",
+            "leafs": [
+                {"ip": m.sat_a.addr, "link_type": "wired", "onlines": "5"},
+                {"ip": m.sat_b.addr, "link_type": "wired", "onlines": 3}
+            ]
+        }));
+        let snap = poll(&m).await;
+        assert!(snap.topology_ok, "{:?}", snap.topology_error);
+        assert_eq!(snap.satellites_seen, 2);
+        assert!(snap.node(&m.sat_a.addr).is_some());
+    }
+
+    /// r1 #6: switching management off stops a running multi-node fix.
+    #[tokio::test]
+    async fn disabling_management_stops_a_running_fix() {
+        let m = mesh_timed(true, Duration::from_millis(300)).await;
+        m.sat_a.set_radio("wl0", "bandwidth", "80");
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        let ids = start_fix(&m.db, &m.manager, None)
+            .await
+            .expect("fix starts");
+        assert_eq!(ids.len(), 2);
+        // First node written, then the operator switches management off.
+        for _ in 0..250 {
+            if !m.sat_a.set_wifi_calls().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let _gate = m.manager.lock_writes().await;
+            set(&m.db, KEY_MANAGE_ENABLED, "0").await;
+        }
+        wait_idle(&m).await;
+        assert_eq!(m.sat_a.set_wifi_calls().len(), 1);
+        assert!(
+            m.sat_b.set_wifi_calls().is_empty(),
+            "no write after disable"
+        );
+        let b = store::action(&m.db, ids[1]).await.unwrap();
+        assert_eq!(b.state, "refused", "{:?}", b.note);
+    }
+
+    /// r1 #6: the quiet window is checked when the reboot is sent.
+    #[tokio::test]
+    async fn quiet_window_is_checked_at_send_time() {
+        let m = mesh_timed(true, Duration::from_millis(300)).await;
+        poll(&m).await;
+        let id = start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .expect("admitted outside the window");
+        // The window starts while the job is on its way to the router.
+        let now = Utc::now();
+        let window = format!(
+            "{}-{}",
+            now.format("%H:%M"),
+            (now + chrono::Duration::minutes(5)).format("%H:%M")
+        );
+        set(&m.db, KEY_QUIET_WINDOW, &window).await;
+        let row = wait_finished(&m, id).await;
+        assert_eq!(row.state, "refused", "{:?}", row.note);
+        assert!(!row.reboot_sent);
+        assert_eq!(m.sat_a.reboots(), 0);
+    }
+
+    /// r1 #7: a peer that stopped answering after the last poll blocks the
+    /// reboot.
+    #[tokio::test]
+    async fn reboot_needs_peers_answering_now() {
+        let m = mesh(true).await;
+        poll(&m).await;
+        m.sat_b.fail_path_with_body("misystem/status", "down");
+        let id = start_reboot(&m.db, &m.manager, &m.primary.addr)
+            .await
+            .expect("admitted on the last poll");
+        let row = wait_finished(&m, id).await;
+        assert_eq!(row.state, "refused", "{:?}", row.note);
+        assert_eq!(m.primary.reboots(), 0);
+    }
+
+    /// r1 #7: a peer with unknown health (budget used up) blocks the reboot.
+    #[tokio::test]
+    async fn reboot_refused_when_a_peer_was_not_polled() {
+        let m = mesh(true).await;
+        m.manager
+            .clients
+            .ledger()
+            .consume_for_test(&m.sat_b.addr, 60)
+            .await;
+        let snap = poll(&m).await;
+        assert_eq!(snap.node(&m.sat_b.addr).unwrap().class, NodeClass::Unknown);
+        match start_reboot(&m.db, &m.manager, &m.sat_a.addr).await {
+            Err(StartError::Refused(Refusal::PeerHealthUnknown { .. })) => {}
+            other => panic!("expected peer health unknown, got {other:?}"),
+        }
+        assert_eq!(m.sat_a.reboots(), 0);
+    }
+
+    /// r1 #7: an old snapshot is not evidence.
+    #[tokio::test]
+    async fn reboot_refused_on_a_stale_snapshot() {
+        let m = mesh(true).await;
+        let mut snap = poll(&m).await;
+        snap.polled_at -= chrono::Duration::hours(2);
+        m.manager.set_snapshot(Some(snap));
+        match start_reboot(&m.db, &m.manager, &m.sat_a.addr).await {
+            Err(StartError::Refused(Refusal::StaleObservation { .. })) => {}
+            other => panic!("expected stale observation, got {other:?}"),
+        }
+    }
+
+    /// r1 #8: an unreadable reboot history refuses instead of ignoring it.
+    #[tokio::test]
+    async fn cooldown_lookup_error_refuses() {
+        let m = mesh(true).await;
+        poll(&m).await;
+        sqlx::query("ALTER TABLE mesh_actions RENAME TO mesh_actions_gone")
+            .execute(&m.db)
+            .await
+            .unwrap();
+        match start_reboot(&m.db, &m.manager, &m.sat_a.addr).await {
+            Err(StartError::Refused(Refusal::StateUnavailable)) => {}
+            other => panic!("expected state unavailable, got {other:?}"),
+        }
+        assert_eq!(m.sat_a.reboots(), 0);
+    }
+
+    /// r1 #8: no reboot goes out when its cooldown marker cannot be saved.
+    #[tokio::test]
+    async fn reboot_not_sent_when_cooldown_cannot_be_recorded() {
+        let m = mesh_timed(true, Duration::from_millis(300)).await;
+        poll(&m).await;
+        start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .expect("admitted");
+        sqlx::query(
+            "CREATE TRIGGER block_marker BEFORE UPDATE OF reboot_sent ON mesh_actions \
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+        )
+        .execute(&m.db)
+        .await
+        .unwrap();
+        wait_idle(&m).await;
+        assert_eq!(m.sat_a.reboots(), 0);
+    }
+
+    /// r1 #9: unknown uptime does not pass the 30-minute guard.
+    #[tokio::test]
+    async fn reboot_refused_when_uptime_unknown() {
+        let m = mesh(true).await;
+        m.sat_a.omit_uptime();
+        poll(&m).await;
+        match start_reboot(&m.db, &m.manager, &m.sat_a.addr).await {
+            Err(StartError::Refused(Refusal::UptimeUnknown)) => {}
+            other => panic!("expected uptime unknown, got {other:?}"),
+        }
+        assert_eq!(m.sat_a.reboots(), 0);
+    }
+
+    /// r1 #9: a stale uptime right after boot does not end verification.
+    #[tokio::test]
+    async fn verification_waits_for_the_uptime_reset() {
+        let m = mesh(true).await;
+        poll(&m).await;
+        m.sat_a.stale_uptime_after_reboot(2);
+        let id = start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .expect("reboot starts");
+        let row = wait_finished(&m, id).await;
+        assert_eq!(row.state, "ok", "{:?}", row.note);
+        assert_eq!(m.sat_a.reboots(), 1);
+    }
+
+    /// r1 #10: router error text with a session token never reaches the
+    /// API snapshot or the stored observation.
+    #[tokio::test]
+    async fn router_error_body_is_not_exposed() {
+        let m = mesh(false).await;
+        m.sat_a.fail_path_with_body(
+            "misystem/status",
+            "<html>error at /cgi-bin/luci/;stok=SECRETMARKER42/api/misystem/status</html>",
+        );
+        let snap = poll(&m).await;
+        let err = snap.node(&m.sat_a.addr).unwrap().error.clone().unwrap();
+        assert!(!err.contains("SECRETMARKER42"), "{err}");
+        let stored: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT error FROM mesh_node_observations")
+                .fetch_all(&m.db)
+                .await
+                .unwrap();
+        assert!(stored
+            .iter()
+            .flatten()
+            .all(|e| !e.contains("SECRETMARKER42")));
+        let state_json = serde_json::to_string(&snap).unwrap();
+        assert!(!state_json.contains("SECRETMARKER42"));
+    }
+
+    /// r1 #11: an empty read-back is not proof that the fix worked.
+    #[tokio::test]
+    async fn fix_needs_positive_read_back() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        m.sat_b.empty_radios_after_set(10);
+        let ids = start_fix(&m.db, &m.manager, None)
+            .await
+            .expect("fix starts");
+        let row = wait_finished(&m, ids[0]).await;
+        assert_eq!(row.state, "failed", "{:?}", row.note);
+        assert!(row.note.unwrap_or_default().contains("not confirmed"));
+    }
+
+    /// r1 #11: a missing encryption mode is not replaced with a default.
+    #[tokio::test]
+    async fn fix_does_not_default_the_encryption() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        m.sat_b.set_radio("wl0", "encryption", "");
+        poll(&m).await;
+        let ids = start_fix(&m.db, &m.manager, None)
+            .await
+            .expect("fix starts");
+        let row = wait_finished(&m, ids[0]).await;
+        assert_eq!(row.state, "failed");
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+    }
+
+    /// r1 non-blocking: refusals reach the audit log, not only the history.
+    #[tokio::test]
+    async fn refusals_reach_the_audit_log() {
+        let m = mesh(false).await;
+        poll(&m).await;
+        assert!(start_fix(&m.db, &m.manager, None).await.is_err());
+        assert!(start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .is_err());
+        assert_eq!(audit_rows(&m.db, "mesh_fix").await, 1);
+        assert_eq!(audit_rows(&m.db, "mesh_reboot").await, 1);
     }
 }
