@@ -96,18 +96,18 @@ chmod 0644 "$tmp" || { rm -f "$tmp"; log "chmod failed"; exit 1; }
 mv -f "$tmp" "$NAMES_FILE" || { rm -f "$tmp"; log "publish failed"; exit 1; }
 
 for n in $stale; do
-	unbound-control -q local_data_remove "$n" || log "unbound-control remove $n failed"
+	timeout 10 unbound-control -q local_data_remove "$n" || log "unbound-control remove $n failed"
 done
 if [ "$ptr" = 1 ]; then
-	unbound-control -q local_data_remove "$rev" || log "unbound-control remove $rev failed"
+	timeout 10 unbound-control -q local_data_remove "$rev" || log "unbound-control remove $rev failed"
 fi
 if [ "$valid" = 1 ]; then
-	unbound-control -q local_data_remove "$fqdn." || log "unbound-control remove $fqdn failed"
+	timeout 10 unbound-control -q local_data_remove "$fqdn." || log "unbound-control remove $fqdn failed"
 fi
 if [ "$action" != del ] && [ "$valid" = 1 ]; then
-	unbound-control -q local_data "$fqdn. A $ip" || log "unbound-control add $fqdn failed"
+	timeout 10 unbound-control -q local_data "$fqdn. A $ip" || log "unbound-control add $fqdn failed"
 	if [ "$ptr" = 1 ]; then
-		unbound-control -q local_data "$rev PTR $fqdn." || log "unbound-control add PTR $ip failed"
+		timeout 10 unbound-control -q local_data "$rev PTR $fqdn." || log "unbound-control add PTR $ip failed"
 	fi
 	log "$action: $fqdn -> $ip"
 else

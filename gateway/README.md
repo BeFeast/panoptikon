@@ -63,49 +63,71 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
 - `/etc/panoptikon-gw/active` is a relative symlink to the active
   generation. Every rendered path (for example
   `/etc/unbound/unbound.conf.d/panoptikon.conf`) is a relative symlink to
-  `/etc/panoptikon-gw/active/<path>`. These links are created once and are
-  the inventory: a link whose path the active generation lacks is pruned on
-  confirm or rollback.
+  `/etc/panoptikon-gw/active/<path>`.
 - `/var/lib/panoptikon-gw/state.json` is the only state, replaced atomically:
   `{"confirmed": N}` or `{"pending": N, "prev": M, "deadline": <uptime>,
-  "boot_id": .., "services": {..}}`.
+  "boot_id": .., "services": {..}, "applied": true}`.
+
+Nothing is adopted. The first apply needs a clean host: a rendered path that
+exists and is not one of these links (a distro file, an earlier deploy) is
+refused with a list of the paths; remove them and retry. The first previous
+generation is empty.
 
 `apply` takes one `flock` (shared with `confirm`, `rollback`, the watcher
 and the guards; boot code and service units never take it). It writes
-`gen/N`; on the first apply (or for a newly rendered path) it adopts what
-the paths hold today into a copy of the active generation and turns them
-into links; it records `pending`, arms a transient watcher (its
-`ExecStopPost` rolls back) and a backstop timer, renames a new `active`
-symlink into place and reloads the affected services (firewall first, WAN
-last, only running services). `confirm` keeps the pending generation in the
-same boot before its deadline (boot-scoped monotonic seconds, so a
-wall-clock step cannot reopen it). Without it, the watcher, the backstop or
-the next apply switches `active` back, then returns every affected service
-to its recorded state; a failed service restore is recorded and retried by
-the next guard or CLI call.
+`gen/N`, records `pending`, arms a transient watcher (its `ExecStopPost`
+rolls back) and a backstop timer, renames a new `active` symlink into place,
+reloads the affected services (firewall first, WAN last, only running
+services; the DHCP-name steps are optional and cannot block the others), and
+only then records `applied`. `confirm [--gen N]` checks, under the lock,
+that the named generation is the pending one, is active, is `applied`, and
+is confirmed in the same boot before its deadline (boot-scoped monotonic
+seconds). Without it, the watcher, the backstop or the next apply switches
+`active` back, then returns every affected service to its recorded state; a
+failed service restore is recorded and retried by the next guard or CLI
+call.
 
-`panoptikon-gw-boot.service` (oneshot, `DefaultDependencies=no`, ordered
-before systemd-sysctl, nftables, unbound, dnsmasq, chrony, resolved and
-`ppp@wan`, required by nothing) switches a generation left pending by an
-earlier boot back to its predecessor. If it fails, the services still start
-with whatever `active` points to; both generations are complete trees.
+Links are reconciled, not tracked: `apply` (before anything else),
+`confirm` and every rollback compute the paths of all generations on disk
+and remove those links the active generation does not serve. Removal renames
+the link aside and checks what was renamed, so a file an administrator put
+there in the meantime is put back rather than deleted. A crash between a
+decision and its cleanup (or after candidate links, before `pending`) is
+repaired by the next apply.
 
-Bootstrap (first live apply): a copy of the binary in
-`/var/lib/panoptikon-gw/bin/`, the boot unit, and AppArmor local includes for
-unbound and chronyd that allow reading the generations (their profiles check
-the resolved path). The r2–r4 recovery unit and drop-ins are removed. A
-journal of the earlier per-file design (`/var/lib/panoptikon-gw/apply/`) is
-final once decided and then ignored; an undecided one blocks `apply` until it
-is resolved with the binary that started it.
+`panoptikon-gw-boot.service` (oneshot, `DefaultDependencies=no`) switches a
+generation left pending by an earlier boot back to its predecessor, reloads
+unit files, starts the units the restored generation enables (for example a
+DDNS timer the candidate had removed), and then creates
+`/run/panoptikon-gw/boot-ok`. systemd-sysctl, nftables, unbound, dnsmasq,
+chrony and `ppp@wan` carry a drop-in with `After=` the boot unit and
+`ConditionPathExists=` that marker: if the boot unit fails, they are
+skipped (fail closed, no WAN, no firewall reload) while the console and sshd
+on LAN still come up for recovery. The marker lives in `/run`, so every boot
+starts without it.
+
+Bootstrap (every live apply, idempotent): a copy of the binary in
+`/var/lib/panoptikon-gw/bin/`, the boot unit, started once to create the
+marker before the gate drop-ins are installed, and an AppArmor block for
+unbound and chronyd (they read the generations through the resolved path).
+The block is appended between markers to the existing
+`/etc/apparmor.d/local/` file, keeping administrator rules, and the profile
+is reloaded until a marker records the loaded content. The r2–r4 recovery
+unit is removed dependents first (drop-ins, then the wants link, then the
+unit), so an interrupted cleanup resumes on the next apply.
 
 Runtime DHCP names stay outside generations: `panoptikon-gw dhcp-names
-rebuild` regenerates them from dnsmasq's lease file under the policy of the
-active `dhcp-event` hook (any version), accepting the lease file only when
-two reads 300 ms apart match and end in a complete line. `settle` (after the
+rebuild` merges the registered records with dnsmasq's active leases under the
+policy of the active `dhcp-event` hook. It can add and correct records but
+never drops one because the lease file lacks it (an empty or partial file
+mid-rewrite cannot delete names); dnsmasq's `del` event removes a name. With
+no hook in the active generation (DHCP removed) the runtime file is emptied.
+The hook bounds every `unbound-control` call by 10 s. `settle` (after the
 service reloads) also reloads unbound (10 s timeout), keeps a reload owed
-after a failure, and leaves late writers and retries to one coalesced
-transient unit (`panoptikon-gw-dhcp-settle`, at most 10 runs). unbound's
-`ExecStartPre` runs `rebuild` (5 s DHCP lock wait, never blocks startup).
+after a failure, and leaves late writers and retries to transient units with
+distinct names (`panoptikon-gw-dhcp-settle-1`, `-2`, ...; at most 10).
+unbound's `ExecStartPre` runs `rebuild` (5 s DHCP lock wait, never blocks
+startup).
 
 ## Import rules
 

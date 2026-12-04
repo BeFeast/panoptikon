@@ -390,13 +390,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             })
         }
         Cmd::Confirm { root, generation } => {
-            if let Some(g) = generation {
-                let st = apply::read_state(&root)?;
-                if st.pending != Some(g) {
-                    bail!("generation {g} is not the pending one ({:?})", st.pending);
-                }
-            }
-            println!("{}", apply::confirm(&root)?);
+            println!("{}", apply::confirm(&root, generation)?);
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Rollback { root } => {

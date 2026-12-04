@@ -105,14 +105,50 @@ fn ipv4_num(s: &str) -> Option<u64> {
     Some(n)
 }
 
-/// The runtime file for a lease file, under a policy. One address per name
-/// (first lease wins), same rules as the hook's add/old.
-pub fn render_names(p: &Policy, leases: &str, now: u64) -> String {
-    let mut o = String::from("# runtime DHCP registrations, written by dhcp-event only\nserver:\n");
+const HEADER: &str = "# runtime DHCP registrations, written by dhcp-event only\nserver:\n";
+/// Default runtime file when no hook is rendered (DHCP removed).
+pub const DEFAULT_NAMES_FILE: &str = "/var/lib/unbound/panoptikon/dhcp-dynamic.conf";
+
+/// (name, ip) of the A records of a runtime file.
+fn existing_records(text: &str, domain: &str) -> Vec<(String, String)> {
+    let suffix = format!(".{domain}.");
+    text.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("local-data: \"")?;
+            let mut f = rest.trim_end_matches('"').split_whitespace();
+            let fq = f.next()?;
+            if f.next()? != "A" {
+                return None;
+            }
+            let ip = f.next()?.to_string();
+            Some((fq.strip_suffix(&suffix)?.to_string(), ip))
+        })
+        .collect()
+}
+
+/// The runtime file: the records already there (registered by DHCP events)
+/// that the policy still allows, plus every active lease of the lease file.
+/// A union: a lease file that is empty or partial (read during a dnsmasq
+/// rewrite) can only add records, never remove them; expired leases are
+/// removed by dnsmasq's `del` events. A lease wins over an older record for
+/// the same name or address.
+pub fn render_names(p: &Policy, current: &str, leases: &str, now: u64) -> String {
+    let mut o = String::from(HEADER);
     if !p.register {
         return o;
     }
-    let mut seen = BTreeSet::new();
+    let allowed = |name: &str, ip: &str| -> bool {
+        is_label(name)
+            && !p.protected_names.contains(name)
+            && !p.protected_ips.contains(ip)
+            && ipv4_num(ip).is_some_and(|n| n & p.lan_mask == p.lan_net)
+    };
+    // name -> ip, in insertion order of names
+    let mut names: Vec<(String, String)> = existing_records(current, &p.domain)
+        .into_iter()
+        .filter(|(n, ip)| allowed(n, ip))
+        .collect();
+    let mut from_leases = BTreeSet::new();
     for line in leases.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 4 {
@@ -122,18 +158,22 @@ pub fn render_names(p: &Policy, leases: &str, now: u64) -> String {
         if ends != 0 && ends <= now {
             continue;
         }
-        let ip = f[2];
-        let Some(n) = ipv4_num(ip) else { continue };
-        if n & p.lan_mask != p.lan_net || p.protected_ips.contains(ip) {
-            continue;
-        }
+        let ip = f[2].to_string();
         let name = f[3].to_ascii_lowercase();
-        if !is_label(&name) || p.protected_names.contains(&name) || !seen.insert(name.clone()) {
+        if !allowed(&name, &ip) || !from_leases.insert(name.clone()) {
+            continue; // first lease of a name wins
+        }
+        names.retain(|(n, i)| *n != name && *i != ip);
+        names.push((name, ip));
+    }
+    let mut seen = BTreeSet::new();
+    for (name, ip) in names {
+        if !seen.insert(name.clone()) {
             continue;
         }
         let fq = format!("{name}.{}", p.domain);
         o.push_str(&format!("\tlocal-data: \"{fq}. A {ip}\"\n"));
-        if !p.ptr_owned.contains(ip) {
+        if !p.ptr_owned.contains(&ip) {
             o.push_str(&format!("\tlocal-data-ptr: \"{ip} {fq}.\"\n"));
         }
     }
@@ -231,16 +271,25 @@ pub enum Rebuild {
 pub fn rebuild(root: &Path, now: u64) -> Result<Rebuild> {
     let hook = root.join(HOOK);
     let Ok(script) = std::fs::read_to_string(&hook) else {
-        return Ok(Rebuild::Unchanged); // no DHCP rendered
+        // No DHCP rendered (removed): no dynamic names may stay served.
+        let file = under(root, DEFAULT_NAMES_FILE);
+        return match std::fs::read_to_string(&file) {
+            Ok(t) if t != HEADER => {
+                write_atomic(&file, HEADER.as_bytes())?;
+                Ok(Rebuild::Changed)
+            }
+            _ => Ok(Rebuild::Unchanged),
+        };
     };
     let p = parse_policy(&script)?;
     let Some(_lock) = lock_with_timeout(&under(root, &p.lock))? else {
         return Ok(Rebuild::Busy);
     };
     let leases = read_leases_stable(&under(root, &p.leases))?;
-    let new = render_names(&p, &leases, now);
     let file = under(root, &p.names_file);
-    if std::fs::read_to_string(&file).ok().as_deref() == Some(new.as_str()) {
+    let current = std::fs::read_to_string(&file).unwrap_or_default();
+    let new = render_names(&p, &current, &leases, now);
+    if current == new {
         return Ok(Rebuild::Unchanged);
     }
     write_atomic(&file, new.as_bytes())?;
@@ -270,12 +319,14 @@ fn schedule_followup(root: &Path) {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "panoptikon-gw".into());
-    let _ = run_bounded(
+    // A distinct unit per attempt: a follow-up can arm the next one while its
+    // own transient units are still loaded. The counter bounds the chain.
+    let ok = run_bounded(
         Command::new("systemd-run")
             .args([
                 "--quiet",
                 "--collect",
-                &format!("--unit={SETTLE_UNIT}"),
+                &format!("--unit={SETTLE_UNIT}-{}", n + 1),
                 "--on-active=30",
                 &exe,
                 "dhcp-names",
@@ -284,7 +335,11 @@ fn schedule_followup(root: &Path) {
             ])
             .arg(root),
         CONTROL_TIMEOUT,
-    );
+    )
+    .unwrap_or(false);
+    if !ok {
+        eprintln!("dhcp-names: could not schedule follow-up {}", n + 1);
+    }
 }
 
 /// Rebuild, then reload unbound if the file changed or an earlier reload is
@@ -346,7 +401,7 @@ mod tests {
     fn renders_active_allowed_leases_only() {
         let p = policy();
         let leases = "100 aa 10.0.0.50 Laptop *\n5 bb 10.0.0.51 old *\n100 cc 10.0.0.52 nas *\n100 dd 10.0.0.10 thief *\n0 ee 10.0.0.30 web *\n100 ff 10.0.1.5 out *\n100 gg 10.0.0.53 laptop *\n";
-        let o = render_names(&p, leases, 10);
+        let o = render_names(&p, "", leases, 10);
         assert!(o.contains("local-data: \"laptop.home.test. A 10.0.0.50\""));
         assert!(o.contains("local-data-ptr: \"10.0.0.50 laptop.home.test.\""));
         assert!(o.contains("local-data: \"web.home.test. A 10.0.0.30\""));
@@ -354,6 +409,26 @@ mod tests {
         for gone in ["old", "nas.", "thief", "10.0.1.5", "10.0.0.53"] {
             assert!(!o.contains(gone), "{gone}");
         }
+    }
+
+    #[test]
+    fn rebuild_is_a_union_with_the_registered_records() {
+        let p = policy();
+        let current = "server:\n\tlocal-data: \"tablet.home.test. A 10.0.0.60\"\n\tlocal-data: \"nas.home.test. A 10.0.0.61\"\n\tlocal-data: \"moved.home.test. A 10.0.0.62\"\n";
+        // Empty lease file (dnsmasq stalled after ftruncate): nothing lost
+        // except what the policy forbids.
+        let o = render_names(&p, current, "", 10);
+        assert!(o.contains("tablet.home.test. A 10.0.0.60"));
+        assert!(!o.contains("nas.home.test"));
+        // A lease moves a name and takes over an address.
+        let o = render_names(
+            &p,
+            current,
+            "100 aa 10.0.0.70 moved *\n100 bb 10.0.0.60 phone *\n",
+            10,
+        );
+        assert!(o.contains("moved.home.test. A 10.0.0.70") && !o.contains("10.0.0.62"));
+        assert!(o.contains("phone.home.test. A 10.0.0.60") && !o.contains("tablet"));
     }
 
     #[test]

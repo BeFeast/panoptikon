@@ -40,8 +40,11 @@ pub const BOOT_UNIT: &str = "panoptikon-gw-boot.service";
 pub const BACKSTOP_GRACE_SECS: u64 = 60;
 /// Generations kept besides the active, pending and previous one.
 pub const KEEP_GENERATIONS: usize = 5;
-/// Journal of the first apply (r1, up to 1fd0b13) and of r2–r4.
-pub const LEGACY_DIR: &str = "var/lib/panoptikon-gw/apply";
+/// Created by the boot unit once the selected generation is settled; the
+/// gated services only start when it exists (fail closed).
+pub const BOOT_OK: &str = "run/panoptikon-gw/boot-ok";
+/// Units recorded in each generation for the boot unit to (re)start.
+const GEN_UNITS: &str = ".units_to_enable.json";
 
 #[derive(Debug, Clone)]
 pub struct ApplyOptions {
@@ -79,6 +82,10 @@ pub struct State {
     /// Was each affected unit active before the pending change?
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, bool>,
+    /// The pending generation is active and its service actions finished:
+    /// only then can it be confirmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub applied: bool,
     /// A rollback restored the files but restoring these services failed:
     /// the next CLI call or guard retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,7 +377,10 @@ fn gen_paths(root: &Path, n: u64) -> BTreeSet<String> {
             if ft.is_dir() {
                 stack.push(p);
             } else if let Ok(rel) = p.strip_prefix(&base) {
-                out.insert(rel.to_string_lossy().replace('\\', "/"));
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if !rel.starts_with('.') {
+                    out.insert(rel);
+                }
             }
         }
     }
@@ -430,14 +440,50 @@ fn switch(root: &Path, n: u64) -> Result<()> {
     symlink_atomic(&root.join(ACTIVE), &target)
 }
 
-/// Remove our links for paths that generation `keep` does not have.
-fn prune_links(root: &Path, candidates: &BTreeSet<String>, keep: u64) -> Result<()> {
-    let have = gen_paths(root, keep);
-    for rel in candidates {
-        if !have.contains(rel) && is_our_link(root, rel) {
-            let p = root.join(rel);
-            std::fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?;
-            fsync_dir(p.parent().unwrap())?;
+/// Remove a link only if, after atomically moving it aside, it is still
+/// our link (an administrator may have replaced it in the meantime).
+fn remove_our_link(root: &Path, rel: &str) -> Result<()> {
+    let p = root.join(rel);
+    let dir = p.parent().unwrap();
+    let aside = dir.join(format!(
+        ".{}.panoptikon-gw-prune",
+        p.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if std::fs::rename(&p, &aside).is_err() {
+        return Ok(()); // gone already
+    }
+    if std::fs::read_link(&aside)
+        .map(|t| t == link_target(rel))
+        .unwrap_or(false)
+    {
+        std::fs::remove_file(&aside)?;
+    } else {
+        std::fs::rename(&aside, &p)
+            .with_context(|| format!("restoring {} after a concurrent change", p.display()))?;
+    }
+    fsync_dir(dir)
+}
+
+/// Every path any generation on disk serves: the durable record of which
+/// links may exist.
+fn managed_paths(root: &Path) -> BTreeSet<String> {
+    generations(root)
+        .into_iter()
+        .flat_map(|n| gen_paths(root, n))
+        .collect()
+}
+
+/// Remove our links for paths the active generation does not serve. Run at
+/// the start of every CLI command and after every decision, so cleanup that
+/// a crash interrupted is always finished later.
+fn reconcile_links(root: &Path) -> Result<()> {
+    let Some(active) = active_gen(root) else {
+        return Ok(());
+    };
+    let have = gen_paths(root, active);
+    for rel in managed_paths(root) {
+        if !have.contains(&rel) && is_our_link(root, &rel) {
+            remove_our_link(root, &rel)?;
         }
     }
     Ok(())
@@ -519,8 +565,13 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     }
     // Runtime DHCP names rebuilt from the lease file under the now active
     // policy, before unbound loads them again.
+    // Optional ('-'): runtime names never block the service actions.
     if touches_dns(paths) {
-        a.push(vec![self_exe(), "dhcp-names".into(), "rebuild".into()]);
+        a.push(vec![
+            format!("-{}", self_exe()),
+            "dhcp-names".into(),
+            "rebuild".into(),
+        ]);
     }
     a
 }
@@ -531,7 +582,7 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
 fn settle_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     if touches_dns(paths) {
         vec![vec![
-            self_exe(),
+            format!("-{}", self_exe()),
             "dhcp-names".into(),
             "settle".into(),
             "--first".into(),
@@ -571,25 +622,31 @@ pub fn restore_actions(
     a
 }
 
+/// Run actions in order. An action whose program starts with `-` is
+/// optional: its failure is reported but does not stop the others.
 fn run_actions(root: &Path, actions: &[Vec<String>]) -> Result<()> {
     for a in actions {
-        if !is_live(root) {
-            eprintln!(
-                "apply: (root {}) would run: {}",
-                root.display(),
-                a.join(" ")
-            );
-            if root.join(".panoptikon-gw-fail-actions").exists() {
-                bail!("`{}` failed (test hook)", a.join(" "));
+        let (optional, prog) = match a[0].strip_prefix('-') {
+            Some(p) => (true, p.to_string()),
+            None => (false, a[0].clone()),
+        };
+        let line = format!("{prog} {}", a[1..].join(" "));
+        let ok = if !is_live(root) {
+            eprintln!("apply: (root {}) would run: {line}", root.display());
+            !root.join(".panoptikon-gw-fail-actions").exists()
+        } else {
+            Command::new(&prog)
+                .args(&a[1..])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        if !ok {
+            if optional {
+                eprintln!("apply: `{line}` failed (optional; continuing)");
+            } else {
+                bail!("`{line}` failed");
             }
-            continue;
-        }
-        let st = Command::new(&a[0])
-            .args(&a[1..])
-            .status()
-            .with_context(|| format!("running {}", a.join(" ")))?;
-        if !st.success() {
-            bail!("`{}` failed ({st})", a.join(" "));
         }
     }
     Ok(())
@@ -603,50 +660,39 @@ fn unit_active(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
-// ------------------------------------------------------------------ legacy
-
-/// Journals of the per-file designs (r1 up to 1fd0b13, r2–r4): decided
-/// transactions are final and ignored; an undecided one must be resolved
-/// with the binary that wrote it.
-fn check_legacy(root: &Path) -> Result<()> {
-    let dir = root.join(LEGACY_DIR);
-    let Ok(cur) = std::fs::read_to_string(dir.join("current")) else {
-        return Ok(());
-    };
-    let tx = dir.join("tx").join(cur.trim());
-    if !tx.is_dir() {
-        return Ok(());
-    }
-    let state = std::fs::read_to_string(tx.join("state")).ok();
-    let decision = std::fs::read_to_string(tx.join("decision")).ok();
-    let decided = match (
-        state.as_deref().map(str::trim),
-        decision.as_deref().map(str::trim),
-    ) {
-        (Some("confirmed" | "rolled-back"), _) => true,
-        (Some(_), _) => false,
-        (None, Some("confirm")) => true,
-        (None, Some("rollback")) => tx.join("rolled-back").exists(),
-        (None, _) => false,
-    };
-    if !decided {
-        bail!(
-            "a transaction of the previous apply design ({}) is still undecided; resolve it with the binary that started it, then retry",
-            cur.trim()
-        );
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------------ bootstrap
 
 /// Boot unit: flips a pending generation of an earlier boot back to its
 /// predecessor before the services start. No lock, no dependents.
 pub fn boot_unit_text() -> String {
     format!(
-        "# managed by panoptikon-gw apply, do not edit\n[Unit]\nDescription=Panoptikon gateway: undo an unconfirmed apply of an earlier boot\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/panoptikon-gw /etc\nAfter=local-fs.target\nBefore=sysinit.target systemd-sysctl.service network-pre.target nftables.service unbound.service dnsmasq.service chrony.service systemd-resolved.service ppp@wan.service\nConditionPathExists=/{STATE}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={GW_BIN} _boot --root /\nTimeoutStartSec=60\n\n[Install]\nWantedBy=sysinit.target\n"
+        "# managed by panoptikon-gw apply, do not edit\n[Unit]\nDescription=Panoptikon gateway: settle the active generation before the gateway services\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/panoptikon-gw /etc\nAfter=local-fs.target\nBefore=sysinit.target network-pre.target {}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={GW_BIN} _boot --root /\nTimeoutStartSec=60\n\n[Install]\nWantedBy=sysinit.target\n",
+        GATED_UNITS.join(" ")
     )
 }
+
+/// Gateway services that start only after a successful boot unit (they read
+/// the generation it settles).
+pub const GATED_UNITS: &[&str] = &[
+    "systemd-sysctl.service",
+    "nftables.service",
+    "unbound.service",
+    "dnsmasq.service",
+    "chrony.service",
+    "ppp@wan.service",
+];
+
+/// Gate drop-in: start after the boot unit, and only if it succeeded
+/// (`/run/panoptikon-gw/boot-ok`). A failed boot unit leaves these services
+/// down (no candidate sysctls, no WAN, no DNS/DHCP); the console and SSH are
+/// not gated. A condition, not a dependency: no lock, no job wait.
+pub fn gate_dropin_text() -> String {
+    format!(
+        "# managed by panoptikon-gw apply, do not edit\n[Unit]\nAfter={BOOT_UNIT}\nConditionPathExists=/{BOOT_OK}\n"
+    )
+}
+
+pub const GATE_DROPIN: &str = "05-panoptikon-gw-boot.conf";
 
 /// AppArmor: the unbound and chronyd profiles check the resolved path of
 /// their configuration, which now lives in the generations.
@@ -655,8 +701,23 @@ pub const APPARMOR_LOCAL: &[(&str, &str)] = &[
     ("usr.sbin.chronyd", "/etc/apparmor.d/local/usr.sbin.chronyd"),
 ];
 
-pub fn apparmor_local_text() -> String {
-    "# managed by panoptikon-gw apply: configuration is served from generations\n/var/lib/panoptikon-gw/gen/ r,\n/var/lib/panoptikon-gw/gen/** r,\n/etc/panoptikon-gw/ r,\n/etc/panoptikon-gw/** r,\n".to_string()
+const AA_BEGIN: &str = "# BEGIN panoptikon-gw (configuration is served from generations)";
+const AA_END: &str = "# END panoptikon-gw";
+
+/// The local include with our block added once; the administrator's own
+/// rules are kept as they are.
+pub fn merge_apparmor_local(existing: &str) -> String {
+    if existing.contains(AA_BEGIN) {
+        return existing.to_string();
+    }
+    let mut o = existing.to_string();
+    if !o.is_empty() && !o.ends_with('\n') {
+        o.push('\n');
+    }
+    o.push_str(&format!(
+        "{AA_BEGIN}\n/var/lib/panoptikon-gw/gen/ r,\n/var/lib/panoptikon-gw/gen/** r,\n/etc/panoptikon-gw/ r,\n/etc/panoptikon-gw/** r,\n{AA_END}\n"
+    ));
+    o
 }
 
 /// Files of the r2–r4 boot recovery (lab installs only).
@@ -670,11 +731,39 @@ const OLD_GATED: &[&str] = &[
     "ppp@wan.service",
 ];
 
-/// Install the binary copy, the boot unit and the AppArmor includes once;
-/// remove the r2–r4 recovery machinery.
+/// Remove the r2–r4 recovery machinery, dependents first, resumable: every
+/// file is checked on its own, so an interrupted cleanup finishes next time.
+pub fn cleanup_old_recovery(sys: &Path) -> Result<bool> {
+    let mut changed = false;
+    for u in OLD_GATED {
+        let d = sys.join(format!("{u}.d/05-panoptikon-gw-recover.conf"));
+        if std::fs::symlink_metadata(&d).is_ok() {
+            std::fs::remove_file(&d)?;
+            fsync_dir(d.parent().unwrap())?;
+            changed = true;
+        }
+    }
+    let wants = sys.join("sysinit.target.wants").join(OLD_RECOVERY_UNIT);
+    if std::fs::symlink_metadata(&wants).is_ok() {
+        std::fs::remove_file(&wants)?;
+        fsync_dir(wants.parent().unwrap())?;
+        changed = true;
+    }
+    let unit = sys.join(OLD_RECOVERY_UNIT);
+    if unit.exists() {
+        std::fs::remove_file(&unit)?;
+        fsync_dir(sys)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Install the binary copy, the boot unit (started now, so this boot has
+/// its marker), the gate drop-ins and the AppArmor blocks; remove the r2–r4
+/// recovery machinery.
 fn bootstrap() -> Result<()> {
     let sys = Path::new("/etc/systemd/system");
-    let mut reload = false;
+    let mut reload = cleanup_old_recovery(sys)?;
     let exe = std::env::current_exe().context("locating panoptikon-gw")?;
     let bytes = std::fs::read(&exe).context("reading panoptikon-gw")?;
     if std::fs::read(GW_BIN).ok().as_deref() != Some(bytes.as_slice()) {
@@ -684,16 +773,6 @@ fn bootstrap() -> Result<()> {
     let text = boot_unit_text();
     if std::fs::read_to_string(&unit).ok().as_deref() != Some(text.as_str()) {
         write_atomic(&unit, text.as_bytes(), 0o644)?;
-        reload = true;
-    }
-    if sys.join(OLD_RECOVERY_UNIT).exists() {
-        let _ = Command::new("systemctl")
-            .args(["disable", "--quiet", OLD_RECOVERY_UNIT])
-            .status();
-        std::fs::remove_file(sys.join(OLD_RECOVERY_UNIT))?;
-        for u in OLD_GATED {
-            let _ = std::fs::remove_file(sys.join(format!("{u}.d/05-panoptikon-gw-recover.conf")));
-        }
         reload = true;
     }
     if reload {
@@ -712,26 +791,46 @@ fn bootstrap() -> Result<()> {
         fsync_dir(&sys.join("sysinit.target.wants"))?;
         fsync_dir(sys)?;
     }
-    let local = apparmor_local_text();
+    // This boot needs its marker before any gate exists.
+    run_actions(Path::new("/"), &[cmd(&["systemctl", "start", BOOT_UNIT])])?;
+    if !Path::new("/").join(BOOT_OK).exists() {
+        bail!("{BOOT_UNIT} did not create /{BOOT_OK}; gates not installed");
+    }
+    let gate = gate_dropin_text();
+    let mut gates_changed = false;
+    for u in GATED_UNITS {
+        let p = sys.join(format!("{u}.d")).join(GATE_DROPIN);
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(gate.as_str()) {
+            write_atomic(&p, gate.as_bytes(), 0o644)?;
+            gates_changed = true;
+        }
+    }
+    if gates_changed {
+        run_actions(Path::new("/"), &[cmd(&["systemctl", "daemon-reload"])])?;
+    }
     for (profile, path) in APPARMOR_LOCAL {
         let prof = Path::new("/etc/apparmor.d").join(profile);
         if !prof.exists() {
             continue;
         }
-        if std::fs::read_to_string(path).ok().as_deref() != Some(local.as_str()) {
-            write_atomic(Path::new(path), local.as_bytes(), 0o644)?;
-            if Path::new("/sbin/apparmor_parser").exists()
-                || Path::new("/usr/sbin/apparmor_parser").exists()
-            {
-                run_actions(
-                    Path::new("/"),
-                    &[vec![
-                        "apparmor_parser".into(),
-                        "-r".into(),
-                        prof.to_string_lossy().into_owned(),
-                    ]],
-                )?;
-            }
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let merged = merge_apparmor_local(&existing);
+        if merged != existing {
+            write_atomic(Path::new(path), merged.as_bytes(), 0o644)?;
+        }
+        // Reloaded until it succeeds: the marker names the content loaded.
+        let marker = Path::new("/var/lib/panoptikon-gw").join(format!("apparmor-{profile}.loaded"));
+        let digest = crate::import::sha256_hex(merged.as_bytes());
+        if std::fs::read_to_string(&marker).ok().as_deref() != Some(digest.as_str()) {
+            run_actions(
+                Path::new("/"),
+                &[vec![
+                    "apparmor_parser".into(),
+                    "-r".into(),
+                    prof.to_string_lossy().into_owned(),
+                ]],
+            )?;
+            write_atomic(&marker, digest.as_bytes(), 0o644)?;
         }
     }
     Ok(())
@@ -754,7 +853,6 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     }
     let new_files = manifest_files(rendered)?;
     let lock = lock(root)?;
-    check_legacy(root)?;
     retry_restore(root)?;
     let st = read_state(root)?;
     if let Some(n) = st.pending {
@@ -772,44 +870,26 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         bootstrap().context("installing the boot unit; nothing was changed")?;
     }
 
+    reconcile_links(root)?;
     let new_paths: BTreeSet<String> = new_files.iter().map(|(p, _)| p.clone()).collect();
 
-    // 1. The previous generation: the active one, plus whatever the rendered
-    //    paths hold today that is not yet served by a link (adoption: the
-    //    first apply after gw-deploy or r1, or a newly rendered path).
-    let active = active_gen(root);
-    let adopt: Vec<(String, Entry)> = new_paths
+    // 1. Nothing is adopted: a rendered path must be ours (a link through
+    //    `active`) or absent. The first apply needs a clean host.
+    let foreign: Vec<&String> = new_paths
         .iter()
-        .filter(|rel| !is_our_link(root, rel))
-        .filter_map(|rel| read_entry(&root.join(rel)).map(|e| (rel.clone(), e)))
+        .filter(|rel| !is_our_link(root, rel) && std::fs::symlink_metadata(root.join(rel)).is_ok())
         .collect();
-    let prev = match (active, adopt.is_empty()) {
-        (Some(m), true) => m,
-        _ => {
+    if !foreign.is_empty() {
+        bail!(
+            "these rendered paths exist and are not managed by panoptikon-gw; remove them (deploy on a clean host) and retry:\n  {}",
+            foreign.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ")
+        );
+    }
+    let prev = match active_gen(root) {
+        Some(m) => m,
+        None => {
+            // First apply: the previous generation is empty.
             let m = new_gen(root)?;
-            let gm = gen_path(root, m);
-            if let Some(a) = active {
-                for rel in gen_paths(root, a) {
-                    if let Some(e) = read_entry(&gen_path(root, a).join(&rel)) {
-                        put_entry(&gm, &rel, &e)?;
-                    }
-                }
-            }
-            for (rel, e) in &adopt {
-                let e = match e {
-                    // Relative symlink targets keep their meaning from the
-                    // original location.
-                    Entry::Link(t) if t.is_relative() => Entry::Link(
-                        Path::new("/")
-                            .join(Path::new(rel).parent().unwrap_or(Path::new("")))
-                            .join(t),
-                    ),
-                    other => other.clone(),
-                };
-                put_entry(&gm, rel, &e)?;
-            }
-            fsync_dir(&gm)?;
-            // Same content as what is live: activate it before linking.
             switch(root, m)?;
             write_state(
                 root,
@@ -828,6 +908,12 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         let bytes = std::fs::read(rendered.join(rel)).with_context(|| format!("reading {rel}"))?;
         put_entry(&gn, rel, &Entry::File(bytes, *mode))?;
     }
+    let units: Value = serde_json::from_slice(&std::fs::read(rendered.join("MANIFEST.json"))?)?;
+    write_atomic(
+        &gn.join(GEN_UNITS),
+        serde_json::to_string(&units["units_to_enable"])?.as_bytes(),
+        0o644,
+    )?;
 
     // 3. Links for every rendered path (once; they point at `active`).
     for rel in &new_paths {
@@ -880,6 +966,10 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         rollback_locked(root, false)?;
         return Err(e.context(format!("generation {n} rolled back")));
     }
+    // Durable completion marker: only now can it be confirmed.
+    let mut st = read_state(root)?;
+    st.applied = true;
+    write_state(root, &st)?;
     drop(lock);
     eprintln!(
         "apply: generation {n} active ({} path(s) changed); confirm within {} s with `panoptikon-gw confirm`",
@@ -1014,7 +1104,7 @@ fn rollback_locked(root: &Path, boot: bool) -> Result<()> {
             ..State::default()
         },
     )?;
-    prune_links(root, &gen_paths(root, n), m)?;
+    reconcile_links(root)?;
     if restore.is_some() {
         retry_restore(root)?;
     }
@@ -1040,10 +1130,20 @@ fn retry_restore(root: &Path) -> Result<()> {
     )
 }
 
-/// Keep the pending generation: same boot, before its deadline.
-pub fn confirm(root: &Path) -> Result<String> {
+/// Keep the pending generation (`expected`, if given): it must be active and
+/// fully applied, in the same boot, before its deadline. All checked under
+/// the lock that guards the decision.
+pub fn confirm(root: &Path, expected: Option<u64>) -> Result<String> {
     let _lock = lock(root)?;
     let st = read_state(root)?;
+    if let Some(want) = expected {
+        if st.pending != Some(want) {
+            bail!(
+                "generation {want} is not the pending one ({:?})",
+                st.pending
+            );
+        }
+    }
     let Some(n) = st.pending else {
         return match st.confirmed {
             Some(c) => Ok(format!("generation {c} was already confirmed")),
@@ -1056,15 +1156,15 @@ pub fn confirm(root: &Path) -> Result<String> {
     if uptime() >= st.deadline.unwrap_or(0.0) {
         bail!("generation {n} is past its deadline; it is rolled back, not confirmed");
     }
-    let prev = st.prev;
+    if !st.applied || active_gen(root) != Some(n) {
+        bail!("generation {n} is not (fully) active yet; it cannot be confirmed");
+    }
     let new = State {
         confirmed: Some(n),
         ..State::default()
     };
     write_state(root, &new)?;
-    if let Some(m) = prev {
-        prune_links(root, &gen_paths(root, m), n)?;
-    }
+    reconcile_links(root)?;
     gc(root, &new);
     if is_live(root) {
         let _ = Command::new("sh")
@@ -1077,14 +1177,25 @@ pub fn confirm(root: &Path) -> Result<String> {
     Ok(format!("generation {n} confirmed"))
 }
 
-/// Boot, before the services start, without any lock (no apply can run this
-/// early): a generation still pending from an earlier boot is switched back
-/// to its predecessor. Same boot (e.g. started by hand): left to the guards.
+/// Boot, before the gateway services, without any lock (no CLI can run
+/// this early): a generation still pending from an earlier boot is switched
+/// back to its predecessor, then the marker that the gated services require
+/// is created. Any failure leaves the marker absent: those services stay
+/// down instead of starting on an unsettled configuration.
 pub fn boot(root: &Path) -> Result<()> {
+    let marker = root.join(BOOT_OK);
+    let _ = std::fs::remove_file(&marker);
     let st = read_state(root)?;
-    let Some(n) = st.pending else {
-        // A restore owed by a previous boot is moot: services start fresh.
-        if st.restore.is_some() {
+    let mut flipped = false;
+    match st.pending {
+        Some(n) if st.boot_id.is_none() || st.boot_id != boot_id() => {
+            eprintln!("apply: generation {n} was pending at boot; switching back");
+            rollback_locked(root, true)?;
+            flipped = true;
+        }
+        Some(_) => {} // same boot: the guards own it
+        None if st.restore.is_some() => {
+            // A restore owed by a previous boot is moot: services start fresh.
             write_state(
                 root,
                 &State {
@@ -1093,13 +1204,29 @@ pub fn boot(root: &Path) -> Result<()> {
                 },
             )?;
         }
-        return Ok(());
-    };
-    if st.boot_id.is_some() && st.boot_id == boot_id() {
-        return Ok(());
+        None => {}
     }
-    eprintln!("apply: generation {n} was pending at boot; switching back");
-    rollback_locked(root, true)
+    if flipped {
+        // PID 1 loaded the unit files of the generation we switched away
+        // from: reload them, and start the units of the one now active.
+        let mut actions = vec![cmd(&["systemctl", "daemon-reload"])];
+        if let Some(m) = active_gen(root) {
+            let units: Vec<String> = std::fs::read(gen_path(root, m).join(GEN_UNITS))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            for u in units.iter().filter(|u| !GATED_UNITS.contains(&u.as_str())) {
+                actions.push(vec![
+                    "systemctl".into(),
+                    "start".into(),
+                    "--no-block".into(),
+                    u.clone(),
+                ]);
+            }
+        }
+        run_actions(root, &actions)?;
+    }
+    write_atomic(&marker, b"1\n", 0o644)
 }
 
 #[cfg(test)]
@@ -1135,21 +1262,69 @@ mod tests {
     }
 
     #[test]
-    fn boot_unit_is_ordered_but_never_required() {
+    fn boot_unit_gates_by_condition_not_dependency() {
         let u = boot_unit_text();
         let before = u.lines().find(|l| l.starts_with("Before=")).unwrap();
-        for s in [
-            "systemd-sysctl.service",
-            "nftables.service",
-            "unbound.service",
-            "dnsmasq.service",
-            "ppp@wan.service",
-        ] {
+        for s in GATED_UNITS {
             assert!(before.contains(s), "{s}");
         }
         assert!(u.contains("\nDefaultDependencies=no\n"));
-        assert!(!u.contains("Requires="));
-        assert!(u.contains(&format!("\nExecStart={GW_BIN} _boot --root /\n")));
+        assert!(!u.contains("Requires=") && !u.contains("Condition"), "{u}");
+        let g = gate_dropin_text();
+        assert!(g.contains(&format!("\nAfter={BOOT_UNIT}\n")));
+        assert!(g.contains("\nConditionPathExists=/run/panoptikon-gw/boot-ok\n"));
+        assert!(!g.contains("Requires="));
+    }
+
+    #[test]
+    fn apparmor_block_keeps_administrator_rules() {
+        let admin = "/srv/dns/extra.conf r,";
+        let m = merge_apparmor_local(admin);
+        assert!(m.starts_with("/srv/dns/extra.conf r,\n"));
+        assert!(m.contains("/var/lib/panoptikon-gw/gen/** r,"));
+        assert_eq!(merge_apparmor_local(&m), m, "added once");
+    }
+
+    #[test]
+    fn old_recovery_cleanup_is_resumable_and_dependents_first() {
+        let tmp = std::env::temp_dir().join(format!("panoptikon-gw-oldrec-{}", std::process::id()));
+        let sys = tmp.join("system");
+        std::fs::create_dir_all(sys.join("nftables.service.d")).unwrap();
+        std::fs::create_dir_all(sys.join("unbound.service.d")).unwrap();
+        // An interrupted earlier cleanup: the unit is gone, a gate is left.
+        std::fs::write(
+            sys.join("nftables.service.d/05-panoptikon-gw-recover.conf"),
+            "x",
+        )
+        .unwrap();
+        assert!(cleanup_old_recovery(&sys).unwrap());
+        assert!(!sys
+            .join("nftables.service.d/05-panoptikon-gw-recover.conf")
+            .exists());
+        // Full set: all gates and the unit go.
+        std::fs::write(
+            sys.join("unbound.service.d/05-panoptikon-gw-recover.conf"),
+            "x",
+        )
+        .unwrap();
+        std::fs::write(sys.join(OLD_RECOVERY_UNIT), "x").unwrap();
+        assert!(cleanup_old_recovery(&sys).unwrap());
+        assert!(!sys.join(OLD_RECOVERY_UNIT).exists());
+        assert!(!cleanup_old_recovery(&sys).unwrap());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dhcp_actions_are_optional() {
+        let paths: BTreeSet<String> =
+            ["etc/unbound/unbound.conf.d/panoptikon.conf".to_string()].into();
+        let a = restore_actions(&paths, &BTreeMap::new());
+        let dhcp: Vec<&Vec<String>> = a
+            .iter()
+            .filter(|c| c.iter().any(|w| w == "dhcp-names"))
+            .collect();
+        assert_eq!(dhcp.len(), 2);
+        assert!(dhcp.iter().all(|c| c[0].starts_with('-')));
     }
 
     #[test]

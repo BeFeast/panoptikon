@@ -158,7 +158,7 @@
     {
       "path": "usr/local/lib/panoptikon-gw/dhcp-event",
       "mode": "0755",
-      "sha256": "d3d3cd4164c1ef2bff625835fc6b982b031f0ac4859d0fd41e769db5938241fb"
+      "sha256": "22ba33ef4368de2426368dcf8ac8ffc4a5b0a1d5bad2d038139a25fb9f14606c"
     },
     {
       "path": "usr/local/lib/panoptikon-gw/wan-monitor",
