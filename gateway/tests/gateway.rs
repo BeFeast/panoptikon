@@ -2033,3 +2033,26 @@ fn r2_alert_output_never_reaches_the_monitor_journal() {
         "alert output reached the journal: {out}"
     );
 }
+
+/// UI-B (#948): pppd hooks record the PPP session start for the API.
+#[test]
+fn wan_session_hooks() {
+    let files = rendered();
+    let up = content(&files, "etc/ppp/ip-up.d/40-panoptikon-wan-up");
+    let down = content(&files, "etc/ppp/ip-down.d/40-panoptikon-wan-up");
+    assert!(up.contains("[ \"${PPP_IFACE:-}\" = \"ppp0\" ] || exit 0"));
+    assert!(up.contains("mv -f \"$tmp\" /run/panoptikon-gw/wan-up"));
+    assert!(down.contains("rm -f /run/panoptikon-gw/wan-up"));
+    if have("sh") {
+        for f in [
+            "etc/ppp/ip-up.d/40-panoptikon-wan-up",
+            "etc/ppp/ip-down.d/40-panoptikon-wan-up",
+        ] {
+            let st = Command::new("sh")
+                .args(["-n", "-c", content(&files, f)])
+                .status()
+                .unwrap();
+            assert!(st.success(), "{f}");
+        }
+    }
+}

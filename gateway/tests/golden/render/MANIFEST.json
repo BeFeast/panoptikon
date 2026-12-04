@@ -53,6 +53,16 @@
       "sha256": "ddefa70e8818c87ea2668a7f980b317de5fe83a8d6ec75646cbfd4b218571a29"
     },
     {
+      "path": "etc/ppp/ip-down.d/40-panoptikon-wan-up",
+      "mode": "0755",
+      "sha256": "e7efebec0f9f0776656d8e63cdbc9aced8c364cf195fcefe4bcacc13dab2ac3f"
+    },
+    {
+      "path": "etc/ppp/ip-up.d/40-panoptikon-wan-up",
+      "mode": "0755",
+      "sha256": "f73ed01f1689a20fa715db68a3d93dcbc512da01499b803b4530139f84ac947e"
+    },
+    {
       "path": "etc/ppp/ip-up.d/50-ddns",
       "mode": "0755",
       "sha256": "272245ebb1aec3a50c23d33505e64c6a22b5bad00c75a896be30157146da61e6"
@@ -180,7 +190,7 @@
     {
       "path": "usr/local/lib/panoptikon-gw/wan-monitor",
       "mode": "0755",
-      "sha256": "65c25ebc6f81deee1e3b1004e447d097bcac02ab4c6b4c838ea2f53f3e245faa"
+      "sha256": "4babab5584a013ac53653b7e6a0d6d62752d5302709a8d6f96edf836927bf30b"
     }
   ]
 }

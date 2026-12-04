@@ -1370,3 +1370,30 @@ async fn r2_outbound_needs_a_concrete_etag() {
     .await;
     assert!(code == 200 || code == 202, "{v}");
 }
+
+/// UI-B (#948): `Status.wan.mtu` and `Status.wan.connected_since`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reports_wan_mtu_and_session_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let net = root.join("sys/class/net/ppp0");
+    std::fs::create_dir_all(net.join("statistics")).unwrap();
+    std::fs::write(net.join("operstate"), "unknown\n").unwrap();
+    std::fs::write(net.join("mtu"), "1492\n").unwrap();
+    std::fs::create_dir_all(root.join("run/panoptikon-gw")).unwrap();
+    std::fs::write(root.join("run/panoptikon-gw/wan-up"), "1796299200\n").unwrap();
+    let srv = start(&root, &p.server).await;
+    let c = client(&p.server, Some(&p.client));
+    let (_, v) = json_of(c.get(format!("{}/status", srv.base)).send().await.unwrap()).await;
+    assert_eq!(v["wan"]["link_up"], true, "{v}");
+    assert_eq!(v["wan"]["mtu"], 1492);
+    assert_eq!(v["wan"]["connected_since"], 1796299200u64);
+    // Link down: no session start, MTU still read.
+    std::fs::write(net.join("operstate"), "down\n").unwrap();
+    let (_, v) = json_of(c.get(format!("{}/status", srv.base)).send().await.unwrap()).await;
+    assert_eq!(v["wan"]["connected_since"], Value::Null);
+    assert_eq!(v["wan"]["mtu"], 1492);
+}

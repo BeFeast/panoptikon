@@ -133,6 +133,10 @@ pub struct Wan {
     pub link_up: bool,
     pub ipv4: Option<String>,
     pub peer: Option<String>,
+    /// MTU of the PPP interface (`/sys/class/net/<if>/mtu`).
+    pub mtu: Option<u64>,
+    /// Epoch seconds the current PPP session came up; `None` while down.
+    pub connected_since: Option<u64>,
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
     pub monitor: Option<Value>,
@@ -303,9 +307,19 @@ pub fn wan(root: &Path, state: Option<&DesiredState>) -> Wan {
         .pop()
         .map(|s| s.active_state)
         .unwrap_or_default();
+    // PPP links report operstate "unknown" while up.
+    let link_up = exists && oper.trim() != "down";
+    let connected_since = if link_up {
+        read(root, render::WAN_UP_STAMP.trim_start_matches('/'))
+            .and_then(|s| s.trim().parse().ok())
+            .or_else(|| unit_active_since(root, "ppp@wan.service"))
+    } else {
+        None
+    };
     Wan {
-        // PPP links report operstate "unknown" while up.
-        link_up: exists && oper.trim() != "down",
+        link_up,
+        mtu: read(root, &format!("{net}/mtu")).and_then(|s| s.trim().parse().ok()),
+        connected_since,
         unit_state,
         ipv4,
         peer,
@@ -315,6 +329,33 @@ pub fn wan(root: &Path, state: Option<&DesiredState>) -> Wan {
             .and_then(|t| serde_json::from_str(&t).ok()),
         ifname,
     }
+}
+
+/// `ActiveEnterTimestamp` of a unit in epoch seconds (live root only):
+/// the fallback for a session that came up before the ip-up hook existed.
+fn unit_active_since(root: &Path, unit: &str) -> Option<u64> {
+    if !live(root) {
+        return None;
+    }
+    let r = cmd::run(
+        &cmd::argv(&[
+            "systemctl",
+            "show",
+            "--timestamp=unix",
+            "-p",
+            "ActiveEnterTimestamp",
+            "--value",
+            "--",
+            unit,
+        ]),
+        Duration::from_secs(5),
+    );
+    parse_unix_timestamp(&r.output)
+}
+
+/// `@1733300000` (systemctl `--timestamp=unix`) -> 1733300000.
+pub fn parse_unix_timestamp(s: &str) -> Option<u64> {
+    s.trim().strip_prefix('@')?.parse().ok().filter(|n| *n > 0)
 }
 
 pub fn hostname(root: &Path) -> String {
@@ -643,6 +684,14 @@ duid 00:01:00:01\n";
         assert_eq!(l[0].priority, Some(6));
         assert_eq!(l[1].message, "pgw");
         assert_eq!(l[1].unit.as_deref(), Some("kernel"));
+    }
+
+    #[test]
+    fn unix_timestamps() {
+        assert_eq!(parse_unix_timestamp("@1733300000\n"), Some(1733300000));
+        assert_eq!(parse_unix_timestamp(""), None);
+        assert_eq!(parse_unix_timestamp("n/a"), None);
+        assert_eq!(parse_unix_timestamp("@0"), None);
     }
 
     #[test]
