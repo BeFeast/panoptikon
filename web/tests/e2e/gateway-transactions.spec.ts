@@ -6,7 +6,8 @@ test.describe("Gateway transactions", () => {
     await openGateway(page, "/gateway");
     const nav = page.locator("aside nav");
     for (const href of ["/gateway", "/gateway/dns", "/gateway/dhcp", "/gateway/port-forwards"]) {
-      await expect(nav.locator(`a[href="${href}"]`)).toBeVisible({ timeout: 15_000 });
+      // The static export (trailingSlash) renders hrefs with a trailing slash.
+      await expect(nav.locator(`a[href="${href}"], a[href="${href}/"]`)).toBeVisible({ timeout: 15_000 });
     }
     await expect(page.getByRole("heading", { name: "Gateway", level: 1 })).toBeVisible();
     await expect(page.getByText("203.0.113.7")).toBeVisible();
