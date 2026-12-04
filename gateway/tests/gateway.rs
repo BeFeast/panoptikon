@@ -1383,6 +1383,7 @@ fn systemd_ordering_units_and_pppd() {
             "nftables.service",
             "panoptikon-gw-ddns-force.timer",
             "panoptikon-gw-ddns.timer",
+            "panoptikon-gw-lan-monitor.timer",
             "panoptikon-gw-wan-monitor.timer",
             "ppp@wan.service",
             "systemd-resolved.service",

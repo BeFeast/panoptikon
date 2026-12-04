@@ -194,7 +194,8 @@ startup).
 {"schema_version": 1,
  "host": {"interfaces": {"wan_nic": "ens18", "lan_nic": "ens19"},
           "wan_monitor": {"alert_command": "logger -t gw-alert",
-                          "secondary_ip": "198.51.100.53", "consecutive": 3}},
+                          "secondary_ip": "198.51.100.53", "consecutive": 3},
+          "lan_monitor": {"targets": ["10.99.0.21", "10.99.0.22"], "consecutive": 3}},
  "dhcp": {"extra_reservations": [{"mac": "...", "ip": "...", "hostname": "...", "description": "..."}]}}
 ```
 
@@ -206,6 +207,13 @@ quotes; FAILED_TARGETS e.g. `peer=192.0.2.1` or `secondary=198.51.100.53`).
 `secondary_ip` adds a target beyond the ISP's PPPoE endpoint (catches an ISP
 core outage while the session stays up); `consecutive` (1..10, default 3) is
 the number of rounds in a row that must disagree before the state changes.
+
+`host.lan_monitor.targets` (1..8 LAN hosts, not the gateway itself; best
+always-on wired hosts behind the core switch) enables the LAN monitor, which
+tells a sick gateway from a sick LAN segment. It uses the same alert command,
+run as `sh -c CMD lan-monitor OLD NEW LOSS RTT FAILED_TARGETS MESSAGE`, where
+MESSAGE starts with `Home LAN` and names the targets that are not up, e.g.
+`Home LAN degraded (was up): 10.99.0.22 (degraded, 0% loss, 120 ms)`.
 
 Use it for reservations pfSense cannot hold because the IP is inside the
 dynamic range (ISC dhcpd refuses that; dnsmasq pins the address). A MAC or IP
@@ -225,6 +233,7 @@ and `MANIFEST.json` records the overlay hash.
 | `etc/ppp/ip-up.d/50-ddns`, `usr/local/lib/panoptikon-gw/ddns-update`, `etc/systemd/system/panoptikon-gw-ddns{,-force}.{service,timer}` | Cloudflare DDNS on link up, every 10 min, forced daily; `ddns-update --dry-run` only reads |
 | `usr/local/lib/panoptikon-gw/wan-monitor`, `etc/panoptikon-gw/wan-monitor.conf`, `etc/systemd/system/panoptikon-gw-wan-monitor.{service,timer}` | dpinger replacement: every 30 s, 10 pings via `ppp0` to the monitor IP (default the PPPoE peer) and an optional second target; up / degraded (loss ≥ 10 % or RTT ≥ 200 ms) / down (≥ 20 % or ≥ 500 ms), the worse target wins; a change needs `consecutive` rounds in a row (default 3); state in `/var/lib/panoptikon-gw/wan-monitor.json`; alert command on change, naming the failed target |
 | `etc/systemd/system/ppp@wan.service.d/`, `etc/systemd/system/nftables.service.d/` | the WAN never runs without the firewall (`BindsTo=`/`After=nftables.service`: no start without it, stops with it); nftables before networking, and starting nftables starts `ppp@wan` again (`Wants=`) |
+| `usr/local/lib/panoptikon-gw/lan-monitor`, `etc/panoptikon-gw/lan-monitor.conf`, `etc/systemd/system/panoptikon-gw-lan-monitor.{service,timer}` | only with `host.lan_monitor.targets`: every 30 s, 10 pings via the LAN NIC to each target, all targets in parallel; per target up / degraded (loss ≥ 10 % or RTT ≥ 50 ms) / down (≥ 20 % or ≥ 300 ms), the worst target sets the LAN state; same hysteresis as the WAN monitor; state with per-target results in `/var/lib/panoptikon-gw/lan-monitor.json`; the WAN alert command on change, with a `Home LAN ...` message |
 | `etc/tmpfiles.d/panoptikon-gw.conf` | directories that must exist before the daemons start (unbound runtime include, monitor state, apply transactions) |
 | `etc/chrony/conf.d/panoptikon.conf` | NTP for the LAN |
 | `etc/systemd/resolved.conf.d/panoptikon.conf`, `etc/resolv.conf` | systemd-resolved gives up port 53 (no stub, LLMNR, mDNS) and asks unbound; the gateway's own resolver is `127.0.0.1` |
