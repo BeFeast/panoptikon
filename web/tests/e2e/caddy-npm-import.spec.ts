@@ -1,0 +1,221 @@
+import { test, expect, login } from "../../e2e/fixtures";
+import type { Route } from "@playwright/test";
+
+/** NPM import (#915). The E2E job has no NPM, so the backend is mocked. */
+
+const REPORT = {
+  dry_run: true,
+  npm_proxy_hosts: 5,
+  npm_redirection_hosts: 1,
+  npm_access_lists: 1,
+  npm_streams: 0,
+  npm_dead_hosts: 0,
+  created: 3,
+  updated: 1,
+  recreated: [],
+  skipped: [
+    {
+      npm_kind: "proxy",
+      npm_id: 9,
+      domain: "m.example.com",
+      reason: "domain m.example.com already exists (manual)",
+      existing_forward: "http://10.0.0.9:80",
+    },
+  ],
+  needs_review: [
+    {
+      npm_kind: "proxy",
+      npm_id: 1,
+      domain: "x.example.com",
+      reasons: ["advanced_config not translated: location ~ ^/api {…}"],
+    },
+  ],
+  access_lists_created: 1,
+  access_lists_updated: 0,
+  coverage: [
+    { feature: "proxy host (domain → scheme://host:port)", caddy: "route", hosts: 5, status: "mapped" },
+    { feature: "caching_enabled", caddy: "none", hosts: 1, status: "dropped" },
+    { feature: "advanced: anything else", caddy: "custom routes", hosts: 1, status: "review" },
+  ],
+  blockers: [],
+  zones_missing: [],
+};
+
+function importedHost(needsReview: boolean) {
+  return {
+    id: "npm-row-1",
+    domain: "x.example.com",
+    forward_host: "10.0.0.1",
+    forward_port: 80,
+    forward_scheme: "http",
+    enabled: false,
+    tls_enabled: true,
+    kind: "proxy",
+    aliases: [],
+    path_routes: [],
+    force_https: true,
+    hsts: false,
+    hsts_subdomains: false,
+    upstream_tls_insecure: false,
+    upstream_sni: null,
+    upstream_host_header: null,
+    fallback_upstream: null,
+    fallback_host_header: null,
+    request_headers: {},
+    request_headers_delete: [],
+    extra_headers: {},
+    response_headers_delete: [],
+    max_body_bytes: null,
+    flush_immediately: false,
+    block_exploits: false,
+    access_list_id: null,
+    redirect_to: null,
+    redirect_code: 301,
+    redirect_preserve_path: true,
+    custom_routes: [],
+    tags: ["npm"],
+    notes: null,
+    source: "npm-import",
+    npm_id: 1,
+    npm_kind: "proxy",
+    npm_advanced_config: "proxy_buffers 8 16k;",
+    needs_review: needsReview,
+    review_reasons: needsReview ? ["advanced_config not translated"] : [],
+    created_at: "2026-12-04 00:00:00",
+    updated_at: "2026-12-04 00:00:00",
+  };
+}
+
+async function openCaddy(page: import("@playwright/test").Page) {
+  await page.goto("/caddy/");
+  await expect(
+    page.getByRole("heading", { name: "Caddy Reverse Proxy", level: 1 }),
+  ).toBeVisible({ timeout: 15000 });
+}
+
+test.describe("Import from NPM", () => {
+  test.beforeEach(async ({ page }) => {
+    await login(page);
+  });
+
+  test("dry run preview, then import", async ({ page }) => {
+    const bodies: unknown[] = [];
+    let imported = false;
+    await page.route("**/api/v1/caddy/import-from-npm", async (route: Route) => {
+      const body = route.request().postDataJSON();
+      bodies.push(body);
+      if (body.dry_run) {
+        await new Promise((r) => setTimeout(r, 500));
+      } else {
+        imported = true;
+      }
+      await route.fulfill({ json: { ...REPORT, dry_run: body.dry_run } });
+    });
+    await page.route("**/api/v1/caddy/proxy-hosts", async (route: Route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await route.fulfill({ json: imported ? [importedHost(true)] : [] });
+    });
+    await openCaddy(page);
+
+    await page.getByRole("button", { name: "Import from NPM" }).click();
+    const dialog = page.getByTestId("npm-import-dialog");
+    await expect(dialog.getByTestId("npm-import-skeleton")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Import 0 hosts" })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "Import 4 hosts" })).toBeEnabled({ timeout: 10000 });
+    await expect(dialog.getByTestId("npm-import-counts")).toContainText("3");
+    await expect(dialog.getByTestId("npm-import-coverage")).toContainText("caching_enabled");
+    await dialog.getByText("Needs review (1)").click();
+    await expect(dialog.getByTestId("npm-import-review")).toContainText("x.example.com");
+    await dialog.getByText("Skipped (1)").click();
+    await expect(dialog.getByTestId("npm-import-skipped")).toContainText("http://10.0.0.9:80");
+    await page.screenshot({ path: "tests/screenshots/caddy-npm-import-preview.png" });
+
+    await dialog.getByRole("button", { name: "Import 4 hosts" }).click();
+    await expect(page.getByText("Imported 4 hosts from NPM")).toBeVisible({ timeout: 10000 });
+    const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
+    await expect(row.getByTestId("badge-source-npm")).toBeVisible();
+    await expect(row.getByTestId("badge-needs-review")).toBeVisible();
+    expect(bodies).toEqual([{ dry_run: true }, { dry_run: false }]);
+    await page.screenshot({ path: "tests/screenshots/caddy-npm-import-done.png" });
+  });
+
+  test("NPM not configured", async ({ page }) => {
+    await page.route("**/api/v1/caddy/import-from-npm", (route: Route) =>
+      route.fulfill({
+        status: 503,
+        json: { code: "service_unavailable", message: "NPM not configured" },
+      }),
+    );
+    await openCaddy(page);
+    await page.getByRole("button", { name: "Import from NPM" }).click();
+    await expect(page.getByText("NPM is not configured")).toBeVisible({ timeout: 10000 });
+  });
+
+  test("mark an imported host reviewed", async ({ page }) => {
+    let reviewed = false;
+    const putBodies: Record<string, unknown>[] = [];
+    await page.route("**/api/v1/caddy/proxy-hosts", (route: Route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({ json: [importedHost(!reviewed)] })
+        : route.fallback(),
+    );
+    await page.route("**/api/v1/caddy/proxy-hosts/npm-row-1", async (route: Route) => {
+      if (route.request().method() === "PUT") {
+        putBodies.push(route.request().postDataJSON());
+        reviewed = true;
+        await route.fulfill({ json: importedHost(false) });
+      } else {
+        await route.fulfill({ json: importedHost(!reviewed) });
+      }
+    });
+    await page.route("**/api/v1/caddy/test", (route: Route) =>
+      route.fulfill({
+        json: {
+          valid: true, error: null, upstream: null, upstream_http: null, caddy_cert: null,
+          lane_cert: null, lane_name: null,
+          route: { generated: {}, live: null, live_error: null, diff: "+ route" },
+        },
+      }),
+    );
+    await openCaddy(page);
+    const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
+    await expect(row.getByTestId("badge-needs-review")).toBeVisible({ timeout: 15000 });
+    await row.getByRole("button", { name: "Edit x.example.com" }).click();
+    await expect(page.getByTestId("npm-advanced-config")).toContainText("proxy_buffers 8 16k;", { timeout: 15000 });
+    await page.locator("#needs-review").click();
+    await page.getByRole("button", { name: "Update" }).click();
+    await page.getByRole("button", { name: "Save & push" }).click();
+    await expect.poll(() => putBodies.length).toBe(1);
+    expect(putBodies[0].needs_review).toBe(false);
+    // The full definition is sent (PUT replaces), not just the edited fields.
+    expect(putBodies[0].tags).toEqual(["npm"]);
+    await openCaddy(page);
+    await expect(
+      page.getByTestId("host-row").filter({ hasText: "x.example.com" }).getByTestId("badge-needs-review"),
+    ).toHaveCount(0, { timeout: 15000 });
+    await page.screenshot({ path: "tests/screenshots/caddy-npm-import-reviewed.png" });
+  });
+
+  test("imported host cannot be enabled while unmanaged", async ({ page }) => {
+    await page.route("**/api/v1/caddy/proxy-hosts", (route: Route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({ json: [importedHost(false)] })
+        : route.fallback(),
+    );
+    await page.route("**/api/v1/caddy/proxy-hosts/*/toggle", (route: Route) =>
+      route.fulfill({
+        status: 409,
+        json: {
+          code: "conflict",
+          message:
+            "imported host cannot be enabled until Caddy is managed by Panoptikon (caddy_managed setting)",
+        },
+      }),
+    );
+    await openCaddy(page);
+    const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
+    await row.getByRole("switch").click();
+    await expect(page.getByText(/cannot be enabled/)).toBeVisible({ timeout: 10000 });
+    await expect(row.getByRole("switch")).not.toBeChecked();
+  });
+});

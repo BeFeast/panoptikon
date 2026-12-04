@@ -105,6 +105,9 @@ const FASTFETCH_DATA_MIGRATION: &str = include_str!("migrations/031_fastfetch_da
 
 /// Migration 032: RBAC multi-user, SMTP email notifications, SNMP management.
 const RBAC_SMTP_SNMP_MIGRATION: &str = include_str!("migrations/032_rbac_smtp_snmp.sql");
+const CADDY_CERTIFICATES_MIGRATION: &str = include_str!("migrations/035_caddy_certificates.sql");
+const CADDY_PROXY_HOSTS_V2_MIGRATION: &str =
+    include_str!("migrations/034_caddy_proxy_hosts_v2.sql");
 
 /// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
@@ -129,6 +132,40 @@ pub async fn init(database_url: &str) -> Result<SqlitePool> {
 }
 
 /// Apply migrations using a simple version-tracking approach.
+/// Apply a `;`-separated migration once, guarded by its `_migrations`
+/// version (SQLite `ALTER TABLE ADD COLUMN` is not idempotent).
+async fn apply_versioned(pool: &SqlitePool, version: i64, sql: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let applied = sqlx::query("SELECT 1 FROM _migrations WHERE version = ?")
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+    if applied {
+        return tx.commit().await;
+    }
+    for statement in sql.split(';') {
+        let code = statement
+            .lines()
+            .skip_while(|l| {
+                let t = l.trim();
+                t.is_empty() || t.starts_with("--")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stmt = code.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        sqlx::query(stmt).execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO _migrations (version) VALUES (?)")
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
 pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     // Create migrations tracking table if it doesn't exist.
     sqlx::query(
@@ -832,6 +869,9 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         info!("Applied migration 033_mesh_management.sql");
     }
 
+    apply_versioned(pool, 34, CADDY_PROXY_HOSTS_V2_MIGRATION).await?;
+    apply_versioned(pool, 35, CADDY_CERTIFICATES_MIGRATION).await?;
+
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
         .execute(pool)
@@ -864,6 +904,10 @@ mod tests {
 
         // Verify all expected tables exist after migration.
         let expected_tables = [
+            "caddy_access_lists",
+            "caddy_npm_import_seen",
+            "caddy_host_revisions",
+            "caddy_certificates",
             "settings",
             "devices",
             "device_ips",

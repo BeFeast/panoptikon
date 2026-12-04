@@ -76,6 +76,12 @@ fn format_email_body(alert_type: &str, data: &Value) -> String {
             let name = data["name"].as_str().unwrap_or(mac);
             format!("Agent {name} went offline.\n\n— Panoptikon")
         }
+        "certificate_expiring" => format!(
+            "Certificate for {} expires in {} days ({}).\n\n— Panoptikon",
+            data["domain"].as_str().unwrap_or("?"),
+            data["days_remaining"].as_i64().unwrap_or(0),
+            data["not_after"].as_str().unwrap_or("?")
+        ),
         "test" => data["message"]
             .as_str()
             .unwrap_or("Panoptikon email test — if you see this, email alerts are working!")
@@ -92,6 +98,7 @@ fn email_subject(alert_type: &str) -> String {
         "device_offline" => "Device Offline",
         "agent_offline" => "Agent Offline",
         "high_bandwidth" => "High Bandwidth Alert",
+        "certificate_expiring" => "Certificate Expiring",
         "test" => "Test Email",
         _ => alert_type,
     };

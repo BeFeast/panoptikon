@@ -60,6 +60,10 @@ pub struct NpmProxyHost {
     pub allow_websocket_upgrade: bool,
     pub advanced_config: Option<String>,
     pub meta: Option<serde_json::Value>,
+    #[serde(default)]
+    pub hsts_subdomains: bool,
+    #[serde(default)]
+    pub caching_enabled: bool,
 }
 
 /// Payload for creating or updating a proxy host.

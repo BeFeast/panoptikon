@@ -77,6 +77,7 @@ import type {
   CaddyStatus,
   MikrotikStatus,
 } from "@/lib/types";
+import { hostToRequest } from "@/lib/types";
 
 // ─── Page ───────────────────────────────────────────────────
 export default function ServicesPage() {
@@ -227,7 +228,10 @@ export default function ServicesPage() {
     if (!editHost) return;
     setEditSaving(true);
     try {
+      // PUT replaces the whole definition: keep every field this dialog
+      // does not edit (aliases, headers, path routes, …).
       await updateCaddyProxyHost(editHost.id, {
+        ...hostToRequest(editHost),
         domain: editDomain.trim(),
         forward_host: editForwardHost.trim(),
         forward_port: parseInt(editForwardPort, 10) || 0,

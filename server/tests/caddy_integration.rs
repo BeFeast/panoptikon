@@ -1,4 +1,4 @@
-//! Caddy integration tests (C-01 .. C-37).
+//! Caddy integration tests (C-01 .. C-40).
 //!
 //! These tests spin up a Panoptikon server *and* require a real Caddy
 //! (2.11.x with the cloudflare DNS module) whose admin API listens on
@@ -1337,4 +1337,128 @@ async fn c38_crud_returns_2xx_when_push_fails() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     let st = status(&client, &base).await;
     assert_eq!(st["last_sync_ok"], false, "C-38: {st}");
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 2.5 — Certificate probe (C-39 .. C-40, issue #916)
+// ═══════════════════════════════════════════════════════════════
+
+/// C-39: a TLS host on a private TLD is served by Caddy's internal CA; the
+/// probe records the leaf (issuer, expiry, untrusted chain) and, because the
+/// internal leaf lives 12 h, raises a certificate_expiring alert once.
+#[tokio::test]
+async fn c39_probe_records_served_certificate_and_alerts() {
+    require_caddy().await;
+    let (client, base, pool) = spawn_with_pool().await;
+    set(&pool, "caddy_cert_probe_host", "127.0.0.1").await;
+    let mut body = plain_host("probe-test.internal");
+    body["tls_enabled"] = Value::Bool(true);
+    create_host(&client, &base, body).await;
+
+    // The internal CA issues lazily after the load: wait for a handshake.
+    let mut ready = false;
+    for _ in 0..30 {
+        if panoptikon_server::caddy_probe::probe_tls(
+            "127.0.0.1",
+            443,
+            "probe-test.internal",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert!(ready, "C-39: Caddy never served probe-test.internal");
+
+    let resp = client
+        .post(format!("{base}/api/v1/caddy/certificates/probe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let mut body = Value::Null;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        body = client
+            .get(format!("{base}/api/v1/caddy/certificates"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if body["probe_running"] == false && body["last_probe_at"].is_string() {
+            break;
+        }
+    }
+    let certs = body["certificates"].as_array().expect("certificates");
+    let caddy = certs
+        .iter()
+        .find(|c| c["domain"] == "probe-test.internal" && c["via"] == "caddy")
+        .unwrap_or_else(|| panic!("C-39: no caddy row: {body}"));
+    assert!(
+        caddy["issuer"]
+            .as_str()
+            .unwrap()
+            .contains("Caddy Local Authority"),
+        "C-39: {caddy}"
+    );
+    assert_eq!(caddy["chain_valid"], false);
+    assert!(caddy["sans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "probe-test.internal"));
+    assert_eq!(
+        caddy["status"], "expiring",
+        "C-39: 12 h internal leaf is below 14 days"
+    );
+    assert_eq!(body["probe_host"], "127.0.0.1");
+
+    let alerts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alerts WHERE type = 'certificate_expiring' \
+         AND json_extract(details, '$.domain') = 'probe-test.internal'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(alerts, 1, "C-39: one alert");
+
+    // A second cycle within 24 h adds no alert.
+    let state = api::AppState::new(pool.clone(), config::AppConfig::default());
+    panoptikon_server::caddy_probe::run_probe_cycle(&state).await;
+    let again: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE type = 'certificate_expiring'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(again, 1, "C-39: deduplicated within 24 h");
+}
+
+/// C-40: the probe endpoint answers 202 and the list works with no TLS hosts
+/// (the 409-while-running path is covered by the `running` flag unit test).
+#[tokio::test]
+async fn c40_probe_endpoint_without_hosts() {
+    let pool = db::init(":memory:").await.unwrap();
+    let (client, base) = serve(pool).await;
+    let first = client
+        .post(format!("{base}/api/v1/caddy/certificates/probe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let body: Value = client
+        .get(format!("{base}/api/v1/caddy/certificates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(body["certificates"].is_array());
 }

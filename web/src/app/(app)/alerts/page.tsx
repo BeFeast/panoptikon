@@ -173,12 +173,15 @@ function alertTitle(a: Alert): string {
       return "discovery · new device";
     case "high_bandwidth":
       return "qos · high bandwidth";
+    case "certificate_expiring":
+      return "tls · certificate expiring";
     default:
       return "alert";
   }
 }
 
 function alertSource(a: Alert): string {
+  if (a.type === "certificate_expiring") return "tls";
   if (a.agent_id) return "fleet";
   if (a.device_id && a.type === "high_bandwidth") return "qos";
   if (a.device_id && a.type === "new_device") return "scanner";
@@ -187,6 +190,14 @@ function alertSource(a: Alert): string {
 }
 
 function alertTarget(a: Alert): string {
+  if (a.type === "certificate_expiring" && a.details) {
+    try {
+      const d = JSON.parse(a.details) as { domain?: string };
+      return d.domain ?? "system";
+    } catch {
+      return "system";
+    }
+  }
   return a.device_id ?? a.agent_id ?? "system";
 }
 
@@ -250,6 +261,7 @@ function AlertsPageInner() {
       "new_device",
       "agent_offline",
       "agent_online",
+      "certificate_expiring",
     ],
     () => mutate(),
   );
