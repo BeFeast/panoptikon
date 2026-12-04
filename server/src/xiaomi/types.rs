@@ -80,7 +80,7 @@ pub struct TopoNode {
     pub locale: Option<String>,
     #[serde(default)]
     pub ip: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_from_any")]
     pub online: Option<i32>,
     #[serde(default)]
     pub hardware: Option<String>,
@@ -98,7 +98,8 @@ pub struct TopoLeaf {
     pub name: Option<String>,
     /// Number of online devices. The BE3600 (RD15) sends `"onlines"` while
     /// other models send `"online"`.
-    #[serde(default, alias = "onlines")]
+    /// May be a number or a numeric string depending on firmware.
+    #[serde(default, alias = "onlines", deserialize_with = "de_opt_i32_from_any")]
     pub online: Option<i32>,
     #[serde(default, rename = "parentId")]
     pub parent_id: Option<String>,
@@ -138,6 +139,8 @@ pub struct TopoGraphInner {
     /// Number of online devices on the main router. May be a string or number.
     #[serde(default, alias = "onlines")]
     pub online: Option<serde_json::Value>,
+    #[serde(default)]
+    pub mac: Option<String>,
 }
 
 // ── System status ───────────────────────────────────────────
@@ -362,6 +365,72 @@ pub struct WifiBandDetail {
 pub struct WifiDetailAllResponse {
     #[serde(default)]
     pub info: Vec<WifiBandDetail>,
+}
+
+// ── Raw radio state (mesh management) ────────────────────────
+
+#[derive(Clone, Default, Deserialize)]
+pub struct WifiChannelInfo {
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub channel: Option<String>,
+}
+
+/// One radio interface from `xqnetwork/wifi_detail_all`. The Wi-Fi password
+/// in that response is not deserialized.
+#[derive(Clone, Default, Deserialize)]
+pub struct WifiRadioIface {
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub ifname: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub bandwidth: Option<String>,
+    /// Configured channel (`0` = auto).
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub channel: Option<String>,
+    /// Channel actually in use.
+    #[serde(default, rename = "channelInfo")]
+    pub channel_info: Option<WifiChannelInfo>,
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub txpwr: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub ssid: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub encryption: Option<String>,
+}
+
+impl WifiRadioIface {
+    /// Channel in use, falling back to the configured one.
+    pub fn active_channel(&self) -> Option<String> {
+        self.channel_info
+            .as_ref()
+            .and_then(|c| c.channel.clone())
+            .or_else(|| self.channel.clone())
+    }
+}
+
+impl std::fmt::Debug for WifiRadioIface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WifiRadioIface")
+            .field("ifname", &self.ifname)
+            .field("status", &self.status)
+            .field("bandwidth", &self.bandwidth)
+            .field("channel", &self.active_channel())
+            .field("txpwr", &self.txpwr)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct WifiRadiosResponse {
+    #[serde(default)]
+    pub info: Vec<WifiRadioIface>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HostapMloResponse {
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    pub mlo_enable: Option<String>,
 }
 
 // ── Init info (firmware / hardware) ──────────────────────────

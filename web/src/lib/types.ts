@@ -2588,3 +2588,101 @@ export interface SnmpStatus {
   available: boolean;
   config: SnmpConfig;
 }
+
+// ─── Xiaomi mesh health (#941, read-only) ───────────────────
+
+export type MeshNodeClass = "ok" | "slow" | "alive" | "dead" | "unknown";
+
+export interface MeshRadioTarget {
+  band5_on: boolean;
+  band5_bandwidth: string;
+  band5_channel: string;
+  band5_txpwr: string;
+  band24_on: boolean;
+}
+
+export interface MeshRadioActual {
+  band5_on: boolean | null;
+  band5_bandwidth: string | null;
+  band5_channel: string | null;
+  band5_txpwr: string | null;
+  band24_on: boolean | null;
+}
+
+export interface MeshNodeException {
+  ignore?: boolean;
+  band5_on?: boolean | null;
+  band5_bandwidth?: string | null;
+  band5_channel?: string | null;
+  band5_txpwr?: string | null;
+  band24_on?: boolean | null;
+}
+
+export interface MeshDesiredState {
+  expected_satellites: number;
+  require_wired_backhaul: boolean;
+  mlo_off_on_primary: boolean;
+  radio: MeshRadioTarget;
+  exceptions: Record<string, MeshNodeException>;
+}
+
+export interface MeshHealthConfig {
+  monitor_enabled: boolean;
+  poll_interval_minutes: number;
+  login_budget_per_day: number;
+  desired: MeshDesiredState;
+}
+
+export interface MeshDriftItem {
+  field: string;
+  want: string;
+  got: string;
+}
+
+export interface MeshHealthNode {
+  ip: string;
+  mac: string | null;
+  name: string | null;
+  is_primary: boolean;
+  class: MeshNodeClass;
+  prev_class: MeshNodeClass | null;
+  api_ok: boolean;
+  tcp80: boolean | null;
+  status_ms: number | null;
+  uptime_s: number | null;
+  backhaul: string | null;
+  radio: MeshRadioActual | null;
+  target: MeshRadioTarget;
+  mlo: string | null;
+  drift: MeshDriftItem[];
+  ignored: boolean;
+  last_login_s: number | null;
+  last_login_at: string | null;
+  error: string | null;
+  login_budget: { used: number; limit: number; remaining: number; refused: number };
+}
+
+export interface MeshHealthState {
+  configured: boolean;
+  config: MeshHealthConfig;
+  polled_at: string | null;
+  topology_ok: boolean | null;
+  topology_error: string | null;
+  expected_satellites: number;
+  satellites_seen: number | null;
+  mesh_drift: MeshDriftItem[];
+  nodes: MeshHealthNode[];
+  /** Topology entries that failed the identity check (never polled). */
+  untrusted_nodes?: { ip: string; reason: string }[];
+}
+
+export interface MeshLoginSample {
+  at: string;
+  ok: boolean;
+  ms: number | null;
+}
+
+export interface MeshLatencyResponse {
+  hours: number;
+  nodes: Record<string, MeshLoginSample[]>;
+}

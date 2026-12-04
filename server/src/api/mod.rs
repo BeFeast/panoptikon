@@ -39,6 +39,7 @@ pub mod dns_security;
 pub mod error;
 pub mod export;
 pub mod mesh;
+pub mod mesh_manage;
 pub mod metrics;
 pub mod mikrotik;
 pub mod nat;
@@ -90,6 +91,8 @@ pub struct AppState {
     pub xiaomi_mesh_http: reqwest::Client,
     /// TTL cache for pfSense read operations.
     pub pfsense_cache: Arc<crate::pfsense::client::PfsenseCache>,
+    /// Xiaomi mesh health (latest poll, alert state).
+    pub mesh_manager: Arc<crate::mesh_manage::MeshManager>,
 }
 
 impl AppState {
@@ -109,6 +112,9 @@ impl AppState {
                 .build()
                 .expect("caddy HTTP client"),
             xiaomi_clients: scan_ctx.xiaomi_clients.clone(),
+            mesh_manager: Arc::new(crate::mesh_manage::MeshManager::new(
+                scan_ctx.xiaomi_clients.clone(),
+            )),
             scan_ctx,
             xiaomi_mesh_http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
@@ -219,6 +225,10 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/vacuum", post(settings::vacuum))
         // Mesh topology (Xiaomi)
         .route("/mesh/topology", get(mesh::topology))
+        // Mesh health (read-only; no route writes to a router)
+        .route("/mesh/manage/state", get(mesh_manage::get_state))
+        .route("/mesh/manage/config", get(mesh_manage::get_config))
+        .route("/mesh/manage/latency", get(mesh_manage::latency))
         // Topology
         .route("/topology/graph", get(topology::graph))
         .route("/topology/positions", get(topology::get_positions))

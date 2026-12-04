@@ -1961,6 +1961,22 @@ export function fetchMeshTopology(): Promise<
   );
 }
 
+// ─── Mesh health (Xiaomi, read-only) ────────────────────────
+
+export function fetchMeshHealthState(): Promise<
+  import("./types").MeshHealthState
+> {
+  return apiGet<import("./types").MeshHealthState>("/api/v1/mesh/manage/state");
+}
+
+export function fetchMeshLatency(
+  hours = 24
+): Promise<import("./types").MeshLatencyResponse> {
+  return apiGet<import("./types").MeshLatencyResponse>(
+    `/api/v1/mesh/manage/latency?hours=${hours}`
+  );
+}
+
 // ─── Xiaomi MiWiFi ───────────────────────────────────────
 
 export function fetchXiaomiStatus(): Promise<

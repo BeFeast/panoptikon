@@ -1,0 +1,341 @@
+//! Xiaomi mesh health (#941), read-only.
+//!
+//! - Desired radio state per mesh with per-node exceptions, drift detection
+//!   and alerts ([`desired`], [`poller`]).
+//! - Health class per node ([`health`]) and login latency history.
+//! - A hard per-node daily login budget ([`crate::xiaomi::ledger`]).
+//!
+//! Every router call goes through the shared long-lived client of
+//! [`XiaomiClients`], so the router sees at most one login per token lifetime
+//! (#934). Nothing here writes to a router.
+
+pub mod desired;
+pub mod health;
+pub mod poller;
+pub mod store;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::xiaomi::client::{XiaomiClient, XiaomiClients};
+use crate::xiaomi::ledger::{
+    DEFAULT_DAILY_LOGIN_BUDGET, LIMIT_SETTING_KEY, MAX_DAILY_LOGIN_BUDGET, MIN_DAILY_LOGIN_BUDGET,
+};
+use desired::{DesiredState, DriftItem, RadioActual, RadioTarget};
+use health::NodeClass;
+
+// ── Settings keys ───────────────────────────────────────────
+
+pub const KEY_MONITOR_ENABLED: &str = "xiaomi_mesh_monitor_enabled";
+pub const KEY_POLL_MINUTES: &str = "xiaomi_mesh_health_interval_minutes";
+pub const KEY_LOGIN_BUDGET: &str = LIMIT_SETTING_KEY;
+pub const KEY_DESIRED_STATE: &str = "xiaomi_mesh_desired_state";
+
+pub const DEFAULT_POLL_MINUTES: u32 = 15;
+pub const MIN_POLL_MINUTES: u32 = 5;
+pub const MAX_POLL_MINUTES: u32 = 120;
+pub const MIN_LOGIN_BUDGET: u32 = MIN_DAILY_LOGIN_BUDGET;
+pub const MAX_LOGIN_BUDGET: u32 = MAX_DAILY_LOGIN_BUDGET;
+
+/// Primary IP used by the rest of the Xiaomi integration when unset.
+const DEFAULT_PRIMARY_IP: &str = "10.10.0.199";
+
+/// Effective mesh-management configuration, read from `settings`.
+#[derive(Debug, Clone)]
+pub struct MeshConfig {
+    pub integration_enabled: bool,
+    pub primary_ip: String,
+    pub password: Option<String>,
+    pub proxy_host: Option<String>,
+    pub monitor_enabled: bool,
+    pub poll_interval_minutes: u32,
+    pub login_budget_per_day: u32,
+    pub desired: DesiredState,
+}
+
+async fn setting(db: &SqlitePool, key: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn truthy(v: &str) -> bool {
+    matches!(v.trim(), "1" | "true" | "on" | "yes")
+}
+
+impl MeshConfig {
+    pub async fn load(db: &SqlitePool) -> Self {
+        let integration_enabled = setting(db, "xiaomi_mesh_enabled")
+            .await
+            .is_some_and(|v| truthy(&v));
+        let primary_ip = setting(db, "xiaomi_mesh_ip")
+            .await
+            .unwrap_or_else(|| DEFAULT_PRIMARY_IP.to_string());
+        let password = setting(db, "xiaomi_mesh_password").await;
+        let proxy_host = setting(db, "xiaomi_mesh_proxy_host").await;
+        // Read-only monitoring is on by default.
+        let monitor_enabled = setting(db, KEY_MONITOR_ENABLED)
+            .await
+            .map(|v| truthy(&v))
+            .unwrap_or(true);
+        let poll_interval_minutes = setting(db, KEY_POLL_MINUTES)
+            .await
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_POLL_MINUTES)
+            .clamp(MIN_POLL_MINUTES, MAX_POLL_MINUTES);
+        // Same reading as the reservation SQL: a missing, unparsable or
+        // non-positive value means the default.
+        let login_budget_per_day = setting(db, KEY_LOGIN_BUDGET)
+            .await
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .map(|v| v.min(i64::from(MAX_LOGIN_BUDGET)) as u32)
+            .unwrap_or(DEFAULT_DAILY_LOGIN_BUDGET)
+            .clamp(MIN_LOGIN_BUDGET, MAX_LOGIN_BUDGET);
+        let desired = setting(db, KEY_DESIRED_STATE)
+            .await
+            .and_then(|v| serde_json::from_str::<DesiredState>(&v).ok())
+            .unwrap_or_default();
+        Self {
+            integration_enabled,
+            primary_ip,
+            password,
+            proxy_host,
+            monitor_enabled,
+            poll_interval_minutes,
+            login_budget_per_day,
+            desired,
+        }
+    }
+
+    /// Ready to talk to the routers at all.
+    pub fn can_poll(&self) -> bool {
+        self.integration_enabled && self.password.is_some()
+    }
+}
+
+// ── Snapshot of the latest poll ─────────────────────────────
+
+/// One node in the latest poll.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeSnapshot {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub name: Option<String>,
+    pub is_primary: bool,
+    pub class: NodeClass,
+    pub prev_class: Option<NodeClass>,
+    pub api_ok: bool,
+    pub tcp80: Option<bool>,
+    pub status_ms: Option<u64>,
+    pub uptime_s: Option<f64>,
+    pub backhaul: Option<String>,
+    pub radio: Option<RadioActual>,
+    pub target: RadioTarget,
+    pub mlo: Option<String>,
+    pub drift: Vec<DriftItem>,
+    pub ignored: bool,
+    pub last_login_s: Option<f64>,
+    pub last_login_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+}
+
+/// Result of one poll of the whole mesh.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshSnapshot {
+    pub polled_at: DateTime<Utc>,
+    pub primary_ip: String,
+    pub topology_ok: bool,
+    pub topology_error: Option<String>,
+    pub expected_satellites: u32,
+    pub satellites_seen: u32,
+    /// Mesh-level drift (missing satellites).
+    pub mesh_drift: Vec<DriftItem>,
+    pub nodes: Vec<NodeSnapshot>,
+    /// Topology entries that failed the identity check (no credentials sent).
+    pub untrusted: Vec<UntrustedNode>,
+}
+
+/// A topology entry that is not treated as a mesh node.
+#[derive(Debug, Clone, Serialize)]
+pub struct UntrustedNode {
+    pub ip: String,
+    pub reason: String,
+}
+
+impl MeshSnapshot {
+    pub fn node(&self, ip: &str) -> Option<&NodeSnapshot> {
+        self.nodes.iter().find(|n| n.ip == ip)
+    }
+}
+
+/// Resolves the link-layer address currently answering for an IP.
+pub trait MacLookup: Send + Sync {
+    /// MAC for `ip` (lowercase, `:`-separated), if known.
+    fn mac_of(&self, ip: &str) -> Option<String>;
+}
+
+/// The host's ARP table (`/proc/net/arp`).
+pub struct ArpTable;
+
+impl MacLookup for ArpTable {
+    fn mac_of(&self, ip: &str) -> Option<String> {
+        let table = std::fs::read_to_string("/proc/net/arp").ok()?;
+        parse_arp_table(&table, ip)
+    }
+}
+
+/// MAC of `ip` in the text of `/proc/net/arp`; incomplete entries (flags
+/// `0x0`) and zero addresses do not count.
+fn parse_arp_table(table: &str, ip: &str) -> Option<String> {
+    table.lines().skip(1).find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // IP address, HW type, Flags, HW address, Mask, Device
+        if cols.len() >= 4 && cols[0] == ip && cols[2] != "0x0" {
+            normalize_mac(cols[3])
+        } else {
+            None
+        }
+    })
+}
+
+/// Lowercase `aa:bb:cc:dd:ee:ff`, or `None` for an empty/zero address.
+pub fn normalize_mac(mac: &str) -> Option<String> {
+    let m = mac.trim().to_ascii_lowercase().replace('-', ":");
+    let ok = m.len() == 17
+        && m.split(':')
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+    (ok && m != "00:00:00:00:00:00").then_some(m)
+}
+
+/// Shared runtime state of mesh management.
+pub struct MeshManager {
+    pub clients: Arc<XiaomiClients>,
+    snapshot: RwLock<Option<MeshSnapshot>>,
+    alerts: Mutex<poller::AlertTracker>,
+    mac_lookup: Arc<dyn MacLookup>,
+}
+
+impl MeshManager {
+    pub fn new(clients: Arc<XiaomiClients>) -> Self {
+        Self {
+            clients,
+            snapshot: RwLock::new(None),
+            alerts: Mutex::new(poller::AlertTracker::default()),
+            mac_lookup: Arc::new(ArpTable),
+        }
+    }
+
+    /// Replace the MAC resolver (tests).
+    pub fn with_mac_lookup(mut self, lookup: Arc<dyn MacLookup>) -> Self {
+        self.mac_lookup = lookup;
+        self
+    }
+
+    pub fn snapshot(&self) -> Option<MeshSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_snapshot(&self, snap: Option<MeshSnapshot>) {
+        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    /// Shared client of a mesh node. The proxy host only applies to the
+    /// primary; satellites are reached directly.
+    pub fn client_for(&self, cfg: &MeshConfig, ip: &str) -> Option<XiaomiClient> {
+        let password = cfg.password.as_deref()?;
+        let proxy = if ip == cfg.primary_ip {
+            cfg.proxy_host.as_deref()
+        } else {
+            None
+        };
+        Some(self.clients.client_for(ip, password, proxy))
+    }
+}
+
+/// RFC 3339 timestamp as stored in the mesh tables (sortable as text).
+pub fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Prepare mesh health before any router client is used: make SQLite the
+/// login budget store and load the saved daily limit. Call before the
+/// scanner starts.
+pub async fn init(db: &SqlitePool, manager: &MeshManager) {
+    let ledger = manager.clients.ledger();
+    let cfg = MeshConfig::load(db).await;
+    ledger.set_limit(cfg.login_budget_per_day);
+    ledger.attach_store(db.clone()).await;
+}
+
+/// Start the background poller.
+pub fn start(db: SqlitePool, manager: Arc<MeshManager>) {
+    poller::start(db, manager);
+}
+
+/// Strip what must never reach the API, logs or stored history from an
+/// error text: URLs (they can carry the session token) and `stok=` values.
+pub fn redact(text: &str) -> String {
+    let mut out = Vec::new();
+    for word in text.split(' ') {
+        let lower = word.to_ascii_lowercase();
+        if lower.contains("://") {
+            out.push("<url>".to_string());
+        } else if let Some(pos) = lower.find("stok=") {
+            out.push(format!("{}stok=<redacted>", &word[..pos]));
+        } else if lower.contains("token=") || lower.contains("password=") || lower.contains("pwd=")
+        {
+            out.push("<redacted>".to_string());
+        } else {
+            out.push(word.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_arp_table, redact};
+
+    #[test]
+    fn parses_proc_net_arp() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device
+192.0.2.52       0x1         0x2         02:00:00:00:00:52     *        eth0
+192.0.2.53       0x1         0x0         00:00:00:00:00:00     *        eth0
+192.0.2.54       0x1         0x2         02:00:00:00:00:5A     *        eth0
+";
+        assert_eq!(
+            parse_arp_table(table, "192.0.2.52").as_deref(),
+            Some("02:00:00:00:00:52")
+        );
+        // Incomplete entry: not usable as identity.
+        assert_eq!(parse_arp_table(table, "192.0.2.53"), None);
+        // Normalized to lowercase.
+        assert_eq!(
+            parse_arp_table(table, "192.0.2.54").as_deref(),
+            Some("02:00:00:00:00:5a")
+        );
+        // Prefix of another address does not match.
+        assert_eq!(parse_arp_table(table, "192.0.2.5"), None);
+        assert_eq!(parse_arp_table(table, "192.0.2.99"), None);
+    }
+
+    #[test]
+    fn redact_strips_urls_and_session_tokens() {
+        let s = redact(
+            "HTTP 500 at http://192.0.2.1/cgi-bin/luci/;stok=SECRET123/api/x body /;stok=SECRET456/api token=abc pwd=xyz",
+        );
+        assert!(!s.contains("SECRET"), "{s}");
+        assert!(!s.contains("abc") && !s.contains("xyz"), "{s}");
+        assert!(s.contains("HTTP 500"));
+    }
+}
