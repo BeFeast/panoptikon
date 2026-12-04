@@ -1086,14 +1086,18 @@ fn refuse_foreign(root: &Path, paths: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
-    apply_inner(rendered, opts, false)
+pub fn apply(
+    rendered: &Path,
+    opts: &ApplyOptions,
+    lock_store: impl FnOnce() -> Result<File>,
+) -> Result<ApplyResult> {
+    apply_inner(rendered, opts, false, || lock_store().map(Some))
 }
 
 /// Desired-state changes need a decision even when the rendered files match.
 /// Scratch roots can be advanced explicitly by the store without a watcher.
 pub fn apply_state(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
-    apply_inner(rendered, opts, true)
+    apply_inner(rendered, opts, true, || Ok(None))
 }
 
 /// Compare the candidate's installable files against the active generation.
@@ -1118,7 +1122,12 @@ pub fn planned_changes(rendered: &Path, root: &Path) -> Result<BTreeSet<String>>
         .collect())
 }
 
-fn apply_inner(rendered: &Path, opts: &ApplyOptions, track_state: bool) -> Result<ApplyResult> {
+fn apply_inner(
+    rendered: &Path,
+    opts: &ApplyOptions,
+    track_state: bool,
+    lock_store: impl FnOnce() -> Result<Option<File>>,
+) -> Result<ApplyResult> {
     let root = opts.root.as_path();
     if !is_live(root) && !opts.foreground && !track_state {
         bail!("--root other than / needs --foreground (no systemd units outside the live root)");
@@ -1137,6 +1146,7 @@ fn apply_inner(rendered: &Path, opts: &ApplyOptions, track_state: bool) -> Resul
     //    `active`) or absent. Checked before anything is written (lock,
     //    bootstrap included): a refused apply changes nothing.
     refuse_foreign(root, &new_paths)?;
+    let _store_lock = lock_store()?;
     let lock = lock(root)?;
     retry_restore(root)?;
     let st = read_state(root)?;
