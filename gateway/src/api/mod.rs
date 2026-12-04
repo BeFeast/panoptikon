@@ -420,6 +420,39 @@ async fn current(st: &AppState) -> ApiResult<(u64, DesiredState)> {
     Ok(st.store().current()?.ok_or_else(no_state)?)
 }
 
+pub const PENDING_HEADER: &str = "x-panoptikon-pending";
+
+/// The state the fine-grained GETs show: while a transaction is pending,
+/// its (installed) generation, so a list shows what the gateway runs now;
+/// otherwise the current one. `GET /desired-state` stays on the confirmed
+/// state (the If-Match base).
+async fn shown(st: &AppState) -> ApiResult<(u64, DesiredState, Option<store::Pending>)> {
+    let (n, s) = current(st).await?;
+    let store = st.store();
+    match store.pending() {
+        Some(p) => match store.load_generation(p.generation) {
+            Ok(ps) => Ok((p.generation, ps, Some(p))),
+            Err(_) => Ok((n, s, Some(p))),
+        },
+        None => Ok((n, s, None)),
+    }
+}
+
+/// `X-Panoptikon-Generation` of the shown state, and `X-Panoptikon-Pending:
+/// <transaction id>` while a transaction waits for confirm or rollback.
+fn mark(mut resp: Response, generation: u64, pending: &Option<store::Pending>) -> Response {
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&generation.to_string()) {
+        h.insert(GENERATION_HEADER, v);
+    }
+    if let Some(p) = pending {
+        if let Ok(v) = HeaderValue::from_str(&p.id) {
+            h.insert(PENDING_HEADER, v);
+        }
+    }
+    resp
+}
+
 // ---------------------------------------------------------------- router
 
 pub fn router(st: Arc<AppState>) -> Router {
@@ -532,11 +565,13 @@ async fn status(State(st): S) -> ApiResult {
 
 async fn get_state(State(st): S) -> ApiResult {
     let (n, s) = current(&st).await?;
-    let headers = [
-        header("etag", &store::etag(&s)),
-        header(GENERATION_HEADER, &n.to_string()),
-    ];
-    Ok((headers, Json(store::redact(&s))).into_response())
+    let pending = st.store().pending();
+    let headers = [header("etag", &store::etag(&s))];
+    Ok(mark(
+        (headers, Json(store::redact(&s))).into_response(),
+        n,
+        &pending,
+    ))
 }
 
 async fn put_state(
@@ -688,18 +723,18 @@ async fn audit(State(st): S, Query(q): Query<LinesQ>) -> ApiResult {
 // ---------------------------------------------------------------- DNS
 
 async fn hosts_list(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
-    Ok(Json(s.dns.host_overrides).into_response())
+    let (n, s, pend) = shown(&st).await?;
+    Ok(mark(Json(s.dns.host_overrides).into_response(), n, &pend))
 }
 
 async fn hosts_get(State(st): S, UrlPath(fqdn): UrlPath<String>) -> ApiResult {
-    let (_, s) = current(&st).await?;
+    let (n, s, pend) = shown(&st).await?;
     let key = fqdn.trim_end_matches('.').to_ascii_lowercase();
     s.dns
         .host_overrides
         .into_iter()
         .find(|h| h.fqdn() == key)
-        .map(|h| Json(h).into_response())
+        .map(|h| mark(Json(h).into_response(), n, &pend))
         .ok_or_else(|| StoreError::not_found(format!("host override {key} does not exist")).into())
 }
 
@@ -746,14 +781,18 @@ async fn hosts_delete(
 }
 
 async fn zones_list(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
+    let (n, s, pend) = shown(&st).await?;
     let custom = s
         .dns
         .custom_options
         .as_ref()
         .map(|c| c.parsed.local_zones.clone())
         .unwrap_or_default();
-    Ok(Json(json!({ "zones": s.dns.zones, "custom_options": custom })).into_response())
+    Ok(mark(
+        Json(json!({ "zones": s.dns.zones, "custom_options": custom })).into_response(),
+        n,
+        &pend,
+    ))
 }
 
 async fn zones_create(
@@ -799,8 +838,8 @@ async fn zones_delete(
 }
 
 async fn domains_list(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
-    Ok(Json(s.dns.domain_overrides).into_response())
+    let (n, s, pend) = shown(&st).await?;
+    Ok(mark(Json(s.dns.domain_overrides).into_response(), n, &pend))
 }
 
 async fn domains_create(
@@ -858,8 +897,12 @@ async fn domains_delete(
 }
 
 async fn dns_settings_get(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
-    Ok(Json(edit::dns_settings(&s.dns)).into_response())
+    let (n, s, pend) = shown(&st).await?;
+    Ok(mark(
+        Json(edit::dns_settings(&s.dns)).into_response(),
+        n,
+        &pend,
+    ))
 }
 
 async fn dns_settings_put(
@@ -879,12 +922,12 @@ async fn dns_settings_put(
 // ---------------------------------------------------------------- DHCP
 
 async fn scope_get(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
+    let (n, s, pend) = shown(&st).await?;
     let d = s
         .dhcp
         .as_ref()
         .ok_or_else(|| StoreError::not_found("DHCP is not enabled on this gateway"))?;
-    Ok(Json(edit::dhcp_scope(d)).into_response())
+    Ok(mark(Json(edit::dhcp_scope(d)).into_response(), n, &pend))
 }
 
 async fn scope_put(
@@ -902,9 +945,9 @@ async fn scope_put(
 }
 
 async fn res_list(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
+    let (n, s, pend) = shown(&st).await?;
     let r = s.dhcp.map(|d| d.reservations).unwrap_or_default();
-    Ok(Json(r).into_response())
+    Ok(mark(Json(r).into_response(), n, &pend))
 }
 
 async fn res_create(
@@ -972,8 +1015,8 @@ async fn leases(State(st): S) -> ApiResult {
 // ---------------------------------------------------------------- NAT
 
 async fn fwd_list(State(st): S) -> ApiResult {
-    let (_, s) = current(&st).await?;
-    Ok(Json(s.nat.port_forwards).into_response())
+    let (n, s, pend) = shown(&st).await?;
+    Ok(mark(Json(s.nat.port_forwards).into_response(), n, &pend))
 }
 
 async fn fwd_create(
@@ -1031,14 +1074,17 @@ async fn fwd_delete(
 }
 
 async fn out_get(State(st): S) -> ApiResult {
-    let (n, s) = current(&st).await?;
+    let (n, s, pend) = shown(&st).await?;
     // The ETag of the very snapshot the mappings come from: positional
-    // edits send it back as If-Match.
-    let headers = [
-        header("etag", &store::etag(&s)),
-        header(GENERATION_HEADER, &n.to_string()),
-    ];
-    Ok((headers, Json(edit::outbound(&s.nat))).into_response())
+    // edits send it back as If-Match. While a transaction is pending that
+    // is the pending generation (writes are refused until it is decided;
+    // after a rollback the tag no longer matches and the client reloads).
+    let headers = [header("etag", &store::etag(&s))];
+    Ok(mark(
+        (headers, Json(edit::outbound(&s.nat))).into_response(),
+        n,
+        &pend,
+    ))
 }
 
 async fn out_put(

@@ -144,6 +144,11 @@ change it):
   which the API can read, never sees what the command prints.
 - **LAN check:** on the gateway the LAN address check fails closed: if
   `ip -j -4 addr` cannot verify the address, the change is refused.
+- **Pending reads:** while a transaction is pending, the `/dns`, `/dhcp`
+  and `/nat` GETs show the pending (installed) generation with
+  `X-Panoptikon-Pending: <tx id>`; `GET /desired-state` stays on the
+  confirmed state. The pending transaction carries its `state_diff` and
+  `rendered_diff`, and every rolled-back or failed generation a `reason`.
 - **Generations:** every accepted change is a numbered generation in
   `/var/lib/panoptikon-gw/store/`; it becomes current on confirm (or at once
   when the rendered files do not change). `GET /transactions` lists them;
