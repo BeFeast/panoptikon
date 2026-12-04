@@ -17,6 +17,7 @@ pub mod store;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::xiaomi::client::{XiaomiClient, XiaomiClients};
@@ -31,6 +32,7 @@ use health::NodeClass;
 pub const KEY_MONITOR_ENABLED: &str = "xiaomi_mesh_monitor_enabled";
 pub const KEY_POLL_MINUTES: &str = "xiaomi_mesh_health_interval_minutes";
 pub const KEY_LOGIN_BUDGET: &str = LIMIT_SETTING_KEY;
+pub const KEY_SATELLITE_MACS: &str = "xiaomi_mesh_satellite_macs";
 pub const KEY_DESIRED_STATE: &str = "xiaomi_mesh_desired_state";
 
 pub const DEFAULT_POLL_MINUTES: u32 = 15;
@@ -53,6 +55,7 @@ pub struct MeshConfig {
     pub poll_interval_minutes: u32,
     pub login_budget_per_day: u32,
     pub desired: DesiredState,
+    pub(crate) satellite_macs: BTreeMap<String, String>,
 }
 
 async fn setting(db: &SqlitePool, key: &str) -> Option<String> {
@@ -102,6 +105,17 @@ impl MeshConfig {
             .await
             .and_then(|v| serde_json::from_str::<DesiredState>(&v).ok())
             .unwrap_or_default();
+        let satellite_macs = setting(db, KEY_SATELLITE_MACS)
+            .await
+            .map(|value| {
+                serde_json::from_str(&value).unwrap_or_else(|_| {
+                    tracing::warn!(
+                        "Invalid Xiaomi satellite MAC map; using topology identities only"
+                    );
+                    BTreeMap::new()
+                })
+            })
+            .unwrap_or_default();
         Self {
             integration_enabled,
             primary_ip,
@@ -111,6 +125,7 @@ impl MeshConfig {
             poll_interval_minutes,
             login_budget_per_day,
             desired,
+            satellite_macs,
         }
     }
 

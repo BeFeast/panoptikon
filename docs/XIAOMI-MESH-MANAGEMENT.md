@@ -17,15 +17,20 @@ is not `0`. Node list: the primary (`xiaomi_mesh_ip`) and the satellites in its
 `misystem/topo_graph` (no login needed).
 
 **Credentials go only to verified nodes.** The primary is the trust anchor
-(configured address, credentialed): its topology names each satellite with an
-IP and a MAC. A topology leaf counts as a satellite only if it carries a
-backhaul `link_type` (other leafs are client devices), and it is sent
-credentials only if the device answering on that IP right now has the MAC the
-topology names (an unauthenticated `xqsystem/init_info` request refreshes the
-host's neighbour entry, then `/proc/net/arp` is read). A stale entry, a
-reassigned address or another router of the same model fails the check and is
-listed as "unverified" on the page. If the topology cannot be read, no
-satellite is polled until it can; remembered addresses are not reused.
+(configured address, credentialed). A topology leaf is eligible for polling
+when it reports a backhaul `link_type`. The controller compares the expected
+satellite MAC with the current ARP entry after an unauthenticated
+`xqsystem/init_info` request. A missing or mismatched identity is shown as
+unverified and alerts after two polls. If the topology cannot be read,
+satellite polling waits for a successful topology read.
+
+On firmware that omits satellite MACs, such as BE3600 RD15 1.0.87, configure
+`xiaomi_mesh_satellite_macs` in the SQLite `settings` table. The value is a JSON
+object keyed by the satellite IP, with its verified **LAN** MAC as the value,
+for example `{"192.0.2.20":"02:00:00:00:00:20"}`. Obtain the LAN MAC from a
+trusted inventory independently of the controller's neighbour table. Pins
+apply only to current satellite topology entries. If topology also reports
+a MAC, it must agree with the pin. The next poll reads the updated settings.
 
 Per verified node, through the node's single long-lived `XiaomiClient`:
 

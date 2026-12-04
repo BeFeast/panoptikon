@@ -88,4 +88,14 @@ export const test = base.extend<{ authenticatedPage: Page }>({
   },
 });
 
+/** Existing integration tests may opt into Lab without changing the shared test database. */
+export const labTest = test.extend<{ labEnabled: void }>({
+  labEnabled: [async ({ page }, use) => {
+    await page.route("**/api/v1/modules", (route) => route.fulfill({
+      json: { ui_lab_enabled: true, capabilities: ["controller"] },
+    }));
+    await use();
+  }, { auto: true }],
+});
+
 export { expect };

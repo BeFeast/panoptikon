@@ -22,7 +22,7 @@
  * 5. Clients show "—" when per-band data is unavailable (#548).
  */
 
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login } from "../../e2e/fixtures";
 
 test.describe.skip("Xiaomi WiFi Bands dedup (#545)", () => {
   // ── API contract ──────────────────────────────────────────

@@ -1372,7 +1372,8 @@ impl Store {
                 &self.dir().join("pending.json"),
                 &serde_json::to_vec_pretty(&pending)?,
             )?;
-            crate::changes::stage(self, caller, &pending)
+            crate::changes::stage(self, caller, &pending)?;
+            Ok(())
         });
         match result {
             Ok(apply::ApplyResult::Armed(generation)) => {

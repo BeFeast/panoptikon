@@ -281,8 +281,9 @@ pub async fn poll_once(
 /// Keep the primary and only those satellites bound to this mesh.
 ///
 /// The primary (configured, credentialed) is the trust anchor: its topology
-/// names each satellite with an IP and a MAC. A satellite gets credentials
-/// only when the device answering on that IP right now has that MAC, so a
+/// names each satellite by IP. The expected MAC comes from topology or an
+/// operator pin. A satellite gets credentials only when the device answering
+/// on that IP right now has that MAC, so a
 /// stale entry, a reassigned address or another router of the same model is
 /// skipped. The unauthenticated `init_info` request refreshes the neighbour
 /// entry before the lookup; nothing secret is sent to an unverified address.
@@ -293,24 +294,27 @@ async fn trusted_satellites(
 ) -> (Vec<NodeRef>, Vec<UntrustedNode>) {
     let mut trusted = Vec::new();
     let mut untrusted = Vec::new();
-    for r in refs {
+    for mut r in refs {
         if r.is_primary {
             trusted.push(r);
             continue;
         }
-        let reason = match r.mac.as_deref().and_then(super::normalize_mac) {
-            None => Some("topology entry has no MAC address".to_string()),
-            Some(expected) => {
+        let reason = match expected_satellite_mac(cfg, &r) {
+            Err(reason) => Some(reason.to_string()),
+            Ok(expected) => {
                 if let Some(client) = manager.client_for(cfg, &r.ip) {
                     // No credentials: only makes the node answer (ARP entry).
                     let _ = client.init_info_no_auth().await;
                 }
                 match manager.mac_lookup.mac_of(&r.ip) {
                     None => Some("MAC address of this IP is unknown".to_string()),
-                    Some(actual) if actual != expected => Some(format!(
-                        "answers with MAC {actual}, topology says {expected}"
-                    )),
-                    Some(_) => None,
+                    Some(actual) if actual != expected => {
+                        Some(format!("answers with MAC {actual}, expected {expected}"))
+                    }
+                    Some(_) => {
+                        r.mac = Some(expected);
+                        None
+                    }
                 }
             }
         };
@@ -323,6 +327,19 @@ async fn trusted_satellites(
         }
     }
     (trusted, untrusted)
+}
+
+/// A pin fills in missing firmware data. A conflicting identity refuses polling.
+fn expected_satellite_mac(cfg: &MeshConfig, node: &NodeRef) -> Result<String, &'static str> {
+    let reported = node.mac.as_deref().and_then(super::normalize_mac);
+    let Some(pin) = cfg.satellite_macs.get(&node.ip) else {
+        return reported.ok_or("topology entry has no MAC address and no pin is configured");
+    };
+    let pin = super::normalize_mac(pin).ok_or("configured MAC pin is invalid")?;
+    if reported.is_some_and(|mac| mac != pin) {
+        return Err("topology MAC does not match the configured pin");
+    }
+    Ok(pin)
 }
 
 // ── Alerts ──────────────────────────────────────────────────
@@ -443,20 +460,30 @@ async fn raise_alerts(db: &SqlitePool, manager: &MeshManager, snap: &MeshSnapsho
                 ));
             }
         }
-        match tracker.update("satellites", !snap.mesh_drift.is_empty(), 2) {
+        // An unreadable topology cannot confirm that missing nodes returned.
+        let edge = if snap.topology_ok {
+            let missing_or_unverified = !snap.mesh_drift.is_empty() || !snap.untrusted.is_empty();
+            tracker.update("satellites", missing_or_unverified, 2)
+        } else {
+            tracker.streak.remove("satellites");
+            Edge::None
+        };
+        match edge {
             Edge::Fire => pending.push((
                 "mesh_drift",
                 "CRITICAL",
                 format!(
-                    "Mesh topology shows {} of {} satellites",
-                    snap.satellites_seen, snap.expected_satellites
+                    "Xiaomi mesh has {} verified satellites ({} expected, {} unverified)",
+                    snap.satellites_seen,
+                    snap.expected_satellites,
+                    snap.untrusted.len()
                 ),
-                json!({"drift": snap.mesh_drift}),
+                json!({"drift": snap.mesh_drift, "untrusted_nodes": snap.untrusted}),
             )),
             Edge::Resolve => pending.push((
                 "mesh_drift",
                 "INFO",
-                "All mesh satellites are back in the topology".to_string(),
+                "All expected Xiaomi mesh satellites are verified".to_string(),
                 json!({}),
             )),
             Edge::None => {}
@@ -771,6 +798,103 @@ mod mesh_tests {
     }
 
     // ── Review r2 (read path), written before the fixes ─────
+
+    #[tokio::test]
+    async fn mesh_rd15_satellites_without_topology_macs_use_verified_pins() {
+        let m = mesh().await;
+        let client = MockMiwifi::start().await;
+        m.primary.set_topology(json!({
+            "ip": m.primary.addr, "hardware": "RD15", "mode": 2, "onlines": "5",
+            "leafs": [
+                {"ip": m.sat_a.addr, "hardware": "RD15", "mode": 3, "link_type": "wired", "onlines": 2},
+                {"ip": m.sat_b.addr, "hardware": "RD15", "mode": 3, "link_type": "wired", "onlines": 3},
+                {"ip": client.addr, "name": "Client"}
+            ]
+        }));
+        for _ in 0..2 {
+            let snap = poll(&m).await;
+            assert_eq!(snap.satellites_seen, 0);
+            assert_eq!(snap.untrusted.len(), 2);
+        }
+        assert_eq!(m.sat_a.login_attempts(), 0);
+        assert_eq!(m.sat_b.login_attempts(), 0);
+        let unverified_alerts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alerts WHERE type = 'mesh_drift' AND severity = 'CRITICAL'
+             AND message LIKE '%2 unverified%'",
+        )
+        .fetch_one(&m.db)
+        .await
+        .unwrap();
+        assert_eq!(unverified_alerts, 1);
+
+        set(
+            &m.db,
+            crate::mesh_manage::KEY_SATELLITE_MACS,
+            &json!({
+                m.sat_a.addr.clone(): "02-00-00-00-00-02",
+                m.sat_b.addr.clone(): "02:00:00:00:00:03",
+                client.addr.clone(): "02:00:00:00:00:04"
+            })
+            .to_string(),
+        )
+        .await;
+
+        let snap = poll(&m).await;
+        assert_eq!(snap.satellites_seen, 2);
+        assert!(snap.untrusted.is_empty());
+        for satellite in [&m.sat_a, &m.sat_b] {
+            let node = snap.node(&satellite.addr).unwrap();
+            assert!(node.api_ok);
+            assert_eq!(node.backhaul.as_deref(), Some("wired"));
+            let recorded: String =
+                sqlx::query_scalar("SELECT node_mac FROM mesh_node_observations WHERE node_ip = ?")
+                    .bind(&satellite.addr)
+                    .fetch_one(&m.db)
+                    .await
+                    .unwrap();
+            assert_eq!(node.mac.as_deref(), Some(recorded.as_str()));
+        }
+        assert_eq!(client.login_attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn mesh_unverified_satellites_do_not_get_credentials_and_raise_an_alert() {
+        let m = mesh().await;
+        m.primary.set_topology(json!({
+            "ip": m.primary.addr,
+            "leafs": [
+                {"ip": m.sat_a.addr, "link_type": "wired"},
+                {"ip": m.sat_b.addr, "link_type": "wired", "mac": "02:00:00:00:00:03"}
+            ]
+        }));
+        set(&m.db, KEY_DESIRED_STATE, r#"{"expected_satellites":0}"#).await;
+        set(
+            &m.db,
+            crate::mesh_manage::KEY_SATELLITE_MACS,
+            &json!({
+                m.sat_a.addr.clone(): "02:00:00:00:00:99",
+                m.sat_b.addr.clone(): "02:00:00:00:00:98"
+            })
+            .to_string(),
+        )
+        .await;
+        for _ in 0..3 {
+            let snap = poll(&m).await;
+            assert!(snap.topology_ok);
+            assert_eq!(snap.satellites_seen, 0);
+            assert_eq!(snap.untrusted.len(), 2);
+        }
+        assert_eq!(m.sat_a.login_attempts(), 0);
+        assert_eq!(m.sat_b.login_attempts(), 0);
+        let messages: Vec<String> = sqlx::query_scalar(
+            "SELECT message FROM alerts WHERE type = 'mesh_drift' AND severity = 'CRITICAL'",
+        )
+        .fetch_all(&m.db)
+        .await
+        .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("2 unverified"));
+    }
 
     /// A second manager on the same DB, as after a restart (empty tokens).
     fn restarted(macs: FakeMacs) -> Arc<MeshManager> {

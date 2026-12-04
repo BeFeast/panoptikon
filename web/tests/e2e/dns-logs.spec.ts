@@ -1,4 +1,4 @@
-import { test, expect, login } from '../../e2e/fixtures';
+import { labTest as test, expect, login } from '../../e2e/fixtures';
 
 test.describe('DNS Query Log page — no 500 errors', () => {
   test.beforeEach(async ({ page }) => {

@@ -646,6 +646,7 @@ export interface SettingsData {
   default_router: string | null;
   // Advanced / Legacy
   show_legacy_routers: boolean;
+  ui_lab_enabled: boolean;
 }
 
 // ─── Nginx Proxy Manager ─────────────────────────────────
@@ -1659,6 +1660,10 @@ export interface CaddyPathRoute {
   strip_prefix?: boolean;
   redirect_to?: string;
   status_code?: number | null;
+  upstream_host_header?: string;
+  upstream_sni?: string;
+  upstream_read_timeout_ms?: number;
+  upstream_write_timeout_ms?: number;
 }
 
 export interface CaddyProxyHost {
@@ -1678,6 +1683,8 @@ export interface CaddyProxyHost {
   upstream_tls_insecure: boolean;
   upstream_sni: string | null;
   upstream_host_header: string | null;
+  upstream_read_timeout_ms?: number | null;
+  upstream_write_timeout_ms?: number | null;
   fallback_upstream: string | null;
   fallback_host_header: string | null;
   request_headers: Record<string, string>;
@@ -1748,6 +1755,8 @@ export function hostToRequest(h: CaddyProxyHost): CaddyProxyHostRequest {
     upstream_tls_insecure: h.upstream_tls_insecure,
     upstream_sni: h.upstream_sni,
     upstream_host_header: h.upstream_host_header,
+    upstream_read_timeout_ms: h.upstream_read_timeout_ms,
+    upstream_write_timeout_ms: h.upstream_write_timeout_ms,
     fallback_upstream: h.fallback_upstream,
     fallback_host_header: h.fallback_host_header,
     request_headers: h.request_headers,

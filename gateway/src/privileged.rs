@@ -59,7 +59,7 @@ pub enum Request {
         caller: Caller,
     },
     DryRun {
-        state: DesiredState,
+        state: Box<DesiredState>,
     },
     Observe,
     Ruleset,
@@ -157,7 +157,7 @@ pub fn handle(root: &Path, req: Request) -> Response {
             changes::decide(&store, &id, &key, what, &caller)
         }
         Request::DryRun { state } => store
-            .dry_run(state, true)
+            .dry_run(*state, true)
             .map_err(StoreError::internal)
             .and_then(to_value),
         Request::Observe => Ok(observe(&store)),

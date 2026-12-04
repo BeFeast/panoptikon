@@ -89,6 +89,8 @@ interface Form {
   upstream_tls_insecure: boolean;
   upstream_sni: string;
   upstream_host_header: string;
+  upstream_read_timeout_ms?: number | null;
+  upstream_write_timeout_ms?: number | null;
   access_list_id: string;
   path_routes: CaddyPathRoute[];
   request_headers: string;
@@ -171,6 +173,8 @@ function formFromHost(h: CaddyProxyHost): Form {
     upstream_tls_insecure: h.upstream_tls_insecure,
     upstream_sni: h.upstream_sni ?? "",
     upstream_host_header: h.upstream_host_header ?? "",
+    upstream_read_timeout_ms: h.upstream_read_timeout_ms,
+    upstream_write_timeout_ms: h.upstream_write_timeout_ms,
     access_list_id: h.access_list_id ?? "",
     path_routes: h.path_routes,
     request_headers: headerText(h.request_headers),
@@ -235,6 +239,8 @@ function toRequest(f: Form): CaddyProxyHostRequest | string {
     upstream_tls_insecure: f.upstream_tls_insecure,
     upstream_sni: f.upstream_sni.trim() || null,
     upstream_host_header: f.upstream_host_header.trim() || null,
+    upstream_read_timeout_ms: f.upstream_read_timeout_ms,
+    upstream_write_timeout_ms: f.upstream_write_timeout_ms,
     access_list_id: f.access_list_id || null,
     path_routes: f.path_routes,
     request_headers: req,

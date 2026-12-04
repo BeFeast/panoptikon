@@ -1,4 +1,4 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login } from "../../e2e/fixtures";
 
 /**
  * Smoke test suite — runs after every deploy to verify key pages load

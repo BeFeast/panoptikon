@@ -368,7 +368,7 @@ impl From<GatewayError> for CallError {
 }
 
 /// HTTP client for one gateway.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct GatewayClient {
     base_url: String,
     http: reqwest::Client,

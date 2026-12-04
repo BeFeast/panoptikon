@@ -2151,6 +2151,7 @@ function AccessListsTable({
 export default function NpmPage() {
   const [npmTab, setNpmTab] = useHashTab("redirections", ["redirections", "proxy-hosts", "streams", "dead-hosts", "access-lists"]);
   const [status, setStatus] = useState<NpmConnectionStatus | null>(null);
+  const [statusError, setStatusError] = useState(false);
   const [proxyHosts, setProxyHosts] = useState<NpmProxyHost[]>([]);
   const [redirectionHosts, setRedirectionHosts] = useState<
     NpmRedirectionHost[]
@@ -2168,8 +2169,10 @@ export default function NpmPage() {
     try {
       const s = await fetchNpmStatus();
       setStatus(s);
+      setStatusError(false);
     } catch {
       setStatus(null);
+      setStatusError(true);
     }
   }, []);
 
@@ -2294,16 +2297,15 @@ export default function NpmPage() {
       </div>
 
       {!configured && (
-        <Card className="">
+        <Card>
           <CardContent className="py-8 text-center">
-            <Globe className="mx-auto mb-3 h-10 w-10 text-mesh-text-mute" />
-            <p className="text-sm text-mesh-text-dim">
-              NPM is not configured. Go to{" "}
-              <a href="/settings" className="text-mesh-primary hover:underline">
-                Settings
-              </a>{" "}
-              to add your NPM URL and credentials.
-            </p>
+            {status || statusError ? (
+              <p className="text-sm text-mesh-text-dim" role="status">
+                {statusError ? "Could not load NPM status." : "NPM is not configured."}
+              </p>
+            ) : (
+              <Skeleton className="mx-auto h-5 w-40" />
+            )}
           </CardContent>
         </Card>
       )}

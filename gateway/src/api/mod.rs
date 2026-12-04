@@ -494,7 +494,12 @@ async fn get_state(State(st): S) -> ApiResult {
 
 async fn dry_run(State(st): S, body: Bytes) -> ApiResult {
     let state: DesiredState = parse(&body)?;
-    let v = st.helper.call(Request::DryRun { state }).await?;
+    let v = st
+        .helper
+        .call(Request::DryRun {
+            state: Box::new(state),
+        })
+        .await?;
     Ok(Json(v).into_response())
 }
 

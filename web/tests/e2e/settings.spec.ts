@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login } from "../../e2e/fixtures";
 
 const DEFAULT_MIKROTIK_URL = "http://10.10.0.125";
 const DEFAULT_XIAOMI_IP = "10.10.0.199";
