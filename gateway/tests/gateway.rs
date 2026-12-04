@@ -2579,3 +2579,223 @@ fn dhcp_names_follow_ups_use_distinct_units() {
         );
     }
 }
+
+/// Overlay fixture edited as JSON (so the test compiles without the field).
+fn overlay_with(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Overlay, String> {
+    let mut v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("tests/fixtures/overlay.json")).unwrap(),
+    )
+    .unwrap();
+    edit(&mut v);
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// LAN monitor: rendered from `host.lan_monitor.targets`, absent without it.
+#[test]
+fn lan_monitor_is_rendered_from_the_overlay() {
+    let files = rendered();
+    let conf = content(&files, "etc/panoptikon-gw/lan-monitor.conf");
+    for line in [
+        "IFACE=\"ens19\"",
+        "TARGETS=\"10.99.0.21 10.99.0.22 10.99.0.23\"",
+        "LOSS_DOWN=20",
+        "RTT_WARN_MS=50",
+        "RTT_DOWN_MS=300",
+        "CONSECUTIVE=3",
+        // The same alert command as the WAN monitor.
+        "ALERT_CMD='logger -t gw-alert'",
+    ] {
+        assert!(conf.lines().any(|l| l == line), "{line}\n{conf}");
+    }
+    assert!(content(&files, "usr/local/lib/panoptikon-gw/lan-monitor").starts_with("#!/bin/sh\n"));
+    let timer = content(&files, "etc/systemd/system/panoptikon-gw-lan-monitor.timer");
+    assert!(timer.contains("OnUnitActiveSec=30s"), "{timer}");
+    let service = content(
+        &files,
+        "etc/systemd/system/panoptikon-gw-lan-monitor.service",
+    );
+    assert!(service.contains("ExecStart=/usr/local/lib/panoptikon-gw/lan-monitor"));
+    assert!(content(&files, "MANIFEST.json").contains("\"panoptikon-gw-lan-monitor.timer\""));
+
+    let none = overlay_with(|v| {
+        v["host"].as_object_mut().unwrap().remove("lan_monitor");
+    })
+    .unwrap();
+    let files = render::render(&import_fixture(), Some(&none)).unwrap();
+    assert!(!files.iter().any(|f| f.path.contains("lan-monitor")));
+    assert!(!content(&files, "MANIFEST.json").contains("lan-monitor"));
+    let files = render::render(&import_fixture(), None).unwrap();
+    assert!(!files.iter().any(|f| f.path.contains("lan-monitor")));
+}
+
+#[test]
+fn lan_monitor_targets_are_checked() {
+    let bad = |targets: serde_json::Value, consecutive: Option<u8>| -> String {
+        let o = overlay_with(|v| {
+            v["host"]["lan_monitor"]["targets"] = targets;
+            if let Some(n) = consecutive {
+                v["host"]["lan_monitor"]["consecutive"] = n.into();
+            }
+        })
+        .unwrap();
+        match render::render(&import_fixture(), Some(&o)) {
+            Ok(_) => panic!("accepted"),
+            Err(i) => i.report(),
+        }
+    };
+    let ok = serde_json::json!(["10.99.0.21"]);
+    for (targets, what) in [
+        (serde_json::json!(["10.98.0.21"]), "10.98.0.21"),
+        (serde_json::json!(["10.99.0.1"]), "10.99.0.1"),
+        (serde_json::json!(["10.99.0.0"]), "10.99.0.0"),
+        (serde_json::json!(["10.99.0.255"]), "10.99.0.255"),
+        (
+            serde_json::json!(["10.99.0.21", "10.99.0.21"]),
+            "10.99.0.21",
+        ),
+        (
+            serde_json::json!((1..=9)
+                .map(|n| format!("10.99.0.{}", 30 + n))
+                .collect::<Vec<_>>()),
+            "at most 8",
+        ),
+    ] {
+        let r = bad(targets.clone(), None);
+        assert!(
+            r.contains("host.lan_monitor") && r.contains(what),
+            "{targets}: {r}"
+        );
+    }
+    let r = bad(ok.clone(), Some(0));
+    assert!(r.contains("host.lan_monitor.consecutive"), "{r}");
+    assert!(
+        overlay_with(|v| v["host"]["lan_monitor"]["targets"] = serde_json::json!(["x"])).is_err()
+    );
+}
+
+#[test]
+fn lan_monitor_behaviour() {
+    if !["sh", "sed", "mktemp", "timeout", "date", "sleep"]
+        .iter()
+        .all(|t| have(t))
+    {
+        eprintln!("SKIPPED lan_monitor_behaviour: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let state = dir.join("state/lan-monitor.json");
+    let conf = dir.join("lan-monitor.conf");
+    let alerts = dir.join("alerts.log");
+    std::fs::write(
+        &conf,
+        content(&files, "etc/panoptikon-gw/lan-monitor.conf").replace(
+            "ALERT_CMD='logger -t gw-alert'",
+            &format!(
+                "ALERT_CMD='echo \"$0|$1|$2|$3|$4|$5|$6\" >> {}'",
+                alerts.display()
+            ),
+        ),
+    )
+    .unwrap();
+    let script = content(&files, "usr/local/lib/panoptikon-gw/lan-monitor")
+        .replace(
+            "CONF=\"/etc/panoptikon-gw/lan-monitor.conf\"",
+            &format!("CONF=\"{}\"", conf.display()),
+        )
+        .replace(
+            "STATE_FILE=\"/var/lib/panoptikon-gw/lan-monitor.json\"",
+            &format!("STATE_FILE=\"{}\"", state.display()),
+        );
+    let script_path = dir.join("lan-monitor");
+    std::fs::write(&script_path, script).unwrap();
+    let modes = dir.join("modes");
+    std::fs::create_dir(&modes).unwrap();
+    let pings = dir.join("pings.log");
+    let path = stub_bin(
+        dir,
+        &[
+            (
+                "ping",
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> {log}\nfor a; do t=$a; done\ncase \"$(cat {m}/$t)\" in\n stall) sleep 2; echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 0.3/0.5/0.9/0.1 ms' ;;\n ok) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 0.3/0.5/0.9/0.1 ms' ;;\n slow) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 40.1/120.4/300.3/2.0 ms' ;;\n crawl) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 300.1/350.4/400.3/2.0 ms' ;;\n *) echo '10 packets transmitted, 0 received, 100% packet loss, time 4504ms'; exit 1 ;;\nesac\n",
+                    log = pings.display(),
+                    m = modes.display()
+                ),
+            ),
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let ips = ["10.99.0.21", "10.99.0.22", "10.99.0.23"];
+    let run = |m: [&str; 3]| -> serde_json::Value {
+        for (ip, mode) in ips.iter().zip(m) {
+            std::fs::write(modes.join(ip), mode).unwrap();
+        }
+        let st = Command::new("sh")
+            .arg(&script_path)
+            .env("PATH", &path)
+            .env("TMPDIR", dir)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap()
+    };
+    // First round sets the state; every target is reported.
+    let v = run(["ok", "ok", "ok"]);
+    assert_eq!(v["state"], "up");
+    assert_eq!(v["interface"], "ens19");
+    let t = v["targets"].as_array().unwrap();
+    assert_eq!(t.len(), 3);
+    assert_eq!(t[1]["ip"], "10.99.0.22");
+    assert_eq!(t[1]["state"], "up");
+    assert!(std::fs::read_to_string(&pings)
+        .unwrap()
+        .lines()
+        .all(|l| l.contains("-I ens19")));
+    // Targets are probed in parallel: three 2-s probes take one round.
+    let t0 = std::time::Instant::now();
+    assert_eq!(run(["stall", "stall", "stall"])["state"], "up");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t0.elapsed()
+    );
+    // One slow host (avg 120 ms >= 50): degraded after 3 rounds, naming it.
+    assert_eq!(run(["ok", "slow", "ok"])["pending_state"], "degraded");
+    assert_eq!(run(["ok", "slow", "ok"])["state"], "up");
+    let v = run(["ok", "slow", "ok"]);
+    assert_eq!(v["state"], "degraded");
+    assert_eq!(v["targets"][1]["state"], "degraded");
+    assert_eq!(v["targets"][1]["rtt_avg_ms"], 120);
+    assert_eq!(v["targets"][0]["state"], "up");
+    // Whole segment slow (>= 300 ms) or gone: down, naming every target.
+    for _ in 0..2 {
+        assert_eq!(run(["crawl", "dead", "crawl"])["state"], "degraded");
+    }
+    let v = run(["crawl", "dead", "crawl"]);
+    assert_eq!(v["state"], "down");
+    assert_eq!(v["loss_percent"], 100);
+    for _ in 0..3 {
+        run(["ok", "ok", "ok"]);
+    }
+    let log = std::fs::read_to_string(&alerts).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 3, "{log}");
+    assert_eq!(
+        lines[0],
+        "lan-monitor|up|degraded|0|120|10.99.0.22 (degraded, 0% loss, 120 ms)|Home LAN degraded (was up): 10.99.0.22 (degraded, 0% loss, 120 ms)"
+    );
+    assert!(
+        lines[1].starts_with("lan-monitor|degraded|down|100|"),
+        "{log}"
+    );
+    assert!(
+        lines[1].contains("|Home LAN down (was degraded): 10.99.0.21 (down, 0% loss, 350 ms), 10.99.0.22 (down, 100% loss, 0 ms), 10.99.0.23 (down, 0% loss, 350 ms)"),
+        "{log}"
+    );
+    assert_eq!(
+        lines[2],
+        "lan-monitor|down|up|0|0||Home LAN up (was down): all 3 targets answer"
+    );
+}
