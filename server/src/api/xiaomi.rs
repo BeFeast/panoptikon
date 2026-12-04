@@ -283,6 +283,7 @@ pub async fn topology(
                     locale: None,
                     hardware: None,
                     online: None,
+                    mac: None,
                 });
 
             let mut nodes: Vec<XiaomiTopoNodeResponse> = graph

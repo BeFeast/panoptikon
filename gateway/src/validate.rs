@@ -185,6 +185,7 @@ fn shell_scripts(root: &Path) -> Result<Status> {
         "usr/local/lib/panoptikon-gw/dhcp-event",
         "usr/local/lib/panoptikon-gw/ddns-update",
         "usr/local/lib/panoptikon-gw/wan-monitor",
+        "usr/local/lib/panoptikon-gw/lan-monitor",
         "etc/ppp/ip-up.d/50-ddns",
     ];
     let present: Vec<PathBuf> = scripts

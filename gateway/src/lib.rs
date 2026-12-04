@@ -9,6 +9,7 @@ pub mod apply;
 pub mod check;
 pub mod cmd;
 pub mod custom_options;
+pub mod dhcpnames;
 pub mod diff;
 pub mod dnsq;
 pub mod import;

@@ -228,12 +228,11 @@ impl AppState {
     }
 
     /// Let the helper resolve a decided transaction before reading.
-    async fn synced(&self) {
+    async fn synced(&self) -> Result<(), StoreError> {
         if self.store().pending().is_some() {
-            if let Err(e) = self.helper.call(Request::Sync).await {
-                eprintln!("panoptikon-gw serve: sync failed: {e}");
-            }
+            self.helper.call(Request::Sync).await?;
         }
+        Ok(())
     }
 }
 
@@ -397,7 +396,7 @@ where
     F: FnOnce(&mut DesiredState) -> Result<(), StoreError>,
 {
     let _w = st.writer.lock().await;
-    st.synced().await;
+    st.synced().await?;
     let (_, cur) = st.store().current()?.ok_or_else(no_state)?;
     let tag = store::etag(&cur);
     if let Some(m) = if_match(h) {
@@ -416,7 +415,7 @@ where
 }
 
 async fn current(st: &AppState) -> ApiResult<(u64, DesiredState)> {
-    st.synced().await;
+    st.synced().await?;
     Ok(st.store().current()?.ok_or_else(no_state)?)
 }
 
@@ -535,7 +534,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 // ---------------------------------------------------------------- status & state
 
 async fn status(State(st): S) -> ApiResult {
-    st.synced().await;
+    st.synced().await?;
     let store = st.store();
     let cur = store.current()?;
     let pending = store.pending();
@@ -560,7 +559,12 @@ async fn status(State(st): S) -> ApiResult {
         "etag": cur.as_ref().map(|(_, s)| store::etag(s)),
     });
     body["pending"] = json!(pending);
-    Ok(Json(body).into_response())
+    let mut response = Json(body).into_response();
+    if let Some(p) = pending {
+        let (name, value) = header(PENDING_HEADER, &p.id);
+        response.headers_mut().insert(name, value);
+    }
+    Ok(response)
 }
 
 async fn get_state(State(st): S) -> ApiResult {
@@ -657,7 +661,7 @@ struct LimitQ {
 }
 
 async fn transactions(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
-    st.synced().await;
+    st.synced().await?;
     let limit = q.limit.unwrap_or(100);
     if !(1..=500).contains(&limit) {
         return Err(StoreError::bad_request("limit must be 1..500").into());
@@ -666,7 +670,7 @@ async fn transactions(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
 }
 
 async fn generation(State(st): S, UrlPath(n): UrlPath<u64>) -> ApiResult {
-    st.synced().await;
+    st.synced().await?;
     let store = st.store();
     let meta = store
         .load_meta(n)
@@ -1005,7 +1009,7 @@ async fn res_delete(
 }
 
 async fn leases(State(st): S) -> ApiResult {
-    st.synced().await;
+    st.synced().await?;
     let state = st.store().current()?.map(|(_, s)| s);
     let root = st.root.clone();
     let l = blocking(move || live::leases(&root, state.as_ref())).await?;
@@ -1185,7 +1189,7 @@ async fn arp(State(st): S) -> ApiResult {
 }
 
 async fn ddns(State(st): S) -> ApiResult {
-    st.synced().await;
+    st.synced().await?;
     let state = st.store().current()?.map(|(_, s)| s);
     let root = st.root.clone();
     Ok(Json(blocking(move || live::ddns(&root, state.as_ref())).await?).into_response())

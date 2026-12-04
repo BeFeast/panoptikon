@@ -167,7 +167,8 @@ fn golden_leases() {
     )
     .unwrap_or_else(|i| panic!("{}", i.report()));
     assert_eq!(report.converted, 3);
-    assert_eq!(report.skipped_static, 2); // pfSense static + overlay camera's MAC
+    assert_eq!(report.skipped_static, 1); // pfSense static
+    assert_eq!(report.moved_to_reservation, 1); // overlay camera's MAC, lease elsewhere
     assert_eq!(report.skipped_expired, 2);
     assert_eq!(report.skipped_reserved, 2); // console IP + overlay camera IP
     check_golden_file("dnsmasq.leases", &text);
@@ -682,7 +683,7 @@ fn services_are_not_reachable_from_wan() {
     for l in ["port=0", "interface=ens19", "bind-interfaces"] {
         assert!(dnsmasq.lines().any(|x| x == l), "{l}");
     }
-    assert!(!dnsmasq.lines().any(|l| l.trim() == "no-ping"));
+    assert!(dnsmasq.lines().any(|l| l.trim() == "no-ping"));
     // systemd-resolved gives up port 53, LLMNR and mDNS; the host asks unbound.
     let resolved = content(&files, "etc/systemd/resolved.conf.d/panoptikon.conf");
     for l in [
@@ -1380,10 +1381,9 @@ fn systemd_ordering_units_and_pppd() {
             "chrony.service",
             "dnsmasq.service",
             "nftables.service",
-            "panoptikon-gw-api.service",
             "panoptikon-gw-ddns-force.timer",
             "panoptikon-gw-ddns.timer",
-            "panoptikon-gw-priv.socket",
+            "panoptikon-gw-lan-monitor.timer",
             "panoptikon-gw-wan-monitor.timer",
             "ppp@wan.service",
             "systemd-resolved.service",
@@ -1397,7 +1397,7 @@ fn systemd_ordering_units_and_pppd() {
     let nftc = content(&files, "etc/nftables.conf");
     assert!(nftc.contains("ip saddr 10.99.0.0/24 udp sport 500 udp dport 500 masquerade comment"));
     let dnsmasq = content(&files, "etc/dnsmasq.d/panoptikon-dhcp.conf");
-    assert!(dnsmasq.contains("pings only before an OFFER"));
+    assert!(dnsmasq.contains("blocks other DHCP replies"));
 }
 
 #[test]
@@ -1623,156 +1623,6 @@ esac
     assert!(!log.contains("FixtureToken_123"), "token leaked into argv");
 }
 
-// ------------------------------------------------------------------ apply
-
-fn apply_root_state(root: &Path) -> PathBuf {
-    root.join("var/lib/panoptikon-gw/apply")
-}
-
-fn wait_for(cond: impl Fn() -> bool, what: &str) {
-    for _ in 0..200 {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    panic!("timed out waiting for {what}");
-}
-
-fn tree_text(root: &Path, rel: &str) -> String {
-    std::fs::read_to_string(root.join(rel)).unwrap_or_default()
-}
-
-#[test]
-fn apply_confirm_rollback_and_crash() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let a = tmp.path().join("a");
-    let b = tmp.path().join("b");
-    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
-    render::write_tree(&rendered(), &b).unwrap();
-    let dns = "etc/dnsmasq.d/panoptikon-dhcp.conf";
-    let a_dns = std::fs::read_to_string(a.join(dns)).unwrap();
-    let b_dns = std::fs::read_to_string(b.join(dns)).unwrap();
-    assert_ne!(a_dns, b_dns);
-    let apply = |tree: &Path, timeout: &str| {
-        gw().args([
-            "apply",
-            "--foreground",
-            "--confirm-timeout",
-            timeout,
-            "--root",
-        ])
-        .arg(&root)
-        .arg("--rendered")
-        .arg(tree)
-        .spawn()
-        .unwrap()
-    };
-    let confirm = || {
-        gw().args(["confirm", "--root"])
-            .arg(&root)
-            .output()
-            .unwrap()
-    };
-    let current =
-        || std::fs::read_to_string(apply_root_state(&root).join("current")).unwrap_or_default();
-
-    // 1. First install, confirmed.
-    let mut child = apply(&a, "30");
-    wait_for(|| tree_text(&root, dns) == a_dns, "install of tree a");
-    let out = confirm();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(child.wait().unwrap().success());
-    assert_eq!(tree_text(&root, dns), a_dns);
-    // CLI confirm is audited.
-    let audit = tree_text(&root, "var/lib/panoptikon-gw/audit.jsonl");
-    assert!(
-        audit.contains("\"op\":\"confirm\"") && audit.contains("\"by\":\"cli:"),
-        "{audit}"
-    );
-    // Secret templates are never installed on the target.
-    assert!(a.join("etc/ppp/chap-secrets.template").exists());
-    assert!(!root.join("etc/ppp/chap-secrets.template").exists());
-    assert!(!root
-        .join("etc/panoptikon-gw/cloudflare-ddns.token.template")
-        .exists());
-    assert!(root.join("etc/tmpfiles.d/panoptikon-gw.conf").exists());
-    let tx1 = current();
-
-    // Nothing to do for the same tree.
-    let st = apply(&a, "30").wait().unwrap();
-    assert!(st.success());
-    assert_eq!(current(), tx1);
-
-    // 2. Second tree, no confirm: rolled back at the deadline.
-    let mut child = apply(&b, "2");
-    wait_for(|| tree_text(&root, dns) == b_dns, "install of tree b");
-    let st = child.wait().unwrap();
-    assert_eq!(
-        st.code(),
-        Some(1),
-        "unconfirmed apply must report the rollback"
-    );
-    assert_eq!(tree_text(&root, dns), a_dns, "previous file restored");
-    let late = confirm();
-    assert!(
-        !late.status.success(),
-        "a confirm after the rollback must fail"
-    );
-
-    // 3. Watcher killed hard: the guard (ExecStopPost / backstop) restores.
-    let mut child = apply(&b, "60");
-    wait_for(|| tree_text(&root, dns) == b_dns, "install of tree b again");
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let tx = current();
-    assert_ne!(tx, tx1);
-    // Another apply is refused while the transaction is unresolved.
-    let busy = gw()
-        .args(["apply", "--foreground", "--confirm-timeout", "5", "--root"])
-        .arg(&root)
-        .arg("--rendered")
-        .arg(&a)
-        .output()
-        .unwrap();
-    assert_eq!(busy.status.code(), Some(2));
-    let st = gw()
-        .args(["_post", "--root"])
-        .arg(&root)
-        .args(["--tx", tx.trim()])
-        .status()
-        .unwrap();
-    assert!(st.success());
-    assert_eq!(tree_text(&root, dns), a_dns, "guard restored tree a");
-    // The guard is idempotent (the backstop timer runs it again).
-    let st = gw()
-        .args(["_deadline", "--root"])
-        .arg(&root)
-        .args(["--tx", tx.trim()])
-        .status()
-        .unwrap();
-    assert!(st.success());
-    assert_eq!(tree_text(&root, dns), a_dns);
-
-    // A tampered tree is refused before anything is touched.
-    std::fs::write(b.join(dns), "tampered\n").unwrap();
-    let out = gw()
-        .args(["apply", "--foreground", "--confirm-timeout", "5", "--root"])
-        .arg(&root)
-        .arg("--rendered")
-        .arg(&b)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(tree_text(&root, dns), a_dns);
-}
-
 /// G-1: unbound must start on a fresh host before any DHCP event. The
 /// validator checks the include paths statically (AppArmor profile, a
 /// directory that exists before unbound starts) and never creates runtime
@@ -1815,6 +1665,1424 @@ fn validate_catches_unbound_runtime_include_problems() {
         Status::Fail(e) => assert!(e.contains("AppArmor"), "{e}"),
         other => panic!("expected FAIL, got {other:?}"),
     }
+}
+
+// ------------------------------------------------------------------ review r1
+
+fn remove_rule_containing(xml: &str, needle: &str) -> String {
+    let at = xml.find(needle).expect("needle");
+    let start = xml[..at].rfind("<rule>").unwrap();
+    let end = at + xml[at..].find("</rule>").unwrap() + "</rule>".len();
+    format!("{}{}", &xml[..start], &xml[end..])
+}
+
+/// r1 #4: a forward is imported only if pfSense lets its traffic through:
+/// `associated-rule-id` = `pass`, or an enabled, matching, associated WAN
+/// pass rule.
+#[test]
+fn port_forward_filter_association_both_ways() {
+    let base = fixture_xml();
+    let (state, _) = import_str(&base).unwrap();
+    assert!(state
+        .nat
+        .port_forwards
+        .iter()
+        .all(|p| p.filter == panoptikon_gw::model::ForwardFilter::AssociatedRule));
+    // The associated pass rule is disabled: blocked in pfSense.
+    refused_with(
+        &base.replacen(
+            "<descr><![CDATA[NAT HTTPS to ingress]]></descr>",
+            "<descr><![CDATA[NAT HTTPS to ingress]]></descr>\n\t\t\t<disabled></disabled>",
+            1,
+        ),
+        "is disabled; pfSense blocks this forward",
+    );
+    // No associated rule at all.
+    refused_with(
+        &remove_rule_containing(&base, "<descr><![CDATA[NAT HTTPS to ingress]]></descr>"),
+        "does not exist; pfSense blocks this forward",
+    );
+    // "None" association: needs a separate rule, unsupported.
+    let none = remove_rule_containing(&base, "<descr><![CDATA[NAT HTTPS to ingress]]></descr>")
+        .replacen(
+            "<associated-rule-id>nat_000000000001</associated-rule-id>",
+            "",
+            1,
+        );
+    refused_with(&none, "no filter rule association");
+    // The rule passes something else.
+    refused_with(
+        &base.replacen(
+            "<address>10.99.0.30</address>\n\t\t\t\t<port>443</port>",
+            "<address>10.99.0.30</address>\n\t\t\t\t<port>444</port>",
+            1,
+        ),
+        "passes tcp 10.99.0.30:444",
+    );
+    // `pass` association: accepted without a filter rule.
+    let pass = remove_rule_containing(&base, "<descr><![CDATA[NAT STUN/TURN]]></descr>").replacen(
+        "<associated-rule-id>nat_000000000004</associated-rule-id>",
+        "<associated-rule-id>pass</associated-rule-id>",
+        1,
+    );
+    let (st, _) = import_str(&pass).unwrap_or_else(|i| panic!("{}", i.report()));
+    let stun = st
+        .nat
+        .port_forwards
+        .iter()
+        .find(|p| p.external_port == 3478)
+        .unwrap();
+    assert_eq!(stun.filter, panoptikon_gw::model::ForwardFilter::Pass);
+    // A state without the association does not load, so it cannot render.
+    let mut v: serde_json::Value = serde_json::from_str(&canonical_json(&state)).unwrap();
+    v["nat"]["port_forwards"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("filter")
+        .expect("filter key");
+    assert!(serde_json::from_value::<DesiredState>(v).is_err());
+}
+
+/// r1 #5: WAN NIC, LAN NIC and the PPP interface are three different names.
+#[test]
+fn wan_lan_and_ppp_interfaces_are_distinct() {
+    let base = import_fixture();
+    for (wan, lan) in [("ens18", "ppp0"), ("ppp0", "ens19"), ("ens18", "lo")] {
+        let o: Overlay = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "host": {"interfaces": {"wan_nic": wan, "lan_nic": lan}}
+        }))
+        .unwrap();
+        let e = render::render(&base, Some(&o))
+            .expect_err("must refuse")
+            .errors
+            .join("\n");
+        assert!(
+            e.contains("same interface") || e.contains("loopback"),
+            "{wan}/{lan}: {e}"
+        );
+    }
+}
+
+/// r1 #6: interface metadata cannot inject lines into rendered files.
+#[test]
+fn pfsense_nic_is_an_interface_identifier() {
+    let xml = fixture_xml().replacen(
+        "<ports>vtnet0</ports>",
+        "<ports>vtnet0\nplugin /tmp/evil.so</ports>",
+        1,
+    );
+    refused_with(&xml, "not an interface identifier");
+    let mut state = import_fixture();
+    state.wan.pfsense_nic = "vtnet0\nplugin x.so".into();
+    let e = render::render(&state, None)
+        .expect_err("must refuse")
+        .errors
+        .join("\n");
+    assert!(e.contains("wan.pfsense_nic"), "{e}");
+    let mut state = import_fixture();
+    state.lan.pfsense_nic = "vtnet1 x".into();
+    assert!(render::render(&state, None).is_err());
+}
+
+/// r1 #8: a DHCP DNS-update (TSIG) key is refused without being printed.
+#[test]
+fn secret_values_never_appear_in_errors() {
+    for (anchor, field) in [
+        (
+            "<ddnsdomainkey></ddnsdomainkey>\n\t\t\t<mac_allow>",
+            "<ddnsdomainkey>k3Y=</ddnsdomainkey>\n\t\t\t<mac_allow>",
+        ),
+        (
+            "<ddnsdomainkey></ddnsdomainkey>\n\t\t\t\t<tftp>",
+            "<ddnsdomainkey>k3Y=</ddnsdomainkey>\n\t\t\t\t<tftp>",
+        ),
+    ] {
+        let base = fixture_xml();
+        assert!(base.contains(anchor), "{anchor}");
+        let issues = import_str(&base.replacen(anchor, field, 1)).expect_err("must refuse");
+        let report = issues.report();
+        assert!(
+            report.contains("ddnsdomainkey: unsupported secret is set"),
+            "{report}"
+        );
+        assert!(!report.contains("k3Y"), "{report}");
+    }
+}
+
+// ------------------------------------------------------------------ review r2
+
+/// r2 B5: the associated pass rule must not be narrower or different in
+/// ways the rendered firewall would widen.
+#[test]
+fn associated_pass_rule_must_match_the_redirect_exactly() {
+    let base = fixture_xml();
+    let https = |from: &str, to: &str| -> String {
+        let at = base
+            .find("<descr><![CDATA[NAT HTTPS to ingress]]></descr>")
+            .unwrap();
+        let start = base[..at].rfind("<rule>").unwrap();
+        let end = at + base[at..].find("</rule>").unwrap();
+        let rule = &base[start..end];
+        assert!(rule.contains(from), "{from}");
+        format!(
+            "{}{}{}",
+            &base[..start],
+            rule.replacen(from, to, 1),
+            &base[end..]
+        )
+    };
+    for (from, to, needle) in [
+        (
+            "<source>\n\t\t\t\t<any></any>\n\t\t\t</source>",
+            "<source>\n\t\t\t\t<address>198.51.100.0/24</address>\n\t\t\t</source>",
+            "source <address> instead of any",
+        ),
+        (
+            "<ipprotocol>inet</ipprotocol>",
+            "<ipprotocol>inet46</ipprotocol>",
+            "address family",
+        ),
+        (
+            "<port>443</port>\n\t\t\t</destination>",
+            "<port>443</port>\n\t\t\t\t<not></not>\n\t\t\t</destination>",
+            "destination <address>, <not>, <port>",
+        ),
+    ] {
+        refused_with(&https(from, to), needle);
+    }
+}
+
+// ------------------------------------------------------------------ apply (generations)
+
+use panoptikon_gw::apply::{self as gwapply, link_target};
+
+fn wait_for(cond: impl Fn() -> bool, what: &str) {
+    for _ in 0..300 {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn state_of(root: &Path) -> gwapply::State {
+    gwapply::read_state(root).unwrap()
+}
+
+fn start_apply(root: &Path, tree: &Path, timeout: &str) -> std::process::Child {
+    gw().args([
+        "apply",
+        "--foreground",
+        "--confirm-timeout",
+        timeout,
+        "--root",
+    ])
+    .arg(root)
+    .arg("--rendered")
+    .arg(tree)
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .unwrap()
+}
+
+fn wait_pending(root: &Path) -> u64 {
+    wait_for(
+        || {
+            gwapply::read_state(root)
+                .map(|s| s.pending.is_some())
+                .unwrap_or(false)
+        },
+        "pending",
+    );
+    state_of(root).pending.unwrap()
+}
+
+fn confirm_ok(root: &Path) {
+    let out = gw().args(["confirm", "--root"]).arg(root).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Apply + confirm on a scratch root; returns the confirmed generation.
+fn apply_confirmed(root: &Path, tree: &Path) -> u64 {
+    let mut child = start_apply(root, tree, "30");
+    let n = wait_pending(root);
+    confirm_ok(root);
+    assert!(child.wait().unwrap().success());
+    n
+}
+
+fn trees(tmp: &Path) -> (PathBuf, PathBuf) {
+    let a = tmp.join("a");
+    let b = tmp.join("b");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    let mut no_ddns = import_fixture();
+    no_ddns.ddns.clear();
+    render::write_tree(&render::render(&no_ddns, None).unwrap(), &b).unwrap();
+    (a, b)
+}
+
+const NFT: &str = "etc/nftables.conf";
+const DDNS: &str = "usr/local/lib/panoptikon-gw/ddns-update";
+
+/// r5 #3: nothing is adopted. A rendered path that exists and is not our
+/// link (r1, gw-deploy, a distro file) is refused; a clean host is linked.
+#[cfg(unix)]
+#[test]
+fn apply_refuses_unmanaged_paths_and_switches_atomically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, _) = trees(tmp.path());
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join(NFT), "OLD RULESET\n").unwrap();
+    std::os::unix::fs::symlink(
+        "../run/systemd/resolve/stub-resolv.conf",
+        root.join("etc/resolv.conf"),
+    )
+    .unwrap();
+    let out = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&a)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("etc/nftables.conf") && err.contains("etc/resolv.conf"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(NFT)).unwrap(),
+        "OLD RULESET\n",
+        "untouched"
+    );
+    assert!(!root.join(gwapply::STATE).exists());
+
+    std::fs::remove_file(root.join(NFT)).unwrap();
+    std::fs::remove_file(root.join("etc/resolv.conf")).unwrap();
+    let n = apply_confirmed(&root, &a);
+    assert_eq!(state_of(&root).confirmed, Some(n));
+    assert_eq!(gwapply::active_gen(&root), Some(n));
+    for rel in [NFT, DDNS, "etc/resolv.conf"] {
+        assert_eq!(
+            std::fs::read_link(root.join(rel)).unwrap(),
+            link_target(rel),
+            "{rel}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.join(NFT)).unwrap(),
+        std::fs::read(a.join(NFT)).unwrap()
+    );
+    // The first previous generation contains only an empty manifest.
+    let first = gwapply::gen_path(&root, n - 1);
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(first.join(".manifest.json")).unwrap(),
+        "{}"
+    );
+    assert!(!root.join("etc/ppp/chap-secrets.template").exists());
+    let st = start_apply(&root, &a, "30").wait().unwrap();
+    assert!(st.success());
+    assert_eq!(state_of(&root).confirmed, Some(n));
+}
+#[test]
+fn unconfirmed_generation_rolls_back_and_prunes_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let na = apply_confirmed(&root, &a);
+    // b drops DDNS: pending, not confirmed -> rolled back to a.
+    let st = start_apply(&root, &b, "2").wait().unwrap();
+    assert_eq!(st.code(), Some(1));
+    let s = state_of(&root);
+    assert_eq!((s.confirmed, s.pending), (Some(na), None));
+    assert_eq!(gwapply::active_gen(&root), Some(na));
+    assert!(root.join(DDNS).exists(), "a's DDNS script is served again");
+    // b confirmed: the stale DDNS link is pruned (the links are the inventory).
+    let nb = apply_confirmed(&root, &b);
+    assert_eq!(gwapply::active_gen(&root), Some(nb));
+    assert!(
+        std::fs::symlink_metadata(root.join(DDNS)).is_err(),
+        "stale link removed"
+    );
+    // And back to a: the link comes back.
+    apply_confirmed(&root, &a);
+    assert!(root.join(DDNS).exists());
+}
+
+#[test]
+fn pending_generation_of_an_earlier_boot_is_switched_back_at_boot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let na = apply_confirmed(&root, &a);
+    let mut child = start_apply(&root, &b, "300");
+    let nb = wait_for_applied(&root);
+    child.kill().unwrap(); // power loss: no watcher, no backstop
+    child.wait().unwrap();
+    assert_eq!(gwapply::active_gen(&root), Some(nb));
+    // Boot code takes no lock: it must work while a CLI holds it.
+    let held = gwapply::lock(&root).unwrap();
+    // Same boot (started by hand): left to the guards.
+    let st = gw().args(["_boot", "--root"]).arg(&root).status().unwrap();
+    assert!(st.success());
+    assert_eq!(gwapply::active_gen(&root), Some(nb));
+    // After a reboot: switched back to the previous generation.
+    let st = gw()
+        .args(["_boot", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "a-later-boot")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    drop(held);
+    let s = state_of(&root);
+    assert_eq!((s.confirmed, s.pending), (Some(na), None));
+    assert_eq!(gwapply::active_gen(&root), Some(na));
+    assert!(root.join(DDNS).exists());
+    assert!(
+        root.join(gwapply::BOOT_OK).exists(),
+        "gated services may start"
+    );
+
+    // r5 #2: the switch back fails at boot: no marker, the gated services
+    // stay down (fail closed) instead of starting on the candidate.
+    let mut child = start_apply(&root, &b, "300");
+    let nb2 = wait_for_applied(&root);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let act_dir = root.join("etc/panoptikon-gw");
+    let saved = tmp.path().join("saved-panoptikon-gw");
+    std::fs::rename(&act_dir, &saved).unwrap();
+    std::fs::write(&act_dir, "not a directory").unwrap(); // the switch cannot happen
+    let st = gw()
+        .args(["_boot", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "yet-another-boot")
+        .status()
+        .unwrap();
+    assert!(!st.success());
+    assert!(
+        !root.join(gwapply::BOOT_OK).exists(),
+        "no marker after a failed boot unit"
+    );
+    assert_eq!(state_of(&root).pending, Some(nb2));
+    std::fs::remove_file(&act_dir).unwrap();
+    std::fs::rename(&saved, &act_dir).unwrap();
+}
+
+#[test]
+fn damaged_rollback_target_is_refused_at_runtime_and_boot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let previous = apply_confirmed(&root, &a);
+    let mut child = start_apply(&root, &b, "300");
+    let pending = wait_for_applied(&root);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(gwapply::gen_path(&root, previous).join(NFT), "damaged\n").unwrap();
+    let state = state_of(&root);
+    let rollback = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(rollback.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&rollback.stderr);
+    assert!(
+        err.contains(&format!(
+            "generation {previous} failed integrity verification"
+        )),
+        "{err}"
+    );
+    assert!(err.contains("etc/nftables.conf: sha256 mismatch"), "{err}");
+    assert_eq!(gwapply::active_gen(&root), Some(pending));
+    assert_eq!(state_of(&root), state);
+
+    let marker = root.join(gwapply::BOOT_OK);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "old marker\n").unwrap();
+    let boot = gw()
+        .args(["_boot", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "a-later-boot")
+        .output()
+        .unwrap();
+    assert_eq!(boot.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&boot.stderr).contains("sha256 mismatch"));
+    assert!(!marker.exists());
+    assert_eq!(gwapply::active_gen(&root), Some(pending));
+    assert_eq!(state_of(&root), state);
+
+    std::fs::remove_file(gwapply::gen_path(&root, previous).join(".manifest.json")).unwrap();
+    let rollback = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(rollback.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rollback.stderr)
+        .contains("missing or unreadable generation manifest"));
+    assert_eq!(gwapply::active_gen(&root), Some(pending));
+}
+
+#[test]
+fn rollback_retries_pre_apply_sysctl_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, _) = trees(tmp.path());
+    let previous = apply_confirmed(&root, &a);
+    let mut files = render::render(&import_fixture(), None).unwrap();
+    let sysctl = files
+        .iter_mut()
+        .find(|f| f.path == "etc/sysctl.d/90-panoptikon-gw.conf")
+        .unwrap();
+    sysctl
+        .content
+        .push_str("net/ipv4/conf/all/log_martians = 1\n");
+    let hash = panoptikon_gw::import::sha256_hex(sysctl.content.as_bytes());
+    let path = sysctl.path.clone();
+    let manifest = files
+        .iter_mut()
+        .find(|f| f.path == "MANIFEST.json")
+        .unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&manifest.content).unwrap();
+    for entry in json["files"].as_array_mut().unwrap() {
+        if entry["path"] == path {
+            entry["sha256"] = hash.clone().into();
+        }
+    }
+    manifest.content = serde_json::to_string(&json).unwrap();
+    let candidate = tmp.path().join("with-new-sysctl");
+    render::write_tree(&files, &candidate).unwrap();
+
+    let proc = root.join("proc/sys/net/ipv4/conf/all");
+    std::fs::create_dir_all(&proc).unwrap();
+    std::fs::write(proc.join("log_martians"), "0\n").unwrap();
+    std::fs::write(proc.join("rp_filter"), "2\n").unwrap();
+    let mut child = start_apply(&root, &candidate, "300");
+    let pending = wait_for_applied(&root);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let saved = [("net/ipv4/conf/all/log_martians".into(), "0".into())].into();
+    assert_eq!(state_of(&root).sysctls, saved);
+
+    let fail = root.join(".panoptikon-gw-fail-actions");
+    std::fs::write(&fail, "").unwrap();
+    let rollback = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(rollback.status.code(), Some(2));
+    assert_eq!(gwapply::active_gen(&root), Some(previous));
+    assert_eq!(state_of(&root).restore.unwrap().sysctls, saved);
+
+    std::fs::remove_file(fail).unwrap();
+    let retry = gw()
+        .args(["_deadline", "--root"])
+        .arg(&root)
+        .args(["--gen", &pending.to_string()])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&retry.stderr);
+    assert!(retry.status.success(), "{log}");
+    assert!(log.contains("sysctl --system"), "{log}");
+    assert!(
+        log.contains("sysctl -w -- net/ipv4/conf/all/log_martians=0"),
+        "{log}"
+    );
+    assert!(state_of(&root).restore.is_none());
+}
+
+#[test]
+fn apparmor_grants_socket_buffer_capability_only_to_unbound() {
+    let unbound = gwapply::merge_apparmor_local("usr.sbin.unbound", "");
+    assert!(unbound.lines().any(|line| line == "capability net_admin,"));
+    let chrony = gwapply::merge_apparmor_local("usr.sbin.chronyd", "");
+    assert!(!chrony.contains("net_admin"));
+}
+
+#[test]
+fn confirm_is_durable_bounded_and_serialized() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let na = apply_confirmed(&root, &a);
+    // The confirm record is the one state file.
+    let raw = std::fs::read_to_string(root.join(gwapply::STATE)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["confirmed"], na);
+    assert!(v.get("pending").is_none());
+
+    // Pending: a second apply is refused; a confirm waits for the lock.
+    let mut child = start_apply(&root, &b, "300");
+    let nb = wait_pending(&root);
+    let second = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&a)
+        .output()
+        .unwrap();
+    assert_eq!(
+        second.status.code(),
+        Some(2),
+        "pending generation blocks a second apply"
+    );
+    {
+        let held = gwapply::lock(&root).unwrap();
+        let mut c = gw()
+            .args(["confirm", "--root"])
+            .arg(&root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            c.try_wait().unwrap().is_none(),
+            "confirm must wait for the lock"
+        );
+        drop(held);
+        assert!(c.wait().unwrap().success());
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(state_of(&root).confirmed, Some(nb));
+
+    // Late confirm (monotonic deadline passed) and other-boot confirm fail.
+    let mut child = start_apply(&root, &a, "300");
+    wait_pending(&root);
+    let late = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_UPTIME_OFFSET", "1000")
+        .output()
+        .unwrap();
+    assert!(!late.status.success());
+    assert!(String::from_utf8_lossy(&late.stderr).contains("past its deadline"));
+    let other = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "another-boot")
+        .output()
+        .unwrap();
+    assert!(!other.status.success());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // A stale pending generation (guards gone, deadline + grace passed) does
+    // not block the next apply: it is rolled back first.
+    let st = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "2", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&b)
+        .env("PANOPTIKON_GW_UPTIME_OFFSET", "100000")
+        .status()
+        .unwrap();
+    assert_eq!(
+        st.code(),
+        Some(0),
+        "nothing to do: b is what the rollback restored"
+    );
+    assert_eq!(state_of(&root).confirmed, Some(nb));
+}
+
+#[test]
+fn failed_service_restore_is_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let na = apply_confirmed(&root, &a);
+    let mut child = start_apply(&root, &b, "300");
+    let nb = wait_for_applied(&root);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(root.join(".panoptikon-gw-fail-actions"), "").unwrap();
+    let st = gw()
+        .args(["_post", "--root"])
+        .arg(&root)
+        .args(["--gen", &nb.to_string()])
+        .status()
+        .unwrap();
+    assert!(!st.success(), "restoring the services failed");
+    let s = state_of(&root);
+    assert_eq!(
+        gwapply::active_gen(&root),
+        Some(na),
+        "files switched back anyway"
+    );
+    assert!(s.restore.is_some(), "restore owed");
+    std::fs::remove_file(root.join(".panoptikon-gw-fail-actions")).unwrap();
+    let st = gw()
+        .args(["_deadline", "--root"])
+        .arg(&root)
+        .args(["--gen", &nb.to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(state_of(&root).restore.is_none());
+}
+
+/// r5 #4: links the active generation does not serve are reconciled by the
+/// next CLI command, even when the command that should have removed them
+/// died (crash between the decision and the cleanup).
+#[cfg(unix)]
+#[test]
+fn stale_links_are_reconciled_after_a_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    apply_confirmed(&root, &a);
+    apply_confirmed(&root, &b);
+    assert!(std::fs::symlink_metadata(root.join(DDNS)).is_err());
+    // The cleanup did not happen (crash): the stale link is back.
+    std::os::unix::fs::symlink(link_target(DDNS), root.join(DDNS)).unwrap();
+    // An administrator's own file at a managed path is never removed.
+    let other = "etc/ppp/ip-up.d/50-ddns";
+    std::fs::write(root.join(other), "admin\n").unwrap();
+    let st = start_apply(&root, &b, "30").wait().unwrap();
+    assert!(st.success(), "no-op apply");
+    assert!(
+        std::fs::symlink_metadata(root.join(DDNS)).is_err(),
+        "reconciled"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(other)).unwrap(),
+        "admin\n"
+    );
+}
+
+/// r5 #1: confirm only a generation that is active and fully applied, and
+/// only the one named, all under the lock.
+#[test]
+fn confirm_requires_an_applied_active_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, b) = trees(tmp.path());
+    let na = apply_confirmed(&root, &a);
+    let mut child = start_apply(&root, &b, "300");
+    let nb = wait_for_applied(&root);
+    let wrong = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .args(["--gen", &(nb + 7).to_string()])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success(), "another generation named");
+    // Crash after recording pending, before the switch / the actions.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut st = state_of(&root);
+    st.applied = false;
+    std::fs::write(
+        root.join(gwapply::STATE),
+        serde_json::to_string(&st).unwrap(),
+    )
+    .unwrap();
+    let out = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not (fully) active"));
+    st.applied = true;
+    std::fs::write(
+        root.join(gwapply::STATE),
+        serde_json::to_string(&st).unwrap(),
+    )
+    .unwrap();
+    // `active` still on the previous generation: refused too.
+    #[cfg(unix)]
+    {
+        let act = root.join(gwapply::ACTIVE);
+        std::fs::remove_file(&act).unwrap();
+        std::os::unix::fs::symlink(format!("../../var/lib/panoptikon-gw/gen/{na}"), &act).unwrap();
+        let out = gw()
+            .args(["confirm", "--root"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+    let ok = gw()
+        .args(["rollback", "--root"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    assert_eq!(state_of(&root).confirmed, Some(na));
+}
+
+fn wait_for_applied(root: &Path) -> u64 {
+    wait_for(
+        || {
+            gwapply::read_state(root)
+                .map(|s| s.pending.is_some() && s.applied)
+                .unwrap_or(false)
+        },
+        "applied",
+    );
+    state_of(root).pending.unwrap()
+}
+// ------------------------------------------------------------------ dhcp-names
+
+fn dhcp_root(files: &[RenderedFile], hook: Option<&str>) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let h = root.join("usr/local/lib/panoptikon-gw/dhcp-event");
+    std::fs::create_dir_all(h.parent().unwrap()).unwrap();
+    std::fs::write(
+        &h,
+        hook.map(str::to_string).unwrap_or_else(|| {
+            content(files, "usr/local/lib/panoptikon-gw/dhcp-event").to_string()
+        }),
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("var/lib/misc")).unwrap();
+    std::fs::create_dir_all(root.join("var/lib/unbound/panoptikon")).unwrap();
+    tmp
+}
+
+fn names_of(root: &Path) -> String {
+    std::fs::read_to_string(root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"))
+        .unwrap_or_default()
+}
+
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// r4: rebuild follows the lease file under the active hook's policy (also an
+/// r1 hook without PTR_OWNED_IPS/LEASES), never registers configured names.
+#[test]
+fn dhcp_names_rebuild_follows_leases_and_the_active_policy() {
+    let files = rendered();
+    let tmp = dhcp_root(&files, None);
+    let root = tmp.path();
+    let now = epoch_now();
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        format!(
+            "{} aa:bb:cc:00:06:01 10.99.0.120 Laptop *\n{} aa:bb:cc:00:06:02 10.99.0.140 oldie *\n{} aa:bb:cc:00:06:03 10.99.0.141 nas *\n{} aa:bb:cc:00:06:04 10.99.0.12 thief *\n",
+            now + 3600, now - 10, now + 3600, now + 3600
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+        "server:\n\tlocal-data: \"tablet.home.example.test. A 10.99.0.130\"\n\tlocal-data: \"nas.home.example.test. A 10.99.0.131\"\n",
+    )
+    .unwrap();
+    let st = gw()
+        .args(["dhcp-names", "rebuild", "--root"])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let t = names_of(root);
+    assert!(
+        t.contains("local-data: \"laptop.home.example.test. A 10.99.0.120\""),
+        "{t}"
+    );
+    // r5 #9: a registered record is kept although the lease file lacks it
+    // (an empty or partial snapshot can only add); dnsmasq's del removes it.
+    assert!(t.contains("tablet.home.example.test. A 10.99.0.130"), "{t}");
+    for gone in ["oldie", "nas.home", "thief"] {
+        assert!(!t.contains(gone), "{gone}:\n{t}");
+    }
+    // An r1-era hook (rolled back to): its rules apply.
+    let r1_hook = "#!/bin/sh\nDOMAIN=\"home.example.test\"\nNAMES_FILE=\"/var/lib/unbound/panoptikon/dhcp-dynamic.conf\"\nREGISTER_DYNAMIC=1\nPROTECTED_NAMES=\" \"\nPROTECTED_IPS=\" 10.99.0.1 \"\nLAN_NET=174260224\nLAN_MASK=4294967040\n";
+    std::fs::write(root.join("usr/local/lib/panoptikon-gw/dhcp-event"), r1_hook).unwrap();
+    let st = gw()
+        .args(["dhcp-names", "rebuild", "--root"])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let t = names_of(root);
+    assert!(
+        t.contains("nas.home.example.test. A 10.99.0.141"),
+        "r1 did not protect nas:\n{t}"
+    );
+    // r5 #10: DHCP removed (no hook in the active generation): the runtime
+    // names are emptied, not left resolving.
+    std::fs::remove_file(root.join("usr/local/lib/panoptikon-gw/dhcp-event")).unwrap();
+    let st = gw()
+        .args(["dhcp-names", "rebuild", "--root"])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(!names_of(root).contains("local-data"), "{}", names_of(root));
+    assert!(
+        t.contains("local-data-ptr: \"10.99.0.120 laptop.home.example.test.\""),
+        "{t}"
+    );
+}
+
+/// r4 #3: an incomplete lease file (dnsmasq mid-rewrite) is never published.
+#[test]
+fn dhcp_names_never_publish_a_partial_lease_file() {
+    let files = rendered();
+    let tmp = dhcp_root(&files, None);
+    let root = tmp.path();
+    let before = "server:\n\tlocal-data: \"laptop.home.example.test. A 10.99.0.120\"\n";
+    std::fs::write(
+        root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+        before,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        "1999999999 aa:bb:cc:00:06:09 10.99.0.1",
+    )
+    .unwrap();
+    let st = gw()
+        .args(["dhcp-names", "rebuild", "--root"])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(
+        !st.success(),
+        "a lease file without a complete last line is refused"
+    );
+    assert_eq!(names_of(root), before);
+}
+
+/// r4 #2 and #4: settle never blocks (busy lock, stalled unbound-control),
+/// and a failed reload is retried even when the file is unchanged.
+#[test]
+fn dhcp_names_settle_is_bounded_and_retries_reloads() {
+    if !have("sleep") {
+        eprintln!("SKIPPED dhcp_names_settle: sleep missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = dhcp_root(&files, None);
+    let root = tmp.path();
+    std::fs::write(root.join("var/lib/misc/dnsmasq.leases"), "").unwrap();
+    std::fs::write(
+        root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+        "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.150\"\n",
+    )
+    .unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let calls = bin.path().join("calls.log");
+    let mode = bin.path().join("mode");
+    std::fs::write(&mode, "fail").unwrap();
+    let path = stub_bin(
+        bin.path(),
+        &[
+            (
+                "unbound-control",
+                format!(
+                    "#!/bin/sh\necho \"unbound-control $*\" >> {c}\ncase \"$(cat {m})\" in fail) exit 1;; stall) sleep 60;; esac\nexit 0\n",
+                    c = calls.display(),
+                    m = mode.display()
+                ),
+            ),
+            ("systemd-run", format!("#!/bin/sh\necho \"systemd-run $*\" >> {}\n", calls.display())),
+        ],
+    );
+    let settle = || {
+        gw().args(["dhcp-names", "settle", "--root"])
+            .arg(root)
+            .env("PATH", &path)
+            .status()
+            .unwrap()
+    };
+    // Reload fails: the file is repaired, a reload stays owed, a retry is scheduled.
+    assert!(settle().success());
+    assert!(!names_of(root).contains("nas.home"));
+    assert!(root.join(panoptikon_gw::dhcpnames::RELOAD_PENDING).exists());
+    // Unchanged file, reload works now: the owed reload happens.
+    std::fs::write(&mode, "ok").unwrap();
+    std::fs::write(&calls, "").unwrap();
+    assert!(settle().success());
+    assert!(std::fs::read_to_string(&calls)
+        .unwrap()
+        .contains("unbound-control -q reload"));
+    assert!(!root.join(panoptikon_gw::dhcpnames::RELOAD_PENDING).exists());
+    // A stalled unbound-control is killed after 10 s; settle returns.
+    std::fs::write(
+        root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+        "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.150\"\n",
+    )
+    .unwrap();
+    std::fs::write(&mode, "stall").unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(settle().success());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert!(root.join(panoptikon_gw::dhcpnames::RELOAD_PENDING).exists());
+    // Busy DHCP lock: a follow-up is scheduled, settle succeeds at once.
+    std::fs::write(&calls, "").unwrap();
+    let lockp = root.join("run/panoptikon-gw-dhcp-names.lock");
+    std::fs::create_dir_all(lockp.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lockp)
+        .unwrap();
+    held.lock().unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(settle().success());
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.contains("systemd-run") && log.contains("--unit=panoptikon-gw-dhcp-settle"),
+        "{log}"
+    );
+}
+
+/// r5 #7: the hook's unbound-control calls are bounded, so a hung event
+/// cannot hold the DHCP lock indefinitely.
+#[test]
+fn dhcp_event_control_calls_are_bounded() {
+    let files = rendered();
+    let hook = content(&files, "usr/local/lib/panoptikon-gw/dhcp-event");
+    let calls = hook
+        .lines()
+        .filter(|l| l.contains("unbound-control"))
+        .count();
+    let bounded = hook
+        .lines()
+        .filter(|l| l.contains("timeout 10 unbound-control"))
+        .count();
+    assert!(
+        calls > 0 && calls == bounded,
+        "{calls} calls, {bounded} bounded"
+    );
+}
+
+/// r5 #8: every follow-up uses its own transient unit name, so a running
+/// follow-up can arm the next one.
+#[test]
+fn dhcp_names_follow_ups_use_distinct_units() {
+    let files = rendered();
+    let tmp = dhcp_root(&files, None);
+    let root = tmp.path();
+    std::fs::write(root.join("var/lib/misc/dnsmasq.leases"), "").unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let calls = bin.path().join("calls.log");
+    let path = stub_bin(
+        bin.path(),
+        &[
+            ("unbound-control", "#!/bin/sh\nexit 1\n".to_string()),
+            (
+                "systemd-run",
+                format!("#!/bin/sh\necho \"$*\" >> {}\n", calls.display()),
+            ),
+        ],
+    );
+    for _ in 0..3 {
+        std::fs::write(
+            root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+            "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.150\"\n",
+        )
+        .unwrap();
+        let st = gw()
+            .args(["dhcp-names", "settle", "--root"])
+            .arg(root)
+            .env("PATH", &path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    // r6 #2: a new chain (`--first`, from the next apply or a rollback)
+    // must not reuse the name of a unit that may still be loaded.
+    for _ in 0..2 {
+        std::fs::write(
+            root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+            "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.150\"\n",
+        )
+        .unwrap();
+        let st = gw()
+            .args(["dhcp-names", "settle", "--first", "--root"])
+            .arg(root)
+            .env("PATH", &path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let log = std::fs::read_to_string(&calls).unwrap();
+    let units: Vec<&str> = log
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("--unit="))
+        .collect();
+    assert_eq!(units.len(), 5, "{log}");
+    for n in 1..=3 {
+        assert!(
+            units[n - 1].starts_with(&format!("panoptikon-gw-dhcp-settle-{n}-")),
+            "{log}"
+        );
+    }
+    let distinct: std::collections::BTreeSet<&str> = units.iter().copied().collect();
+    assert_eq!(distinct.len(), units.len(), "unit names reused:\n{log}");
+}
+
+/// r6 #3: a refused apply has no side effects at all: no state, lock,
+/// generation, link or unit (bootstrap runs only after the clean-host check).
+#[cfg(unix)]
+#[test]
+fn refused_apply_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, _) = trees(tmp.path());
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join(NFT), "stock ruleset\n").unwrap();
+    let before = snapshot(&root);
+    let out = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&a)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("etc/nftables.conf"));
+    assert_eq!(snapshot(&root), before);
+}
+
+/// Every path under `root` with its symlink target or content.
+fn snapshot(root: &Path) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let what = if m.file_type().is_symlink() {
+                format!("-> {}", std::fs::read_link(&p).unwrap().display())
+            } else if m.is_dir() {
+                stack.push(p.clone());
+                "dir".into()
+            } else {
+                String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned()
+            };
+            v.push((rel, what));
+        }
+    }
+    v.sort();
+    v
+}
+
+/// r6 #1: a rebuild that changes the runtime file leaves a reload owed, so
+/// the settle after the service actions reloads unbound even when unbound
+/// itself was not restarted (only `dhcp-event` changed, or DHCP removed).
+/// With DHCP removed, the rebuild still takes the DHCP lock.
+#[test]
+fn dhcp_names_changes_always_reach_unbound() {
+    let files = rendered();
+    let tmp = dhcp_root(&files, None);
+    let root = tmp.path();
+    let names = root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf");
+    let bin = tempfile::tempdir().unwrap();
+    let calls = bin.path().join("calls.log");
+    let path = stub_bin(
+        bin.path(),
+        &[
+            (
+                "unbound-control",
+                format!(
+                    "#!/bin/sh\necho \"unbound-control $*\" >> {}\n",
+                    calls.display()
+                ),
+            ),
+            ("systemd-run", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let run = |args: &[&str]| {
+        gw().args(["dhcp-names"])
+            .args(args)
+            .arg("--root")
+            .arg(root)
+            .env("PATH", &path)
+            .status()
+            .unwrap()
+    };
+    let reloads = || {
+        std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .matches("-q reload")
+            .count()
+    };
+    // Hook present: a lease the file lacks (e.g. register_dhcp turned on).
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        format!(
+            "{} 02:00:00:00:00:51 10.99.0.120 laptop *\n",
+            epoch_now() + 3600
+        ),
+    )
+    .unwrap();
+    std::fs::write(&names, "").unwrap();
+    assert!(run(&["rebuild"]).success()); // apply's config step
+    assert!(names_of(root).contains("laptop"));
+    assert!(run(&["settle", "--first"]).success()); // after the services
+    assert_eq!(reloads(), 1, "the rebuilt names were never loaded");
+
+    // DHCP removed: the hook is gone through `active`.
+    std::fs::remove_file(root.join("usr/local/lib/panoptikon-gw/dhcp-event")).unwrap();
+    let lockp = root.join("run/panoptikon-gw-dhcp-names.lock");
+    std::fs::create_dir_all(lockp.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lockp)
+        .unwrap();
+    held.lock().unwrap();
+    let st = run(&["rebuild"]);
+    assert_eq!(st.code(), Some(75), "an in-flight event holds the lock");
+    assert!(
+        names_of(root).contains("laptop"),
+        "written without the lock"
+    );
+    drop(held);
+    assert!(run(&["rebuild"]).success());
+    assert!(!names_of(root).contains("local-data"));
+    assert!(run(&["settle", "--first"]).success());
+    assert_eq!(reloads(), 2, "the emptied names were never loaded");
+}
+
+/// Overlay fixture edited as JSON (so the test compiles without the field).
+fn overlay_with(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Overlay, String> {
+    let mut v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("tests/fixtures/overlay.json")).unwrap(),
+    )
+    .unwrap();
+    edit(&mut v);
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// LAN monitor: rendered from `host.lan_monitor.targets`, absent without it.
+#[test]
+fn lan_monitor_is_rendered_from_the_overlay() {
+    let files = rendered();
+    let conf = content(&files, "etc/panoptikon-gw/lan-monitor.conf");
+    for line in [
+        "IFACE=\"ens19\"",
+        "TARGETS=\"10.99.0.21 10.99.0.22 10.99.0.23\"",
+        "LOSS_DOWN=20",
+        "RTT_WARN_MS=50",
+        "RTT_DOWN_MS=300",
+        "CONSECUTIVE=3",
+        // The same alert command as the WAN monitor.
+        "ALERT_CMD='logger -t gw-alert'",
+    ] {
+        assert!(conf.lines().any(|l| l == line), "{line}\n{conf}");
+    }
+    assert!(content(&files, "usr/local/lib/panoptikon-gw/lan-monitor").starts_with("#!/bin/sh\n"));
+    let timer = content(&files, "etc/systemd/system/panoptikon-gw-lan-monitor.timer");
+    assert!(timer.contains("OnUnitActiveSec=30s"), "{timer}");
+    let service = content(
+        &files,
+        "etc/systemd/system/panoptikon-gw-lan-monitor.service",
+    );
+    assert!(service.contains("ExecStart=/usr/local/lib/panoptikon-gw/lan-monitor"));
+    assert!(content(&files, "MANIFEST.json").contains("\"panoptikon-gw-lan-monitor.timer\""));
+
+    let none = overlay_with(|v| {
+        v["host"].as_object_mut().unwrap().remove("lan_monitor");
+    })
+    .unwrap();
+    let files = render::render(&import_fixture(), Some(&none)).unwrap();
+    assert!(!files.iter().any(|f| f.path.contains("lan-monitor")));
+    assert!(!content(&files, "MANIFEST.json").contains("lan-monitor"));
+    let files = render::render(&import_fixture(), None).unwrap();
+    assert!(!files.iter().any(|f| f.path.contains("lan-monitor")));
+}
+
+#[test]
+fn lan_monitor_targets_are_checked() {
+    let bad = |targets: serde_json::Value, consecutive: Option<u8>| -> String {
+        let o = overlay_with(|v| {
+            v["host"]["lan_monitor"]["targets"] = targets;
+            if let Some(n) = consecutive {
+                v["host"]["lan_monitor"]["consecutive"] = n.into();
+            }
+        })
+        .unwrap();
+        match render::render(&import_fixture(), Some(&o)) {
+            Ok(_) => panic!("accepted"),
+            Err(i) => i.report(),
+        }
+    };
+    let ok = serde_json::json!(["10.99.0.21"]);
+    for (targets, what) in [
+        (serde_json::json!(["10.98.0.21"]), "10.98.0.21"),
+        (serde_json::json!(["10.99.0.1"]), "10.99.0.1"),
+        (serde_json::json!(["10.99.0.0"]), "10.99.0.0"),
+        (serde_json::json!(["10.99.0.255"]), "10.99.0.255"),
+        (
+            serde_json::json!(["10.99.0.21", "10.99.0.21"]),
+            "10.99.0.21",
+        ),
+        (
+            serde_json::json!((1..=9)
+                .map(|n| format!("10.99.0.{}", 30 + n))
+                .collect::<Vec<_>>()),
+            "at most 8",
+        ),
+    ] {
+        let r = bad(targets.clone(), None);
+        assert!(
+            r.contains("host.lan_monitor") && r.contains(what),
+            "{targets}: {r}"
+        );
+    }
+    let r = bad(ok.clone(), Some(0));
+    assert!(r.contains("host.lan_monitor.consecutive"), "{r}");
+    assert!(
+        overlay_with(|v| v["host"]["lan_monitor"]["targets"] = serde_json::json!(["x"])).is_err()
+    );
+}
+
+#[test]
+fn lan_monitor_behaviour() {
+    if !["sh", "sed", "mktemp", "timeout", "date", "sleep"]
+        .iter()
+        .all(|t| have(t))
+    {
+        eprintln!("SKIPPED lan_monitor_behaviour: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let state = dir.join("state/lan-monitor.json");
+    let conf = dir.join("lan-monitor.conf");
+    let alerts = dir.join("alerts.log");
+    std::fs::write(
+        &conf,
+        content(&files, "etc/panoptikon-gw/lan-monitor.conf").replace(
+            "ALERT_CMD='logger -t gw-alert'",
+            &format!(
+                "ALERT_CMD='echo \"$0|$1|$2|$3|$4|$5|$6\" >> {}'",
+                alerts.display()
+            ),
+        ),
+    )
+    .unwrap();
+    let script = content(&files, "usr/local/lib/panoptikon-gw/lan-monitor")
+        .replace(
+            "CONF=\"/etc/panoptikon-gw/lan-monitor.conf\"",
+            &format!("CONF=\"{}\"", conf.display()),
+        )
+        .replace(
+            "STATE_FILE=\"/var/lib/panoptikon-gw/lan-monitor.json\"",
+            &format!("STATE_FILE=\"{}\"", state.display()),
+        );
+    let script_path = dir.join("lan-monitor");
+    std::fs::write(&script_path, script).unwrap();
+    let modes = dir.join("modes");
+    std::fs::create_dir(&modes).unwrap();
+    let pings = dir.join("pings.log");
+    let path = stub_bin(
+        dir,
+        &[
+            (
+                "ping",
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> {log}\nfor a; do t=$a; done\ncase \"$(cat {m}/$t)\" in\n stall) sleep 2; echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 0.3/0.5/0.9/0.1 ms' ;;\n ok) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 0.3/0.5/0.9/0.1 ms' ;;\n slow) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 40.1/120.4/300.3/2.0 ms' ;;\n crawl) echo '10 packets transmitted, 10 received, 0% packet loss, time 4504ms'; echo 'rtt min/avg/max/mdev = 300.1/350.4/400.3/2.0 ms' ;;\n *) echo '10 packets transmitted, 0 received, 100% packet loss, time 4504ms'; exit 1 ;;\nesac\n",
+                    log = pings.display(),
+                    m = modes.display()
+                ),
+            ),
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let ips = ["10.99.0.21", "10.99.0.22", "10.99.0.23"];
+    let run = |m: [&str; 3]| -> serde_json::Value {
+        for (ip, mode) in ips.iter().zip(m) {
+            std::fs::write(modes.join(ip), mode).unwrap();
+        }
+        let st = Command::new("sh")
+            .arg(&script_path)
+            .env("PATH", &path)
+            .env("TMPDIR", dir)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap()
+    };
+    // First round sets the state; every target is reported.
+    let v = run(["ok", "ok", "ok"]);
+    assert_eq!(v["state"], "up");
+    assert_eq!(v["interface"], "ens19");
+    let t = v["targets"].as_array().unwrap();
+    assert_eq!(t.len(), 3);
+    assert_eq!(t[1]["ip"], "10.99.0.22");
+    assert_eq!(t[1]["state"], "up");
+    assert!(std::fs::read_to_string(&pings)
+        .unwrap()
+        .lines()
+        .all(|l| l.contains("-I ens19")));
+    // Targets are probed in parallel: three 2-s probes take one round.
+    let t0 = std::time::Instant::now();
+    assert_eq!(run(["stall", "stall", "stall"])["state"], "up");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t0.elapsed()
+    );
+    // One slow host (avg 120 ms >= 50): degraded after 3 rounds, naming it.
+    assert_eq!(run(["ok", "slow", "ok"])["pending_state"], "degraded");
+    assert_eq!(run(["ok", "slow", "ok"])["state"], "up");
+    let v = run(["ok", "slow", "ok"]);
+    assert_eq!(v["state"], "degraded");
+    assert_eq!(v["targets"][1]["state"], "degraded");
+    assert_eq!(v["targets"][1]["rtt_avg_ms"], 120);
+    assert_eq!(v["targets"][0]["state"], "up");
+    // Whole segment slow (>= 300 ms) or gone: down, naming every target.
+    for _ in 0..2 {
+        assert_eq!(run(["crawl", "dead", "crawl"])["state"], "degraded");
+    }
+    let v = run(["crawl", "dead", "crawl"]);
+    assert_eq!(v["state"], "down");
+    assert_eq!(v["loss_percent"], 100);
+    for _ in 0..3 {
+        run(["ok", "ok", "ok"]);
+    }
+    let log = std::fs::read_to_string(&alerts).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 3, "{log}");
+    assert_eq!(
+        lines[0],
+        "lan-monitor|up|degraded|0|120|10.99.0.22 (degraded, 0% loss, 120 ms)|Home LAN degraded (was up): 10.99.0.22 (degraded, 0% loss, 120 ms)"
+    );
+    assert!(
+        lines[1].starts_with("lan-monitor|degraded|down|100|"),
+        "{log}"
+    );
+    assert!(
+        lines[1].contains("|Home LAN down (was degraded): 10.99.0.21 (down, 0% loss, 350 ms), 10.99.0.22 (down, 100% loss, 0 ms), 10.99.0.23 (down, 0% loss, 350 ms)"),
+        "{log}"
+    );
+    assert_eq!(
+        lines[2],
+        "lan-monitor|down|up|0|0||Home LAN up (was down): all 3 targets answer"
+    );
 }
 
 // ------------------------------------------------------------------ management API, zones

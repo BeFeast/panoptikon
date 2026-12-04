@@ -105,7 +105,33 @@ pub struct Host {
     pub interfaces: HostInterfaces,
     #[serde(default)]
     pub wan_monitor: WanMonitorSettings,
+    #[serde(default, skip_serializing_if = "LanMonitorSettings::is_empty")]
+    pub lan_monitor: LanMonitorSettings,
 }
+
+/// LAN-side probe: wired LAN hosts pinged through the LAN NIC, to tell a
+/// sick gateway from a sick LAN segment. Rendered only when targets are set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanMonitorSettings {
+    /// LAN addresses to ping (at most 8), e.g. always-on hosts behind the
+    /// core switch.
+    #[serde(default)]
+    pub targets: Vec<std::net::Ipv4Addr>,
+    /// Consecutive rounds that must disagree with the current state before it
+    /// changes (and alerts). Default 3; 1 disables the hysteresis.
+    #[serde(default)]
+    pub consecutive: Option<u8>,
+}
+
+impl LanMonitorSettings {
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.consecutive.is_none()
+    }
+}
+
+/// Most LAN monitor targets (probed in parallel each round).
+pub const LAN_MONITOR_MAX_TARGETS: usize = 8;
 
 /// WAN monitor (dpinger replacement) settings that pfSense does not hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +536,21 @@ pub struct PortForward {
     pub target: Ipv4Addr,
     pub target_port: u16,
     pub description: Option<String>,
+    /// How pfSense lets the redirected traffic through.
+    pub filter: ForwardFilter,
+}
+
+/// pfSense port-forward filter rule association. Only these two pass
+/// traffic in pfSense without a separate, unsupported filter rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardFilter {
+    /// `associated-rule-id` = `pass`: the redirect itself passes (pf `rdr pass`).
+    #[serde(rename = "pass")]
+    Pass,
+    /// An enabled WAN pass rule associated with the redirect, matching its
+    /// protocol, target and port.
+    #[serde(rename = "associated_rule")]
+    AssociatedRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

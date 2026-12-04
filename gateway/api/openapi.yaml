@@ -1131,7 +1131,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ApplyResult' }
     NoChange:
-      description: The rendered files did not change; recorded as a new current generation without a transaction (`status` `no_change`), or nothing at all when the state is identical (`status` `unchanged`).
+      description: The desired state is identical to the current generation (`status` `unchanged`). Any change to the desired state requires confirmation.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ApplyResult' }
@@ -1209,8 +1209,8 @@ components:
       properties:
         status:
           type: string
-          enum: [pending, no_change, unchanged]
-          description: '`pending` = installed, confirm before the deadline; `no_change` = new generation, rendered files identical; `unchanged` = same state as the current one, nothing recorded.'
+          enum: [pending, unchanged]
+          description: '`pending` = installed, confirm before the deadline; `unchanged` = same state as the current one, nothing recorded.'
         generation: { type: integer, description: Generation the change becomes on confirm. }
         etag: { type: string, description: ETag of the new state (current after confirm). }
         transaction:

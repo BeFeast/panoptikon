@@ -123,6 +123,7 @@ pub fn validate_state(s: &DesiredState) -> Issues {
     }
     validate_interfaces(s, &mut i);
     validate_wan(s, &mut i);
+    validate_lan_monitor(s, &mut i);
     validate_lan(s, &mut i);
     if let Some(d) = &s.dhcp {
         validate_dhcp(s, d, &mut i);
@@ -165,10 +166,18 @@ pub fn validate_state(s: &DesiredState) -> Issues {
             i.error(format!("ddns: record {} is listed twice", d.record_name()));
         }
     }
+    // The rendered updater reads one token file for every record.
+    if let Some(first) = s.ddns.first() {
+        if s.ddns.iter().any(|d| d.token_ref != first.token_ref) {
+            i.error("ddns: all records must use the same token_ref (one token file is rendered)");
+        }
+    }
     i
 }
 
-fn is_nic_name(s: &str) -> bool {
+/// Interface identifier: letters, digits, `-`, `_`, `.` (VLAN suffix), at
+/// most 15 bytes (IFNAMSIZ - 1); no whitespace, quotes or line breaks.
+pub fn is_nic_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 15
         && s.chars()
@@ -189,8 +198,22 @@ fn validate_interfaces(s: &DesiredState, i: &mut Issues) {
             ));
         }
     }
-    if ifs.wan_nic == ifs.lan_nic {
-        i.error("host.interfaces: wan_nic and lan_nic are the same interface");
+    // The physical WAN NIC, the LAN NIC and the PPP interface must all be
+    // different: the firewall classifies traffic by interface name.
+    let names = [
+        ("host.interfaces.wan_nic", ifs.wan_nic.as_str()),
+        ("host.interfaces.lan_nic", ifs.lan_nic.as_str()),
+        ("wan.ppp_ifname", s.wan.ppp_ifname.as_str()),
+    ];
+    for (a, (an, av)) in names.iter().enumerate() {
+        for (bn, bv) in &names[a + 1..] {
+            if av == bv {
+                i.error(format!("{an} and {bn} are the same interface ({av})"));
+            }
+        }
+        if *av == "lo" {
+            i.error(format!("{an} must not be the loopback interface"));
+        }
     }
     if let Some(cmd) = s
         .host
@@ -219,10 +242,48 @@ fn validate_interfaces(s: &DesiredState, i: &mut Issues) {
     }
 }
 
+fn validate_lan_monitor(s: &DesiredState, i: &mut Issues) {
+    let Some(m) = s.host.as_ref().map(|h| &h.lan_monitor) else {
+        return;
+    };
+    if m.targets.len() > LAN_MONITOR_MAX_TARGETS {
+        i.error(format!(
+            "host.lan_monitor.targets: at most {LAN_MONITOR_MAX_TARGETS} targets ({} given)",
+            m.targets.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for ip in &m.targets {
+        if !s.lan.contains(*ip)
+            || *ip == s.lan.network()
+            || *ip == s.lan.broadcast()
+            || *ip == s.lan.address
+        {
+            i.error(format!(
+                "host.lan_monitor.targets: {ip} must be a LAN host other than the gateway ({}/{})",
+                s.lan.address, s.lan.prefix
+            ));
+        }
+        if !seen.insert(*ip) {
+            i.error(format!("host.lan_monitor.targets: {ip} is listed twice"));
+        }
+    }
+    if let Some(n) = m.consecutive {
+        if !(1..=10).contains(&n) {
+            i.error(format!(
+                "host.lan_monitor.consecutive {n} out of range (1..10)"
+            ));
+        }
+    }
+}
+
 fn validate_wan(s: &DesiredState, i: &mut Issues) {
     let w = &s.wan;
-    if w.pfsense_nic.is_empty() {
-        i.error("wan.pfsense_nic is empty");
+    if !is_nic_name(&w.pfsense_nic) {
+        i.error(format!(
+            "wan.pfsense_nic {:?} is not an interface identifier",
+            w.pfsense_nic
+        ));
     }
     if w.ppp_ifname != PPP_IFNAME {
         i.error(format!("wan.ppp_ifname must be {PPP_IFNAME}"));
@@ -256,6 +317,12 @@ fn validate_wan(s: &DesiredState, i: &mut Issues) {
 
 fn validate_lan(s: &DesiredState, i: &mut Issues) {
     let l = &s.lan;
+    if !is_nic_name(&l.pfsense_nic) {
+        i.error(format!(
+            "lan.pfsense_nic {:?} is not an interface identifier",
+            l.pfsense_nic
+        ));
+    }
     if !(8..=30).contains(&l.prefix) {
         i.error(format!("lan.prefix /{} is not supported (8..30)", l.prefix));
         return;

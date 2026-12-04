@@ -118,7 +118,7 @@ Every PR that implements a **feature** or **bug fix** MUST include:
   read-only push mirror — never open issues/PRs there and never target it with tooling.
 - CI is Forgejo Actions: workflows live in `.forgejo/workflows/` (there is no `.github/`).
   `ci.yml` must keep running on `push` to `main` and on `pull_request`, and must keep the
-  Playwright E2E gate and the Caddy integration suite (C-01..C-24, real Caddy 2.11.x) green.
+  Playwright E2E gate and the Caddy integration suite (C-01..C-38, real Caddy 2.11.x) green.
 - Runner labels: `ubuntu-latest` is the isolated default (container, **no Docker socket**
   inside the job — start services as background processes, not `docker run`); `heavy` runs
   on the host with Docker available; `ci-interactive` is reserved and must not be used.

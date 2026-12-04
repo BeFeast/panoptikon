@@ -1258,8 +1258,9 @@ fn r1_bookkeeping_failure_rolls_back_the_installed_change() {
         before,
         "the installed change was rolled back"
     );
-    let (tx, st) = panoptikon_gw::apply::latest(&root).unwrap();
-    assert_eq!(st, panoptikon_gw::apply::TxState::RolledBack, "{}", tx.id);
+    let applied = panoptikon_gw::apply::read_state(&root).unwrap();
+    assert_eq!(applied.pending, None);
+    assert_eq!(applied.confirmed, panoptikon_gw::apply::active_gen(&root));
 }
 
 /// Review r2 of #945, finding 1: a raw CLI `apply` starts only under the

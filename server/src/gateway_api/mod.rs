@@ -54,6 +54,7 @@ pub fn encode_actor(name: &str) -> String {
 }
 /// Header with the generation number of the current desired state.
 pub const GENERATION_HEADER: &str = "x-panoptikon-generation";
+pub const PENDING_HEADER: &str = "x-panoptikon-pending";
 
 /// Connection settings of the gateway API, as stored in the settings table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -193,6 +194,8 @@ pub struct GatewayResponse {
     pub content_type: Option<String>,
     pub etag: Option<String>,
     pub generation: Option<String>,
+    pub pending: Option<String>,
+    pub date: Option<String>,
     pub body: Bytes,
 }
 
@@ -381,6 +384,7 @@ impl GatewayClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(WRITE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .pool_max_idle_per_host(2);
         if settings.base_url.starts_with("https://") {
             let cert = read_file("client certificate", &settings.client_cert_path)?;
@@ -457,12 +461,16 @@ impl GatewayClient {
         let content_type = header("content-type");
         let etag = header("etag");
         let generation = header(GENERATION_HEADER);
+        let pending = header(PENDING_HEADER);
+        let date = header("date");
         let body = resp.bytes().await.map_err(map_reqwest)?;
         Ok(GatewayResponse {
             status,
             content_type,
             etag,
             generation,
+            pending,
+            date,
             body,
         })
     }

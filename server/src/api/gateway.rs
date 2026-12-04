@@ -28,7 +28,7 @@ use serde_json::json;
 
 use super::auth::{session_user, SessionUser};
 use super::AppState;
-use crate::gateway_api::{GatewayError, GatewayRequest, GENERATION_HEADER};
+use crate::gateway_api::{GatewayError, GatewayRequest, GENERATION_HEADER, PENDING_HEADER};
 
 /// Prefix of the proxy routes below `/api/v1`.
 const PREFIX: &str = "/api/v1/gateway";
@@ -329,16 +329,16 @@ pub async fn proxy(
             "gateway change via Controller"
         );
     }
-    let mut out = Response::builder().status(resp.status.as_u16());
-    let content_type = resp
-        .content_type
-        .as_deref()
-        .unwrap_or("application/json")
-        .to_string();
+    let mut out = Response::builder()
+        .status(resp.status.as_u16())
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     for (name, value) in [
-        (header::CONTENT_TYPE.as_str(), Some(content_type)),
-        (header::ETAG.as_str(), resp.etag.clone()),
-        (GENERATION_HEADER, resp.generation.clone()),
+        (header::ETAG.as_str(), resp.etag),
+        (GENERATION_HEADER, resp.generation),
+        (PENDING_HEADER, resp.pending),
+        (header::DATE.as_str(), resp.date),
     ] {
         if let Some(v) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
             out = out.header(name, v);

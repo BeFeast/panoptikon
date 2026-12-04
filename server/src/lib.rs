@@ -2,6 +2,7 @@
 // error response is churn for no runtime gain, so the lint is allowed crate-wide.
 #![allow(clippy::result_large_err)]
 pub mod api;
+pub mod caddy;
 pub mod config;
 pub mod db;
 pub mod device_resolver;
@@ -23,6 +24,7 @@ pub mod ssh;
 pub mod static_files;
 
 pub mod email;
+pub mod mesh_manage;
 pub mod webhook;
 pub mod ws;
 pub mod xiaomi;
