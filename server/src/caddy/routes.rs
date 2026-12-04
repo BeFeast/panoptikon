@@ -45,6 +45,14 @@ pub struct PathRoute {
     /// 301/302/307/308 for `redirect` routes (default 302).
     #[serde(default)]
     pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_host_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_read_timeout_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_write_timeout_ms: Option<i64>,
 }
 
 fn default_kind() -> String {
@@ -92,6 +100,8 @@ pub struct ProxyHostRow {
     pub upstream_sni: String,
     /// `Host` header sent to the upstream (default: the client's Host).
     pub upstream_host_header: String,
+    pub upstream_read_timeout_ms: Option<i64>,
+    pub upstream_write_timeout_ms: Option<i64>,
     pub fallback_upstream: String,
     pub fallback_host_header: String,
     pub request_headers: BTreeMap<String, String>,
@@ -179,6 +189,11 @@ pub fn valid_header_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+// Caddy's duration is an int64 in nanoseconds. Zero disables the deadline.
+pub(crate) fn valid_timeout_ms(ms: i64) -> bool {
+    (0..=i64::MAX / 1_000_000).contains(&ms)
+}
+
 /// Shape checks for one host; config-level checks (duplicates, zones) live in
 /// `config::build_caddy_config`.
 pub fn validate_host(h: &ProxyHostRow) -> Result<(), ConfigError> {
@@ -247,6 +262,21 @@ pub fn validate_host(h: &ProxyHostRow) -> Result<(), ConfigError> {
             other => return Err(err(format!("unknown path route kind {other}"))),
         }
     }
+    let timeouts = [h.upstream_read_timeout_ms, h.upstream_write_timeout_ms];
+    if timeouts
+        .into_iter()
+        .chain(
+            h.path_routes
+                .iter()
+                .flat_map(|r| [r.upstream_read_timeout_ms, r.upstream_write_timeout_ms]),
+        )
+        .flatten()
+        .any(|ms| !valid_timeout_ms(ms))
+    {
+        return Err(err(
+            "upstream timeout is outside Caddy's duration range".into()
+        ));
+    }
     if !h.fallback_upstream.trim().is_empty() {
         parse_upstream(&h.fallback_upstream).map_err(err)?;
     } else if !h.fallback_host_header.trim().is_empty() {
@@ -296,11 +326,14 @@ fn proxy_handler(
     sni: &str,
     host_header: &str,
     flush: bool,
+    read_timeout_ms: Option<i64>,
+    write_timeout_ms: Option<i64>,
 ) -> Value {
     let mut rp = json!({
         "handler": "reverse_proxy",
         "upstreams": [{ "dial": upstream_dial }],
     });
+    let mut transport = Map::new();
     if scheme == "https" {
         let mut tls = Map::new();
         if insecure {
@@ -309,7 +342,19 @@ fn proxy_handler(
         if !sni.trim().is_empty() {
             tls.insert("server_name".into(), json!(sni.trim()));
         }
-        rp["transport"] = json!({ "protocol": "http", "tls": Value::Object(tls) });
+        transport.insert("tls".into(), Value::Object(tls));
+    }
+    for (key, ms) in [
+        ("read_timeout", read_timeout_ms),
+        ("write_timeout", write_timeout_ms),
+    ] {
+        if let Some(ms) = ms {
+            transport.insert(key.into(), json!(format!("{ms}ms")));
+        }
+    }
+    if !transport.is_empty() {
+        transport.insert("protocol".into(), json!("http"));
+        rp["transport"] = Value::Object(transport);
     }
     if !host_header.trim().is_empty() {
         rp["headers"] = json!({ "request": { "set": { "Host": [host_header.trim()] } } });
@@ -328,6 +373,8 @@ fn default_proxy(h: &ProxyHostRow) -> Value {
         &h.upstream_sni,
         &h.upstream_host_header,
         h.flush_immediately,
+        h.upstream_read_timeout_ms,
+        h.upstream_write_timeout_ms,
     )
 }
 
@@ -370,9 +417,13 @@ fn path_route(h: &ProxyHostRow, r: &PathRoute) -> Value {
                 dial(&host, port),
                 &r.scheme,
                 h.upstream_tls_insecure,
-                "",
-                &h.upstream_host_header,
+                r.upstream_sni.as_deref().unwrap_or_default(),
+                r.upstream_host_header
+                    .as_deref()
+                    .unwrap_or(&h.upstream_host_header),
                 h.flush_immediately,
+                r.upstream_read_timeout_ms.or(h.upstream_read_timeout_ms),
+                r.upstream_write_timeout_ms.or(h.upstream_write_timeout_ms),
             ));
         }
     }
@@ -578,6 +629,8 @@ pub fn host_handlers(h: &ProxyHostRow) -> Vec<Value> {
                 sni,
                 &h.fallback_host_header,
                 h.flush_immediately,
+                h.upstream_read_timeout_ms,
+                h.upstream_write_timeout_ms,
             );
             sub["errors"] = json!({ "routes": [{ "handle": [fb] }] });
         }
