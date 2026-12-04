@@ -369,6 +369,23 @@ pub async fn check_host(state: &AppState, h: &CaddyProxyHost) -> HostCheck {
     result
 }
 
+type CertQueryRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type CandidateRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    Option<String>,
+);
+
 // ─── Handlers ───────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
@@ -409,16 +426,11 @@ pub async fn overview(State(state): State<AppState>) -> Result<Json<Overview>, A
             .await
             .as_deref(),
     );
-    let certs: Vec<(
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as("SELECT domain, via, issuer, not_after, error FROM caddy_certificates")
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
+    let certs: Vec<CertQueryRow> =
+        sqlx::query_as("SELECT domain, via, issuer, not_after, error FROM caddy_certificates")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
     let mut cert_by_domain: HashMap<String, CertRow> = HashMap::new();
     for (domain, via, issuer, not_after, error) in certs {
         let days = not_after
@@ -756,7 +768,7 @@ pub struct CandidatePort {
 pub async fn upstream_candidates(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<UpstreamCandidate>>, AppError> {
-    let rows: Vec<(String, Option<String>, Option<String>, Option<String>, String, i64, Option<String>)> =
+    let rows: Vec<CandidateRow> =
         sqlx::query_as(
             "SELECT d.id, d.name, d.hostname, d.vendor, i.ip, COALESCE(d.is_online, 0), \
              (SELECT result_json FROM port_scans p WHERE p.device_id = d.id ORDER BY scanned_at DESC LIMIT 1) \

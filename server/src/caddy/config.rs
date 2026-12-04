@@ -674,6 +674,7 @@ mod tests {
             dns_propagation_delay: "20s".into(),
             dns_propagation_timeout: Some(-1),
             lane_zone: "c.oklabs.uk".into(),
+            access_log_target: String::new(),
             hosts,
         }
     }
