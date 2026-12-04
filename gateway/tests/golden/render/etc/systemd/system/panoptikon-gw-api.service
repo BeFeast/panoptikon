@@ -4,6 +4,7 @@ Description=Panoptikon gateway management API (mTLS)
 Wants=network-online.target
 After=network-online.target panoptikon-gw-priv.socket nftables.service
 Requires=panoptikon-gw-priv.socket
+BindsTo=nftables.service
 
 [Service]
 Type=simple
