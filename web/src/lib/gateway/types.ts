@@ -112,6 +112,7 @@ export interface PortForward {
   external_port: number;
   target: string;
   target_port: number;
+  filter: "pass" | "associated_rule";
   description?: string | null;
 }
 

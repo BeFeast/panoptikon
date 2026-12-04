@@ -184,6 +184,7 @@ function PortForwardSheet({
         external_port: Number(ext),
         target: target.trim(),
         target_port: Number(targetPort),
+        filter: editor.original?.filter ?? "pass",
         description: description.trim() || null,
       },
     );

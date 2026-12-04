@@ -115,9 +115,10 @@ test("Gateway DNS stages and persists host overrides and all split horizon zone 
   await stageDeletion(page, host);
   await reviewAndApply(page, "192.0.2.64");
   await confirmAndReload(page);
+  await expect(page.getByTestId("host-row-alpha.example.test")).toBeVisible();
   await expect(host).toHaveCount(0);
   await page.getByRole("tab", { name: "Zones" }).click();
-  await expect(page.getByTestId("zones-table")).toBeVisible();
+  await expect(page.getByText("No zones", { exact: true })).toBeVisible();
   await expect(zoneRow.or(carveOut).or(singleName)).toHaveCount(0);
 });
 
@@ -125,6 +126,7 @@ test("Gateway DHCP reads leases, validates reservations, confirms edits and roll
   test.setTimeout(90_000);
   await openModule(page, "DHCP");
   const reservation = page.getByTestId("reservation-row-02:00:00:00:00:55");
+  await expect(page.getByTestId("reservation-row-aa:bb:cc:00:00:01")).toBeVisible();
   await page.getByRole("tab", { name: /^Leases/ }).click();
   const lease = page.getByTestId("lease-row-02:00:00:00:00:55");
   await expect(lease).toContainText("e2e-phone");
@@ -168,7 +170,7 @@ test("Gateway DHCP reads leases, validates reservations, confirms edits and roll
   await stageDeletion(page, reservation);
   await reviewAndApply(page, "slice-confirmed");
   await confirmAndReload(page);
-  await expect(page.getByTestId("reservations-table")).toBeVisible();
+  await expect(page.getByTestId("reservation-row-aa:bb:cc:00:00:01")).toBeVisible();
   await expect(reservation).toHaveCount(0);
 });
 
@@ -206,6 +208,6 @@ test("Gateway port forwards save the protocol and mapping and support manual rol
   await stageDeletion(page, forward);
   await reviewAndApply(page, "55123");
   await confirmAndReload(page);
-  await expect(page.getByTestId("port-forwards-table")).toBeVisible();
+  await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible();
   await expect(forward).toHaveCount(0);
 });
