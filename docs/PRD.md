@@ -268,6 +268,7 @@ unprivileged control plane and privileged packet-path executor into one process.
 - DNS-01 (Cloudflare) certificate automation with wildcard subjects derived from the hosts; the token is referenced only by a Caddy placeholder
 - Review-before-push: generated vs live config with per-host diffs; adopt settings from a running Caddy
 - Verification lane: every host also answers on `<name>.<lane zone>` so it can be checked before DNS moves
+- SSL certificate visibility via TLS probe (issuer / expiry / chain status per proxied host, on the Caddy host and where the name resolves today; `certificate_expiring` alerts)
 - Live configuration reload without downtime
 - Docker Compose demo keeps a Caddyfile-driven Caddy (unmanaged); see `docs/caddy-production.md`
 

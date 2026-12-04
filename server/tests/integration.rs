@@ -775,6 +775,16 @@ async fn test_caddy_requires_auth() {
         );
     }
     let resp = client
+        .post(format!("{base_url}/api/v1/caddy/import-from-npm"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "import should require auth"
+    );
+    let resp = client
         .post(format!("{base_url}/api/v1/caddy/adopt-live"))
         .send()
         .await
@@ -834,6 +844,441 @@ async fn test_connect_info_configured() {
             );
         }
     }
+}
+
+// ── NPM → Caddy import (#915) ────────────────────────────────────────
+
+/// Minimal NPM API: token, proxy hosts, redirection hosts, access lists,
+/// streams, 404 hosts. Returns the base URL.
+async fn spawn_mock_npm(hosts: Value) -> String {
+    use axum::routing::{get, post};
+    let hosts = std::sync::Arc::new(hosts);
+    let app = axum::Router::new()
+        .route(
+            "/api/tokens",
+            post(|| async {
+                axum::Json(serde_json::json!({"token": "t", "expires": "2099-01-01T00:00:00Z"}))
+            }),
+        )
+        .route(
+            "/api/nginx/proxy-hosts",
+            get(move || {
+                let h = hosts.clone();
+                async move { axum::Json((*h).clone()) }
+            }),
+        )
+        .route(
+            "/api/nginx/redirection-hosts",
+            get(|| async {
+                axum::Json(serde_json::json!([{
+                    "id": 3, "domain_names": ["go.example.com"], "forward_http_code": 301,
+                    "forward_scheme": "https", "forward_domain_name": "target.example.org",
+                    "preserve_path": true, "certificate_id": 20, "ssl_forced": true,
+                    "block_exploits": false, "enabled": true, "meta": {}
+                }]))
+            }),
+        )
+        .route(
+            "/api/nginx/access-lists",
+            get(|| async {
+                axum::Json(serde_json::json!([{
+                    "id": 2, "name": "lan", "satisfy_any": false, "pass_auth": true, "items": [],
+                    "clients": [{"id": 1, "address": "192.0.2.0/24", "directive": "allow"}],
+                    "created_on": null, "modified_on": null, "meta": {}
+                }]))
+            }),
+        )
+        .route(
+            "/api/nginx/streams",
+            get(|| async { axum::Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/api/nginx/dead-hosts",
+            get(|| async { axum::Json(serde_json::json!([])) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+fn npm_fixture() -> Value {
+    let host = |id: i64, names: Value, extra: Value| {
+        let mut h = serde_json::json!({
+            "id": id, "domain_names": names, "forward_host": "10.0.0.1", "forward_port": 8080,
+            "forward_scheme": "http", "enabled": true, "ssl_forced": true, "certificate_id": 20,
+            "access_list_id": 0, "hsts_enabled": false, "http2_support": true,
+            "block_exploits": false, "allow_websocket_upgrade": true, "advanced_config": "", "meta": {}
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            h[k] = v.clone();
+        }
+        h
+    };
+    serde_json::json!([
+        host(
+            1,
+            serde_json::json!(["a.example.com", "b.example.com"]),
+            serde_json::json!({})
+        ),
+        host(
+            2,
+            serde_json::json!(["secure.example.com"]),
+            serde_json::json!({"forward_scheme": "https", "hsts_enabled": true})
+        ),
+        host(
+            3,
+            serde_json::json!(["adv.example.com"]),
+            serde_json::json!({"advanced_config": "client_max_body_size 100M;\nlocation ~ ^/x { return 403; }", "block_exploits": true, "caching_enabled": true})
+        ),
+        host(
+            4,
+            serde_json::json!(["lan.example.com"]),
+            serde_json::json!({"access_list_id": 2, "enabled": false})
+        ),
+        host(
+            5,
+            serde_json::json!(["plex.ok"]),
+            serde_json::json!({"certificate_id": 0})
+        ),
+        host(
+            6,
+            serde_json::json!(["manual.example.com"]),
+            serde_json::json!({})
+        )
+    ])
+}
+
+async fn setup_import() -> (reqwest::Client, String, sqlx::SqlitePool) {
+    let (base_url, pool) = spawn_test_server().await;
+    let npm = spawn_mock_npm(npm_fixture()).await;
+    for (k, v) in [
+        ("npm_url", npm.as_str()),
+        ("npm_email", "e@example.com"),
+        ("npm_password", "pw"),
+    ] {
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
+            .bind(k)
+            .bind(v)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO caddy_proxy_hosts (id, domain, forward_host, forward_port, forward_scheme, enabled) \
+         VALUES ('manual-1', 'manual.example.com', '10.9.9.9', 81, 'http', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let client = http_client();
+    let resp = client
+        .post(format!("{base_url}/api/v1/setup"))
+        .json(&serde_json::json!({"password": "import_pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    (client, base_url, pool)
+}
+
+async fn import(client: &reqwest::Client, base: &str, dry_run: bool) -> Value {
+    let resp = client
+        .post(format!("{base}/api/v1/caddy/import-from-npm"))
+        .json(&serde_json::json!({"dry_run": dry_run}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.json().await.unwrap()
+}
+
+async fn count_hosts(pool: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM caddy_proxy_hosts")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn npm_import_dry_run_then_idempotent_import() {
+    let (client, base, pool) = setup_import().await;
+
+    let dry = import(&client, &base, true).await;
+    // 5 proxy hosts + 1 redirect importable; manual.example.com collides.
+    assert_eq!(dry["created"], 6, "{dry}");
+    assert_eq!(dry["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["skipped"][0]["existing_forward"], "http://10.9.9.9:81");
+    assert!(dry["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("(manual)"));
+    assert_eq!(count_hosts(&pool).await, 1, "dry run writes nothing");
+    let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM caddy_npm_import_seen")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(seen, 0);
+    assert!(dry["coverage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["feature"] == "caching_enabled" && c["hosts"] == 1 && c["status"] == "dropped"));
+
+    let first = import(&client, &base, false).await;
+    assert_eq!(
+        (first["created"].as_i64(), first["updated"].as_i64()),
+        (Some(6), Some(0))
+    );
+    assert_eq!(count_hosts(&pool).await, 7);
+    let enabled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM caddy_proxy_hosts WHERE source = 'npm-import' AND enabled = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(enabled, 0, "imported rows are disabled");
+
+    let second = import(&client, &base, false).await;
+    assert_eq!(
+        (second["created"].as_i64(), second["updated"].as_i64()),
+        (Some(0), Some(6))
+    );
+    assert_eq!(second["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(count_hosts(&pool).await, 7);
+
+    // Mapped fields.
+    let hosts: Vec<Value> = client
+        .get(format!("{base}/api/v1/caddy/proxy-hosts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let find = |d: &str| hosts.iter().find(|h| h["domain"] == d).unwrap().clone();
+    assert_eq!(
+        find("a.example.com")["aliases"],
+        serde_json::json!(["b.example.com"])
+    );
+    let secure = find("secure.example.com");
+    assert_eq!(secure["upstream_tls_insecure"], true);
+    assert_eq!(secure["hsts"], true);
+    let adv = find("adv.example.com");
+    assert_eq!(adv["max_body_bytes"], 100 * 1024 * 1024);
+    assert_eq!(adv["block_exploits"], true);
+    assert_eq!(adv["needs_review"], true);
+    assert!(find("lan.example.com")["access_list_id"].is_string());
+    assert!(find("lan.example.com")["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == "npm-disabled"));
+    assert_eq!(find("plex.ok")["tls_enabled"], false);
+    let go = find("go.example.com");
+    assert_eq!(go["kind"], "redirect");
+    assert_eq!(go["redirect_to"], "https://target.example.org");
+    // The manual row is untouched.
+    assert_eq!(find("manual.example.com")["forward_port"], 81);
+    assert_eq!(find("manual.example.com")["source"], "manual");
+
+    // Access lists were imported once.
+    let acls: Vec<Value> = client
+        .get(format!("{base}/api/v1/caddy/access-lists"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acls.len(), 1);
+    assert_eq!(acls[0]["allow_cidrs"], serde_json::json!(["192.0.2.0/24"]));
+}
+
+#[tokio::test]
+async fn npm_import_rerun_keeps_operator_fields_and_recreates_deleted() {
+    let (client, base, pool) = setup_import().await;
+    import(&client, &base, false).await;
+    let hosts: Vec<Value> = client
+        .get(format!("{base}/api/v1/caddy/proxy-hosts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = hosts
+        .iter()
+        .find(|h| h["domain"] == "a.example.com")
+        .unwrap()
+        .clone();
+    let id = a["id"].as_str().unwrap().to_string();
+    // Operator edits notes/tags and clears needs_review via PUT.
+    let mut body = a.clone();
+    body["notes"] = Value::String("operator note".into());
+    body["tags"] = serde_json::json!(["prod"]);
+    body["needs_review"] = Value::Bool(false);
+    let resp = client
+        .put(format!("{base}/api/v1/caddy/proxy-hosts/{id}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "{}",
+        resp.text().await.unwrap()
+    );
+    import(&client, &base, false).await;
+    let after: Value = client
+        .get(format!("{base}/api/v1/caddy/proxy-hosts/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["notes"], "operator note");
+    assert_eq!(after["tags"], serde_json::json!(["prod"]));
+    assert_eq!(after["needs_review"], false);
+
+    // Operator deletes the row; a re-run brings it back, disabled.
+    let resp = client
+        .delete(format!("{base}/api/v1/caddy/proxy-hosts/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let rerun = import(&client, &base, false).await;
+    assert_eq!(rerun["recreated"][0]["domain"], "a.example.com", "{rerun}");
+    assert_eq!(count_hosts(&pool).await, 7);
+}
+
+#[tokio::test]
+async fn npm_imported_hosts_cannot_be_enabled_unmanaged() {
+    let (client, base, pool) = setup_import().await;
+    import(&client, &base, false).await;
+    let id: String =
+        sqlx::query_scalar("SELECT id FROM caddy_proxy_hosts WHERE domain = 'a.example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let resp = client
+        .post(format!("{base}/api/v1/caddy/proxy-hosts/{id}/toggle"))
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "conflict");
+    // Managed: enabling works (the push itself fails fast: no Caddy here).
+    for (k, v) in [
+        ("caddy_managed", "true"),
+        ("caddy_admin_url", "http://127.0.0.1:1"),
+    ] {
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
+            .bind(k)
+            .bind(v)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let resp = client
+        .post(format!("{base}/api/v1/caddy/proxy-hosts/{id}/toggle"))
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn npm_import_requires_npm_settings() {
+    let (client, base) = setup_fresh("import_503_pw").await;
+    let resp = client
+        .post(format!("{base}/api/v1/caddy/import-from-npm"))
+        .json(&serde_json::json!({"dry_run": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn caddy_host_history_and_undo() {
+    let (client, base) = setup_fresh("history_pw").await;
+    let created: Value = client
+        .post(format!("{base}/api/v1/caddy/proxy-hosts"))
+        .json(&serde_json::json!({"domain": "undo.example.com", "forward_host": "10.0.0.1", "forward_port": 80}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let mut body = created.clone();
+    body["forward_port"] = serde_json::json!(9090);
+    let resp = client
+        .put(format!("{base}/api/v1/caddy/proxy-hosts/{id}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let history: Vec<Value> = client
+        .get(format!("{base}/api/v1/caddy/proxy-hosts/{id}/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history[0]["action"], "update");
+    assert!(history[0]["diff"].as_str().unwrap().contains("9090"));
+    let rev = history[0]["id"].as_i64().unwrap();
+    let restored: Value = client
+        .post(format!(
+            "{base}/api/v1/caddy/proxy-hosts/{id}/history/{rev}/restore"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored["forward_port"], 80);
+}
+
+#[tokio::test]
+async fn caddy_duplicate_hostnames_are_rejected() {
+    let (client, base) = setup_fresh("duplicate_pw").await;
+    let ok = client
+        .post(format!("{base}/api/v1/caddy/proxy-hosts"))
+        .json(&serde_json::json!({"domain": "one.example.com", "aliases": ["two.example.com"], "forward_host": "10.0.0.1", "forward_port": 80}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::CREATED);
+    let dup = client
+        .post(format!("{base}/api/v1/caddy/proxy-hosts"))
+        .json(&serde_json::json!({"domain": "two.example.com", "forward_host": "10.0.0.2", "forward_port": 80}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+    let bad = client
+        .post(format!("{base}/api/v1/caddy/proxy-hosts"))
+        .json(&serde_json::json!({"domain": "three.example.com", "forward_host": "10.0.0.2", "forward_port": 80,
+            "path_routes": [{"path": "api", "upstream": "http://x:80"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 }
 
 // ── Mesh management RBAC (#941, review r1) ───────────────────

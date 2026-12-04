@@ -1,4 +1,4 @@
--- Migration 034: Xiaomi mesh write actions (#941, stacked on mesh health).
+-- Migration 036: Xiaomi mesh write actions (#941, stacked on mesh health).
 -- Audit trail of Fix / Reboot requests; `reboot_sent` starts the cooldown.
 
 CREATE TABLE IF NOT EXISTS mesh_actions (

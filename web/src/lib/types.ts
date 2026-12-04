@@ -229,7 +229,13 @@ export interface AgentReport {
 
 export interface Alert {
   id: string;
-  type: "device_online" | "device_offline" | "new_device" | "high_bandwidth" | "agent_offline";
+  type:
+    | "device_online"
+    | "device_offline"
+    | "new_device"
+    | "high_bandwidth"
+    | "agent_offline"
+    | "certificate_expiring";
   device_id: string | null;
   agent_id: string | null;
   message: string;
@@ -1645,6 +1651,16 @@ export interface UpdateAlertRuleRequest {
 
 // ─── Caddy Reverse Proxy ─────────────────────────────────
 
+export interface CaddyPathRoute {
+  path: string;
+  kind: "proxy" | "redirect";
+  upstream?: string;
+  scheme?: "http" | "https";
+  strip_prefix?: boolean;
+  redirect_to?: string;
+  status_code?: number | null;
+}
+
 export interface CaddyProxyHost {
   id: string;
   domain: string;
@@ -1653,16 +1669,161 @@ export interface CaddyProxyHost {
   forward_scheme: string;
   enabled: boolean;
   tls_enabled: boolean;
+  kind: "proxy" | "redirect";
+  aliases: string[];
+  path_routes: CaddyPathRoute[];
+  force_https: boolean;
+  hsts: boolean;
+  hsts_subdomains: boolean;
+  upstream_tls_insecure: boolean;
+  upstream_sni: string | null;
+  upstream_host_header: string | null;
+  fallback_upstream: string | null;
+  fallback_host_header: string | null;
+  request_headers: Record<string, string>;
+  request_headers_delete: string[];
+  extra_headers: Record<string, string>;
+  response_headers_delete: string[];
+  max_body_bytes: number | null;
+  flush_immediately: boolean;
+  block_exploits: boolean;
+  access_list_id: string | null;
+  redirect_to: string | null;
+  redirect_code: number;
+  redirect_preserve_path: boolean;
+  custom_routes: unknown[];
+  tags: string[];
+  notes: string | null;
+  source: "manual" | "npm-import" | string;
+  npm_id: number | null;
+  npm_kind: string | null;
+  npm_advanced_config: string | null;
+  needs_review: boolean;
+  review_reasons: string[];
   created_at: string;
   updated_at: string;
 }
 
-export interface CaddyProxyHostRequest {
+/** Create/update body. Only domain + upstream are required (v1 shape). */
+export type CaddyProxyHostRequest = {
   domain: string;
   forward_host: string;
   forward_port: number;
   forward_scheme: string;
   tls_enabled: boolean;
+} & Partial<
+  Omit<
+    CaddyProxyHost,
+    | "id"
+    | "domain"
+    | "forward_host"
+    | "forward_port"
+    | "forward_scheme"
+    | "tls_enabled"
+    | "enabled"
+    | "source"
+    | "npm_id"
+    | "npm_kind"
+    | "npm_advanced_config"
+    | "review_reasons"
+    | "created_at"
+    | "updated_at"
+  >
+>;
+
+/** Full PUT body from a stored host (PUT replaces the whole definition). */
+export function hostToRequest(h: CaddyProxyHost): CaddyProxyHostRequest {
+  return {
+    domain: h.domain,
+    forward_host: h.forward_host,
+    forward_port: h.forward_port,
+    forward_scheme: h.forward_scheme,
+    tls_enabled: h.tls_enabled,
+    kind: h.kind,
+    aliases: h.aliases,
+    path_routes: h.path_routes,
+    force_https: h.force_https,
+    hsts: h.hsts,
+    hsts_subdomains: h.hsts_subdomains,
+    upstream_tls_insecure: h.upstream_tls_insecure,
+    upstream_sni: h.upstream_sni,
+    upstream_host_header: h.upstream_host_header,
+    fallback_upstream: h.fallback_upstream,
+    fallback_host_header: h.fallback_host_header,
+    request_headers: h.request_headers,
+    request_headers_delete: h.request_headers_delete,
+    extra_headers: h.extra_headers,
+    response_headers_delete: h.response_headers_delete,
+    max_body_bytes: h.max_body_bytes,
+    flush_immediately: h.flush_immediately,
+    block_exploits: h.block_exploits,
+    access_list_id: h.access_list_id,
+    redirect_to: h.redirect_to,
+    redirect_code: h.redirect_code,
+    redirect_preserve_path: h.redirect_preserve_path,
+    custom_routes: h.custom_routes,
+    tags: h.tags,
+    notes: h.notes,
+  };
+}
+
+export interface CaddyAccessList {
+  id: string;
+  name: string;
+  allow_cidrs: string[];
+  deny_cidrs: string[];
+  users: string[];
+  satisfy_any: boolean;
+  npm_id: number | null;
+  host_count: number;
+}
+
+export interface CaddyHostRevision {
+  id: number;
+  host_id: string;
+  domain: string;
+  action: string;
+  actor: string;
+  diff: string;
+  created_at: string;
+  restorable: boolean;
+}
+
+export interface CaddyImportCoverageRow {
+  feature: string;
+  caddy: string;
+  hosts: number;
+  status: "mapped" | "caddy-default" | "dropped" | "review" | "blocker";
+}
+
+export interface CaddyNpmImportReport {
+  dry_run: boolean;
+  npm_proxy_hosts: number;
+  npm_redirection_hosts: number;
+  npm_access_lists: number;
+  npm_streams: number;
+  npm_dead_hosts: number;
+  created: number;
+  updated: number;
+  recreated: { npm_kind: string; npm_id: number; domain: string }[];
+  skipped: {
+    npm_kind: string;
+    npm_id: number;
+    domain: string;
+    reason: string;
+    existing_forward: string | null;
+  }[];
+  needs_review: {
+    npm_kind: string;
+    npm_id: number;
+    domain: string;
+    reasons: string[];
+  }[];
+  access_lists_created: number;
+  access_lists_updated: number;
+  coverage: CaddyImportCoverageRow[];
+  blockers: string[];
+  zones_missing: string[];
 }
 
 export interface CaddyStatus {
@@ -1700,6 +1861,12 @@ export interface CaddySettings {
   caddy_dns_propagation_delay: string;
   caddy_dns_propagation_timeout: string;
   caddy_lane_zone: string;
+  caddy_cert_probe_host: string;
+  caddy_cert_probe_port: string;
+  caddy_cert_probe_interval_secs: string;
+  caddy_cert_expiry_threshold_days: string;
+  caddy_access_log_target: string;
+  caddy_access_log_listen: string;
 }
 
 export type CaddySettingsUpdate = Partial<
@@ -1708,6 +1875,156 @@ export type CaddySettingsUpdate = Partial<
     "caddy_admin_password_set" | "caddy_admin_password_rotation_pending"
   >
 > & { caddy_admin_password?: string };
+
+export interface CaddyCertificate {
+  domain: string;
+  via: "caddy" | "dns" | string;
+  endpoint: string | null;
+  proxy_host_id: string | null;
+  issuer: string | null;
+  subject: string | null;
+  sans: string[];
+  not_before: string | null;
+  not_after: string | null;
+  serial: string | null;
+  fingerprint_sha256: string | null;
+  chain_valid: boolean | null;
+  days_remaining: number | null;
+  status: "ok" | "expiring" | "expired" | "error";
+  error: string | null;
+  probed_at: string;
+}
+
+export interface CaddyCertificatesResponse {
+  probe_running: boolean;
+  last_probe_at: string | null;
+  interval_secs: number;
+  probe_host: string;
+  probe_port: number;
+  threshold_days: number;
+  certificates: CaddyCertificate[];
+}
+
+export interface CaddyHealth {
+  reachable: boolean;
+  latency_ms: number | null;
+  error: string | null;
+  checked_at: string;
+}
+
+export interface CaddyServedBy {
+  state: "caddy" | "npm" | "other" | "unresolved";
+  ips: string[];
+}
+
+export interface CaddyHttpProbe {
+  ok: boolean;
+  url: string;
+  status: number | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface CaddyCertSummary {
+  issuer: string | null;
+  days_remaining: number | null;
+  chain_valid: boolean | null;
+  covers_name: boolean;
+  error: string | null;
+}
+
+export interface CaddyHostCheck {
+  host_id: string;
+  domain: string;
+  checked_at: string;
+  upstream: CaddyHealth;
+  upstream_http: CaddyHttpProbe | null;
+  via_caddy: CaddyHttpProbe | null;
+  via_caddy_cert: CaddyCertSummary | null;
+  lane: CaddyHttpProbe | null;
+  served_by: CaddyServedBy;
+  caddy_ready: boolean;
+}
+
+export interface CaddyOverviewHost {
+  id: string;
+  health: CaddyHealth | null;
+  served_by: CaddyServedBy | null;
+  lane_name: string | null;
+  last_check: CaddyHostCheck | null;
+  cert: {
+    via: string;
+    status: "ok" | "expiring" | "expired" | "error";
+    issuer: string | null;
+    days_remaining: number | null;
+    error: string | null;
+  } | null;
+}
+
+export interface CaddyOverview {
+  caddy_ip: string;
+  npm_ip: string | null;
+  lane_zone: string;
+  hosts: CaddyOverviewHost[];
+}
+
+export interface CaddyRouteView {
+  generated: unknown;
+  live: unknown | null;
+  live_error: string | null;
+  diff: string;
+}
+
+export interface CaddyTestResult {
+  valid: boolean;
+  error: string | null;
+  upstream: CaddyHealth | null;
+  upstream_http: CaddyHttpProbe | null;
+  caddy_cert: CaddyCertSummary | null;
+  lane_cert: CaddyCertSummary | null;
+  lane_name: string | null;
+  route: CaddyRouteView | null;
+}
+
+export interface CaddyUpstreamCandidate {
+  device_id: string;
+  name: string;
+  ip: string;
+  online: boolean;
+  ports: { port: number; service: string }[];
+  used_ports: number[];
+}
+
+export interface CaddyAccessLine {
+  ts: number;
+  host: string;
+  method: string;
+  uri: string;
+  status: number;
+  duration_ms: number;
+  size: number;
+  remote_ip: string;
+}
+
+export interface CaddyMinuteStats {
+  minute: number;
+  count: number;
+  s2xx: number;
+  s3xx: number;
+  s4xx: number;
+  s5xx: number;
+  p50_ms: number;
+  p95_ms: number;
+}
+
+export interface CaddyHostLogs {
+  listening: boolean;
+  target: string | null;
+  received_total: number;
+  names: string[];
+  lines: CaddyAccessLine[];
+  minutes: CaddyMinuteStats[];
+}
 
 export interface CaddySyncReport {
   ok: boolean;

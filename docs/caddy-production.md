@@ -112,3 +112,16 @@ Panoptikon in):
 Keep a host firewall in front of the gate port (only the Panoptikon host may
 reach it): a bad push can then lock Panoptikon out, but never expose the admin
 API to the LAN.
+
+## Certificates
+
+The Caddy admin API cannot list the leaf certificates its `tls` app manages,
+so the Certificates page probes them: a TLS handshake with `SNI = <name>` for
+every TLS proxy host, on the Caddy host (`via caddy`, enabled hosts only;
+`caddy_cert_probe_host`/`_port`, default the Caddy LAN IP and 443) and where
+the name resolves from Panoptikon today (`via dns`, every TLS host — before a
+cutover that is NPM). The interval (`caddy_cert_probe_interval_secs`, default
+6 h, `0` = manual only) and the alert threshold
+(`caddy_cert_expiry_threshold_days`, default 14, `0` = off) are on the Caddy
+page. A certificate below the threshold raises one `certificate_expiring`
+alert per name per day (in-app, WebSocket, webhook, email).

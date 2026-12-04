@@ -54,7 +54,7 @@ The operator selects a node and explicitly confirms each action.
 10. **Configuration changes are atomic.** All values of one save are written
     in one transaction under the write gate.
 11. **Action history.** Admitted jobs and guard refusals are kept in
-    `mesh_actions` (migration 034) and the audit log. Finished reboots and
+    `mesh_actions` (migration 036) and the audit log. Finished reboots and
     failed or stopped fixes raise an alert.
 
 ## Login cost
