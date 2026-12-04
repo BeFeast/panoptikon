@@ -100,7 +100,7 @@ export function GatewayTxBanner() {
               <div className="min-w-0">
                 <p className="text-sm font-medium text-mesh-text">
                   {expired ? (
-                    <>Confirm deadline passed — the gateway is rolling the change back…</>
+                    <>Confirm deadline passed. Checking gateway status…</>
                   ) : local ? (
                     <>
                       Change started on the gateway itself — decide there (
