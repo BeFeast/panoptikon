@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { login } from "../../e2e/fixtures";
 
@@ -18,6 +19,18 @@ test.beforeEach(async ({ page }) => {
   });
   expect(settings.ok(), await settings.text()).toBeTruthy();
   await page.reload();
+});
+
+test.afterEach(async ({ page }, info) => {
+  if (info.status === info.expectedStatus) return;
+  // Release the shared fixture's apply lock if an assertion failed mid-change.
+  const changes = await page.request.get("/api/v1/gateway/changes?limit=1");
+  const pending = changes.headers()["x-panoptikon-pending"];
+  if (pending) {
+    await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(pending)}/rollback`, {
+      headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
+    });
+  }
 });
 
 const pendingBanner = (page: Page) => page.getByTestId("gw-pending-banner");
@@ -68,7 +81,7 @@ test("Gateway DNS stages and persists host overrides and all split horizon zone 
   await page.goto("/dashboard/");
   await expect(pendingBanner(page).getByRole("timer")).toBeVisible();
   await pendingBanner(page).getByText("Apply steps").click();
-  await expect(pendingBanner(page).getByRole("list", { name: "Apply steps" })).toContainText("verify");
+  await expect(pendingBanner(page).getByRole("list", { name: "Apply steps" })).toContainText("render · succeeded");
   await screenshot(page, info, "gateway-global-confirm");
   await confirmAndReload(page);
   await openModule(page, "DNS");
