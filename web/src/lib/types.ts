@@ -2589,7 +2589,7 @@ export interface SnmpStatus {
   config: SnmpConfig;
 }
 
-// ─── Xiaomi mesh health (#941, read-only) ───────────────────
+// ─── Xiaomi mesh management (#941) ──────────────────────────
 
 export type MeshNodeClass = "ok" | "slow" | "alive" | "dead" | "unknown";
 
@@ -2626,10 +2626,12 @@ export interface MeshDesiredState {
   exceptions: Record<string, MeshNodeException>;
 }
 
-export interface MeshHealthConfig {
+export interface MeshManageConfig {
+  manage_enabled: boolean;
   monitor_enabled: boolean;
   poll_interval_minutes: number;
   login_budget_per_day: number;
+  quiet_window: string;
   desired: MeshDesiredState;
 }
 
@@ -2637,9 +2639,17 @@ export interface MeshDriftItem {
   field: string;
   want: string;
   got: string;
+  fixable: boolean;
 }
 
-export interface MeshHealthNode {
+export interface MeshGuardView {
+  allowed: boolean;
+  code: string | null;
+  reason: string | null;
+  cooldown_until: string | null;
+}
+
+export interface MeshManagedNode {
   ip: string;
   mac: string | null;
   name: string | null;
@@ -2660,20 +2670,37 @@ export interface MeshHealthNode {
   last_login_at: string | null;
   error: string | null;
   login_budget: { used: number; limit: number; remaining: number; refused: number };
+  reboot: MeshGuardView;
+  last_reboot_at: string | null;
 }
 
-export interface MeshHealthState {
+export interface MeshAction {
+  id: number;
+  kind: "fix" | "reboot";
+  node_ip: string;
+  requested_at: string;
+  finished_at: string | null;
+  state: "running" | "ok" | "failed" | "skipped" | "refused";
+  reboot_sent: boolean;
+  note: string | null;
+}
+
+export interface MeshManageState {
   configured: boolean;
-  config: MeshHealthConfig;
+  config: MeshManageConfig;
   polled_at: string | null;
   topology_ok: boolean | null;
   topology_error: string | null;
   expected_satellites: number;
   satellites_seen: number | null;
   mesh_drift: MeshDriftItem[];
-  nodes: MeshHealthNode[];
+  nodes: MeshManagedNode[];
+  fixable_nodes: string[];
   /** Topology entries that failed the identity check (never polled). */
   untrusted_nodes?: { ip: string; reason: string }[];
+  fix: MeshGuardView;
+  running_action: { kind: string; nodes: string[]; started_at: string } | null;
+  recent_actions: MeshAction[];
 }
 
 export interface MeshLoginSample {
@@ -2685,4 +2712,9 @@ export interface MeshLoginSample {
 export interface MeshLatencyResponse {
   hours: number;
   nodes: Record<string, MeshLoginSample[]>;
+}
+
+export interface MeshActionStarted {
+  action_ids: number[];
+  message: string;
 }

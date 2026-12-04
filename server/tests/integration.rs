@@ -809,3 +809,96 @@ async fn test_connect_info_configured() {
         }
     }
 }
+
+// ── Mesh management RBAC (#941, review r1) ───────────────────
+
+/// Insert a user with `role` and a session for it; returns the cookie value.
+async fn session_for_role(pool: &sqlx::SqlitePool, role: &str) -> String {
+    let user_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, 'x', ?)")
+        .bind(&user_id)
+        .bind(format!("user-{role}-{user_id}"))
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("insert user");
+    let token = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO sessions (token, expires_at, user_id) VALUES (?, datetime('now', '+1 hour'), ?)",
+    )
+    .bind(&token)
+    .bind(&user_id)
+    .execute(pool)
+    .await
+    .expect("insert session");
+    format!("panoptikon_session={token}")
+}
+
+#[tokio::test]
+async fn test_mesh_management_writes_require_role() {
+    let (base_url, pool) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let read_only = session_for_role(&pool, "read-only").await;
+    let operator = session_for_role(&pool, "operator").await;
+    let admin = session_for_role(&pool, "admin").await;
+
+    let put_config = |cookie: String| {
+        client
+            .put(format!("{base_url}/api/v1/mesh/manage/config"))
+            .header("Cookie", cookie)
+            .json(&serde_json::json!({"manage_enabled": true}))
+            .send()
+    };
+    let post = |path: &str, cookie: String| {
+        client
+            .post(format!("{base_url}/api/v1/mesh/manage/{path}"))
+            .header("Cookie", cookie)
+            .json(&serde_json::json!({}))
+            .send()
+    };
+
+    // read-only: every mutating endpoint is refused.
+    assert_eq!(
+        put_config(read_only.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post("fix", read_only.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post("nodes/192.0.2.10/reboot", read_only.clone())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // The switch stayed off.
+    let cfg: Value = client
+        .get(format!("{base_url}/api/v1/mesh/manage/config"))
+        .header("Cookie", read_only.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg["manage_enabled"], false);
+
+    // operator: may run actions (refused here only by the guards), not
+    // change the configuration.
+    assert_eq!(
+        put_config(operator.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let body: Value = post("fix", operator.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["code"], "management_disabled", "{body}");
+
+    // admin: configuration allowed.
+    assert_eq!(put_config(admin).await.unwrap().status(), StatusCode::OK);
+}
