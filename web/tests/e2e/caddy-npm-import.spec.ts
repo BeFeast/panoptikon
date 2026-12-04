@@ -132,7 +132,7 @@ test.describe("Import from NPM", () => {
 
     await dialog.getByRole("button", { name: "Import 4 hosts" }).click();
     await expect(page.getByText("Imported 4 hosts from NPM")).toBeVisible({ timeout: 10000 });
-    const row = page.getByRole("row").filter({ hasText: "x.example.com" });
+    const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
     await expect(row.getByTestId("badge-source-npm")).toBeVisible();
     await expect(row.getByTestId("badge-needs-review")).toBeVisible();
     expect(bodies).toEqual([{ dry_run: true }, { dry_run: false }]);
@@ -165,23 +165,33 @@ test.describe("Import from NPM", () => {
         reviewed = true;
         await route.fulfill({ json: importedHost(false) });
       } else {
-        await route.fallback();
+        await route.fulfill({ json: importedHost(!reviewed) });
       }
     });
+    await page.route("**/api/v1/caddy/test", (route: Route) =>
+      route.fulfill({
+        json: {
+          valid: true, error: null, upstream: null, upstream_http: null, caddy_cert: null,
+          lane_cert: null, lane_name: null,
+          route: { generated: {}, live: null, live_error: null, diff: "+ route" },
+        },
+      }),
+    );
     await openCaddy(page);
-    const row = page.getByRole("row").filter({ hasText: "x.example.com" });
+    const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
     await expect(row.getByTestId("badge-needs-review")).toBeVisible({ timeout: 15000 });
-    await row.getByRole("button").first().click();
-    await expect(page.getByTestId("npm-advanced-config")).toContainText("proxy_buffers 8 16k;");
+    await row.getByRole("button", { name: "Edit x.example.com" }).click();
+    await expect(page.getByTestId("npm-advanced-config")).toContainText("proxy_buffers 8 16k;", { timeout: 15000 });
     await page.locator("#needs-review").click();
     await page.getByRole("button", { name: "Update" }).click();
-    await expect(page.locator('[role="dialog"]')).not.toBeVisible({ timeout: 10000 });
+    await page.getByRole("button", { name: "Save & push" }).click();
+    await expect.poll(() => putBodies.length).toBe(1);
     expect(putBodies[0].needs_review).toBe(false);
     // The full definition is sent (PUT replaces), not just the edited fields.
     expect(putBodies[0].tags).toEqual(["npm"]);
-    await page.reload();
+    await openCaddy(page);
     await expect(
-      page.getByRole("row").filter({ hasText: "x.example.com" }).getByTestId("badge-needs-review"),
+      page.getByTestId("host-row").filter({ hasText: "x.example.com" }).getByTestId("badge-needs-review"),
     ).toHaveCount(0, { timeout: 15000 });
     await page.screenshot({ path: "tests/screenshots/caddy-npm-import-reviewed.png" });
   });
@@ -203,7 +213,7 @@ test.describe("Import from NPM", () => {
       }),
     );
     await openCaddy(page);
-    const row = page.getByRole("row").filter({ hasText: "x.example.com" });
+    const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
     await row.getByRole("switch").click();
     await expect(page.getByText(/cannot be enabled/)).toBeVisible({ timeout: 10000 });
     await expect(row.getByRole("switch")).not.toBeChecked();

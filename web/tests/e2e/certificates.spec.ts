@@ -81,6 +81,7 @@ test.describe("SSL Certificates page", () => {
 
   test("probe settings save and reload roundtrip", async ({ page }) => {
     await page.goto("/caddy/");
+    await page.getByRole("tab", { name: "Settings" }).click();
     await expect(page.locator("#cert-expiry-threshold")).toBeVisible({ timeout: 15000 });
     await page.locator("#cert-probe-host").fill("10.0.0.32");
     await page.locator("#cert-probe-interval").fill("3600");
@@ -88,6 +89,7 @@ test.describe("SSL Certificates page", () => {
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Caddy settings saved")).toBeVisible({ timeout: 10000 });
     await page.reload();
+    await page.getByRole("tab", { name: "Settings" }).click();
     await expect(page.locator("#cert-probe-host")).toHaveValue("10.0.0.32", { timeout: 15000 });
     await expect(page.locator("#cert-probe-interval")).toHaveValue("3600");
     await expect(page.locator("#cert-expiry-threshold")).toHaveValue("21");
@@ -101,6 +103,7 @@ test.describe("SSL Certificates page", () => {
 
   test("invalid probe interval is rejected", async ({ page }) => {
     await page.goto("/caddy/");
+    await page.getByRole("tab", { name: "Settings" }).click();
     await expect(page.locator("#cert-probe-interval")).toBeVisible({ timeout: 15000 });
     await page.locator("#cert-probe-interval").fill("60");
     await page.getByRole("button", { name: "Save", exact: true }).click();

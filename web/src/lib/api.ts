@@ -1579,6 +1579,26 @@ export function fetchCaddyAccessLists(): Promise<CaddyAccessList[]> {
   return apiGet<CaddyAccessList[]>("/api/v1/caddy/access-lists");
 }
 
+export interface CaddyAccessListInput {
+  name: string;
+  allow_cidrs: string[];
+  deny_cidrs: string[];
+  users: { username: string; password: string }[];
+  satisfy_any: boolean;
+}
+
+export function createCaddyAccessList(body: CaddyAccessListInput): Promise<CaddyAccessList[]> {
+  return apiPost<CaddyAccessList[]>("/api/v1/caddy/access-lists", body);
+}
+
+export function updateCaddyAccessList(id: string, body: CaddyAccessListInput): Promise<CaddyAccessList[]> {
+  return apiPut<CaddyAccessList[]>(`/api/v1/caddy/access-lists/${id}`, body);
+}
+
+export function deleteCaddyAccessList(id: string): Promise<void> {
+  return apiDelete(`/api/v1/caddy/access-lists/${id}`);
+}
+
 export function importCaddyHostsFromNpm(
   dryRun: boolean,
 ): Promise<CaddyNpmImportReport> {
