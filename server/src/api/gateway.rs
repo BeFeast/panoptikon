@@ -427,6 +427,7 @@ mod tests {
     #[test]
     fn roles() {
         let u = |role: &str| SessionUser {
+            user_id: Some("u".into()),
             username: "u".into(),
             role: role.into(),
         };
