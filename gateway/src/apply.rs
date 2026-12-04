@@ -449,8 +449,10 @@ fn remove_our_link(root: &Path, rel: &str) -> Result<()> {
         ".{}.panoptikon-gw-prune",
         p.file_name().unwrap_or_default().to_string_lossy()
     ));
-    if std::fs::rename(&p, &aside).is_err() {
-        return Ok(()); // gone already
+    match std::fs::rename(&p, &aside) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), // gone already
+        Err(e) => return Err(e).with_context(|| format!("removing {}", p.display())),
     }
     if std::fs::read_link(&aside)
         .map(|t| t == link_target(rel))
@@ -597,6 +599,16 @@ fn settle_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
 pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     let mut a = config_actions(paths);
     for u in affected_units(paths) {
+        if u == "dnsmasq.service" {
+            // DHCP removed: stop dnsmasq instead of restarting it on its
+            // package defaults (DNS on port 53, where unbound listens).
+            a.push(cmd(&[
+                "sh",
+                "-c",
+                "if [ -e /etc/dnsmasq.d/panoptikon-dhcp.conf ]; then exec systemctl try-restart dnsmasq.service; else exec systemctl stop dnsmasq.service; fi",
+            ]));
+            continue;
+        }
         a.push(cmd(&["systemctl", "try-restart", u]));
     }
     a.extend(settle_actions(paths));
@@ -704,19 +716,26 @@ pub const APPARMOR_LOCAL: &[(&str, &str)] = &[
 const AA_BEGIN: &str = "# BEGIN panoptikon-gw (configuration is served from generations)";
 const AA_END: &str = "# END panoptikon-gw";
 
-/// The local include with our block added once; the administrator's own
-/// rules are kept as they are.
+/// The local include with our block (replaced in place when present); the
+/// administrator's own rules are kept as they are.
 pub fn merge_apparmor_local(existing: &str) -> String {
-    if existing.contains(AA_BEGIN) {
-        return existing.to_string();
+    let block = format!(
+        "{AA_BEGIN}\n/var/lib/panoptikon-gw/gen/ r,\n/var/lib/panoptikon-gw/gen/** r,\n/etc/panoptikon-gw/ r,\n/etc/panoptikon-gw/** r,\n{AA_END}\n"
+    );
+    if let (Some(b), Some(e)) = (existing.find(AA_BEGIN), existing.find(AA_END)) {
+        if b < e {
+            let mut end = e + AA_END.len();
+            if existing[end..].starts_with('\n') {
+                end += 1;
+            }
+            return format!("{}{block}{}", &existing[..b], &existing[end..]);
+        }
     }
     let mut o = existing.to_string();
     if !o.is_empty() && !o.ends_with('\n') {
         o.push('\n');
     }
-    o.push_str(&format!(
-        "{AA_BEGIN}\n/var/lib/panoptikon-gw/gen/ r,\n/var/lib/panoptikon-gw/gen/** r,\n/etc/panoptikon-gw/ r,\n/etc/panoptikon-gw/** r,\n{AA_END}\n"
-    ));
+    o.push_str(&block);
     o
 }
 
@@ -750,7 +769,7 @@ pub fn cleanup_old_recovery(sys: &Path) -> Result<bool> {
         changed = true;
     }
     let unit = sys.join(OLD_RECOVERY_UNIT);
-    if unit.exists() {
+    if std::fs::symlink_metadata(&unit).is_ok() {
         std::fs::remove_file(&unit)?;
         fsync_dir(sys)?;
         changed = true;
@@ -813,7 +832,11 @@ fn bootstrap() -> Result<()> {
         if !prof.exists() {
             continue;
         }
-        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let existing = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {path}")),
+        };
         let merged = merge_apparmor_local(&existing);
         if merged != existing {
             write_atomic(Path::new(path), merged.as_bytes(), 0o644)?;
@@ -838,6 +861,24 @@ fn bootstrap() -> Result<()> {
 
 // ------------------------------------------------------------------ apply
 
+/// The first apply needs a clean host: refuse rendered paths that exist and
+/// are not our links (distro files such as the stock nftables.conf, an
+/// earlier deploy).
+fn refuse_foreign(root: &Path, paths: &BTreeSet<String>) -> Result<()> {
+    let foreign: Vec<&str> = paths
+        .iter()
+        .filter(|rel| !is_our_link(root, rel) && std::fs::symlink_metadata(root.join(rel)).is_ok())
+        .map(|s| s.as_str())
+        .collect();
+    if !foreign.is_empty() {
+        bail!(
+            "these rendered paths exist and are not managed by panoptikon-gw; nothing was changed. Remove them (deploy on a clean host) and retry:\n  {}",
+            foreign.join("\n  ")
+        );
+    }
+    Ok(())
+}
+
 pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     let root = opts.root.as_path();
     if !is_live(root) && !opts.foreground {
@@ -852,6 +893,11 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         }
     }
     let new_files = manifest_files(rendered)?;
+    let new_paths: BTreeSet<String> = new_files.iter().map(|(p, _)| p.clone()).collect();
+    // 1. Nothing is adopted: a rendered path must be ours (a link through
+    //    `active`) or absent. Checked before anything is written (lock,
+    //    bootstrap included): a refused apply changes nothing.
+    refuse_foreign(root, &new_paths)?;
     let lock = lock(root)?;
     retry_restore(root)?;
     let st = read_state(root)?;
@@ -866,24 +912,10 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         eprintln!("apply: generation {n} is pending past its deadline; rolling it back first");
         rollback_locked(root, false)?;
     }
-    if arms_guards(opts) {
-        bootstrap().context("installing the boot unit; nothing was changed")?;
-    }
-
     reconcile_links(root)?;
-    let new_paths: BTreeSet<String> = new_files.iter().map(|(p, _)| p.clone()).collect();
-
-    // 1. Nothing is adopted: a rendered path must be ours (a link through
-    //    `active`) or absent. The first apply needs a clean host.
-    let foreign: Vec<&String> = new_paths
-        .iter()
-        .filter(|rel| !is_our_link(root, rel) && std::fs::symlink_metadata(root.join(rel)).is_ok())
-        .collect();
-    if !foreign.is_empty() {
-        bail!(
-            "these rendered paths exist and are not managed by panoptikon-gw; remove them (deploy on a clean host) and retry:\n  {}",
-            foreign.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ")
-        );
+    refuse_foreign(root, &new_paths)?; // again, under the lock
+    if arms_guards(opts) {
+        bootstrap().context("installing the boot unit; nothing was switched")?;
     }
     let prev = match active_gen(root) {
         Some(m) => m,
@@ -957,6 +989,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
                     ..State::default()
                 },
             )?;
+            reconcile_links(root)?; // the candidate-only links
             return Err(e.context("could not arm the rollback guards; nothing was switched"));
         }
     }
@@ -1355,6 +1388,32 @@ mod tests {
         assert!(pos("dhcp-names rebuild") < pos("try-restart unbound"));
         assert!(pos("try-restart unbound") < pos("try-restart ppp@wan"));
         assert!(pos("try-restart ppp@wan") < pos("dhcp-names settle"));
+    }
+
+    #[test]
+    fn dhcp_removal_stops_dnsmasq() {
+        let paths: BTreeSet<String> = ["etc/dnsmasq.d/panoptikon-dhcp.conf".to_string()].into();
+        let a: Vec<String> = actions_for(&paths).iter().map(|v| v.join(" ")).collect();
+        let d = a.iter().find(|c| c.contains("dnsmasq.service")).unwrap();
+        assert!(
+            d.contains("then exec systemctl try-restart dnsmasq.service"),
+            "{d}"
+        );
+        assert!(
+            d.contains("else exec systemctl stop dnsmasq.service"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn apparmor_block_is_replaced_in_place() {
+        let old = format!("admin rule,\n{AA_BEGIN}\n/old/path r,\n{AA_END}\nlater rule,\n");
+        let m = merge_apparmor_local(&old);
+        assert!(m.starts_with("admin rule,\n"));
+        assert!(m.ends_with("later rule,\n"));
+        assert!(!m.contains("/old/path"));
+        assert_eq!(m.matches(AA_BEGIN).count(), 1);
+        assert_eq!(merge_apparmor_local(&m), m);
     }
 
     #[test]

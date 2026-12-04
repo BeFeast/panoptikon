@@ -69,9 +69,19 @@ refused or could not run (unsupported config, invalid state, I/O, usage).
   "boot_id": .., "services": {..}, "applied": true}`.
 
 Nothing is adopted. The first apply needs a clean host: a rendered path that
-exists and is not one of these links (a distro file, an earlier deploy) is
-refused with a list of the paths; remove them and retry. The first previous
+exists and is not one of these links (a distro file such as the `nftables`
+package's `/etc/nftables.conf` or the `/etc/resolv.conf` stub symlink, an
+earlier deploy) is refused with a list of the paths. The check runs before
+anything is written, so a refused apply changes nothing on the host (no
+lock, state, generation, link, unit or AppArmor change). The first previous
 generation is empty.
+
+**Upgrading a gateway deployed by an earlier version (r1, or a manual
+deploy): fresh deploy only.** Deploy a new VM, run the first `apply` there,
+confirm it, then cut over. Do not delete the rendered files on a live router
+to make it "clean": until the first apply is confirmed, a rollback (timeout,
+failed reload, reboot) returns to the empty first generation, which leaves no
+firewall, WAN, DNS or DHCP configuration (console and LAN SSH stay up).
 
 `apply` takes one `flock` (shared with `confirm`, `rollback`, the watcher
 and the guards; boot code and service units never take it). It writes
@@ -121,11 +131,16 @@ rebuild` merges the registered records with dnsmasq's active leases under the
 policy of the active `dhcp-event` hook. It can add and correct records but
 never drops one because the lease file lacks it (an empty or partial file
 mid-rewrite cannot delete names); dnsmasq's `del` event removes a name. With
-no hook in the active generation (DHCP removed) the runtime file is emptied.
-The hook bounds every `unbound-control` call by 10 s. `settle` (after the
-service reloads) also reloads unbound (10 s timeout), keeps a reload owed
-after a failure, and leaves late writers and retries to transient units with
-distinct names (`panoptikon-gw-dhcp-settle-1`, `-2`, ...; at most 10).
+no hook in the active generation (DHCP removed) the runtime file is emptied,
+under the same DHCP lock (and `dnsmasq` is stopped, not restarted on its
+package defaults). Every change of the runtime file leaves an unbound reload
+owed, so `settle` (after the service reloads) reloads unbound even when only
+`dhcp-event` changed and unbound itself was not restarted. The hook bounds
+every `unbound-control` call by 10 s. `settle` reloads unbound with a 10 s
+timeout, keeps the reload owed after a failure, and leaves late writers and
+retries to transient units whose names are never reused
+(`panoptikon-gw-dhcp-settle-<n>-<stamp>`; at most 10 per chain, a chain
+starting at each apply or rollback).
 unbound's `ExecStartPre` runs `rebuild` (5 s DHCP lock wait, never blocks
 startup).
 
@@ -238,7 +253,8 @@ Deploy prerequisites (for the planned deploy step): Debian 13 with the full
 kernel `linux-image-amd64` (the cloud kernel has no PPP modules); packages
 `ppp`, `nftables`, `unbound`, `dnsmasq`, `chrony`, `curl`, `jq`, `iputils-ping`;
 enable the units in `MANIFEST.json` `units_to_enable` (WAN unit `ppp@wan.service`); replace the
-`/etc/resolv.conf` stub symlink with the rendered file; the unbound
+`/etc/resolv.conf` stub symlink and the stock `/etc/nftables.conf` by
+removing them before the first `apply` (which installs both); the unbound
 package's `remote-control` config (used by `dhcp-event`); remove the package's
 `root-auto-trust-anchor-file.conf` when DNSSEC is on (panoptikon.conf owns the
 trust anchor); fill each `*.template` into the file without the suffix, mode 0600.
