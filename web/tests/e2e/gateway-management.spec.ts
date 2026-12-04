@@ -138,7 +138,52 @@ test.describe("Gateway management", () => {
     await expect(page.getByTestId("gw-gen-4")).toContainText("current");
     await expect(page.getByTestId("gw-gen-4")).toContainText("confirmed");
     expect(mock.confirms).toBe(1);
+    // The decision names the transaction the operator reviewed.
+    expect(mock.decisions).toEqual([{ op: "confirm", body: { transaction_id: "tx-4" }, result: "ok" }]);
     await page.screenshot({ path: "tests/screenshots/gateway-history-confirmed.png", fullPage: true });
+  });
+
+  test("history: a CLI transaction is decided on the gateway; the alert command stays hidden", async ({ page }) => {
+    const mock = await installGatewayMock(page, { cliPending: true });
+    await login(page);
+    await page.goto("/gateway/history");
+
+    const pending = page.getByTestId("gateway-pending");
+    await expect(pending).toBeVisible({ timeout: 15000 });
+    await expect(pending).toContainText("transaction tx-cli-4");
+    await expect(page.getByTestId("gateway-pending-local")).toContainText("decide it there");
+    await expect(pending.getByRole("button", { name: "Keep changes" })).toHaveCount(0);
+    await expect(pending.getByRole("button", { name: "Roll back" })).toHaveCount(0);
+    // Restore stays disabled while anything is pending.
+    await expect(page.getByTestId("gw-gen-2").getByRole("button", { name: "Restore" })).toBeDisabled();
+
+    // The redacted alert command never reaches the screen.
+    await expect(page.getByTestId("gw-gen-4")).toContainText("wan.mtu: 1492 -> 1480");
+    await expect(page.getByTestId("gw-history")).not.toContainText("redacted");
+    await page.getByRole("button", { name: "Diff generation 1" }).click();
+    const diff = page.getByTestId("gw-diff");
+    await expect(diff).toContainText("wan_monitor");
+    await expect(diff).not.toContainText("alert_command");
+    await expect(page.getByRole("dialog")).not.toContainText("redacted");
+    expect(mock.decisions).toEqual([]);
+    await page.screenshot({ path: "tests/screenshots/gateway-history-cli-pending.png", fullPage: true });
+  });
+
+  test("history: a restore the gateway could not record is shown as rolled back", async ({ page }) => {
+    await installGatewayMock(page, { restoreFails: true });
+    await login(page);
+    await page.goto("/gateway/history");
+
+    await expect(page.getByTestId("gw-gen-3")).toContainText("current", { timeout: 15000 });
+    await page.getByTestId("gw-gen-2").getByRole("button", { name: "Restore" }).click();
+    await page.getByRole("button", { name: "Restore and apply" }).click();
+
+    const problem = page.getByTestId("gw-restore-problem");
+    await expect(problem).toContainText("Restore of generation 2 was rolled back");
+    await expect(problem).toContainText("already rolled it back; nothing changed");
+    await expect(page.getByTestId("gateway-pending")).toHaveCount(0);
+    await expect(page.getByTestId("gw-gen-3")).toContainText("current");
+    await page.screenshot({ path: "tests/screenshots/gateway-history-store-write-failed.png", fullPage: true });
   });
 
   test("diagnostics: ping shows the gateway's output", async ({ page }) => {

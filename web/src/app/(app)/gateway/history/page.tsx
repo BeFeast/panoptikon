@@ -29,7 +29,10 @@ import {
   fetchGatewayTransactions,
   gatewayErrorMessage,
   GatewayError,
+  hideRedactedLines,
+  isGatewayError,
   restoreGatewayGeneration,
+  withoutRedacted,
   type GenerationRecord,
   type TransactionList,
 } from "@/lib/gateway";
@@ -66,6 +69,7 @@ export default function GatewayHistoryPage() {
   const [diffFor, setDiffFor] = useState<GenerationRecord | null>(null);
   const [restoreFor, setRestoreFor] = useState<GenerationRecord | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [restoreProblem, setRestoreProblem] = useState<string | null>(null);
 
   const previousOf = useMemo(() => {
     const map = new Map<number, number | null>();
@@ -101,6 +105,7 @@ export default function GatewayHistoryPage() {
       return;
     }
     setRestoring(true);
+    setRestoreProblem(null);
     try {
       const res = await restoreGatewayGeneration(restoreFor.generation, data.etag, CONFIRM_TIMEOUT_SECS);
       if (res.data.status === "pending") {
@@ -112,10 +117,16 @@ export default function GatewayHistoryPage() {
       }
       setRestoreFor(null);
     } catch (e) {
-      if (e instanceof GatewayError && e.status === 412) {
+      if (isGatewayError(e, "store_write_failed")) {
+        // 502 after an apply: the gateway restored the previous files itself.
+        setRestoreProblem(
+          `Restore of generation ${restoreFor.generation} was rolled back: ${gatewayErrorMessage(e)}`,
+        );
+        toast.error(gatewayErrorMessage(e));
+      } else if (e instanceof GatewayError && e.status === 412) {
         toast.error("The configuration changed meanwhile; the list was reloaded, check it and retry");
       } else if (e instanceof GatewayError && e.status === 409) {
-        toast.error("Another change waits for confirmation; keep or roll it back first");
+        toast.error(gatewayErrorMessage(e));
       } else {
         toast.error(`Restore failed: ${gatewayErrorMessage(e)}`);
       }
@@ -142,6 +153,18 @@ export default function GatewayHistoryPage() {
         />
 
         {data && <PendingTransactionBanner pending={data.pending} onDone={() => void mutate()} />}
+        {restoreProblem && (
+          <div
+            role="alert"
+            data-testid="gw-restore-problem"
+            className="flex items-start justify-between gap-3 rounded-md border border-[#fb7185]/40 bg-[#fb7185]/[0.08] px-4 py-3 text-sm text-mesh-text"
+          >
+            <span>{restoreProblem}</span>
+            <Button size="sm" variant="ghost" onClick={() => setRestoreProblem(null)}>
+              Dismiss
+            </Button>
+          </div>
+        )}
 
         {error && !data ? (
           <ErrorState message={`History unavailable: ${error}`} onRetry={() => void mutate()} />
@@ -192,7 +215,7 @@ export default function GatewayHistoryPage() {
                       </TableCell>
                       <TableCell className="max-w-[420px]">
                         <span className="line-clamp-2 font-mono text-[12px] text-mesh-text-dim">
-                          {g.summary?.split("\n")[0] || "—"}
+                          {hideRedactedLines(g.summary).split("\n")[0] || "—"}
                         </span>
                       </TableCell>
                       <TableCell className="text-right">
@@ -275,7 +298,9 @@ function DiffDialog({
   const { data, error } = useApiFetch<DiffHunk[]>(key, async () => {
     const after = await fetchGatewayGeneration(generation!.generation);
     const before = previous != null ? await fetchGatewayGeneration(previous) : null;
-    return collapseDiff(diffLines(before ? stableJson(before.state) : "", stableJson(after.state)));
+    return collapseDiff(
+      diffLines(before ? stableJson(withoutRedacted(before.state)) : "", stableJson(withoutRedacted(after.state))),
+    );
   });
 
   return (
@@ -290,9 +315,9 @@ function DiffDialog({
             {generation ? `${formatEpoch(generation.created)} · ${generation.actor || generation.by} · ${generation.source}` : ""}
           </DialogDescription>
         </DialogHeader>
-        {generation?.summary && (
+        {hideRedactedLines(generation?.summary) && (
           <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded border border-mesh-border bg-mesh-bg/60 p-2 font-mono text-[11px] text-mesh-text-dim">
-            {generation.summary}
+            {hideRedactedLines(generation?.summary)}
           </pre>
         )}
         <div

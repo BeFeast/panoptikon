@@ -79,6 +79,8 @@ export const PORT_FORWARDS = [
 function desiredState(forwards: typeof PORT_FORWARDS, hostname = "gw-lab") {
   return {
     schema_version: 1,
+    // The gateway always returns the alert command redacted.
+    host: { interfaces: { wan_nic: "ens18", lan_nic: "ens19" }, wan_monitor: { alert_command: "<redacted>", secondary_ip: "192.0.2.53", consecutive: 3 } },
     source: { kind: "pfsense", pfsense_config_version: "23.3", config_sha256: "0".repeat(64), api_cross_checked: [], warnings: [] },
     system: { hostname, domain: "home.example.test" },
     wan: { pfsense_nic: "igc0", ppp_ifname: "ppp0", mtu: 1492, mss_clamp: true, block_private: true, block_bogons: true, monitor: { ip: null, disabled: false }, pppoe: { username_ref: "secret:wan-user", password_ref: "secret:wan-pass", service_name: null } },
@@ -95,6 +97,10 @@ export type WanScenario = "healthy" | "degraded" | "down";
 
 export interface GatewayMockOptions {
   wan?: WanScenario;
+  /** Start with a transaction started by the CLI on the gateway (decided there only). */
+  cliPending?: boolean;
+  /** Make generation restores fail after the apply (`502 store_write_failed`, already rolled back). */
+  restoreFails?: boolean;
 }
 
 interface Gen {
@@ -118,6 +124,8 @@ export interface GatewayMock {
   restarts: string[];
   ddnsUpdates: number;
   confirms: number;
+  rollbacks: number;
+  decisions: { op: "confirm" | "rollback"; body: unknown; result: string }[];
 }
 
 export async function installGatewayMock(page: Page, opts: GatewayMockOptions = {}): Promise<GatewayMock> {
@@ -155,7 +163,12 @@ export async function installGatewayMock(page: Page, opts: GatewayMockOptions = 
     "panoptikon-gw-ddns.timer": "failed",
   };
 
-  const mock: GatewayMock = { calls: [], restarts: [], ddnsUpdates: 0, confirms: 0 };
+  const mock: GatewayMock = { calls: [], restarts: [], ddnsUpdates: 0, confirms: 0, rollbacks: 0, decisions: [] };
+  if (opts.cliPending) {
+    const n = 4;
+    pending = { id: "tx-cli-4", generation: n, created: t0 - 30, deadline: t0 + 270, by: "cli:root", actor: null, source: "cli" };
+    gens.push({ generation: n, created: t0 - 30, by: "cli:root", actor: null, source: "cli", restored_from: null, transaction_id: pending.id, deadline: pending.deadline, status: "pending", current: false, etag: '"etag-4"', summary: "host.wan_monitor.alert_command: <redacted>\nwan.mtu: 1492 -> 1480", state: desiredState(PORT_FORWARDS) });
+  }
   const current = () => gens.find((g) => g.current)!;
 
   const monitor = () => {
@@ -261,6 +274,9 @@ export async function installGatewayMock(page: Page, opts: GatewayMockOptions = 
         const ifMatch = req.headers()["if-match"];
         if (!ifMatch) return err(route, 428, "if_match_required", "If-Match is required");
         if (ifMatch !== current().etag) return err(route, 412, "etag_mismatch", "state changed");
+        if (opts.restoreFails) {
+          return err(route, 502, "store_write_failed", "generation store write failed; the apply was rolled back");
+        }
         const n = Math.max(...gens.map((x) => x.generation)) + 1;
         const timeout = Number(url.searchParams.get("confirm_timeout") ?? 300);
         const now = Math.floor(Date.now() / 1000);
@@ -270,24 +286,41 @@ export async function installGatewayMock(page: Page, opts: GatewayMockOptions = 
       }
     }
 
-    if (method === "POST" && path === "/confirm") {
-      if (!pending) return err(route, 409, "no_pending_transaction", "nothing to confirm");
-      mock.confirms += 1;
+    const decision = method === "POST" && (path === "/confirm" || path === "/rollback") ? path.slice(1) : null;
+    if (decision) {
+      const op = decision as "confirm" | "rollback";
+      const record = (result: string) => mock.decisions.push({ op, body, result });
+      const id = (body as { transaction_id?: unknown } | null)?.transaction_id;
+      if (typeof id !== "string") {
+        record("bad_request");
+        return err(route, 400, "bad_request", "body must be {\"transaction_id\": ...}");
+      }
+      if (!pending) {
+        record("no_pending_transaction");
+        return err(route, 409, "no_pending_transaction", "nothing to decide");
+      }
+      if (pending.source === "cli") {
+        record("local_transaction");
+        return err(route, 409, "local_transaction", "started with the CLI; decide it on the gateway");
+      }
+      if (id !== pending.id) {
+        record("transaction_mismatch");
+        return err(route, 409, "transaction_mismatch", `pending is ${pending.id}, not ${id}`);
+      }
+      record("ok");
       const p = pending;
       pending = null;
-      for (const g of gens) g.current = false;
       const g = gens.find((x) => x.generation === p.generation)!;
-      g.current = true;
-      g.status = "confirmed";
       g.deadline = null;
-      return json(route, 200, { transaction_id: p.id, generation: p.generation, status: "confirmed" });
-    }
-
-    if (method === "POST" && path === "/rollback") {
-      if (!pending) return err(route, 409, "no_pending_transaction", "nothing to roll back");
-      const p = pending;
-      pending = null;
-      gens.find((x) => x.generation === p.generation)!.status = "rolled_back";
+      if (op === "confirm") {
+        mock.confirms += 1;
+        for (const x of gens) x.current = false;
+        g.current = true;
+        g.status = "confirmed";
+        return json(route, 200, { transaction_id: p.id, generation: p.generation, status: "confirmed" });
+      }
+      mock.rollbacks += 1;
+      g.status = "rolled_back";
       return json(route, 200, { transaction_id: p.id, generation: p.generation, status: "rolled_back" });
     }
 

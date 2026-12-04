@@ -329,13 +329,60 @@ async function post<T>(path: string, body?: unknown, headers?: Record<string, st
   return gatewayRequest<T>(path, { method: "POST", body, headers, timeoutMs });
 }
 
+/**
+ * Operator-facing text for gateway error codes whose raw message would not
+ * say what happened or what to do next.
+ */
+const ERROR_TEXT: Record<string, string> = {
+  local_transaction:
+    "This change was started with the CLI on the gateway; confirm or roll it back there (panoptikon-gw confirm / rollback).",
+  transaction_mismatch: "Another change is pending now; review it before deciding.",
+  transaction_decided: "This change was already confirmed or rolled back.",
+  no_pending_transaction: "No change is pending any more (decided or rolled back at its deadline).",
+  store_write_failed:
+    "The gateway could not record the change and has already rolled it back; nothing changed.",
+  transaction_pending: "Another change waits for confirmation; keep or roll it back first.",
+  etag_mismatch: "The configuration changed meanwhile; reload and check it before retrying.",
+  gateway_not_configured: "The gateway API is not configured in Panoptikon settings.",
+  gateway_unreachable: "The Controller cannot reach the gateway API.",
+};
+
 /** Human readable message of any error thrown by this module. */
 export function gatewayErrorMessage(e: unknown): string {
   if (e instanceof GatewayError) {
+    const friendly = ERROR_TEXT[e.code];
+    if (friendly) return friendly;
     const details = e.details.length ? ` (${e.details.join("; ")})` : "";
     return `${e.message}${details}`;
   }
   return e instanceof Error ? e.message : String(e);
+}
+
+export function isGatewayError(e: unknown, code: string): e is GatewayError {
+  return e instanceof GatewayError && e.code === code;
+}
+
+/**
+ * The WAN monitor alert command comes back as `<redacted>` in every state,
+ * generation and diff; the UI never shows it (export keeps it, so a
+ * re-applied export keeps the stored value).
+ */
+export const REDACTED = "<redacted>";
+
+export function withoutRedacted<T>(state: T): T {
+  const copy = JSON.parse(JSON.stringify(state ?? null));
+  const wm = copy?.host?.wan_monitor;
+  if (wm && typeof wm === "object" && "alert_command" in wm) delete wm.alert_command;
+  return copy;
+}
+
+/** Drop diff/summary lines that mention the redacted alert command. */
+export function hideRedactedLines(text: string | null | undefined): string {
+  if (!text) return "";
+  return text
+    .split("\n")
+    .filter((l) => !l.includes("alert_command") && !l.includes(REDACTED))
+    .join("\n");
 }
 
 // ─── Endpoints ───────────────────────────────────────────────────────────
@@ -367,10 +414,12 @@ export async function restoreGatewayGeneration(
   );
 }
 
-export const confirmGatewayTransaction = async () =>
-  (await post<TransactionOutcome>("/confirm", undefined, undefined, 30_000)).data;
-export const rollbackGatewayTransaction = async () =>
-  (await post<TransactionOutcome>("/rollback", undefined, undefined, 60_000)).data;
+/** Keep the pending transaction the operator reviewed (`PendingTransaction.id`). */
+export const confirmGatewayTransaction = async (transactionId: string) =>
+  (await post<TransactionOutcome>("/confirm", { transaction_id: transactionId }, undefined, 30_000)).data;
+/** Roll back the pending transaction the operator reviewed. */
+export const rollbackGatewayTransaction = async (transactionId: string) =>
+  (await post<TransactionOutcome>("/rollback", { transaction_id: transactionId }, undefined, 60_000)).data;
 
 export function fetchGatewayLogs(unit: LogUnit, lines: number, since?: string) {
   const q = new URLSearchParams({ unit, lines: String(lines) });

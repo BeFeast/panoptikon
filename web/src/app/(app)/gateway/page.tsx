@@ -31,6 +31,7 @@ import { useApiFetch } from "@/hooks/useApiFetch";
 import {
   fetchGatewayDdns,
   fetchGatewayTransactions,
+  hideRedactedLines,
   type DdnsStatus,
   type GatewayStatus,
   type TransactionList,
@@ -370,9 +371,9 @@ function ConfigCard({
             last ? (
               <>
                 <KV label="Last change" value={`${epochAgo(last.created)} · ${last.actor || last.by}`} />
-                {last.summary && (
+                {hideRedactedLines(last.summary) && (
                   <pre className="mt-2 max-h-24 overflow-hidden whitespace-pre-wrap rounded border border-mesh-border bg-mesh-bg/60 p-2 font-mono text-[11px] text-mesh-text-dim">
-                    {last.summary}
+                    {hideRedactedLines(last.summary)}
                   </pre>
                 )}
               </>

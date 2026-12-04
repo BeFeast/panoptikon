@@ -138,3 +138,17 @@ describe("diff", () => {
     expect(lines.map((l) => l.kind)).toEqual(["+", "+"]);
   });
 });
+
+describe("redaction", () => {
+  it("drops the redacted alert command from states and summaries", async () => {
+    const { withoutRedacted, hideRedactedLines, gatewayErrorMessage, GatewayError } = await import("@/lib/gateway");
+    const state = { host: { wan_monitor: { alert_command: "<redacted>", consecutive: 3 } }, wan: { mtu: 1492 } };
+    expect(withoutRedacted(state)).toEqual({ host: { wan_monitor: { consecutive: 3 } }, wan: { mtu: 1492 } });
+    expect(state.host.wan_monitor.alert_command).toBe("<redacted>");
+    expect(hideRedactedLines("host.wan_monitor.alert_command: <redacted>\nwan.mtu: 1492 -> 1480")).toBe(
+      "wan.mtu: 1492 -> 1480",
+    );
+    expect(gatewayErrorMessage(new GatewayError(502, "store_write_failed", "raw"))).toContain("already rolled it back");
+    expect(gatewayErrorMessage(new GatewayError(409, "local_transaction", "raw"))).toContain("CLI on the gateway");
+  });
+});
