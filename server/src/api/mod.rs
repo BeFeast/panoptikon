@@ -222,6 +222,7 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/db-size", get(settings::db_size))
         .route("/settings/vacuum", post(settings::vacuum))
         // Panoptikon Gateway API (mTLS proxy, allow-listed paths; see api/gateway.rs)
+        .route("/gateway/access", get(gateway::access))
         .route("/gateway/{*rest}", any(gateway::proxy))
         // Mesh topology (Xiaomi)
         .route("/mesh/topology", get(mesh::topology))

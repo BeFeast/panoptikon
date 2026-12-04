@@ -217,6 +217,34 @@ pub fn gateway_error_response(e: &GatewayError) -> Response {
     }
 }
 
+/// `GET /api/v1/gateway/access`: what the signed-in user may do on the
+/// gateway pages. Answered by the Controller from the session alone (no
+/// gateway call), so it works while the gateway is unconfigured or down.
+/// `actor` is the name sent to the gateway as `X-Panoptikon-Actor`.
+pub async fn access(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match session_user(&state.db, &headers).await {
+        Ok(Some(u)) => Json(json!({
+            "can_write": u.can_write(),
+            "role": u.role,
+            "actor": u.username,
+        }))
+        .into_response(),
+        Ok(None) => err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authentication required",
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, "gateway access: session lookup failed");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "session lookup failed",
+            )
+        }
+    }
+}
+
 /// `ANY /api/v1/gateway/{*rest}`.
 pub async fn proxy(
     State(state): State<AppState>,
