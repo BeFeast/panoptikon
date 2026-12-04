@@ -74,9 +74,10 @@ import {
   toggleCaddyProxyHost,
   syncCaddyConfig,
   testCaddyConnection,
-  fetchSettings,
-  updateSettings,
 } from "@/lib/api";
+import { CaddySettingsCard } from "@/components/caddy/CaddySettingsCard";
+import { CaddySyncStatusBadge } from "@/components/caddy/CaddySyncStatusBadge";
+import { CaddyPlanDialog } from "@/components/caddy/CaddyPlanDialog";
 import type { CaddyProxyHost, CaddyStatus } from "@/lib/types";
 import { toast } from "sonner";
 
@@ -91,26 +92,25 @@ export default function CaddyPage() {
   );
   const [syncing, setSyncing] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [adminUrl, setAdminUrl] = useState("http://localhost:2019");
-  const [savedAdminUrl, setSavedAdminUrl] = useState("http://localhost:2019");
-  const [savingUrl, setSavingUrl] = useState(false);
+  const [showPlan, setShowPlan] = useState(false);
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      setCaddyStatus(await fetchCaddyStatus());
+    } catch {
+      // status is advisory; the table still works
+    }
+  }, []);
 
   const load = useCallback(async () => {
     try {
-      const [statusData, hostsData, settingsData] = await Promise.all([
-        fetchCaddyStatus(),
-        fetchCaddyProxyHosts(),
-        fetchSettings(),
-      ]);
-      setCaddyStatus(statusData);
+      const hostsData = await fetchCaddyProxyHosts();
       setHosts(hostsData);
-      const url = settingsData.caddy_admin_url || "http://localhost:2019";
-      setAdminUrl(url);
-      setSavedAdminUrl(url);
     } catch {
       toast.error("Failed to load proxy hosts");
     }
-  }, []);
+    refreshStatus();
+  }, [refreshStatus]);
 
   useEffect(() => {
     load();
@@ -138,8 +138,10 @@ export default function CaddyPage() {
       toast.success(
         `${host.domain} ${updated.enabled ? "enabled" : "disabled"}`
       );
-    } catch {
-      toast.error("Failed to toggle proxy host");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to toggle proxy host");
+    } finally {
+      refreshStatus();
     }
   }
 
@@ -155,18 +157,32 @@ export default function CaddyPage() {
       toast.error("Failed to delete proxy host");
     } finally {
       setPendingDelete(null);
+      refreshStatus();
     }
   }
 
   async function handleSync() {
+    // Managed: always review the diff first. Unmanaged: the server reports a
+    // no-op without touching Caddy.
+    if (caddyStatus?.managed) {
+      setShowPlan(true);
+      return;
+    }
     setSyncing(true);
     try {
-      await syncCaddyConfig();
-      toast.success("Caddy config synced");
+      const r = await syncCaddyConfig();
+      if (r.skipped) {
+        toast.info("Sync skipped: Caddy is unmanaged");
+      } else if (r.ok) {
+        toast.success(`Caddy config synced (${r.route_count} routes)`);
+      } else {
+        toast.error(`Caddy sync failed: ${r.error}`);
+      }
     } catch {
       toast.error("Failed to sync config to Caddy");
     } finally {
       setSyncing(false);
+      refreshStatus();
     }
   }
 
@@ -189,19 +205,6 @@ export default function CaddyPage() {
     }
   }
 
-  async function handleSaveUrl() {
-    setSavingUrl(true);
-    try {
-      await updateSettings({ caddy_admin_url: adminUrl.trim() });
-      setSavedAdminUrl(adminUrl.trim());
-      toast.success("Caddy admin URL saved");
-    } catch {
-      toast.error("Failed to save admin URL");
-    } finally {
-      setSavingUrl(false);
-    }
-  }
-
   function handleSaved() {
     setShowAdd(false);
     setEditHost(null);
@@ -218,6 +221,7 @@ export default function CaddyPage() {
             <HelpTooltip text="Manage reverse-proxy hosts that Caddy serves. Add domains, point them to internal services, and enable automatic HTTPS." />
           </div>
           <div className="flex items-center gap-2">
+            {caddyStatus && <CaddySyncStatusBadge status={caddyStatus} />}
             {caddyStatus && (
               <Badge
                 variant="outline"
@@ -272,7 +276,7 @@ export default function CaddyPage() {
                 </Button>
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
-                Push current proxy host configuration to the Caddy reverse proxy
+                Review the generated config against what Caddy runs, then push it atomically
               </TooltipContent>
             </Tooltip>
             <Button size="sm" onClick={() => setShowAdd(true)}>
@@ -282,42 +286,8 @@ export default function CaddyPage() {
           </div>
         </div>
 
-        {/* Admin URL Configuration */}
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm font-medium text-white">
-              Caddy Admin API
-            </CardTitle>
-            <CardDescription className="text-xs text-mesh-text-mute">
-              URL of the Caddy admin endpoint used to push proxy config.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="flex items-end gap-2">
-              <div className="flex-1 space-y-1.5">
-                <Label htmlFor="admin-url" className="text-xs text-mesh-text-dim">
-                  Admin URL
-                </Label>
-                <Input
-                  id="admin-url"
-                  value={adminUrl}
-                  onChange={(e) => setAdminUrl(e.target.value)}
-                  placeholder="http://localhost:2019"
-                />
-              </div>
-              <Button
-                size="sm"
-                onClick={handleSaveUrl}
-                disabled={savingUrl || adminUrl.trim() === savedAdminUrl}
-              >
-                {savingUrl && (
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                )}
-                Save
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+        {/* Caddy ownership settings */}
+        <CaddySettingsCard onSaved={refreshStatus} />
 
         {/* Search */}
         <div className="relative">
@@ -461,6 +431,12 @@ export default function CaddyPage() {
           }}
           existing={editHost}
           onSaved={handleSaved}
+        />
+
+        <CaddyPlanDialog
+          open={showPlan}
+          onOpenChange={setShowPlan}
+          onPushed={load}
         />
 
         {/* Delete Confirmation */}

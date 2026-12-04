@@ -263,9 +263,13 @@ unprivileged control plane and privileged packet-path executor into one process.
 #### F15b: Caddy Proxy Manager ✅
 - Full integration with Caddy Admin API
 - Proxy host management (create, update, delete)
-- Automatic HTTPS via Caddy's built-in ACME
+- Panoptikon owns the whole Caddy config of a dedicated LAN Caddy: one generated document loaded atomically with `POST /load` (`caddy_managed`, off by default)
+- Authenticated admin gate (bcrypt basic auth, source allow-list) generated into every push; gate changes need a confirmed sync; post-push probe detects a lockout
+- DNS-01 (Cloudflare) certificate automation with wildcard subjects derived from the hosts; the token is referenced only by a Caddy placeholder
+- Review-before-push: generated vs live config with per-host diffs; adopt settings from a running Caddy
+- Verification lane: every host also answers on `<name>.<lane zone>` so it can be checked before DNS moves
 - Live configuration reload without downtime
-- Part of the embedded Docker Compose stack (replaces NPM as the primary reverse proxy)
+- Docker Compose demo keeps a Caddyfile-driven Caddy (unmanaged); see `docs/caddy-production.md`
 
 #### F15c: Unbound DNS Manager ✅
 - Local DNS record management (A, AAAA, CNAME, PTR)
