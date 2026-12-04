@@ -908,6 +908,8 @@ components:
         - idempotency_in_progress
         - transaction_pending
         - transaction_decided
+        - no_pending_transaction
+        - transaction_mismatch
         - local_transaction
         - deadline_expired
         - state_out_of_sync
@@ -921,8 +923,10 @@ components:
         - helper_failed
         - apply_failed
         - rollback_failed
+        - command_failed
         - store_write_failed
         - gateway_unreachable
+        - gateway_timeout
         - gateway_not_configured
         - gateway_misconfigured
         - unavailable

@@ -9,13 +9,11 @@
 //!   rollback, dry-run, diagnostics, DDNS update, service restarts) needs a
 //!   role that may change configuration (`admin` or `operator`); the
 //!   `read-only` role gets `403`.
-//! - Status code, JSON body, `ETag` and `X-Panoptikon-Generation` are passed
-//!   through; `If-Match` is forwarded; `X-Panoptikon-Actor` is set to the
-//!   session user so the gateway audit log names who acted.
+//! - Responses preserve the generation and pending headers. The Controller
+//!   forwards write preconditions and supplies the authenticated actor.
 //! - Only the query parameters of the contract are forwarded.
 //!
-//! Errors produced by the Controller itself use the gateway's error shape
-//! `{error, message}` so the UI handles one shape for all gateway routes.
+//! Both surfaces use the Gateway v1.1 error envelope.
 
 use axum::{
     body::Bytes,
@@ -28,7 +26,9 @@ use serde_json::json;
 
 use super::auth::{session_user, SessionUser};
 use super::AppState;
-use crate::gateway_api::{GatewayError, GatewayRequest, GENERATION_HEADER, PENDING_HEADER};
+use crate::gateway_api::{
+    CallError, GatewayError, GatewayRequest, GENERATION_HEADER, PENDING_HEADER,
+};
 
 /// Prefix of the proxy routes below `/api/v1`.
 const PREFIX: &str = "/api/v1/gateway";
@@ -339,6 +339,14 @@ pub async fn proxy(
         }
         let caps = match client.capabilities().await {
             Ok(caps) => caps,
+            Err(CallError::Transport(error)) => return gateway_error_response(&error),
+            Err(CallError::Api { status, .. }) if status.is_server_error() => {
+                return err(
+                    StatusCode::BAD_GATEWAY,
+                    "gateway_unreachable",
+                    "The gateway capabilities endpoint is temporarily unavailable.",
+                )
+            }
             Err(_) => {
                 return err(
                     StatusCode::CONFLICT,
@@ -919,6 +927,19 @@ mod tests {
         assert_eq!(r.status(), 502);
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["error"], "gateway_unreachable");
+
+        let r = reqwest::Client::new()
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("admin-tok"))
+            .header("Idempotency-Key", "gateway-controller-test")
+            .json(&json!({"operation": "update_ddns"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "gateway_unreachable");
+        assert_eq!(v["retryable"], true);
     }
 
     /// UI-A (#951): `GET /api/v1/gateway/access` reports what the session
