@@ -1912,6 +1912,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "panoptikon-gw"
+version = "0.6.112"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "panoptikon-server"
 version = "0.6.113"
 dependencies = [
@@ -2373,6 +2387,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

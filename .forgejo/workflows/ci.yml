@@ -4,7 +4,9 @@
 #
 #   rust      fmt, clippy, release build, unit + integration tests, and the Caddy
 #             integration suite (C-01..C-38) against a real Caddy 2.11.x with the
-#             cloudflare DNS module. Publishes the release binary as an artifact.
+#             cloudflare DNS module; gateway renderer tests plus the rendered
+#             golden config checked by unbound-checkconf, nft -c and dnsmasq
+#             --test. Publishes the release binary as an artifact.
 #   frontend  design-token guard, eslint, native TypeScript check, static export.
 #   e2e       mandatory Playwright gate against the binary built by `rust`.
 #
@@ -323,6 +325,26 @@ jobs:
       - name: Show Caddy log on failure
         if: failure()
         run: cat /tmp/caddy.log || true
+
+      # ── Gateway renderer (gateway/, panoptikon-gw) ─────────────────────────
+      # Golden, semantic and CLI tests. The unit tests already ran above with
+      # --lib --bins; this adds gateway/tests/gateway.rs.
+      - name: Test gateway renderer (panoptikon-gw)
+        run: cargo test -p panoptikon-gw
+
+      # The rendered golden tree must be accepted by the real daemons' own
+      # checkers. Packages are only used for their check tools: policy-rc.d
+      # keeps their postinst from starting services in the job container.
+      - name: Validate rendered gateway config (unbound, nftables, dnsmasq)
+        run: |
+          set -euo pipefail
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+          export DEBIAN_FRONTEND=noninteractive
+          printf '#!/bin/sh\nexit 101\n' | $SUDO tee /usr/sbin/policy-rc.d > /dev/null
+          $SUDO chmod 0755 /usr/sbin/policy-rc.d
+          $SUDO apt-get install -y -qq --no-install-recommends unbound nftables dnsmasq-base
+          target/release/panoptikon-gw validate --rendered gateway/tests/golden/render \
+            --require manifest --require sh --require unbound --require dnsmasq --require nftables
 
       # ── Deploy artifact ────────────────────────────────────────────────────
       # Staged in dist/ so the zip is flat (upload-artifact roots the archive at

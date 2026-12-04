@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY server ./server
 COPY agent ./agent
+COPY gateway ./gateway
 # Provide the built frontend so rust-embed can embed it into the binary.
 COPY --from=frontend-builder /app/web/out ./web/out
 RUN cargo build --release --locked --bin panoptikon-server

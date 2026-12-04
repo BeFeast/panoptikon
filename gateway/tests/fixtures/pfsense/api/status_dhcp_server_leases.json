@@ -1,0 +1,107 @@
+{
+  "code": 200,
+  "status": "ok",
+  "response_id": "SUCCESS",
+  "message": "",
+  "data": [
+    {
+      "ip": "10.99.0.10",
+      "mac": "aa:bb:cc:00:00:01",
+      "hostname": "nas",
+      "if": "lan",
+      "starts": "",
+      "ends": "",
+      "active_status": "static",
+      "online_status": "online",
+      "descr": "NAS box"
+    },
+    {
+      "ip": "10.99.0.120",
+      "mac": "aa:bb:cc:00:01:01",
+      "hostname": "laptop",
+      "if": "lan",
+      "starts": "2026/12/03 10:00:00",
+      "ends": "2026/12/03 14:00:00",
+      "active_status": "active",
+      "online_status": "online",
+      "descr": ""
+    },
+    {
+      "ip": "10.99.0.121",
+      "mac": "AA:BB:CC:00:01:02",
+      "hostname": "Bad Name!",
+      "if": "lan",
+      "starts": "2026/12/03 11:00:00",
+      "ends": "2026/12/04 00:00:00",
+      "active_status": "active",
+      "online_status": "online",
+      "descr": ""
+    },
+    {
+      "ip": "10.99.0.122",
+      "mac": "aa:bb:cc:00:01:03",
+      "hostname": "old-tablet",
+      "if": "lan",
+      "starts": "2026/12/01 08:00:00",
+      "ends": "2026/12/01 10:00:00",
+      "active_status": "expired",
+      "online_status": "offline",
+      "descr": ""
+    },
+    {
+      "ip": "10.99.0.123",
+      "mac": "aa:bb:cc:00:01:05",
+      "hostname": "watch",
+      "if": "lan",
+      "starts": "2026/12/03 08:00:00",
+      "ends": "2026/12/03 11:59:59",
+      "active_status": "active",
+      "online_status": "offline",
+      "descr": ""
+    },
+    {
+      "ip": "10.99.0.130",
+      "mac": "aa:bb:cc:00:01:04",
+      "hostname": "Android-1",
+      "if": "lan",
+      "starts": 1796295600,
+      "ends": 1796306400,
+      "active_status": "active",
+      "online_status": "online",
+      "descr": ""
+    },
+    {
+      "ip": "10.99.0.150",
+      "mac": "aa:bb:cc:00:01:09",
+      "hostname": "guest",
+      "if": "lan",
+      "starts": "2026/12/03 09:00:00",
+      "ends": "2026/12/03 13:00:00",
+      "active_status": "active",
+      "online_status": "online",
+      "descr": ""
+    },
+    {
+      "ip": "10.99.0.160",
+      "mac": "aa:bb:cc:00:01:10",
+      "hostname": "old-cam",
+      "if": "lan",
+      "starts": "2026/12/03 09:00:00",
+      "ends": "2026/12/03 15:00:00",
+      "active_status": "active",
+      "online_status": "online",
+      "descr": ""
+    },
+    {
+      "ip": "10.99.0.170",
+      "mac": "aa:bb:cc:00:02:01",
+      "hostname": "camera-1",
+      "if": "lan",
+      "starts": "2026/12/03 09:00:00",
+      "ends": "2026/12/03 15:00:00",
+      "active_status": "active",
+      "online_status": "online",
+      "descr": ""
+    }
+  ]
+}

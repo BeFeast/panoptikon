@@ -1,0 +1,91 @@
+{
+  "code": 200,
+  "status": "ok",
+  "response_id": "SUCCESS",
+  "message": "",
+  "data": [
+    {
+      "id": 0,
+      "host": "nas",
+      "domain": "home.example.test",
+      "ip": [
+        "10.99.0.10"
+      ],
+      "descr": "NAS by its role name",
+      "aliases": [
+        {
+          "host": "files",
+          "domain": "home.example.test",
+          "descr": "SMB share"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "host": "ingress",
+      "domain": "example.test",
+      "ip": [
+        "10.99.0.30"
+      ],
+      "descr": "Reverse proxy",
+      "aliases": []
+    },
+    {
+      "id": 2,
+      "host": "web",
+      "domain": "example.test",
+      "ip": [
+        "10.99.0.40",
+        "10.99.0.41"
+      ],
+      "descr": "Two web nodes",
+      "aliases": []
+    },
+    {
+      "id": 3,
+      "host": "Printer",
+      "domain": "home.example.test",
+      "ip": [
+        "10.99.0.20"
+      ],
+      "descr": "",
+      "aliases": []
+    },
+    {
+      "id": 4,
+      "host": "mqtt",
+      "domain": "iot.example.test",
+      "ip": [
+        "10.99.0.60"
+      ],
+      "descr": "MQTT broker",
+      "aliases": [
+        {
+          "host": "broker",
+          "domain": "iot.example.test",
+          "descr": ""
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "host": "grafana",
+      "domain": "home.example.test",
+      "ip": [
+        "10.99.0.30"
+      ],
+      "descr": "Dashboards &mdash; behind the proxy",
+      "aliases": []
+    },
+    {
+      "id": 6,
+      "host": "alpha",
+      "domain": "example.test",
+      "ip": [
+        "10.99.0.30"
+      ],
+      "descr": "Proxy &amp; first name on its address",
+      "aliases": []
+    }
+  ]
+}
