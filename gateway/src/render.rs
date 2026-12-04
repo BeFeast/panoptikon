@@ -127,7 +127,7 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         file(
             "etc/systemd/system/unbound.service.d/10-panoptikon-gw.conf",
             0o644,
-            format!("# {HEADER}\n# Drop runtime DHCP names that collide with configured ones before unbound\n# loads them (see dhcp-event reconcile).\n[Service]\nExecStartPre=-/bin/sh -c '[ ! -x {DHCP_EVENT_PATH} ] || {DHCP_EVENT_PATH} reconcile'\n"),
+            format!("# {HEADER}\n# Rebuild the runtime DHCP names from the lease file before unbound loads\n# them (dhcp-event settle: bounded, retries later if the DHCP lock is busy).\n[Service]\nExecStartPre=-/bin/sh -c '[ ! -x {DHCP_EVENT_PATH} ] || {DHCP_EVENT_PATH} settle'\n"),
         ),
         file(
             "etc/systemd/system/nftables.service.d/10-panoptikon-gw.conf",
@@ -938,8 +938,10 @@ set -u
     let _ = writeln!(o, "PTR_OWNED_IPS=\" {} \"", join(&ptr_owned));
     let _ = writeln!(o, "LAN_NET={net}");
     let _ = writeln!(o, "LAN_MASK={mask}");
+    let _ = writeln!(o, "LAN_HOSTS={}", u64::from(!mask) + 1);
+    let _ = writeln!(o, "LEASES=\"{DNSMASQ_LEASES}\"");
     o.push_str(
-        r#"LOCK="/run/panoptikon-gw-dhcp-names.lock"
+        r##"LOCK="/run/panoptikon-gw-dhcp-names.lock"
 
 log() { logger -t panoptikon-dhcp-event -- "$*"; }
 
@@ -947,16 +949,8 @@ action="${1:-}"
 ip="${3:-}"
 name="${4:-}"
 
-# reconcile: drop runtime records that collide with the configured names,
-# addresses and PTR owners of this render. Run by unbound's ExecStartPre and
-# by `panoptikon-gw apply` before unbound reloads, so a new static name or
-# reservation always wins over an older DHCP registration.
-if [ "$action" = reconcile ]; then
-	[ -f "$NAMES_FILE" ] || exit 0
-	exec 9>"$LOCK" || { log "reconcile: cannot open the lock"; exit 1; }
-	# Bounded wait: unbound start (ExecStartPre) and apply must never hang here.
-	flock -w 5 9 || { log "reconcile: lock busy for 5 s; skipped"; exit 75; }
-	tmp=$(mktemp "$NAMES_FILE.XXXXXX") || { log "mktemp failed"; exit 1; }
+# Runtime records of the names file that the configuration still allows.
+reconcile_file() {
 	awk -v dom=".$DOMAIN." -v pn="$PROTECTED_NAMES" -v pi="$PROTECTED_IPS" -v po="$PTR_OWNED_IPS" -v reg="$REGISTER_DYNAMIC" '
 		function label(n) {
 			if (length(n) > length(dom) && substr(n, length(n) - length(dom) + 1) == dom)
@@ -966,18 +960,82 @@ if [ "$action" = reconcile ]; then
 		{ t = $0; sub(/^[ \t]+/, "", t) }
 		index(t, "local-data: \"") == 1 {
 			split(substr(t, 14), f, " "); n = f[1]; a = f[3]; sub(/"$/, "", a); l = label(n)
-			if (reg != 1 || l == "" || index(pn, " " l " ") || index(pi, " " a " ")) { dropped++; next }
+			if (reg != 1 || l == "" || index(pn, " " l " ") || index(pi, " " a " ")) next
 		}
 		index(t, "local-data-ptr: \"") == 1 {
 			split(substr(t, 18), f, " "); a = f[1]; n = f[2]; sub(/"$/, "", n); l = label(n)
-			if (reg != 1 || l == "" || index(pn, " " l " ") || index(pi, " " a " ") || index(po, " " a " ")) { dropped++; next }
+			if (reg != 1 || l == "" || index(pn, " " l " ") || index(pi, " " a " ") || index(po, " " a " ")) next
 		}
-		{ print }
-		END { printf "%d\n", dropped > "/dev/stderr" }' "$NAMES_FILE" > "$tmp" 2>"$tmp.count" || { rm -f "$tmp" "$tmp.count"; log "reconcile failed"; exit 1; }
-	n=$(cat "$tmp.count"); rm -f "$tmp.count"
-	chmod 0644 "$tmp" || { rm -f "$tmp"; log "reconcile: chmod failed"; exit 1; }
-	mv -f "$tmp" "$NAMES_FILE" || { rm -f "$tmp"; log "reconcile: publish failed"; exit 1; }
-	[ "${n:-0}" = 0 ] || log "reconcile: removed $n runtime record(s) that collide with configured names or addresses"
+		{ print }' "$1"
+}
+
+# Runtime records for every active lease in the lease file, with the same
+# rules as add/old (strict label, LAN address, not configured, one address
+# per name, PTR unless configured). Returns 2 without a lease file.
+rebuild_file() {
+	[ -r "$LEASES" ] || return 2
+	awk -v now="$(date +%s)" -v dom="$DOMAIN" -v pn="$PROTECTED_NAMES" -v pi="$PROTECTED_IPS" -v po="$PTR_OWNED_IPS" -v reg="$REGISTER_DYNAMIC" -v net="$LAN_NET" -v hs="$LAN_HOSTS" '
+		BEGIN { print "# runtime DHCP registrations, written by dhcp-event only"; print "server:" }
+		reg != 1 || NF < 4 { next }
+		{
+			ends = $1; ip = $3; name = tolower($4)
+			if (ends != 0 && ends + 0 <= now + 0) next
+			if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
+			split(ip, o, "."); bad = 0
+			for (i = 1; i <= 4; i++) if (o[i] + 0 > 255 || (length(o[i]) > 1 && substr(o[i], 1, 1) == "0")) bad = 1
+			if (bad) next
+			num = ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]
+			if (int(num / hs) * hs != net + 0) next
+			if (index(pi, " " ip " ")) next
+			if (length(name) > 63 || name !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) next
+			if (index(pn, " " name " ") || seen[name]++) next
+			printf "\tlocal-data: \"%s.%s. A %s\"\n", name, dom, ip
+			if (!index(po, " " ip " ")) printf "\tlocal-data-ptr: \"%s %s.%s.\"\n", ip, name, dom
+		}' "$LEASES"
+}
+
+# reconcile: drop records that collide with the configuration.
+# rebuild:   regenerate the file from the live lease file (reconcile without
+#            one). Used by apply and rollback, so a rollback keeps the leases
+#            of the pending window instead of restoring an old snapshot.
+# settle:    rebuild, and reload unbound if that changed anything (catches a
+#            DHCP event that was already running with older rules). Never
+#            blocks: with the lock busy it schedules itself 15 s later.
+# reconcile and rebuild wait at most 5 s for the lock and exit 75 then.
+if [ "$action" = reconcile ] || [ "$action" = rebuild ] || [ "$action" = settle ]; then
+	exec 9>"$LOCK" || { log "$action: cannot open the lock"; exit 1; }
+	if ! flock -w 5 9; then
+		if [ "$action" = settle ]; then
+			systemd-run --quiet --collect --on-active=15 "$0" settle >/dev/null 2>&1 ||
+				log "settle: could not schedule a retry"
+			log "settle: lock busy for 5 s; retry scheduled"
+			exit 0
+		fi
+		log "$action: lock busy for 5 s; skipped"
+		exit 75
+	fi
+	mkdir -p "${NAMES_FILE%/*}" || { log "$action: cannot create ${NAMES_FILE%/*}"; exit 1; }
+	[ -f "$NAMES_FILE" ] || printf '# runtime DHCP registrations, written by dhcp-event only\nserver:\n' > "$NAMES_FILE" ||
+		{ log "$action: cannot create $NAMES_FILE"; exit 1; }
+	tmp=$(mktemp "$NAMES_FILE.XXXXXX") || { log "$action: mktemp failed"; exit 1; }
+	rc=2
+	if [ "$action" != reconcile ]; then
+		rebuild_file > "$tmp"; rc=$?
+	fi
+	if [ "$rc" = 2 ]; then
+		reconcile_file "$NAMES_FILE" > "$tmp"; rc=$?
+	fi
+	[ "$rc" = 0 ] || { rm -f "$tmp"; log "$action: failed"; exit 1; }
+	if cmp -s "$tmp" "$NAMES_FILE"; then
+		rm -f "$tmp"
+		exit 0
+	fi
+	chmod 0644 "$tmp" || { rm -f "$tmp"; log "$action: chmod failed"; exit 1; }
+	mv -f "$tmp" "$NAMES_FILE" || { rm -f "$tmp"; log "$action: publish failed"; exit 1; }
+	log "$action: runtime DHCP names updated"
+	if [ "$action" = settle ]; then
+		unbound-control -q reload >/dev/null 2>&1 || log "settle: unbound not reloaded (not running?)"
+	fi
 	exit 0
 fi
 
@@ -1071,7 +1129,7 @@ else
 	log "$action: removed $ip"
 fi
 exit 0
-"#,
+"##,
     );
     o
 }

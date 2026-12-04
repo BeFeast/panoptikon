@@ -1966,7 +1966,7 @@ fn dhcp_event_reconcile_drops_colliding_runtime_records() {
         &files,
         "etc/systemd/system/unbound.service.d/10-panoptikon-gw.conf",
     );
-    assert!(dropin.contains("ExecStartPre=-/bin/sh -c '[ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event reconcile'"));
+    assert!(dropin.contains("ExecStartPre=-/bin/sh -c '[ ! -x /usr/local/lib/panoptikon-gw/dhcp-event ] || /usr/local/lib/panoptikon-gw/dhcp-event settle'"));
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let names = dir.join("dhcp-dynamic.conf");
@@ -2149,9 +2149,19 @@ fn apply_state_machine_recovery_and_locking() {
         !refused.status.success(),
         "confirm while installing must fail"
     );
+    // Same boot: the transaction's guards own it, recovery leaves it.
     let st = gw()
         .args(["_recover", "--root"])
         .arg(&root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(apply_state(&root, &id_b), "installing");
+    // After a reboot (another boot id) recovery rolls it back.
+    let st = gw()
+        .args(["_recover", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "a-later-boot")
         .status()
         .unwrap();
     assert!(st.success());
@@ -2429,6 +2439,27 @@ fn confirmed_inventory_survives_a_stale_installed_json() {
             .exists(),
         "a file of the confirmed tree that the new tree drops must be removed"
     );
+
+    // r3 F2: same crash, then a candidate that rolls back in between.
+    run(&a);
+    std::fs::write(
+        root.join("var/lib/panoptikon-gw/apply/installed.json"),
+        "[]",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(root.join("var/lib/panoptikon-gw/apply/committed"));
+    let st = start_apply(&root, &b, "2").wait().unwrap();
+    assert_eq!(st.code(), Some(1), "candidate rolled back");
+    assert!(root
+        .join("usr/local/lib/panoptikon-gw/ddns-update")
+        .exists());
+    run(&b);
+    assert!(
+        !root
+            .join("usr/local/lib/panoptikon-gw/ddns-update")
+            .exists(),
+        "the last confirmed inventory must survive the rolled-back candidate"
+    );
 }
 
 /// r2 non-blocking: a symlink target that is not UTF-8 is restored byte for byte.
@@ -2447,30 +2478,6 @@ fn rollback_restores_non_utf8_symlink_targets() {
     assert_eq!(st.code(), Some(1));
     let got = std::fs::read_link(root.join("etc/resolv.conf")).unwrap();
     assert_eq!(got.as_os_str().as_bytes(), target.as_bytes());
-}
-
-/// r2 B7: the runtime DHCP names are part of the transaction: a rollback
-/// brings back the registrations the candidate pruned.
-#[test]
-fn rollback_restores_runtime_dhcp_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("root");
-    let runtime = root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf");
-    std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
-    let original = "server:\n\tlocal-data: \"laptop.home.example.test. A 10.99.0.120\"\n";
-    std::fs::write(&runtime, original).unwrap();
-    let a = tmp.path().join("a");
-    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
-    let mut child = start_apply(&root, &a, "2");
-    let cur = root.join("var/lib/panoptikon-gw/apply/current");
-    wait_for(
-        || apply_state(&root, &std::fs::read_to_string(&cur).unwrap_or_default()) == "installed",
-        "installed",
-    );
-    // What reconcile against the candidate would have done.
-    std::fs::write(&runtime, "server:\n").unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(1));
-    assert_eq!(std::fs::read_to_string(&runtime).unwrap(), original);
 }
 
 /// r2 B5: the associated pass rule must not be narrower or different in
@@ -2571,4 +2578,215 @@ fn reconcile_lock_wait_is_bounded() {
     assert!(!std::fs::read_to_string(&names)
         .unwrap()
         .contains("nas.home"));
+}
+
+// ------------------------------------------------------------------ review r3
+
+/// r3 F1: recovery never waits for the apply lock. On 13ba800 it blocked on
+/// the lock held by apply while apply restarted a unit that requires it.
+#[test]
+fn recovery_does_not_wait_for_the_apply_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    write_r1_journal(&root, "1700000000-1", None); // an undecided transaction
+    let held = panoptikon_gw::apply::lock(&root).unwrap();
+    let mut child = gw()
+        .args(["_recover", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "a-later-boot")
+        .spawn()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(5) {
+            child.kill().ok();
+            panic!("recovery waited for the apply lock");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(st.success());
+    assert_eq!(
+        apply_state(&root, "1700000000-1"),
+        "installing",
+        "untouched"
+    );
+    drop(held);
+    // Free lock, a later boot: it recovers.
+    let st = gw()
+        .args(["_recover", "--root"])
+        .arg(&root)
+        .env("PANOPTIKON_GW_BOOT_ID", "a-later-boot")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(apply_state(&root, "1700000000-1"), "rolled-back");
+}
+
+fn dhcp_event_in(dir: &Path, files: &[RenderedFile]) -> (PathBuf, PathBuf, PathBuf) {
+    let names = dir.join("names/dhcp-dynamic.conf");
+    let leases = dir.join("dnsmasq.leases");
+    let script = content(files, "usr/local/lib/panoptikon-gw/dhcp-event")
+        .replace(
+            "NAMES_FILE=\"/var/lib/unbound/panoptikon/dhcp-dynamic.conf\"",
+            &format!("NAMES_FILE=\"{}\"", names.display()),
+        )
+        .replace(
+            "LOCK=\"/run/panoptikon-gw-dhcp-names.lock\"",
+            &format!("LOCK=\"{}/lock\"", dir.display()),
+        )
+        .replace(
+            "LEASES=\"/var/lib/misc/dnsmasq.leases\"",
+            &format!("LEASES=\"{}\"", leases.display()),
+        );
+    let script_path = dir.join("dhcp-event");
+    std::fs::write(&script_path, script).unwrap();
+    (script_path, names, leases)
+}
+
+/// r3 F4: the runtime names are rebuilt from the live lease file: a lease
+/// that expired during the pending window is gone, a new one is present,
+/// configured names and addresses are never registered.
+#[test]
+fn dhcp_event_rebuild_follows_the_lease_file() {
+    if !["sh", "awk", "flock", "mktemp", "cmp", "date"]
+        .iter()
+        .all(|t| have(t))
+    {
+        eprintln!("SKIPPED dhcp_event_rebuild: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (script, names, leases) = dhcp_event_in(dir, &files);
+    std::fs::create_dir_all(names.parent().unwrap()).unwrap();
+    std::fs::write(
+        &names,
+        "server:\n\tlocal-data: \"oldie.home.example.test. A 10.99.0.140\"\n\tlocal-data-ptr: \"10.99.0.140 oldie.home.example.test.\"\n",
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        &leases,
+        format!(
+            "{} aa:bb:cc:00:06:01 10.99.0.120 Laptop *\n{} aa:bb:cc:00:06:02 10.99.0.140 oldie *\n{} aa:bb:cc:00:06:03 10.99.0.141 nas *\n{} aa:bb:cc:00:06:04 10.99.0.12 thief *\n0 aa:bb:cc:00:06:05 10.99.0.142 forever *\n{} aa:bb:cc:00:06:06 10.98.0.5 outside *\n{} aa:bb:cc:00:06:07 10.99.0.143 web *\n",
+            now + 3600,
+            now - 10,
+            now + 3600,
+            now + 3600,
+            now + 3600,
+            now + 3600
+        ),
+    )
+    .unwrap();
+    let path = stub_bin(
+        dir,
+        &[
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+            ("unbound-control", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let st = Command::new("sh")
+        .arg(&script)
+        .arg("rebuild")
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let t = std::fs::read_to_string(&names).unwrap();
+    assert!(
+        t.contains("local-data: \"laptop.home.example.test. A 10.99.0.120\""),
+        "{t}"
+    );
+    assert!(
+        t.contains("local-data-ptr: \"10.99.0.120 laptop.home.example.test.\""),
+        "{t}"
+    );
+    assert!(
+        t.contains("forever.home.example.test. A 10.99.0.142"),
+        "{t}"
+    );
+    assert!(t.contains("web.home.example.test. A 10.99.0.143"), "{t}");
+    for gone in ["oldie", "nas.home", "thief", "10.99.0.12\"", "10.98.0.5"] {
+        assert!(!t.contains(gone), "{gone}:\n{t}");
+    }
+}
+
+/// r3 F5: settle never blocks: with the DHCP lock busy it schedules a retry
+/// (systemd-run) and succeeds; once it runs and changes the file it reloads
+/// unbound, so a record written by an already running old hook is removed.
+#[test]
+fn dhcp_event_settle_retries_and_reloads() {
+    if !["sh", "awk", "flock", "mktemp", "cmp", "date"]
+        .iter()
+        .all(|t| have(t))
+    {
+        eprintln!("SKIPPED dhcp_event_settle: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (script, names, leases) = dhcp_event_in(dir, &files);
+    std::fs::create_dir_all(names.parent().unwrap()).unwrap();
+    std::fs::write(
+        &names,
+        "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.150\"\n",
+    )
+    .unwrap();
+    std::fs::write(&leases, "").unwrap();
+    let calls = dir.join("calls.log");
+    let rec = |tool: &str| format!("#!/bin/sh\necho \"{tool} $*\" >> {}\n", calls.display());
+    let path = stub_bin(
+        dir,
+        &[
+            ("unbound-control", rec("unbound-control")),
+            ("systemd-run", rec("systemd-run")),
+            ("logger", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let st = Command::new("sh")
+        .arg(&script)
+        .arg("settle")
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "settle must not fail on a busy lock");
+    let log = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        log.contains("systemd-run") && log.contains("settle"),
+        "{log}"
+    );
+    assert!(
+        std::fs::read_to_string(&names)
+            .unwrap()
+            .contains("nas.home"),
+        "untouched while busy"
+    );
+    drop(held);
+    let st = Command::new("sh")
+        .arg(&script)
+        .arg("settle")
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(!std::fs::read_to_string(&names)
+        .unwrap()
+        .contains("nas.home"));
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("unbound-control -q reload"), "{log}");
 }
