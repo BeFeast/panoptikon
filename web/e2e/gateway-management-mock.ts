@@ -1,4 +1,5 @@
 import type { Page, Route } from "@playwright/test";
+import { installAuthMock } from "./gateway-mock";
 
 /**
  * In-memory Panoptikon Gateway behind the Controller proxy
@@ -239,6 +240,7 @@ export async function installGatewayMock(page: Page, opts: GatewayMockOptions = 
 
   const cmd = (command: string[], output: string, exit_code = 0) => ({ command, exit_code, timed_out: false, output });
 
+  if (process.env.PANOPTIKON_E2E_MOCK_AUTH === "1") await installAuthMock(page.context());
   await page.route("**/api/v1/gateway/**", async (route) => {
     const req = route.request();
     const url = new URL(req.url());

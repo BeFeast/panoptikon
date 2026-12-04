@@ -596,7 +596,7 @@ export class GatewayMock {
  * the app shell renders (`PANOPTIKON_E2E_MOCK_AUTH=1`). CI runs against the
  * real server and leaves this off.
  */
-async function installAuthMock(context: BrowserContext) {
+export async function installAuthMock(context: BrowserContext) {
   await context.route("**/api/v1/**", (route) => {
     const p = new URL(route.request().url()).pathname;
     if (p.endsWith("/auth/status"))

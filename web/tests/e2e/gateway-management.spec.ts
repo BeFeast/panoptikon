@@ -9,7 +9,7 @@ import { installGatewayMock, WAN_IP, WAN_PEER } from "../../e2e/gateway-manageme
 test.describe("Gateway management", () => {
   test("dashboard renders every widget and flags a degraded WAN", async ({ page }) => {
     await installGatewayMock(page, { wan: "degraded" });
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway");
 
     await expect(page.getByRole("heading", { name: "Gateway", level: 1 })).toBeVisible({ timeout: 15000 });
@@ -54,7 +54,7 @@ test.describe("Gateway management", () => {
 
   test("dashboard shows a down WAN as down", async ({ page }) => {
     await installGatewayMock(page, { wan: "down" });
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway");
     const alert = page.getByTestId("gateway-wan-alert");
     await expect(alert).toBeVisible({ timeout: 15000 });
@@ -65,7 +65,7 @@ test.describe("Gateway management", () => {
 
   test("DDNS force update brings the record in sync", async ({ page }) => {
     const mock = await installGatewayMock(page);
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/ddns");
 
     const row = page.getByTestId("ddns-row-home.example.test");
@@ -83,7 +83,7 @@ test.describe("Gateway management", () => {
 
   test("firewall lists what is exposed from the internet", async ({ page }) => {
     await installGatewayMock(page);
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/firewall");
 
     const exposed = page.getByTestId("gw-fw-exposed");
@@ -107,7 +107,7 @@ test.describe("Gateway management", () => {
 
   test("dashboard status discovers a pending transaction before history is available", async ({ page }) => {
     await installGatewayMock(page, { cliPending: true });
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     let release = () => {};
     const blocked = new Promise<void>((resolve) => { release = resolve; });
     await page.route("**/api/v1/gateway/transactions?*", async (route) => {
@@ -129,7 +129,7 @@ test.describe("Gateway management", () => {
 
   test("history: diff, restore a generation, then confirm the pending change", async ({ page }) => {
     const mock = await installGatewayMock(page);
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/history");
 
     await expect(page.getByTestId("gw-gen-3")).toContainText("current", { timeout: 15000 });
@@ -170,7 +170,7 @@ test.describe("Gateway management", () => {
 
   test("history: a CLI transaction is decided on the gateway; the alert command stays hidden", async ({ page }) => {
     const mock = await installGatewayMock(page, { cliPending: true });
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/history");
 
     const pending = page.getByTestId("gateway-tx-banner");
@@ -196,7 +196,7 @@ test.describe("Gateway management", () => {
 
   test("history: a restore the gateway could not record is shown as rolled back", async ({ page }) => {
     await installGatewayMock(page, { restoreFails: true });
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/history");
 
     await expect(page.getByTestId("gw-gen-3")).toContainText("current", { timeout: 15000 });
@@ -213,7 +213,7 @@ test.describe("Gateway management", () => {
 
   test("diagnostics: ping shows the gateway's output", async ({ page }) => {
     await installGatewayMock(page);
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/diagnostics");
 
     await page.getByLabel("Host").fill("192.0.2.53");
@@ -229,7 +229,7 @@ test.describe("Gateway management", () => {
 
   test("logs render and switch units", async ({ page }) => {
     await installGatewayMock(page);
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/logs");
 
     const logs = page.getByTestId("gw-logs");
@@ -248,7 +248,7 @@ test.describe("Gateway management", () => {
 
   test("services: restart asks for confirmation, then restarts", async ({ page }) => {
     const mock = await installGatewayMock(page);
-    await login(page);
+    if (process.env.PANOPTIKON_E2E_MOCK_AUTH !== "1") await login(page);
     await page.goto("/gateway/services");
 
     const row = page.getByTestId("gw-service-unbound");
