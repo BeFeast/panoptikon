@@ -181,6 +181,19 @@ fn credentials(i: &WifiRadioIface, band: &str) -> Result<(String, String, String
     }
 }
 
+/// One `set_wifi` call to make. Holds the Wi-Fi password: no `Debug`.
+struct BandPlan {
+    label: String,
+    wifi_index: u8,
+    on: bool,
+    ssid: String,
+    password: String,
+    encryption: String,
+    channel: String,
+    bandwidth: String,
+    txpwr: String,
+}
+
 /// Re-apply the desired radio settings on one node, then read them back.
 async fn fix_node(
     manager: &MeshManager,
@@ -199,68 +212,101 @@ async fn fix_node(
         return Ok("already in the desired state; nothing sent".to_string());
     }
 
-    let mut applied = Vec::new();
+    // Plan each band on its own: a band we cannot read must not stop the
+    // fix of the other one.
+    let mut plans: Vec<Result<BandPlan, String>> = Vec::new();
     if needs_5g_fix(&drift) {
-        let w5 = iface(&ifaces, IFACE_5G).ok_or("5 GHz interface not found")?;
-        let (ssid, pwd, enc) = credentials(w5, "5 GHz")?;
-        let (channel, bandwidth, txpwr) = if target.band5_on {
-            (
-                target.band5_channel.clone(),
-                target.band5_bandwidth.clone(),
-                target.band5_txpwr.clone(),
-            )
-        } else {
-            (
-                w5.channel.clone().unwrap_or_else(|| "0".into()),
-                w5.bandwidth.clone().unwrap_or_else(|| "0".into()),
-                w5.txpwr.clone().unwrap_or_else(|| "max".into()),
-            )
-        };
-        client
-            .set_wifi(&SetWifiRequest {
-                wifi_index: WIFI_INDEX_5G,
-                on: target.band5_on,
-                ssid: &ssid,
-                password: &pwd,
-                encryption: &enc,
-                channel: &channel,
-                bandwidth: &bandwidth,
-                txpwr: &txpwr,
-            })
-            .await
-            .map_err(|e| format!("set_wifi 5 GHz: {e}"))?;
-        applied.push(if target.band5_on {
-            format!("5 GHz {bandwidth} MHz ch {channel} txpwr {txpwr}")
-        } else {
-            "5 GHz off".to_string()
-        });
+        plans.push(
+            iface(&ifaces, IFACE_5G)
+                .ok_or_else(|| "5 GHz interface not found".to_string())
+                .and_then(|w5| {
+                    let (ssid, password, encryption) = credentials(w5, "5 GHz")?;
+                    let (channel, bandwidth, txpwr) = if target.band5_on {
+                        (
+                            target.band5_channel.clone(),
+                            target.band5_bandwidth.clone(),
+                            target.band5_txpwr.clone(),
+                        )
+                    } else {
+                        (
+                            w5.channel.clone().unwrap_or_else(|| "0".into()),
+                            w5.bandwidth.clone().unwrap_or_else(|| "0".into()),
+                            w5.txpwr.clone().unwrap_or_else(|| "max".into()),
+                        )
+                    };
+                    let label = if target.band5_on {
+                        format!("5 GHz {bandwidth} MHz ch {channel} txpwr {txpwr}")
+                    } else {
+                        "5 GHz off".to_string()
+                    };
+                    Ok(BandPlan {
+                        label,
+                        wifi_index: WIFI_INDEX_5G,
+                        on: target.band5_on,
+                        ssid,
+                        password,
+                        encryption,
+                        channel,
+                        bandwidth,
+                        txpwr,
+                    })
+                }),
+        );
     }
     if needs_24g_fix(&drift) {
+        plans.push(
+            iface(&ifaces, IFACE_24G)
+                .ok_or_else(|| "2.4 GHz interface not found".to_string())
+                .and_then(|w2| {
+                    let (ssid, password, encryption) = credentials(w2, "2.4 GHz")?;
+                    Ok(BandPlan {
+                        label: format!("2.4 GHz {}", if target.band24_on { "on" } else { "off" }),
+                        wifi_index: WIFI_INDEX_24G,
+                        on: target.band24_on,
+                        ssid,
+                        password,
+                        encryption,
+                        channel: w2.channel.clone().unwrap_or_else(|| "0".into()),
+                        bandwidth: w2.bandwidth.clone().unwrap_or_else(|| "0".into()),
+                        txpwr: w2.txpwr.clone().unwrap_or_else(|| "max".into()),
+                    })
+                }),
+        );
+    }
+
+    let mut applied: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for plan in plans {
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
         if !applied.is_empty() {
+            // The router restarts Wi-Fi after each set_wifi.
             tokio::time::sleep(timing.fix_band_gap).await;
         }
-        let w2 = iface(&ifaces, IFACE_24G).ok_or("2.4 GHz interface not found")?;
-        let (ssid, pwd, enc) = credentials(w2, "2.4 GHz")?;
-        let channel = w2.channel.clone().unwrap_or_else(|| "0".into());
-        let bandwidth = w2.bandwidth.clone().unwrap_or_else(|| "0".into());
-        let txpwr = w2.txpwr.clone().unwrap_or_else(|| "max".into());
-        client
+        let res = client
             .set_wifi(&SetWifiRequest {
-                wifi_index: WIFI_INDEX_24G,
-                on: target.band24_on,
-                ssid: &ssid,
-                password: &pwd,
-                encryption: &enc,
-                channel: &channel,
-                bandwidth: &bandwidth,
-                txpwr: &txpwr,
+                wifi_index: plan.wifi_index,
+                on: plan.on,
+                ssid: &plan.ssid,
+                password: &plan.password,
+                encryption: &plan.encryption,
+                channel: &plan.channel,
+                bandwidth: &plan.bandwidth,
+                txpwr: &plan.txpwr,
             })
-            .await
-            .map_err(|e| format!("set_wifi 2.4 GHz: {e}"))?;
-        applied.push(format!(
-            "2.4 GHz {}",
-            if target.band24_on { "on" } else { "off" }
-        ));
+            .await;
+        match res {
+            Ok(()) => applied.push(plan.label),
+            Err(e) => errors.push(format!("set_wifi {}: {e}", plan.label)),
+        }
+    }
+    if applied.is_empty() {
+        return Err(errors.join("; "));
     }
 
     // Read back; the Wi-Fi restart can make the first read fail.
@@ -272,6 +318,13 @@ async fn fix_node(
                 let left = radio_drift(&target, &RadioActual::from_ifaces(&after));
                 if left.is_empty() {
                     return Ok(format!("applied {}", applied.join("; ")));
+                }
+                if !errors.is_empty() {
+                    return Err(format!(
+                        "applied {}; not applied: {}",
+                        applied.join("; "),
+                        errors.join("; ")
+                    ));
                 }
                 last_err = format!(
                     "applied {} but still drifted: {}",
@@ -684,6 +737,28 @@ mod tests {
         // Still one login per node: the fix reuses the poll's session.
         assert_eq!(m.sat_b.logins(), 1);
         assert!(!m.manager.action_busy());
+    }
+
+    #[tokio::test]
+    async fn unreadable_band_does_not_block_the_other_band() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        m.sat_b.set_radio("wl1", "status", "0");
+        m.sat_b.set_radio("wl1", "password", "");
+        poll(&m).await;
+
+        let ids = start_fix(&m.db, &m.manager, None)
+            .await
+            .expect("fix starts");
+        let row = wait_finished(&m, ids[0]).await;
+        assert_eq!(row.state, "failed");
+        let note = row.note.unwrap_or_default();
+        assert!(note.contains("2.4 GHz"), "{note}");
+        // The 5 GHz band was still fixed; 2.4 GHz was not touched.
+        let calls = m.sat_b.set_wifi_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["wifiIndex"], "2");
+        assert_eq!(m.sat_b.radio("wl0", "bandwidth").as_deref(), Some("160"));
     }
 
     #[tokio::test]
