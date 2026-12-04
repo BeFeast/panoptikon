@@ -133,4 +133,3 @@ test.describe("Gateway DHCP", () => {
     await expect(page.getByTestId("reservation-row-02:00:00:00:00:11")).toHaveCount(0);
   });
 });
-
