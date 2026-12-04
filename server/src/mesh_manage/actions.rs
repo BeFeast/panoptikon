@@ -17,12 +17,12 @@ use super::desired::{
     WIFI_INDEX_5G,
 };
 use super::guards::{
-    check_fix, check_reboot, QuietWindow, RebootContext, Refusal, FIX_LOGIN_RESERVE, MIN_UPTIME_S,
+    check_fix, check_reboot, RebootContext, Refusal, FIX_LOGIN_RESERVE, MIN_UPTIME_S,
     REBOOT_COOLDOWN,
 };
 use super::{redact, store, MeshConfig, MeshManager, RunningAction};
 use crate::api::audit;
-use crate::xiaomi::client::{DispatchRefused, SetWifiRequest, XiaomiClient};
+use crate::xiaomi::client::{CheckFuture, DispatchRefused, SetWifiRequest, XiaomiClient};
 use crate::xiaomi::types::WifiRadioIface;
 
 /// Outcome of a request to start an action.
@@ -76,25 +76,30 @@ fn acquire(manager: &Arc<MeshManager>, kind: &str, nodes: Vec<String>) -> Option
 pub(crate) async fn write_permit<'a>(
     db: &SqlitePool,
     manager: &'a MeshManager,
-) -> Result<(MutexGuard<'a, ()>, QuietWindow), Refusal> {
+) -> Result<MutexGuard<'a, ()>, Refusal> {
     if !manager.timing.before_write.is_zero() {
         tokio::time::sleep(manager.timing.before_write).await;
     }
     let gate = manager.write_gate.lock().await;
     let cfg = MeshConfig::load(db).await;
     check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)?;
-    Ok((gate, cfg.quiet_window))
+    Ok(gate)
 }
 
-/// Clock check run by the client right before each write leaves (after any
-/// login it needed): the switch and window cannot change while the gate is
-/// held, but the clock can move into the window during those waits.
-fn dispatch_check(quiet: QuietWindow) -> impl Fn() -> anyhow::Result<()> + Send + Sync {
+/// Check run by the client right before each write leaves, after any login
+/// it needed: the switch and the window are read from the store again and
+/// compared with the clock at that moment. A store error reads as "off"
+/// (fail closed).
+fn dispatch_check(db: SqlitePool) -> impl Fn() -> CheckFuture + Send + Sync {
     move || {
-        if quiet.contains(Utc::now()) {
-            return Err(DispatchRefused(format!("inside the quiet window {quiet} UTC")).into());
-        }
-        Ok(())
+        let db = db.clone();
+        Box::pin(async move {
+            let cfg = MeshConfig::load(&db).await;
+            if let Err(r) = check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window) {
+                return Err(DispatchRefused(r.to_string()).into());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -445,8 +450,8 @@ async fn fix_node(
             // The router restarts Wi-Fi after each set_wifi.
             tokio::time::sleep(timing.fix_band_gap).await;
         }
-        let (gate, quiet) = write_permit(db, manager).await.map_err(FixError::Stopped)?;
-        let check = dispatch_check(quiet);
+        let gate = write_permit(db, manager).await.map_err(FixError::Stopped)?;
+        let check = dispatch_check(db.clone());
         let res = client
             .set_wifi(
                 &SetWifiRequest {
@@ -466,9 +471,11 @@ async fn fix_node(
         match res {
             Ok(()) => applied.push(plan),
             Err(e) if e.downcast_ref::<DispatchRefused>().is_some() => {
-                return Err(FixError::Stopped(Refusal::QuietWindow {
-                    window: quiet.to_string(),
-                }));
+                let cfg = MeshConfig::load(db).await;
+                let refusal = check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)
+                    .err()
+                    .unwrap_or(Refusal::ManagementDisabled);
+                return Err(FixError::Stopped(refusal));
             }
             Err(e) => errors.push(format!("set_wifi {}: {e}", plan.label)),
         }
@@ -721,7 +728,7 @@ async fn reboot_job(
     };
 
     // Writes still allowed? Hold the gate while recording and sending.
-    let (gate, quiet) = match write_permit(db, manager).await {
+    let gate = match write_permit(db, manager).await {
         Ok(g) => g,
         Err(r) => return ("refused", format!("not sent: {r}")),
     };
@@ -751,7 +758,7 @@ async fn reboot_job(
     }
     let sent_at = Utc::now();
     let sent = Instant::now();
-    let check = dispatch_check(quiet);
+    let check = dispatch_check(db.clone());
     let answer = client.reboot(&check).await;
     drop(gate);
     match answer {

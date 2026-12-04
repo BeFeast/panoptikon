@@ -73,9 +73,13 @@ fn transport_err(e: reqwest::Error, what: &str) -> anyhow::Error {
     anyhow::Error::new(e.without_url()).context(format!("MiWiFi {what}: {kind}"))
 }
 
-/// Condition re-checked right before a write request is sent. Return
-/// [`DispatchRefused`] to stop it: the request is then not sent.
-pub type DispatchCheck<'a> = &'a (dyn Fn() -> Result<()> + Send + Sync);
+/// Future returned by a [`DispatchCheck`].
+pub type CheckFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+/// Condition re-checked right before a write request is sent (after any
+/// session renewal the send needed). Return [`DispatchRefused`] to stop it:
+/// the request is then not sent.
+pub type DispatchCheck<'a> = &'a (dyn Fn() -> CheckFuture + Send + Sync);
 
 /// A write request stopped by its [`DispatchCheck`]; nothing was sent.
 #[derive(Debug)]
@@ -579,7 +583,7 @@ impl XiaomiClient {
     ) -> Result<Value> {
         let stok = self.get_stok().await?;
         if let Some(check) = check {
-            check()?;
+            check().await?;
         }
         if let Sent::Answer(v) = self.send_once(&method, api_path, form, &stok, 0).await? {
             self.set_path_rejects_tokens(api_path, false);
@@ -602,7 +606,7 @@ impl XiaomiClient {
         }
         let fresh = self.get_stok().await?;
         if let Some(check) = check {
-            check()?;
+            check().await?;
         }
         match self.send_once(&method, api_path, form, &fresh, 1).await? {
             Sent::Answer(v) => {
