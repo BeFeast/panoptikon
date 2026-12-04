@@ -40,6 +40,8 @@ pub struct CaddyProxyHost {
     pub upstream_tls_insecure: bool,
     pub upstream_sni: Option<String>,
     pub upstream_host_header: Option<String>,
+    pub upstream_read_timeout_ms: Option<i64>,
+    pub upstream_write_timeout_ms: Option<i64>,
     pub fallback_upstream: Option<String>,
     pub fallback_host_header: Option<String>,
     pub request_headers: BTreeMap<String, String>,
@@ -115,6 +117,10 @@ pub struct CaddyProxyHostRequest {
     #[serde(default)]
     pub upstream_host_header: Option<String>,
     #[serde(default)]
+    pub upstream_read_timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub upstream_write_timeout_ms: Option<i64>,
+    #[serde(default)]
     pub fallback_upstream: Option<String>,
     #[serde(default)]
     pub fallback_host_header: Option<String>,
@@ -162,7 +168,7 @@ pub struct ToggleRequest {
 pub(crate) const HOST_COLUMNS: &str =
     "id, domain, forward_host, forward_port, forward_scheme, enabled, \
     tls_enabled, kind, aliases, path_routes, force_https, hsts, hsts_subdomains, \
-    upstream_tls_insecure, upstream_sni, upstream_host_header, fallback_upstream, \
+    upstream_tls_insecure, upstream_sni, upstream_host_header, upstream_read_timeout_ms, upstream_write_timeout_ms, fallback_upstream, \
     fallback_host_header, request_headers, request_headers_delete, extra_headers, \
     response_headers_delete, max_body_bytes, flush_immediately, block_exploits, access_list_id, \
     redirect_to, redirect_code, redirect_preserve_path, custom_routes, tags, notes, source, \
@@ -196,6 +202,8 @@ pub(crate) fn host_from_row(r: &sqlx::sqlite::SqliteRow) -> CaddyProxyHost {
         upstream_tls_insecure: b("upstream_tls_insecure"),
         upstream_sni: opt_str(r.get("upstream_sni")),
         upstream_host_header: opt_str(r.get("upstream_host_header")),
+        upstream_read_timeout_ms: r.get("upstream_read_timeout_ms"),
+        upstream_write_timeout_ms: r.get("upstream_write_timeout_ms"),
         fallback_upstream: opt_str(r.get("fallback_upstream")),
         fallback_host_header: opt_str(r.get("fallback_host_header")),
         request_headers: json_col(r.get("request_headers")),
@@ -246,6 +254,8 @@ pub(crate) fn to_generator_row(
         upstream_tls_insecure: h.upstream_tls_insecure,
         upstream_sni: h.upstream_sni.clone().unwrap_or_default(),
         upstream_host_header: h.upstream_host_header.clone().unwrap_or_default(),
+        upstream_read_timeout_ms: h.upstream_read_timeout_ms,
+        upstream_write_timeout_ms: h.upstream_write_timeout_ms,
         fallback_upstream: h.fallback_upstream.clone().unwrap_or_default(),
         fallback_host_header: h.fallback_host_header.clone().unwrap_or_default(),
         request_headers: h.request_headers.clone(),
@@ -459,6 +469,8 @@ async fn validate(
         upstream_tls_insecure: body.upstream_tls_insecure,
         upstream_sni: trimmed(&body.upstream_sni).unwrap_or_default(),
         upstream_host_header: trimmed(&body.upstream_host_header).unwrap_or_default(),
+        upstream_read_timeout_ms: body.upstream_read_timeout_ms,
+        upstream_write_timeout_ms: body.upstream_write_timeout_ms,
         fallback_upstream: trimmed(&body.fallback_upstream).unwrap_or_default(),
         fallback_host_header: trimmed(&body.fallback_host_header).unwrap_or_default(),
         request_headers: request_headers.clone(),
@@ -601,6 +613,8 @@ fn bind_body<'q>(
         .bind(body.upstream_tls_insecure as i64)
         .bind(trimmed(&body.upstream_sni))
         .bind(trimmed(&body.upstream_host_header))
+        .bind(body.upstream_read_timeout_ms)
+        .bind(body.upstream_write_timeout_ms)
         .bind(trimmed(&body.fallback_upstream))
         .bind(trimmed(&body.fallback_host_header))
         .bind(to_json(&n.request_headers))
@@ -634,6 +648,8 @@ const WRITE_COLUMNS: &[&str] = &[
     "upstream_tls_insecure",
     "upstream_sni",
     "upstream_host_header",
+    "upstream_read_timeout_ms",
+    "upstream_write_timeout_ms",
     "fallback_upstream",
     "fallback_host_header",
     "request_headers",

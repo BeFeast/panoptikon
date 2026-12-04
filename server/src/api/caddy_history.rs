@@ -142,8 +142,9 @@ async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppE
            fallback_host_header, request_headers, request_headers_delete, extra_headers, \
            response_headers_delete, max_body_bytes, flush_immediately, block_exploits, access_list_id, \
            redirect_to, redirect_code, redirect_preserve_path, custom_routes, tags, notes, source, \
-           npm_id, npm_kind, npm_advanced_config, needs_review, review_reasons) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+           npm_id, npm_kind, npm_advanced_config, needs_review, review_reasons, \
+           upstream_read_timeout_ms, upstream_write_timeout_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET domain = excluded.domain, forward_host = excluded.forward_host, \
            forward_port = excluded.forward_port, forward_scheme = excluded.forward_scheme, \
            enabled = excluded.enabled, tls_enabled = excluded.tls_enabled, kind = excluded.kind, \
@@ -160,7 +161,8 @@ async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppE
            custom_routes = excluded.custom_routes, tags = excluded.tags, notes = excluded.notes, \
            source = excluded.source, npm_id = excluded.npm_id, npm_kind = excluded.npm_kind, \
            npm_advanced_config = excluded.npm_advanced_config, needs_review = excluded.needs_review, \
-           review_reasons = excluded.review_reasons, updated_at = datetime('now')",
+           review_reasons = excluded.review_reasons, upstream_read_timeout_ms = excluded.upstream_read_timeout_ms, \
+           upstream_write_timeout_ms = excluded.upstream_write_timeout_ms, updated_at = datetime('now')",
     )
     .bind(&h.id)
     .bind(&h.domain)
@@ -200,6 +202,8 @@ async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppE
     .bind(&h.npm_advanced_config)
     .bind(h.needs_review as i64)
     .bind(j(&h.review_reasons))
+    .bind(h.upstream_read_timeout_ms)
+    .bind(h.upstream_write_timeout_ms)
     .execute(&state.db)
     .await
     .map_err(|e| {

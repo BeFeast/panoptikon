@@ -89,6 +89,7 @@ pub struct SettingsResponse {
     pub gateway_api_client_cert_path: Option<String>,
     pub gateway_api_client_key_path: Option<String>,
     pub gateway_api_ca_cert_path: Option<String>,
+    pub ui_lab_enabled: bool,
 }
 
 /// Request body for updating settings.
@@ -164,6 +165,7 @@ pub struct UpdateSettingsRequest {
     pub gateway_api_client_cert_path: Option<String>,
     pub gateway_api_client_key_path: Option<String>,
     pub gateway_api_ca_cert_path: Option<String>,
+    pub ui_lab_enabled: Option<bool>,
 }
 
 /// Helper: read a string setting from the settings table.
@@ -175,6 +177,14 @@ async fn get_setting(state: &AppState, key: &str) -> Option<String> {
         .ok()
         .flatten()
         .filter(|v| !v.is_empty())
+}
+
+pub(super) async fn ui_lab_enabled(state: &AppState) -> Result<bool, AppError> {
+    let value = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+        .bind("ui_lab_enabled")
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(matches!(value.as_deref(), Some("1" | "true")))
 }
 
 /// GET /api/v1/settings — return current settings.
@@ -412,6 +422,7 @@ pub async fn get_settings(
         gateway_api_client_cert_path,
         gateway_api_client_key_path,
         gateway_api_ca_cert_path,
+        ui_lab_enabled: ui_lab_enabled(&state).await?,
     }))
 }
 
@@ -743,6 +754,10 @@ pub async fn update_settings(
             show_legacy_routers = enabled,
             "Show legacy routers toggle updated"
         );
+    }
+
+    if let Some(enabled) = body.ui_lab_enabled {
+        upsert_setting(&state, "ui_lab_enabled", if enabled { "1" } else { "0" }).await?;
     }
 
     // Return current state.

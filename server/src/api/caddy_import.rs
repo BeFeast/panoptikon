@@ -10,11 +10,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::Row;
 
 use super::{AppError, AppState};
 use crate::caddy::config::is_private_tld;
+use crate::caddy::routes::{dial, parse_upstream, valid_header_name, valid_timeout_ms};
 use crate::caddy::PathRoute;
 use crate::npm::client::{NpmAccessList, NpmProxyHost, NpmRedirectionHost};
 
@@ -28,11 +29,14 @@ pub struct Translation {
     pub upstream_tls_insecure: bool,
     pub upstream_sni: Option<String>,
     pub upstream_host_header: Option<String>,
+    pub upstream_read_timeout_ms: Option<i64>,
+    pub upstream_write_timeout_ms: Option<i64>,
     pub request_headers: BTreeMap<String, String>,
     pub request_headers_delete: Vec<String>,
     pub extra_headers: BTreeMap<String, String>,
     pub response_headers_delete: Vec<String>,
     pub path_routes: Vec<PathRoute>,
+    pub custom_routes: Vec<Value>,
     /// Directive → how it was handled (for the review note).
     pub mapped: Vec<String>,
     /// Statements with no Caddy mapping: the host needs a manual review
@@ -138,6 +142,36 @@ fn parse_size(s: &str) -> Option<u64> {
     num.parse::<u64>().ok().map(|n| n * mult)
 }
 
+/// nginx millisecond directives also accept bare seconds and compound values.
+fn parse_timeout_ms(mut duration: &str) -> Option<i64> {
+    let mut total = 0_i64;
+    let mut previous_unit = i64::MAX;
+    while !duration.is_empty() {
+        let end = duration
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(duration.len());
+        let count = duration[..end].parse::<i64>().ok()?;
+        let rest = &duration[end..];
+        let (unit, suffix_len) = match rest.as_bytes() {
+            [b'm', b's', ..] => (1, 2),
+            [b's', ..] => (1_000, 1),
+            [b'm', ..] => (60_000, 1),
+            [b'h', ..] => (3_600_000, 1),
+            [b'd', ..] => (86_400_000, 1),
+            [b'w', ..] => (604_800_000, 1),
+            [] => (1_000, 0),
+            _ => return None,
+        };
+        if unit >= previous_unit {
+            return None;
+        }
+        previous_unit = unit;
+        total = total.checked_add(count.checked_mul(unit)?)?;
+        duration = rest[suffix_len..].trim_start_matches(' ');
+    }
+    (total > 0 && valid_timeout_ms(total)).then_some(total)
+}
+
 /// Headers NPM/nginx set that Caddy sets on its own (or that are hop-by-hop
 /// and handled by Caddy's WebSocket support).
 fn is_default_proxy_header(name: &str, value: &str) -> bool {
@@ -159,14 +193,6 @@ fn is_default_proxy_header(name: &str, value: &str) -> bool {
 
 /// Directives that need nothing in Caddy (its defaults already behave so).
 const NOOP_DIRECTIVES: &[(&str, &str)] = &[
-    (
-        "proxy_read_timeout",
-        "Caddy has no upstream read timeout by default",
-    ),
-    (
-        "proxy_send_timeout",
-        "Caddy has no upstream write timeout by default",
-    ),
     ("proxy_connect_timeout", "Caddy default dial timeout"),
     ("proxy_request_buffering", "Caddy streams request bodies"),
     ("proxy_cache", "no cache in Caddy (off = same)"),
@@ -196,9 +222,28 @@ pub fn translate_advanced(
 ) -> Translation {
     let mut t = Translation::default();
     let mut sni_on = false;
-    for stmt in parse_nginx(raw) {
+    let stmts = parse_nginx(raw);
+    let one_location = stmts
+        .iter()
+        .filter(|s| matches!(s, Stmt::Block { .. }))
+        .count()
+        == 1;
+    for stmt in stmts {
         match stmt {
             Stmt::Directive(w) => directive(&mut t, &w, &mut sni_on),
+            Stmt::Block { head, body } if one_location && head.get(1).is_some_and(|m| m == "~") => {
+                if let Some(route) =
+                    forgejo_page_guard(&head, &body, forward_scheme, forward_host, forward_port)
+                {
+                    t.custom_routes.push(route);
+                    t.mapped.push(format!(
+                        "{} {{…}} → scoped pagination guard",
+                        head.join(" ")
+                    ));
+                } else {
+                    t.unmapped.push(format!("{} {{…}}", head.join(" ")));
+                }
+            }
             Stmt::Block { head, body } => location(
                 &mut t,
                 &head,
@@ -213,6 +258,9 @@ pub fn translate_advanced(
         t.mapped
             .push("proxy_ssl_server_name on → SNI = upstream host (Caddy default)".into());
     }
+    // nginx picks exact locations first and then the longest matching prefix.
+    t.path_routes
+        .sort_by_key(|r| (r.path.ends_with('*'), std::cmp::Reverse(r.path.len())));
     t
 }
 
@@ -238,6 +286,20 @@ fn directive(t: &mut Translation, w: &[String], sni_on: &mut bool) {
             t.mapped.push(format!("{text} → flush_interval -1"));
         }
         ("proxy_buffering", _) => t.mapped.push(format!("{text} → no-op")),
+        ("proxy_read_timeout" | "proxy_send_timeout", [duration]) => {
+            if let Some(ms) = parse_timeout_ms(duration) {
+                let transport_key = if name == "proxy_read_timeout" {
+                    t.upstream_read_timeout_ms = Some(ms);
+                    "read_timeout"
+                } else {
+                    t.upstream_write_timeout_ms = Some(ms);
+                    "write_timeout"
+                };
+                t.mapped.push(format!("{text} → {transport_key} {ms}ms"));
+            } else {
+                t.unmapped.push(text);
+            }
+        }
         ("proxy_ssl_verify", [v]) if v == "off" => {
             t.upstream_tls_insecure = true;
             t.mapped.push(format!("{text} → tls insecure_skip_verify"));
@@ -294,6 +356,71 @@ fn directive(t: &mut Translation, w: &[String], sni_on: &mut bool) {
     }
 }
 
+/// Translate the Forgejo Actions pagination guard only when its nginx statements
+/// have the understood shape. The Caddy route rewrites the query and then falls
+/// through to the host's standard proxy, so it inherits the normal transport.
+fn forgejo_page_guard(
+    head: &[String],
+    body: &[Stmt],
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Option<Value> {
+    const PATH: &str = r"^/api/v1/repos/[^/]+/[^/]+/actions/(runs|tasks)$";
+    const PAGE: &str = r"^[1-9][0-9]{0,8}$";
+    if head != ["location", "~", PATH] {
+        return None;
+    }
+    let [Stmt::Directive(header), Stmt::Directive(init), Stmt::Block {
+        head: test,
+        body: set,
+    }, Stmt::Directive(args), headers @ .., Stmt::Directive(pass)] = body
+    else {
+        return None;
+    };
+    let ([add, name, value, always], [init_kw, page_var, initial], [args_kw, args_var, query]) =
+        (header.as_slice(), init.as_slice(), args.as_slice())
+    else {
+        return None;
+    };
+    let [Stmt::Directive(update)] = set.as_slice() else {
+        return None;
+    };
+    if add != "add_header" || !valid_header_name(name) || value.contains(['$', '{', '}'])
+        || always != "always" || init_kw != "set" || !page_var.starts_with('$') || initial != "1"
+        || test.as_slice() != ["if", "($arg_page", "~", PAGE, ")"]
+        || update.as_slice() != ["set", page_var, "$arg_page"]
+        || args_kw != "set" || !args_var.starts_with('$') || query != &format!("page={page_var}&$args")
+        || !headers.iter().all(|s| matches!(s, Stmt::Directive(w) if matches!(w.as_slice(), [kw, h, v] if kw == "proxy_set_header" && is_default_proxy_header(h, v))))
+        || pass.as_slice() != ["proxy_pass", &format!("{scheme}://{}$uri?{args_var}", dial(host, port))]
+    {
+        return None;
+    }
+    // The first raw page argument wins in nginx, including duplicates and a
+    // case-insensitive name. Capture it before checking whether it is valid.
+    let valid = "{http.regexp.npm_page.1}";
+    let rewrite = |page: &str| {
+        json!({
+            "handler": "rewrite",
+            "uri": format!("?page={page}&{{http.request.uri.query}}"),
+        })
+    };
+    Some(json!({
+        "match": [{ "path_regexp": { "pattern": PATH } }],
+        "handle": [
+            { "handler": "headers", "response": { "set": { (name): [value] } } },
+            { "handler": "subroute", "routes": [
+                { "match": [{ "vars_regexp": { "{http.request.uri.query}": {
+                    "name": "npm_page", "pattern": r"(?i)^(?:[^&]*&)*?page=([^&]*)",
+                } } }] },
+                { "group": "npm_page", "match": [{ "vars_regexp": { (valid): { "pattern": PAGE } } }],
+                    "handle": [rewrite(valid)] },
+                { "group": "npm_page", "handle": [rewrite("1")] }
+            ] }
+        ]
+    }))
+}
+
 /// `location` blocks: exact redirects and prefix proxies map to path routes.
 fn location(
     t: &mut Translation,
@@ -320,6 +447,8 @@ fn location(
     };
     let mut proxy_pass: Option<String> = None;
     let mut redirect: Option<(u16, String)> = None;
+    let mut options = PathRoute::default();
+    let mut sni_on = false;
     for s in body {
         match s {
             Stmt::Directive(w) => match (w[0].as_str(), &w[1..]) {
@@ -331,6 +460,26 @@ fn location(
                 ("proxy_pass", [url]) => proxy_pass = Some(url.clone()),
                 ("proxy_set_header", [h, rest @ ..])
                     if is_default_proxy_header(h, &rest.join(" ")) => {}
+                ("proxy_set_header", [h, value])
+                    if h.eq_ignore_ascii_case("host") && !value.contains(['$', '{', '}', ' ']) =>
+                {
+                    options.upstream_host_header = Some(value.clone());
+                }
+                ("proxy_ssl_server_name", [value]) if value == "on" => sni_on = true,
+                ("proxy_ssl_name", [value]) if !value.contains(['$', '{', '}', ' ']) => {
+                    options.upstream_sni = Some(value.clone());
+                }
+                ("proxy_read_timeout" | "proxy_send_timeout", [duration]) => {
+                    let Some(ms) = parse_timeout_ms(duration) else {
+                        t.unmapped.push(format!("{text}: {}", w.join(" ")));
+                        return;
+                    };
+                    if w[0] == "proxy_read_timeout" {
+                        options.upstream_read_timeout_ms = Some(ms);
+                    } else {
+                        options.upstream_write_timeout_ms = Some(ms);
+                    }
+                }
                 (n, _) if NOOP_DIRECTIVES.iter().any(|(x, _)| *x == n) => {}
                 _ => {
                     t.unmapped.push(format!("{text}: {}", w.join(" ")));
@@ -356,25 +505,22 @@ fn location(
             t.mapped.push(format!("{text} → path redirect"));
         }
         (None, Some(url)) => {
-            let (scheme, rest) = match url.split_once("://") {
-                Some((s, r)) => (s.to_string(), r.to_string()),
-                None => {
-                    t.unmapped.push(text);
-                    return;
-                }
+            let Some((scheme, rest)) = url.split_once("://") else {
+                t.unmapped.push(text);
+                return;
             };
-            let (hostport, uri) = match rest.find('/') {
-                Some(i) => (rest[..i].to_string(), rest[i..].to_string()),
-                None => (rest.clone(), String::new()),
-            };
-            if hostport.contains('$') || uri.contains('$') {
+            let path_start = rest.find('/').unwrap_or(rest.len());
+            let uri = &rest[path_start..];
+            if !matches!(scheme, "http" | "https")
+                || url.contains('$')
+                || (options.upstream_sni.is_some() && (!sni_on || scheme != "https"))
+            {
                 t.unmapped.push(text);
                 return;
             }
-            let hostport = if hostport.contains(':') {
-                hostport
-            } else {
-                format!("{hostport}:{}", if scheme == "https" { 443 } else { 80 })
+            let Ok((scheme, host, port)) = parse_upstream(&url[..url.len() - uri.len()]) else {
+                t.unmapped.push(text);
+                return;
             };
             let strip = if uri.is_empty() || uri == path {
                 false
@@ -385,10 +531,9 @@ fn location(
                     .push(format!("{text}: proxy_pass path rewrite {uri}"));
                 return;
             };
-            let same_upstream = scheme == forward_scheme
-                && hostport == format!("{forward_host}:{forward_port}")
-                && !strip;
-            if same_upstream {
+            let same_upstream =
+                scheme == forward_scheme && host == forward_host && port == forward_port && !strip;
+            if same_upstream && options == PathRoute::default() {
                 // Same upstream as the host (e.g. WebSocket paths): Caddy
                 // proxies WebSockets without per-path configuration.
                 t.mapped.push(format!(
@@ -398,10 +543,10 @@ fn location(
                 t.path_routes.push(PathRoute {
                     path: caddy_path,
                     kind: "proxy".into(),
-                    upstream: hostport,
+                    upstream: dial(&host, port),
                     scheme,
                     strip_prefix: strip,
-                    ..Default::default()
+                    ..options
                 });
                 t.mapped.push(format!("{text} → path route"));
             }
@@ -478,7 +623,7 @@ pub fn map_npm_host(h: &NpmProxyHost) -> Result<MappedHost, String> {
     }
     if has_cert && is_private_tld(&domain) {
         review.push(
-            "custom certificate on a private TLD → Caddy internal CA (browsers warn as before)"
+            "custom certificate on a private TLD → Caddy internal CA (clients must trust the new CA)"
                 .into(),
         );
     }
@@ -748,21 +893,47 @@ pub fn coverage(
             "mapped",
         ),
         row(
-            "advanced: timeouts / buffers / proxy_cache off / chunked off",
-            "Caddy defaults (no timeout, streaming)",
+            "advanced: proxy_read_timeout / proxy_send_timeout",
+            "transport read_timeout / write_timeout",
+            adv(&|t| {
+                t.upstream_read_timeout_ms.is_some()
+                    || t.upstream_write_timeout_ms.is_some()
+                    || t.path_routes.iter().any(|r| {
+                        r.upstream_read_timeout_ms.is_some()
+                            || r.upstream_write_timeout_ms.is_some()
+                    })
+            }),
+            "mapped",
+        ),
+        row(
+            "advanced: connect timeout / buffers / proxy_cache off / chunked off",
+            "Caddy defaults (dial timeout, streaming)",
             adv(&|t| t.mapped.iter().any(|m| m.contains("no-op ("))),
             "caddy-default",
         ),
         row(
             "advanced: proxy_ssl_server_name / proxy_ssl_name",
             "transport tls server_name",
-            adv(&|t| t.upstream_sni.is_some()),
+            adv(&|t| {
+                t.upstream_sni.is_some() || t.path_routes.iter().any(|r| r.upstream_sni.is_some())
+            }),
             "mapped",
         ),
         row(
             "advanced: proxy_set_header Host <literal>",
             "reverse_proxy headers.request.set Host",
-            adv(&|t| t.upstream_host_header.is_some()),
+            adv(&|t| {
+                t.upstream_host_header.is_some()
+                    || t.path_routes
+                        .iter()
+                        .any(|r| r.upstream_host_header.is_some())
+            }),
+            "mapped",
+        ),
+        row(
+            "advanced: Forgejo Actions pagination guard",
+            "path regexp and scoped query rewrite",
+            adv(&|t| !t.custom_routes.is_empty()),
             "mapped",
         ),
         row(
@@ -1185,8 +1356,9 @@ pub async fn run_import(
                      request_headers_delete, extra_headers, response_headers_delete, max_body_bytes, \
                      flush_immediately, block_exploits, access_list_id, path_routes, redirect_to, \
                      redirect_code, redirect_preserve_path, tags, notes, source, npm_kind, npm_id, \
-                     npm_advanced_config, needs_review, review_reasons) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'npm-import', ?, ?, ?, ?, ?)",
+                     npm_advanced_config, needs_review, review_reasons, custom_routes, \
+                     upstream_read_timeout_ms, upstream_write_timeout_ms) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'npm-import', ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&id)
                 .bind(&m.domain)
@@ -1221,6 +1393,9 @@ pub async fn run_import(
                 .bind(&m.advanced_config)
                 .bind(!reasons.is_empty() as i64)
                 .bind(to_json(&reasons))
+                .bind(to_json(&t.custom_routes))
+                .bind(t.upstream_read_timeout_ms)
+                .bind(t.upstream_write_timeout_ms)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -1317,7 +1492,9 @@ mod tests {
         ))
         .unwrap();
         assert!(m.tls_enabled);
-        assert!(m.review_reasons[0].contains("internal CA"));
+        assert_eq!(m.review_reasons, [
+            "custom certificate on a private TLD → Caddy internal CA (clients must trust the new CA)"
+        ]);
         assert!(map_npm_host(&npm_host(json!({"domain_names": []}))).is_err());
     }
 
@@ -1383,12 +1560,13 @@ mod tests {
         assert!(!t.path_routes[0].strip_prefix);
         assert!(t.unmapped.is_empty(), "{:?}", t.unmapped);
 
-        // Jitsi: WebSocket paths to the same upstream are no-ops.
+        // An upgraded path can override a timeout on the same upstream.
         let t = translate_advanced(
             "location /xmpp-websocket {\n proxy_pass http://10.0.0.29:13252;\n proxy_http_version 1.1;\n proxy_set_header Upgrade $http_upgrade;\n proxy_set_header Connection \"upgrade\";\n proxy_set_header Host $host;\n proxy_read_timeout 3600s;\n}\nclient_max_body_size 50M;",
             "http", "10.0.0.29", 13252,
         );
-        assert!(t.path_routes.is_empty());
+        assert_eq!(t.path_routes[0].upstream_read_timeout_ms, Some(3_600_000));
+        assert_eq!(t.upstream_read_timeout_ms, None);
         assert_eq!(t.max_body_bytes, Some(50 * 1024 * 1024));
         assert!(t.unmapped.is_empty(), "{:?}", t.unmapped);
 
@@ -1415,6 +1593,119 @@ mod tests {
             "http", "10.0.0.27", 3000,
         );
         assert_eq!(t.unmapped.len(), 1);
+    }
+
+    #[test]
+    fn nginx_upstream_timeout_units_and_invalid_values() {
+        assert_eq!(parse_timeout_ms("3600"), Some(3_600_000));
+        assert_eq!(parse_timeout_ms("3600s"), Some(3_600_000));
+        assert_eq!(parse_timeout_ms("1m30s 250ms"), Some(90_250));
+        for invalid in ["", "0", "$timeout", "4sm", "1s2m", "9999999999999999999h"] {
+            assert_eq!(parse_timeout_ms(invalid), None, "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_host_timeouts_survive_reimport_and_render_transport() {
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let state = AppState::new(pool.clone(), crate::config::AppConfig::default());
+        let hosts = [npm_host(json!({
+            "advanced_config": "proxy_buffering off; proxy_read_timeout 3600s; proxy_send_timeout 3600s;"
+        }))];
+        for (created, updated) in [(1, 0), (0, 1)] {
+            let report = run_import(&state, &hosts, &[], &[], 0, 0, false)
+                .await
+                .unwrap_or_else(|_| panic!("import failed"));
+            assert_eq!((report.created, report.updated), (created, updated));
+            assert!(report.needs_review.is_empty());
+        }
+        sqlx::query("UPDATE caddy_proxy_hosts SET enabled = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rows = super::super::caddy::load_generator_rows(&state)
+            .await
+            .unwrap();
+        let handlers = crate::caddy::routes::host_handlers(&rows[0]);
+        let proxy = handlers.last().unwrap();
+        assert_eq!(
+            proxy["transport"],
+            json!({
+                "protocol": "http", "read_timeout": "3600000ms", "write_timeout": "3600000ms"
+            })
+        );
+        assert_eq!(proxy["flush_interval"], -1);
+    }
+
+    #[test]
+    fn origin_location_keeps_literal_host_and_tls_sni() {
+        for origin in ["example.workers.dev", "example.pages.dev"] {
+            let advanced = format!("location / {{ proxy_pass https://{origin}; proxy_set_header Host {origin}; proxy_ssl_server_name on; proxy_ssl_name {origin}; }}");
+            let m = map_npm_host(&npm_host(json!({
+                "forward_host": origin, "forward_scheme": "https", "forward_port": 443,
+                "advanced_config": advanced,
+            })))
+            .unwrap();
+            assert!(m.review_reasons.is_empty(), "{:?}", m.review_reasons);
+            let handlers = crate::caddy::routes::host_handlers(&crate::caddy::ProxyHostRow {
+                path_routes: m.translation.path_routes,
+                forward_host: m.forward_host,
+                forward_scheme: m.forward_scheme,
+                forward_port: m.forward_port,
+                ..Default::default()
+            });
+            let route = &handlers[0]["routes"][0];
+            assert_eq!(route["match"][0]["path"], json!(["/*"]));
+            let proxy = &route["handle"][0];
+            assert_eq!(proxy["headers"]["request"]["set"]["Host"], json!([origin]));
+            assert_eq!(proxy["transport"]["tls"]["server_name"], origin);
+        }
+    }
+
+    #[test]
+    fn forgejo_page_guard_is_scoped_and_preserves_the_raw_query() {
+        let advanced = r#"
+            client_max_body_size 0;
+            location ~ ^/api/v1/repos/[^/]+/[^/]+/actions/(runs|tasks)$ {
+                add_header X-Forgejo-Page-Guard "v2" always;
+                set $page 1;
+                if ($arg_page ~ "^[1-9][0-9]{0,8}$") { set $page $arg_page; }
+                set $paged_args "page=$page&$args";
+                proxy_set_header Host $host;
+                proxy_pass http://192.0.2.10:3000$uri?$paged_args;
+            }
+        "#;
+        let translation = translate_advanced(advanced, "http", "192.0.2.10", 3000);
+        assert!(
+            translation.unmapped.is_empty(),
+            "{:?}",
+            translation.unmapped
+        );
+        let route = &translation.custom_routes[0];
+        assert_eq!(
+            route["match"][0]["path_regexp"]["pattern"],
+            r"^/api/v1/repos/[^/]+/[^/]+/actions/(runs|tasks)$"
+        );
+        assert_eq!(
+            route["handle"][0]["response"]["set"]["X-Forgejo-Page-Guard"],
+            json!(["v2"])
+        );
+        let mux = &route["handle"][1]["routes"];
+        assert_eq!(
+            mux[1]["handle"][0]["uri"],
+            "?page={http.regexp.npm_page.1}&{http.request.uri.query}"
+        );
+        assert_eq!(
+            mux[2]["handle"][0]["uri"],
+            "?page=1&{http.request.uri.query}"
+        );
+        let unsupported = advanced.replace("set $page 1;", "set $page 2;");
+        assert_eq!(
+            translate_advanced(&unsupported, "http", "192.0.2.10", 3000)
+                .unmapped
+                .len(),
+            1
+        );
     }
 
     #[test]

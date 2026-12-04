@@ -1,35 +1,43 @@
 import { describe, expect, it } from "vitest";
 import {
-  isNavItemActive,
-  navGroups,
-  utilityNavItems,
-} from "@/components/layout/Sidebar";
+  getNavigation,
+  isModuleActive,
+  moduleAvailability,
+  moduleForPath,
+} from "@/modules/registry";
+
+const defaults = { ui_lab_enabled: false, capabilities: ["controller"] };
 
 describe("sidebar navigation model", () => {
-  it("exposes Settings exactly once across primary and utility navigation", () => {
-    const allItems = [
-      ...navGroups.flatMap((group) => group.items),
-      ...utilityNavItems,
-    ];
+  it("exposes Settings exactly once at the end of navigation", () => {
+    const groups = getNavigation(defaults);
+    const allItems = groups.flatMap((group) => group.items);
 
-    expect(allItems.filter((item) => item.label === "Settings")).toHaveLength(1);
-    expect(allItems.filter((item) => item.href === "/settings")).toHaveLength(1);
-  });
-
-  it("keeps Settings out of primary groups so the pinned utility entry is not duplicated", () => {
-    const primarySettingsItems = navGroups
-      .flatMap((group) => group.items)
-      .filter((item) => item.label === "Settings" || item.href === "/settings");
-
-    expect(primarySettingsItems).toHaveLength(0);
+    expect(allItems.filter((item) => item.title === "Settings")).toHaveLength(1);
+    expect(allItems.filter((item) => item.route === "/settings")).toHaveLength(1);
+    expect(groups.at(-1)?.key).toBe("settings");
   });
 
   it("marks Settings active for nested settings routes", () => {
-    const settingsItem = utilityNavItems.find((item) => item.href === "/settings");
+    const settingsItem = moduleForPath("/settings")!;
 
-    expect(settingsItem).toBeDefined();
-    expect(isNavItemActive("/settings", settingsItem!)).toBe(true);
-    expect(isNavItemActive("/settings/router", settingsItem!)).toBe(true);
-    expect(isNavItemActive("/dashboard", settingsItem!)).toBe(false);
+    expect(isModuleActive("/settings", settingsItem)).toBe(true);
+    expect(isModuleActive("/settings/router", settingsItem)).toBe(true);
+    expect(isModuleActive("/dashboard", settingsItem)).toBe(false);
+  });
+
+  it("matches a nested Lab route before its current parent", () => {
+    const entry = moduleForPath("/settings/router/")!;
+
+    expect(entry.id).toBe("mikrotik-settings");
+    expect(moduleAvailability(entry, defaults)).toBe("lab-disabled");
+    expect(moduleAvailability(entry, { ...defaults, ui_lab_enabled: true })).toBe("available");
+  });
+
+  it("shows only Gateway pages whose capabilities are advertised", () => {
+    const configuration = { ...defaults, capabilities: ["controller", "gateway", "gateway:dns"] };
+    const gateway = getNavigation(configuration).find(({ key }) => key === "gateway");
+
+    expect(gateway?.items.map(({ route }) => route)).toEqual(["/gateway", "/gateway/dns"]);
   });
 });

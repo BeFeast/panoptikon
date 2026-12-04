@@ -4,24 +4,19 @@ import { useEffect, useState, useCallback, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { Command } from 'cmdk'
 import {
-  Activity,
-  Bell,
   BellPlus,
   Cpu,
-  LayoutDashboard,
   Monitor,
-  MonitorSmartphone,
   Package,
   Plus,
   Radar,
-  Router,
   Search,
-  Settings,
   Terminal,
 } from 'lucide-react'
 import { searchAll } from '@/lib/api'
 import type { SearchDevice, SearchAgent, SearchSshTarget, SearchAsset } from '@/lib/types'
-import type { LucideIcon } from 'lucide-react'
+import { getNavigation } from '@/modules/registry'
+import { useModuleConfiguration } from '@/modules/useModuleConfiguration'
 import { toast } from 'sonner'
 
 interface SearchResults {
@@ -33,26 +28,10 @@ interface SearchResults {
 
 const EMPTY_RESULTS: SearchResults = { devices: [], agents: [], ssh_targets: [], assets: [] }
 
-interface PageItem {
-  label: string
-  href: string
-  icon: LucideIcon
-}
-
-const PAGES: PageItem[] = [
-  { label: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
-  { label: 'Devices', href: '/devices', icon: MonitorSmartphone },
-  { label: 'Agents', href: '/agents', icon: Cpu },
-  { label: 'Traffic', href: '/traffic', icon: Activity },
-  { label: 'Alerts', href: '/alerts', icon: Bell },
-  { label: 'Router', href: '/router', icon: Router },
-  { label: 'MikroTik', href: '/router/mikrotik', icon: Router },
-  { label: 'pfSense', href: '/router/pfsense', icon: Router },
-  { label: 'Settings', href: '/settings', icon: Settings },
-]
-
 export function CommandPalette() {
   const router = useRouter()
+  const { data } = useModuleConfiguration()
+  const pages = getNavigation(data).flatMap((group) => group.items)
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<SearchResults>(EMPTY_RESULTS)
@@ -300,15 +279,15 @@ export function CommandPalette() {
 
         {/* ── Pages (navigation) — last when search results exist ── */}
         <Command.Group heading="Pages" className={groupDividerClass}>
-          {PAGES.map((page) => (
+          {pages.map((page) => (
             <Command.Item
-              key={page.href}
-              value={page.label}
-              onSelect={() => navigate(page.href)}
+              key={page.route}
+              value={page.title}
+              onSelect={() => navigate(page.route)}
               className={itemClass}
             >
               <page.icon className="h-4 w-4 shrink-0 text-mesh-text-dim" />
-              <span>{page.label}</span>
+              <span>{page.title}</span>
             </Command.Item>
           ))}
         </Command.Group>

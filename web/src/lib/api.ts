@@ -225,7 +225,7 @@ export async function apiDelete(path: string): Promise<void> {
 const DASHBOARD_TIMEOUT_MS = 3_000;
 
 export function fetchDashboardStats(): Promise<DashboardStats> {
-  return apiGet<DashboardStats>("/api/v1/dashboard/stats", {
+  return apiGet<DashboardStats>("/api/v1/dashboard/stats?include_legacy_router=false", {
     timeoutMs: DASHBOARD_TIMEOUT_MS,
   });
 }
@@ -524,6 +524,7 @@ export function fetchSettings(): Promise<SettingsData> {
 }
 
 export function updateSettings(body: {
+  ui_lab_enabled?: boolean;
   webhook_url?: string;
   scan_interval_seconds?: number;
   scan_subnets?: string;

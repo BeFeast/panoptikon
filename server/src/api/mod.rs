@@ -48,6 +48,7 @@ pub mod mesh;
 pub mod mesh_manage;
 pub mod metrics;
 pub mod mikrotik;
+mod modules;
 pub mod nat;
 pub mod npm;
 pub mod openvpn;
@@ -239,6 +240,7 @@ pub fn router(state: AppState) -> Router {
         // Settings
         .route("/settings", get(settings::get_settings))
         .route("/settings", patch(settings::update_settings))
+        .route("/modules", get(modules::get_modules))
         .route("/settings/test-webhook", post(settings::test_webhook))
         .route("/settings/test-email", post(settings::test_email))
         .route("/settings/netflow-status", get(settings::netflow_status))

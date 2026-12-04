@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation";
 import Link from "next/link";
 import { ChevronRight } from "lucide-react";
+import { modules } from "@/modules/registry";
 
 /** Readable labels for URL segments. Falls back to title-cased slug. */
 const segmentLabels: Record<string, string> = {
@@ -70,6 +71,7 @@ export function Breadcrumbs() {
     >
       {segments.map((segment, i) => {
         const href = "/" + segments.slice(0, i + 1).join("/");
+        const label = modules.find((entry) => entry.route === href)?.title ?? labelFor(segment);
         const isLast = i === segments.length - 1;
 
         return (
@@ -79,14 +81,14 @@ export function Breadcrumbs() {
             )}
             {isLast ? (
               <span className="text-mesh-text font-medium">
-                {labelFor(segment)}
+                {label}
               </span>
             ) : (
               <Link
                 href={href}
                 className="transition-colors hover:text-mesh-text"
               >
-                {labelFor(segment)}
+                {label}
               </Link>
             )}
           </span>

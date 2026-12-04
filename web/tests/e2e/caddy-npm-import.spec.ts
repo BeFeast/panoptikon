@@ -59,6 +59,8 @@ function importedHost(needsReview: boolean) {
     upstream_tls_insecure: false,
     upstream_sni: null,
     upstream_host_header: null,
+    upstream_read_timeout_ms: 3600000,
+    upstream_write_timeout_ms: 3600000,
     fallback_upstream: null,
     fallback_host_header: null,
     request_headers: {},
@@ -78,7 +80,7 @@ function importedHost(needsReview: boolean) {
     source: "npm-import",
     npm_id: 1,
     npm_kind: "proxy",
-    npm_advanced_config: "proxy_buffers 8 16k;",
+    npm_advanced_config: "proxy_read_timeout 3600s; proxy_send_timeout 3600s;",
     needs_review: needsReview,
     review_reasons: needsReview ? ["advanced_config not translated"] : [],
     created_at: "2026-12-04 00:00:00",
@@ -181,7 +183,7 @@ test.describe("Import from NPM", () => {
     const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
     await expect(row.getByTestId("badge-needs-review")).toBeVisible({ timeout: 15000 });
     await row.getByRole("button", { name: "Edit x.example.com" }).click();
-    await expect(page.getByTestId("npm-advanced-config")).toContainText("proxy_buffers 8 16k;", { timeout: 15000 });
+    await expect(page.getByTestId("npm-advanced-config")).toContainText("proxy_read_timeout 3600s;", { timeout: 15000 });
     await page.locator("#needs-review").click();
     await page.getByRole("button", { name: "Update" }).click();
     await page.getByRole("button", { name: "Save & push" }).click();
@@ -189,6 +191,8 @@ test.describe("Import from NPM", () => {
     expect(putBodies[0].needs_review).toBe(false);
     // The full definition is sent (PUT replaces), not just the edited fields.
     expect(putBodies[0].tags).toEqual(["npm"]);
+    expect(putBodies[0].upstream_read_timeout_ms).toBe(3600000);
+    expect(putBodies[0].upstream_write_timeout_ms).toBe(3600000);
     await openCaddy(page);
     await expect(
       page.getByTestId("host-row").filter({ hasText: "x.example.com" }).getByTestId("badge-needs-review"),

@@ -1,4 +1,4 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login } from "../../e2e/fixtures";
 
 test.describe("Deep linking — URL hash activates correct tab", () => {
   test.beforeEach(async ({ page }) => {

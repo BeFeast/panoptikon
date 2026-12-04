@@ -1,0 +1,118 @@
+import {
+  Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive,
+  Gauge, Globe, LayoutDashboard, Lock, MonitorSmartphone, Network, Router,
+  ScrollText, Search, Server, Settings, Share2, Shield, Workflow,
+  type LucideIcon,
+} from "lucide-react";
+
+export const LAB_SETTINGS_ROUTE = "/settings/advanced";
+
+export const navGroups = [
+  { key: "overview", label: "Overview" },
+  { key: "gateway", label: "Gateway" },
+  { key: "ingress", label: "Ingress" },
+  { key: "wifi", label: "Wi-Fi" },
+  { key: "network", label: "Network" },
+  { key: "fleet", label: "Fleet" },
+  { key: "lab", label: "Lab" },
+  { key: "settings", label: "Settings" },
+] as const;
+
+type NavGroup = (typeof navGroups)[number]["key"];
+type Backend = "controller" | "gateway" | "caddy" | "npm" | "cloudflare" | "xiaomi" | "mikrotik" | "pfsense" | "netflow" | "unbound" | "tailscale";
+type DashboardTile = "gateway" | "devices" | "agents" | "alerts";
+
+export interface Module {
+  id: string;
+  title: string;
+  route: `/${string}`;
+  icon: LucideIcon;
+  backend: Backend;
+  dashboardTile?: DashboardTile;
+  menu?: false;
+  exact?: boolean;
+  capability?: "gateway" | `gateway:${string}`;
+}
+
+type ModuleEntry = Module & (
+  | { status: "current"; group: Exclude<NavGroup, "lab"> }
+  | { status: "lab"; group: "lab" }
+);
+
+export interface ModuleConfiguration {
+  ui_lab_enabled: boolean;
+  capabilities: string[];
+}
+
+export const modules: readonly ModuleEntry[] = [
+  { id: "dashboard", title: "Dashboard", route: "/dashboard", icon: LayoutDashboard, group: "overview", backend: "controller", status: "current" },
+  { id: "alerts", title: "Alerts", route: "/alerts", icon: Bell, group: "overview", backend: "controller", status: "current", dashboardTile: "alerts" },
+
+  // The Controller must advertise the capability when each Gateway route is shipped.
+  { id: "gateway", title: "Gateway", route: "/gateway", icon: Router, group: "gateway", backend: "gateway", status: "current", capability: "gateway", exact: true, dashboardTile: "gateway" },
+  { id: "gateway-dns", title: "DNS", route: "/gateway/dns", icon: Globe, group: "gateway", backend: "gateway", status: "current", capability: "gateway:dns" },
+  { id: "gateway-dhcp", title: "DHCP", route: "/gateway/dhcp", icon: Network, group: "gateway", backend: "gateway", status: "current", capability: "gateway:dhcp" },
+  { id: "gateway-port-forwards", title: "Port forwards", route: "/gateway/port-forwards", icon: ArrowRightLeft, group: "gateway", backend: "gateway", status: "current", capability: "gateway:port-forwards" },
+
+  { id: "caddy", title: "Caddy", route: "/caddy", icon: Server, group: "ingress", backend: "caddy", status: "current" },
+  { id: "certificates", title: "Certificates", route: "/certificates", icon: Shield, group: "ingress", backend: "controller", status: "current" },
+  { id: "cloudflare-tunnel", title: "Cloudflare tunnel", route: "/cloudflare-tunnel", icon: Cloud, group: "ingress", backend: "cloudflare", status: "current" },
+  { id: "npm", title: "NPM", route: "/npm", icon: Server, group: "ingress", backend: "npm", status: "current" },
+  { id: "mesh-health", title: "Mesh health", route: "/mesh/health", icon: Activity, group: "wifi", backend: "xiaomi", status: "current" },
+  { id: "mesh", title: "Mesh topology", route: "/mesh", icon: Network, group: "wifi", backend: "xiaomi", status: "current", exact: true },
+  { id: "xiaomi", title: "Xiaomi", route: "/router/xiaomi", icon: Router, group: "wifi", backend: "xiaomi", status: "current", menu: false },
+
+  { id: "devices", title: "Devices", route: "/devices", icon: MonitorSmartphone, group: "network", backend: "controller", status: "current", dashboardTile: "devices" },
+  { id: "assets", title: "Assets", route: "/assets", icon: Box, group: "network", backend: "controller", status: "current" },
+  { id: "topology", title: "Topology", route: "/topology", icon: Network, group: "network", backend: "controller", status: "current" },
+  { id: "agents", title: "Agents", route: "/agents", icon: Cpu, group: "fleet", backend: "controller", status: "current", dashboardTile: "agents" },
+  { id: "ssh-hosts", title: "SSH hosts", route: "/ssh-hosts", icon: Workflow, group: "fleet", backend: "controller", status: "current" },
+
+  { id: "router", title: "Lab router", route: "/router", icon: Router, group: "lab", backend: "controller", status: "lab", menu: false, exact: true },
+  { id: "mikrotik", title: "MikroTik", route: "/router/mikrotik", icon: Router, group: "lab", backend: "mikrotik", status: "lab" },
+  { id: "pfsense", title: "pfSense", route: "/router/pfsense", icon: Shield, group: "lab", backend: "pfsense", status: "lab" },
+  { id: "qos", title: "QoS", route: "/qos", icon: Gauge, group: "lab", backend: "mikrotik", status: "lab" },
+  { id: "nat", title: "NAT", route: "/nat", icon: ArrowRightLeft, group: "lab", backend: "mikrotik", status: "lab" },
+  { id: "vpn", title: "VPN status", route: "/vpn-status", icon: Shield, group: "lab", backend: "mikrotik", status: "lab" },
+  { id: "ddns", title: "DDNS", route: "/ddns", icon: Globe, group: "lab", backend: "mikrotik", status: "lab" },
+  { id: "traffic", title: "Traffic", route: "/traffic", icon: Activity, group: "lab", backend: "netflow", status: "lab" },
+  { id: "services", title: "Services", route: "/services", icon: Share2, group: "lab", backend: "mikrotik", status: "lab" },
+  { id: "dns-logs", title: "DNS logs", route: "/dns-logs", icon: ScrollText, group: "lab", backend: "controller", status: "lab" },
+  { id: "dns-queries", title: "DNS queries", route: "/dns-queries", icon: Search, group: "lab", backend: "controller", status: "lab" },
+  { id: "audit-log", title: "Audit log", route: "/audit-log", icon: ScrollText, group: "lab", backend: "controller", status: "lab" },
+
+  { id: "mikrotik-settings", title: "MikroTik settings", route: "/settings/router", icon: Router, group: "lab", backend: "mikrotik", status: "lab", menu: false },
+  { id: "pfsense-settings", title: "pfSense settings", route: "/settings/pfsense", icon: Shield, group: "lab", backend: "pfsense", status: "lab", menu: false },
+  { id: "dns-settings", title: "Controller DNS resolver", route: "/settings/dns", icon: Globe, group: "lab", backend: "unbound", status: "lab", menu: false },
+  { id: "dns-security", title: "DNS security", route: "/settings/dns-security", icon: Lock, group: "lab", backend: "unbound", status: "lab", menu: false },
+  { id: "dns-blocklists", title: "DNS blocklists", route: "/settings/dns-blocklists", icon: Shield, group: "lab", backend: "unbound", status: "lab", menu: false },
+  { id: "audit-settings", title: "Audit log", route: "/settings/audit-log", icon: ScrollText, group: "lab", backend: "controller", status: "lab", menu: false },
+  { id: "config-backup", title: "Config backup", route: "/settings/config-backup", icon: FileArchive, group: "lab", backend: "controller", status: "lab", menu: false },
+  { id: "tailscale", title: "Tailscale", route: "/settings/tailscale", icon: Cable, group: "lab", backend: "tailscale", status: "lab", menu: false },
+  { id: "settings", title: "Settings", route: "/settings", icon: Settings, group: "settings", backend: "controller", status: "current" },
+];
+
+export function isModuleActive(path: string, entry: Module): boolean {
+  const pathname = path.replace(/\/$/, "");
+  return pathname === entry.route || (!entry.exact && pathname.startsWith(`${entry.route}/`));
+}
+
+export function moduleForPath(pathname: string): ModuleEntry | undefined {
+  return modules.find((entry) => entry.route === pathname.replace(/\/$/, ""))
+    ?? modules.find((entry) => isModuleActive(pathname, entry));
+}
+
+export function moduleAvailability(entry: ModuleEntry, configuration: ModuleConfiguration | null) {
+  if (entry.status === "lab" && !configuration?.ui_lab_enabled) return "lab-disabled";
+  if (entry.capability && !configuration?.capabilities.includes(entry.capability)) return "unconfigured";
+  return "available";
+}
+
+export function getNavigation(configuration: ModuleConfiguration | null) {
+  return navGroups.map((group) => ({
+    ...group,
+    items: modules.filter((entry) =>
+      entry.group === group.key && entry.menu !== false && moduleAvailability(entry, configuration) === "available",
+    ),
+  })).filter(({ items }) => items.length > 0);
+}

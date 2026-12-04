@@ -39,6 +39,11 @@ pub struct LimitQuery {
     pub limit: Option<i64>,
 }
 
+#[derive(Deserialize)]
+pub struct StatsQuery {
+    include_legacy_router: Option<bool>,
+}
+
 /// Read a single setting value from the DB.
 async fn get_setting(state: &AppState, key: &str) -> Option<String> {
     sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
@@ -168,7 +173,11 @@ async fn active_router(state: &AppState) -> (&'static str, Option<bool>) {
 /// Fetches all dashboard data concurrently so the response is never blocked
 /// by a slow or offline router.  DB queries and router connectivity check
 /// run in parallel via `tokio::join!`.
-pub async fn stats(State(state): State<AppState>) -> Json<DashboardStats> {
+pub async fn stats(
+    State(state): State<AppState>,
+    Query(query): Query<StatsQuery>,
+) -> Json<DashboardStats> {
+    let include_legacy_router = query.include_legacy_router.unwrap_or(true);
     // Phase 1: run DB counts and the router check concurrently.
     let (
         devices_online,
@@ -212,7 +221,13 @@ pub async fn stats(State(state): State<AppState>) -> Json<DashboardStats> {
                 .await
                 .unwrap_or(0)
         },
-        active_router(&state),
+        async {
+            if include_legacy_router {
+                active_router(&state).await
+            } else {
+                ("none", None)
+            }
+        },
     );
 
     let router_status = match ping_result {
@@ -222,7 +237,9 @@ pub async fn stats(State(state): State<AppState>) -> Json<DashboardStats> {
     };
 
     // Phase 2: WAN traffic lookup (fast DB query, depends on router_type).
-    let (wan_rx_bps, wan_tx_bps): (i64, i64) = if router_type != "none" {
+    let (wan_rx_bps, wan_tx_bps): (i64, i64) = if !include_legacy_router {
+        (0, 0)
+    } else if router_type != "none" {
         sqlx::query_as(
             "SELECT COALESCE(rx_bps, 0), COALESCE(tx_bps, 0)
              FROM traffic_samples

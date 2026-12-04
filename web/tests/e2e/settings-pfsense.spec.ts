@@ -1,4 +1,4 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login } from "../../e2e/fixtures";
 
 test.describe("pfSense Settings — save / reload roundtrip", () => {
   test.beforeEach(async ({ page }) => {
