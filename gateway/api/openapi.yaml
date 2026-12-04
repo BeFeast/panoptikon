@@ -1,0 +1,1690 @@
+openapi: 3.1.0
+info:
+  title: Panoptikon Gateway API
+  version: 1.0.0
+  summary: Management API of a Panoptikon Gateway v0 host (`panoptikon-gw serve`).
+  description: |
+    Served by `panoptikon-gw serve` on the gateway itself. The Panoptikon
+    Controller is the only intended client; the web UI talks to the
+    Controller (`/api/v1/gateway/...`), which proxies to this API.
+
+    **Transport.** HTTPS with mutual TLS only. The server listens on one
+    configured LAN address (desired state `management.api`, default the LAN
+    address, port 8443) and nftables admits the port only from
+    `management.api.controller_ips`. The client must present a certificate
+    signed by the gateway API CA (`panoptikon-gw pki`); without one the TLS
+    handshake fails. A certificate whose subject CN is not in
+    `management.api.allowed_client_cns` gets `403 client_not_allowed` on
+    every request.
+
+    **Writes.** Every change of the desired state goes one way: validate →
+    render → `apply` with a confirm deadline (`confirm_timeout`, default 300 s,
+    10..1800). Without `POST /confirm` before the deadline the gateway
+    restores the previous files by itself. Only one transaction can be
+    pending: any write while one is pending gets `409 transaction_pending`.
+    `PUT /desired-state` and `POST /generations/{generation}/restore` need
+    `If-Match` with the current ETag (`428` without, `412` on mismatch). The
+    fine-grained endpoints (`/dns/...`, `/dhcp/...`, `/nat/...`) edit one part
+    of the current state server-side under the writer lock; `If-Match` is
+    optional there and checked when sent.
+
+    **Protected fields.** The API never changes `schema_version`, `source`,
+    `host` (NIC names, WAN monitor alert command), `management`, `wan.pppoe`,
+    `ddns` and `dns.custom_options` (unbound text rendered verbatim). A
+    write that changes one of them is refused with `422 protected_field`;
+    change them with the `panoptikon-gw apply-state` CLI on the gateway.
+
+    **Audit.** Every write (accepted or refused after authentication) is one
+    JSON line in `/var/lib/panoptikon-gw/audit.jsonl`: time, client CN
+    (`by`), optional `X-Panoptikon-Actor` (the Controller user), operation,
+    result and state diff.
+
+    Times are Unix epoch seconds unless stated otherwise. All error bodies
+    are `Error`.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: https://{gateway}:8443/api/v1
+    variables:
+      gateway:
+        default: gateway.example.test
+security:
+  - mutualTLS: []
+tags:
+  - name: status
+  - name: desired-state
+  - name: transactions
+  - name: dns
+  - name: dhcp
+  - name: nat
+  - name: live
+  - name: diagnostics
+  - name: services
+paths:
+  /status:
+    get:
+      tags: [status]
+      operationId: getStatus
+      summary: WAN, services, resources, generation and pending transaction.
+      responses:
+        '200':
+          description: Gateway status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /desired-state:
+    get:
+      tags: [desired-state]
+      operationId: getDesiredState
+      summary: The current (last confirmed) desired state.
+      responses:
+        '200':
+          description: Current desired state. `ETag` identifies it.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Panoptikon-Generation: { $ref: '#/components/headers/Generation' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DesiredState' }
+        '404':
+          description: No desired state on this gateway yet (bootstrap with `panoptikon-gw apply-state`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      tags: [desired-state]
+      operationId: putDesiredState
+      summary: Replace the desired state; applies with a confirm deadline.
+      parameters:
+        - $ref: '#/components/parameters/IfMatchRequired'
+        - $ref: '#/components/parameters/ConfirmTimeout'
+        - $ref: '#/components/parameters/Actor'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DesiredState' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /dry-run:
+    post:
+      tags: [desired-state]
+      operationId: dryRun
+      summary: Validate and render a desired state; nothing is applied.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DesiredState' }
+      responses:
+        '200':
+          description: Validation result and the diff against the current state and installed files.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DryRunResult' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /confirm:
+    post:
+      tags: [transactions]
+      operationId: confirm
+      summary: Keep the pending transaction.
+      parameters:
+        - $ref: '#/components/parameters/Actor'
+      responses:
+        '200':
+          description: Confirmed; its generation is now current.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionOutcome' }
+        '409':
+          description: No pending transaction, or it was already rolled back.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /rollback:
+    post:
+      tags: [transactions]
+      operationId: rollback
+      summary: Roll the pending transaction back now.
+      parameters:
+        - $ref: '#/components/parameters/Actor'
+      responses:
+        '200':
+          description: Previous files restored and services reloaded.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionOutcome' }
+        '409':
+          description: No pending transaction, or it was already confirmed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /transactions:
+    get:
+      tags: [transactions]
+      operationId: listTransactions
+      summary: Generation history (newest first) and the pending transaction.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        '200':
+          description: History.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionList' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /generations/{generation}:
+    get:
+      tags: [transactions]
+      operationId: getGeneration
+      summary: The desired state of one generation.
+      parameters:
+        - $ref: '#/components/parameters/GenerationPath'
+      responses:
+        '200':
+          description: Generation record and its state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [generation, state]
+                properties:
+                  generation: { $ref: '#/components/schemas/Generation' }
+                  state: { $ref: '#/components/schemas/DesiredState' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /generations/{generation}/restore:
+    post:
+      tags: [transactions]
+      operationId: restoreGeneration
+      summary: Apply an earlier generation again (new generation, confirm deadline).
+      parameters:
+        - $ref: '#/components/parameters/GenerationPath'
+        - $ref: '#/components/parameters/IfMatchRequired'
+        - $ref: '#/components/parameters/ConfirmTimeout'
+        - $ref: '#/components/parameters/Actor'
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /audit:
+    get:
+      tags: [transactions]
+      operationId: getAudit
+      summary: Last audit records, newest last.
+      parameters:
+        - name: lines
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 2000, default: 200 }
+      responses:
+        '200':
+          description: Audit records.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [records]
+                properties:
+                  records:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditRecord' }
+        default: { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------ DNS
+  /dns/hosts:
+    get:
+      tags: [dns]
+      operationId: listDnsHosts
+      summary: Host overrides (sorted by FQDN).
+      responses:
+        '200':
+          description: Host overrides.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/HostOverride' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [dns]
+      operationId: createDnsHost
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostOverride' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /dns/hosts/{fqdn}:
+    parameters:
+      - name: fqdn
+        in: path
+        required: true
+        description: FQDN of the override (`host.domain`, or the domain for an apex override).
+        schema: { type: string }
+    get:
+      tags: [dns]
+      operationId: getDnsHost
+      responses:
+        '200':
+          description: The override.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HostOverride' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [dns]
+      operationId: replaceDnsHost
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostOverride' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [dns]
+      operationId: deleteDnsHost
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /dns/zones:
+    get:
+      tags: [dns]
+      operationId: listDnsZones
+      summary: Structured local zones (redirect, carve-out, single name).
+      description: |
+        Zones managed by the API (`dns.zones`). Local zones written in the
+        unbound custom options are read-only here and listed under
+        `custom_options` (they cannot be edited through the API).
+      responses:
+        '200':
+          description: Zones.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zones, custom_options]
+                properties:
+                  zones:
+                    type: array
+                    items: { $ref: '#/components/schemas/DnsZone' }
+                  custom_options:
+                    type: array
+                    description: Local zones from `dns.custom_options` (read-only).
+                    items: { $ref: '#/components/schemas/LocalZone' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [dns]
+      operationId: createDnsZone
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DnsZone' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /dns/zones/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: Zone name without the trailing dot.
+        schema: { type: string }
+    put:
+      tags: [dns]
+      operationId: replaceDnsZone
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DnsZone' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [dns]
+      operationId: deleteDnsZone
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /dns/domain-overrides:
+    get:
+      tags: [dns]
+      operationId: listDomainOverrides
+      responses:
+        '200':
+          description: Domain overrides (sorted by domain).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/DomainOverride' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [dns]
+      operationId: createDomainOverride
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DomainOverride' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /dns/domain-overrides/{domain}:
+    parameters:
+      - name: domain
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [dns]
+      operationId: replaceDomainOverride
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DomainOverride' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [dns]
+      operationId: deleteDomainOverride
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /dns/settings:
+    get:
+      tags: [dns]
+      operationId: getDnsSettings
+      responses:
+        '200':
+          description: Resolver settings.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DnsSettings' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      tags: [dns]
+      operationId: putDnsSettings
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DnsSettings' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------ DHCP
+  /dhcp/scope:
+    get:
+      tags: [dhcp]
+      operationId: getDhcpScope
+      responses:
+        '200':
+          description: DHCP scope (without reservations).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DhcpScope' }
+        '404':
+          description: DHCP is not enabled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    put:
+      tags: [dhcp]
+      operationId: putDhcpScope
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DhcpScope' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /dhcp/reservations:
+    get:
+      tags: [dhcp]
+      operationId: listDhcpReservations
+      responses:
+        '200':
+          description: Reservations (sorted by IP).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Reservation' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [dhcp]
+      operationId: createDhcpReservation
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Reservation' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /dhcp/reservations/{mac}:
+    parameters:
+      - name: mac
+        in: path
+        required: true
+        description: MAC address (any case, `:` or `-` separated).
+        schema: { type: string }
+    put:
+      tags: [dhcp]
+      operationId: replaceDhcpReservation
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Reservation' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [dhcp]
+      operationId: deleteDhcpReservation
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /dhcp/leases:
+    get:
+      tags: [live, dhcp]
+      operationId: listDhcpLeases
+      summary: Current dnsmasq leases with online state from the ARP table.
+      responses:
+        '200':
+          description: Leases.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [leases]
+                properties:
+                  leases:
+                    type: array
+                    items: { $ref: '#/components/schemas/Lease' }
+        default: { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------ NAT
+  /nat/forwards:
+    get:
+      tags: [nat]
+      operationId: listPortForwards
+      responses:
+        '200':
+          description: Port forwards (sorted by external port, protocol).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PortForward' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [nat]
+      operationId: createPortForward
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PortForward' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /nat/forwards/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: '`<protocol>-<external_port>`, protocol `tcp`, `udp` or `tcpudp` (e.g. `tcp-443`).'
+        schema: { type: string, pattern: '^(tcp|udp|tcpudp)-[0-9]{1,5}$' }
+    put:
+      tags: [nat]
+      operationId: replacePortForward
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PortForward' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [nat]
+      operationId: deletePortForward
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /nat/outbound:
+    get:
+      tags: [nat]
+      operationId: getOutboundNat
+      responses:
+        '200':
+          description: Outbound NAT mode and mappings (in rule order).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OutboundNat' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      tags: [nat]
+      operationId: putOutboundNat
+      summary: Replace mode and all mappings.
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OutboundNat' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [nat]
+      operationId: appendOutboundMapping
+      summary: Append one mapping (evaluated after the existing ones).
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OutboundMapping' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+  /nat/outbound/{index}:
+    parameters:
+      - name: index
+        in: path
+        required: true
+        description: Zero-based position in `mappings`.
+        schema: { type: integer, minimum: 0 }
+    put:
+      tags: [nat]
+      operationId: replaceOutboundMapping
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OutboundMapping' }
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [nat]
+      operationId: deleteOutboundMapping
+      parameters: [ { $ref: '#/components/parameters/IfMatchOptional' }, { $ref: '#/components/parameters/ConfirmTimeout' }, { $ref: '#/components/parameters/Actor' } ]
+      responses:
+        '200': { $ref: '#/components/responses/NoChange' }
+        '202': { $ref: '#/components/responses/Applied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        default: { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------ live data
+  /firewall/ruleset:
+    get:
+      tags: [live]
+      operationId: getRuleset
+      summary: The loaded nftables ruleset (`nft -j list ruleset`).
+      responses:
+        '200':
+          description: libnftables JSON, unchanged.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ruleset]
+                properties:
+                  ruleset:
+                    type: object
+                    description: Output of `nft -j list ruleset` (has a `nftables` array).
+        default: { $ref: '#/components/responses/Error' }
+  /conntrack:
+    get:
+      tags: [live]
+      operationId: getConntrack
+      summary: Connection tracking summary and top talkers.
+      parameters:
+        - name: top
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 10 }
+      responses:
+        '200':
+          description: Summary.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Conntrack' }
+        default: { $ref: '#/components/responses/Error' }
+  /arp:
+    get:
+      tags: [live]
+      operationId: getArp
+      responses:
+        '200':
+          description: Kernel ARP table (`/proc/net/arp`).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/ArpEntry' }
+        default: { $ref: '#/components/responses/Error' }
+  /ddns:
+    get:
+      tags: [live]
+      operationId: getDdns
+      summary: DDNS records compared with the WAN address, and the last updater runs.
+      responses:
+        '200':
+          description: DDNS status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DdnsStatus' }
+        default: { $ref: '#/components/responses/Error' }
+  /ddns/update:
+    post:
+      tags: [live]
+      operationId: updateDdns
+      summary: Run the forced DDNS update now (`panoptikon-gw-ddns-force.service`).
+      parameters:
+        - $ref: '#/components/parameters/Actor'
+      responses:
+        '200':
+          description: The updater finished.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommandResult' }
+        '404':
+          description: No DDNS record is configured.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /logs:
+    get:
+      tags: [live]
+      operationId: getLogs
+      summary: Journal lines of one allow-listed unit, or firewall drops.
+      parameters:
+        - name: unit
+          in: query
+          required: true
+          schema:
+            type: string
+            enum:
+              - ppp@wan
+              - dnsmasq
+              - unbound
+              - nftables
+              - chrony
+              - systemd-resolved
+              - panoptikon-gw-api
+              - panoptikon-gw-wan-monitor
+              - panoptikon-gw-ddns
+              - panoptikon-gw-ddns-force
+              - panoptikon-gw-apply
+              - firewall
+          description: |
+            `firewall` = kernel lines with the `pgw-drop ` prefix (rate-limited
+            log of dropped WAN input/forward traffic, desired state
+            `firewall.log_drops`). `panoptikon-gw-apply` = all transient
+            apply watcher/deadline units.
+        - name: since
+          in: query
+          schema: { type: string, pattern: '^([0-9]{1,6}(s|m|min|h|d)|@[0-9]{1,12})$' }
+          description: 'Relative age (`30min`, `2h`, `1d`) or `@<epoch seconds>`. Default: no limit.'
+        - name: lines
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 2000, default: 200 }
+      responses:
+        '200':
+          description: Lines, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [unit, lines]
+                properties:
+                  unit: { type: string }
+                  lines:
+                    type: array
+                    items: { $ref: '#/components/schemas/LogLine' }
+        default: { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------ diagnostics
+  /diag/ping:
+    post:
+      tags: [diagnostics]
+      operationId: diagPing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [host]
+              properties:
+                host: { $ref: '#/components/schemas/DiagHost' }
+                count: { type: integer, minimum: 1, maximum: 10, default: 4 }
+      responses:
+        '200':
+          description: Output of `ping -n -c COUNT -W 2 HOST` (20 s limit).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommandResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /diag/traceroute:
+    post:
+      tags: [diagnostics]
+      operationId: diagTraceroute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [host]
+              properties:
+                host: { $ref: '#/components/schemas/DiagHost' }
+                max_hops: { type: integer, minimum: 1, maximum: 30, default: 20 }
+      responses:
+        '200':
+          description: Output of `traceroute -n -q 1 -w 2 -m MAX_HOPS HOST` (60 s limit).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommandResult' }
+        default: { $ref: '#/components/responses/Error' }
+  /diag/dns:
+    post:
+      tags: [diagnostics]
+      operationId: diagDns
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, description: 'DNS name, or an IPv4 address for a PTR lookup.' }
+                type: { type: string, enum: [A, AAAA, CNAME, MX, NS, PTR, SOA, TXT], default: A }
+                server:
+                  type: string
+                  description: '`local` (the gateway''s unbound, default) or an IPv4 address.'
+                  default: local
+      responses:
+        '200':
+          description: One UDP query (3 s limit), parsed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DnsAnswer' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /services/{name}/restart:
+    post:
+      tags: [services]
+      operationId: restartService
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [unbound, dnsmasq, chrony, ppp@wan, systemd-resolved]
+          description: '`ppp@wan` drops the WAN session for a few seconds. nftables is not restartable here (use an apply).'
+        - $ref: '#/components/parameters/Actor'
+      responses:
+        '200':
+          description: '`systemctl restart` finished.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommandResult' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+
+components:
+  securitySchemes:
+    mutualTLS:
+      type: mutualTLS
+      description: Client certificate signed by the gateway API CA; subject CN in `management.api.allowed_client_cns`.
+
+
+  headers:
+    ETag:
+      description: Strong ETag of the current desired state (`"<sha256 of canonical JSON>"`).
+      schema: { type: string }
+    Generation:
+      description: Generation number of the current desired state.
+      schema: { type: integer }
+
+  parameters:
+    IfMatchRequired:
+      name: If-Match
+      in: header
+      required: true
+      description: ETag of the state the change was made against.
+      schema: { type: string }
+    IfMatchOptional:
+      name: If-Match
+      in: header
+      required: false
+      description: When sent, must equal the current ETag (`412` otherwise).
+      schema: { type: string }
+    ConfirmTimeout:
+      name: confirm_timeout
+      in: query
+      description: Seconds until automatic rollback without `POST /confirm`.
+      schema: { type: integer, minimum: 10, maximum: 1800, default: 300 }
+    Actor:
+      name: X-Panoptikon-Actor
+      in: header
+      required: false
+      description: Controller user on whose behalf the call is made; recorded in the audit log next to the client CN. Informational only.
+      schema: { type: string, maxLength: 128 }
+    GenerationPath:
+      name: generation
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+
+  responses:
+    Applied:
+      description: Installed; waiting for `POST /confirm` until `transaction.deadline`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApplyResult' }
+    NoChange:
+      description: The rendered files did not change; recorded as a new current generation without a transaction (`status` `no_change`), or nothing at all when the state is identical (`status` `unchanged`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApplyResult' }
+    Conflict:
+      description: '`transaction_pending`: another transaction waits for confirm or rollback.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionFailed:
+      description: '`etag_mismatch`: the state changed since the client read it.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionRequired:
+      description: '`if_match_required`.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Invalid:
+      description: '`invalid_state` (validation errors in `details`) or `protected_field`.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: '`not_found`.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Error:
+      description: |
+        Error. Codes: `bad_request` 400, `client_not_allowed` 403,
+        `not_found` 404, `transaction_pending` / `no_pending_transaction` /
+        `transaction_decided` 409, `etag_mismatch` 412, `invalid_state` /
+        `protected_field` 422, `if_match_required` 428, `helper_failed` 502,
+        `timeout` 504, `internal` 500.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string, description: Stable machine-readable code. }
+        message: { type: string }
+        details:
+          type: array
+          items: { type: string }
+          description: Validation errors, protected field paths, ...
+
+    # ---------------------------------------------------- transactions
+    PendingTransaction:
+      type: object
+      required: [id, generation, created, deadline, by, source]
+      properties:
+        id: { type: string, description: apply transaction id. }
+        generation: { type: integer }
+        created: { type: integer }
+        deadline: { type: integer, description: Rollback time without confirm. }
+        by: { type: string, description: 'Client certificate CN, or `cli:<user>`.' }
+        actor: { type: [string, 'null'] }
+        source: { type: string, enum: [api, cli, restore] }
+    ApplyResult:
+      type: object
+      required: [status, generation, etag, state_diff, files_changed, warnings]
+      properties:
+        status:
+          type: string
+          enum: [pending, no_change, unchanged]
+          description: '`pending` = installed, confirm before the deadline; `no_change` = new generation, rendered files identical; `unchanged` = same state as the current one, nothing recorded.'
+        generation: { type: integer, description: Generation the change becomes on confirm. }
+        etag: { type: string, description: ETag of the new state (current after confirm). }
+        transaction:
+          oneOf:
+            - $ref: '#/components/schemas/PendingTransaction'
+            - type: 'null'
+        state_diff: { type: string, description: '`panoptikon-gw diff` text, empty when equal.' }
+        files_changed:
+          type: array
+          items: { type: string }
+        rendered_diff: { type: string, description: Unified diff of the changed rendered files against the installed ones (cut at 256 KiB). }
+        warnings:
+          type: array
+          items: { type: string }
+    DryRunResult:
+      type: object
+      required: [valid, errors, warnings, protected_fields, state_diff, files_changed]
+      properties:
+        valid: { type: boolean }
+        errors: { type: array, items: { type: string } }
+        warnings: { type: array, items: { type: string } }
+        protected_fields:
+          type: array
+          items: { type: string }
+          description: Protected paths the state changes (an apply would be refused).
+        state_diff: { type: string }
+        files_changed: { type: array, items: { type: string } }
+        rendered_diff: { type: string }
+    TransactionOutcome:
+      type: object
+      required: [transaction_id, generation, status]
+      properties:
+        transaction_id: { type: string }
+        generation: { type: integer }
+        status: { type: string, enum: [confirmed, rolled_back] }
+        message: { type: string }
+    Generation:
+      type: object
+      required: [generation, created, by, source, status, current]
+      properties:
+        generation: { type: integer }
+        created: { type: integer }
+        by: { type: string }
+        actor: { type: [string, 'null'] }
+        source: { type: string, enum: [api, cli, restore] }
+        restored_from: { type: [integer, 'null'] }
+        transaction_id: { type: [string, 'null'] }
+        deadline: { type: [integer, 'null'] }
+        status:
+          type: string
+          enum: [pending, confirmed, no_change, rolled_back, failed]
+        current: { type: boolean }
+        etag: { type: string }
+        summary: { type: string, description: First lines of the state diff against the previous generation. }
+    TransactionList:
+      type: object
+      required: [current_generation, generations]
+      properties:
+        current_generation: { type: [integer, 'null'] }
+        etag: { type: [string, 'null'] }
+        pending:
+          oneOf:
+            - $ref: '#/components/schemas/PendingTransaction'
+            - type: 'null'
+        generations:
+          type: array
+          items: { $ref: '#/components/schemas/Generation' }
+    AuditRecord:
+      type: object
+      required: [time, by, op, result]
+      properties:
+        time: { type: integer }
+        by: { type: string }
+        actor: { type: [string, 'null'] }
+        op: { type: string, description: 'e.g. `put_desired_state`, `dns_hosts.create`, `confirm`, `service.restart`.' }
+        target: { type: [string, 'null'] }
+        result: { type: string, description: '`ok`, `pending`, `no_change` or an error code.' }
+        generation: { type: [integer, 'null'] }
+        transaction_id: { type: [string, 'null'] }
+        diff: { type: [string, 'null'] }
+
+    # ---------------------------------------------------- status
+    Status:
+      type: object
+      required: [hostname, version, time, uptime_secs, wan, services, system, generation]
+      properties:
+        hostname: { type: string }
+        version: { type: string, description: panoptikon-gw version. }
+        time: { type: integer }
+        uptime_secs: { type: integer }
+        wan:
+          type: object
+          required: [ifname, unit_state, link_up]
+          properties:
+            ifname: { type: string, example: ppp0 }
+            unit_state: { type: string, description: '`systemctl is-active ppp@wan`.' }
+            link_up: { type: boolean }
+            ipv4: { type: [string, 'null'] }
+            peer: { type: [string, 'null'] }
+            rx_bytes: { type: [integer, 'null'] }
+            tx_bytes: { type: [integer, 'null'] }
+            monitor:
+              type: [object, 'null']
+              description: Content of `/var/lib/panoptikon-gw/wan-monitor.json` (state, loss, rtt, targets, changed).
+        services:
+          type: array
+          items:
+            type: object
+            required: [name, active_state]
+            properties:
+              name: { type: string }
+              active_state: { type: string }
+        system:
+          type: object
+          properties:
+            load: { type: array, items: { type: number }, minItems: 3, maxItems: 3 }
+            cpu_count: { type: integer }
+            cpu_percent: { type: [number, 'null'], description: Busy share over a 200 ms sample. }
+            mem_total_bytes: { type: integer }
+            mem_available_bytes: { type: integer }
+            disk_total_bytes: { type: integer }
+            disk_available_bytes: { type: integer }
+        generation:
+          type: object
+          properties:
+            current: { type: [integer, 'null'] }
+            etag: { type: [string, 'null'] }
+        pending:
+          oneOf:
+            - $ref: '#/components/schemas/PendingTransaction'
+            - type: 'null'
+
+    # ---------------------------------------------------- live
+    Lease:
+      type: object
+      required: [ip, mac, expires, online, reserved]
+      properties:
+        ip: { type: string }
+        mac: { type: string }
+        hostname: { type: [string, 'null'] }
+        client_id: { type: [string, 'null'] }
+        expires: { type: integer, description: Epoch seconds; 0 = infinite. }
+        online: { type: boolean, description: Complete ARP entry with the same MAC on the LAN. }
+        reserved: { type: boolean, description: A DHCP reservation exists for this MAC. }
+    ArpEntry:
+      type: object
+      required: [ip, mac, device, complete]
+      properties:
+        ip: { type: string }
+        mac: { type: string }
+        device: { type: string }
+        complete: { type: boolean }
+    Conntrack:
+      type: object
+      required: [count, max]
+      properties:
+        count: { type: integer }
+        max: { type: integer }
+        by_protocol:
+          type: object
+          additionalProperties: { type: integer }
+        by_state:
+          type: object
+          additionalProperties: { type: integer }
+        top_sources:
+          type: array
+          items: { $ref: '#/components/schemas/Talker' }
+        top_destinations:
+          type: array
+          items: { $ref: '#/components/schemas/Talker' }
+    Talker:
+      type: object
+      required: [ip, connections]
+      properties:
+        ip: { type: string }
+        connections: { type: integer }
+    DdnsStatus:
+      type: object
+      required: [wan_ipv4, records, runs]
+      properties:
+        wan_ipv4: { type: [string, 'null'] }
+        records:
+          type: array
+          items:
+            type: object
+            required: [name, provider, proxied, ttl]
+            properties:
+              name: { type: string }
+              provider: { type: string }
+              proxied: { type: boolean }
+              ttl: { type: integer }
+              resolved: { type: [string, 'null'], description: A record seen by a public resolver (1.1.1.1). }
+              in_sync: { type: [boolean, 'null'], description: null when the record is proxied or could not be resolved. }
+        runs:
+          type: array
+          items: { $ref: '#/components/schemas/UnitRun' }
+    UnitRun:
+      type: object
+      required: [unit]
+      properties:
+        unit: { type: string }
+        active_state: { type: [string, 'null'] }
+        result: { type: [string, 'null'] }
+        exit_status: { type: [integer, 'null'] }
+        last_start: { type: [string, 'null'], description: systemd timestamp text. }
+        last_exit: { type: [string, 'null'] }
+    LogLine:
+      type: object
+      required: [time_us, message]
+      properties:
+        time_us: { type: integer, description: Realtime timestamp in microseconds. }
+        unit: { type: [string, 'null'] }
+        priority: { type: [integer, 'null'] }
+        message: { type: string }
+    CommandResult:
+      type: object
+      required: [command, exit_code, timed_out, output]
+      properties:
+        command: { type: array, items: { type: string } }
+        exit_code: { type: [integer, 'null'] }
+        timed_out: { type: boolean }
+        output: { type: string, description: 'stdout and stderr, cut at 64 KiB.' }
+    DiagHost:
+      type: string
+      description: IPv4 address or DNS name (letters, digits, `-`, `.`; no leading `-`).
+      maxLength: 253
+    DnsAnswer:
+      type: object
+      required: [server, name, type, rcode, answers, elapsed_ms]
+      properties:
+        server: { type: string }
+        name: { type: string }
+        type: { type: string }
+        rcode: { type: string, description: 'NOERROR, NXDOMAIN, SERVFAIL, ...' }
+        authoritative: { type: boolean }
+        truncated: { type: boolean }
+        answers:
+          type: array
+          items:
+            type: object
+            required: [name, type, ttl, data]
+            properties:
+              name: { type: string }
+              type: { type: string }
+              ttl: { type: integer }
+              data: { type: string }
+        elapsed_ms: { type: integer }
+
+    # ---------------------------------------------------- desired state parts
+    DnsSettings:
+      type: object
+      additionalProperties: false
+      description: Resolver flags and upstreams of `dns` (no lists of names).
+      required: [dnssec, hide_identity, hide_version, harden_dnssec_stripped, forwarding, forward_tls_upstream, register_dhcp, register_dhcp_static, register_system_host, rebind_protection, system_domain_local_zone_type, upstream_servers]
+      properties:
+        dnssec: { type: boolean }
+        hide_identity: { type: boolean }
+        hide_version: { type: boolean }
+        harden_dnssec_stripped: { type: boolean }
+        forwarding: { type: boolean }
+        forward_tls_upstream: { type: boolean }
+        register_dhcp: { type: boolean }
+        register_dhcp_static: { type: boolean }
+        register_system_host: { type: boolean }
+        rebind_protection: { type: boolean }
+        system_domain_local_zone_type: { type: string }
+        upstream_servers: { type: array, items: { type: string, format: ipv4 } }
+    DhcpScope:
+      type: object
+      additionalProperties: false
+      required: [range_start, range_end, default_lease_secs, gateway, dns_servers, domain]
+      properties:
+        range_start: { type: string, format: ipv4 }
+        range_end: { type: string, format: ipv4 }
+        default_lease_secs: { type: integer }
+        max_lease_secs: { type: [integer, 'null'] }
+        gateway: { type: string, format: ipv4 }
+        dns_servers: { type: array, items: { type: string, format: ipv4 } }
+        domain: { type: string }
+    OutboundNat:
+      type: object
+      additionalProperties: false
+      required: [outbound_mode, mappings]
+      properties:
+        outbound_mode: { type: string, enum: [automatic, hybrid] }
+        mappings:
+          type: array
+          items: { $ref: '#/components/schemas/OutboundMapping' }
+
+    # ---------------------------------------------------- desired state
+    DesiredState:
+      type: object
+      additionalProperties: false
+      description: |
+        Gateway desired state, schema version 1 (`gateway/src/model.rs` is
+        the source of truth). Lists are sorted by the server.
+      required: [schema_version, source, system, wan, lan, firewall, dhcp, dns, nat, ddns]
+      properties:
+        schema_version: { type: integer, const: 1 }
+        host: { $ref: '#/components/schemas/Host' }
+        source: { $ref: '#/components/schemas/Source' }
+        system:
+          type: object
+          additionalProperties: false
+          required: [hostname, domain]
+          properties:
+            hostname: { type: string }
+            domain: { type: string }
+        wan: { $ref: '#/components/schemas/Wan' }
+        lan:
+          type: object
+          additionalProperties: false
+          required: [pfsense_nic, address, prefix]
+          properties:
+            pfsense_nic: { type: string }
+            address: { type: string, format: ipv4 }
+            prefix: { type: integer, minimum: 0, maximum: 32 }
+        firewall:
+          type: object
+          additionalProperties: false
+          required: [lan_to_wan_allowed]
+          properties:
+            lan_to_wan_allowed: { type: boolean }
+            log_drops:
+              type: boolean
+              default: true
+              description: Rate-limited `log prefix "pgw-drop "` before the WAN input and forward drops.
+        dhcp:
+          oneOf:
+            - $ref: '#/components/schemas/Dhcp'
+            - type: 'null'
+        dns: { $ref: '#/components/schemas/Dns' }
+        nat: { $ref: '#/components/schemas/Nat' }
+        ddns:
+          type: array
+          items: { $ref: '#/components/schemas/Ddns' }
+        management: { $ref: '#/components/schemas/Management' }
+    Host:
+      type: object
+      additionalProperties: false
+      properties:
+        interfaces:
+          type: object
+          additionalProperties: false
+          properties:
+            wan_nic: { type: string, default: ens18 }
+            lan_nic: { type: string, default: ens19 }
+        wan_monitor:
+          type: object
+          additionalProperties: false
+          properties:
+            alert_command: { type: [string, 'null'] }
+            secondary_ip: { type: [string, 'null'], format: ipv4 }
+            consecutive: { type: [integer, 'null'], minimum: 1, maximum: 10 }
+    Source:
+      type: object
+      additionalProperties: false
+      required: [kind, pfsense_config_version, config_sha256, api_cross_checked, warnings]
+      properties:
+        kind: { type: string }
+        pfsense_config_version: { type: string }
+        config_sha256: { type: string }
+        api_cross_checked: { type: array, items: { type: string } }
+        warnings: { type: array, items: { type: string } }
+    Wan:
+      type: object
+      additionalProperties: false
+      required: [pfsense_nic, ppp_ifname, pppoe, mtu, mss_clamp, block_private, block_bogons, monitor]
+      properties:
+        pfsense_nic: { type: string }
+        ppp_ifname: { type: string }
+        pppoe:
+          type: object
+          additionalProperties: false
+          required: [username_ref, password_ref, service_name]
+          properties:
+            username_ref: { type: string }
+            password_ref: { type: string }
+            service_name: { type: [string, 'null'] }
+        mtu: { type: integer }
+        mss_clamp: { type: boolean }
+        block_private: { type: boolean }
+        block_bogons: { type: boolean }
+        monitor:
+          type: object
+          additionalProperties: false
+          required: [ip, disabled]
+          properties:
+            ip: { type: [string, 'null'], format: ipv4 }
+            disabled: { type: boolean }
+    Dhcp:
+      allOf:
+        - $ref: '#/components/schemas/DhcpScope'
+        - type: object
+          required: [reservations]
+          properties:
+            reservations:
+              type: array
+              items: { $ref: '#/components/schemas/Reservation' }
+    Reservation:
+      type: object
+      additionalProperties: false
+      required: [mac, ip]
+      properties:
+        mac: { type: string, description: 'Normalized to lowercase, colon separated.' }
+        ip: { type: string, format: ipv4 }
+        hostname: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
+        default_lease_secs: { type: [integer, 'null'] }
+        max_lease_secs: { type: [integer, 'null'] }
+        from_overlay: { type: boolean, default: false }
+    Dns:
+      allOf:
+        - $ref: '#/components/schemas/DnsSettings'
+        - type: object
+          required: [host_overrides, custom_options]
+          properties:
+            host_overrides:
+              type: array
+              items: { $ref: '#/components/schemas/HostOverride' }
+            domain_overrides:
+              type: array
+              items: { $ref: '#/components/schemas/DomainOverride' }
+            zones:
+              type: array
+              items: { $ref: '#/components/schemas/DnsZone' }
+            custom_options:
+              type: [object, 'null']
+              description: unbound custom options (verbatim text + parsed view). Protected.
+    HostOverride:
+      type: object
+      additionalProperties: false
+      required: [host, domain, ips]
+      properties:
+        host: { type: string, description: Empty = the domain apex. }
+        domain: { type: string }
+        ips: { type: array, minItems: 1, items: { type: string } }
+        description: { type: [string, 'null'] }
+        aliases:
+          type: array
+          default: []
+          items:
+            type: object
+            additionalProperties: false
+            required: [host, domain]
+            properties:
+              host: { type: string }
+              domain: { type: string }
+              description: { type: [string, 'null'] }
+    DomainOverride:
+      type: object
+      additionalProperties: false
+      required: [domain, servers]
+      properties:
+        domain: { type: string }
+        servers:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [ip]
+            properties:
+              ip: { type: string, format: ipv4 }
+              port: { type: [integer, 'null'], minimum: 1, maximum: 65535 }
+        description: { type: [string, 'null'] }
+    DnsZone:
+      type: object
+      additionalProperties: false
+      required: [name, kind, ips]
+      description: |
+        Local zone rendered into unbound:
+        `redirect` = `local-zone redirect`: the name and every name below it
+        answer with `ips` (e.g. a whole lab domain to an ingress proxy);
+        `carve_out` = `local-zone transparent` below a redirect zone: the name
+        resolves on its own (its `ips` when given, upstream otherwise);
+        `single_name` = `local-zone typetransparent`: only this name answers
+        with `ips`, other names and types below it resolve normally.
+      properties:
+        name: { type: string, description: Without the trailing dot. }
+        kind: { type: string, enum: [redirect, carve_out, single_name] }
+        ips:
+          type: array
+          items: { type: string, format: ipv4 }
+          description: Required (≥1) for `redirect` and `single_name`; optional for `carve_out`.
+        description: { type: [string, 'null'] }
+    LocalZone:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string }
+        type: { type: string }
+    Nat:
+      type: object
+      additionalProperties: false
+      required: [outbound_mode, outbound_mappings, port_forwards, reflection]
+      properties:
+        outbound_mode: { type: string, enum: [automatic, hybrid] }
+        outbound_mappings:
+          type: array
+          items: { $ref: '#/components/schemas/OutboundMapping' }
+        port_forwards:
+          type: array
+          items: { $ref: '#/components/schemas/PortForward' }
+        reflection: { type: boolean, const: false }
+    OutboundMapping:
+      type: object
+      additionalProperties: false
+      required: [source, protocol, static_port]
+      properties:
+        source: { type: string, description: CIDR inside the LAN. }
+        protocol: { type: [string, 'null'], enum: [tcp, udp, tcp/udp, null] }
+        source_port: { type: [integer, 'null'] }
+        static_port: { type: boolean }
+        description: { type: [string, 'null'] }
+    PortForward:
+      type: object
+      additionalProperties: false
+      required: [protocol, external_port, target, target_port]
+      properties:
+        protocol: { type: string, enum: [tcp, udp, tcp/udp] }
+        external_port: { type: integer, minimum: 1, maximum: 65535 }
+        target: { type: string, format: ipv4 }
+        target_port: { type: integer, minimum: 1, maximum: 65535 }
+        description: { type: [string, 'null'] }
+    Ddns:
+      type: object
+      additionalProperties: false
+      required: [provider, host, domain, ttl, proxied, token_ref]
+      properties:
+        provider: { type: string, const: cloudflare }
+        host: { type: string }
+        domain: { type: string }
+        ttl: { type: integer }
+        proxied: { type: boolean }
+        token_ref: { type: string }
+    Management:
+      type: object
+      additionalProperties: false
+      description: Gateway management plane. Protected (CLI only).
+      properties:
+        api:
+          type: object
+          additionalProperties: false
+          required: [controller_ips, allowed_client_cns]
+          properties:
+            listen: { type: [string, 'null'], format: ipv4, description: Default the LAN address. Must be the LAN address. }
+            port: { type: integer, default: 8443 }
+            controller_ips:
+              type: array
+              minItems: 1
+              items: { type: string, format: ipv4 }
+              description: Only these LAN hosts may reach the API port (nftables).
+            allowed_client_cns:
+              type: array
+              minItems: 1
+              items: { type: string }
