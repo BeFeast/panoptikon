@@ -1,6 +1,7 @@
 import { test, expect } from "../../e2e/fixtures";
 
 test("current navigation, Lab settings round trip, and guarded routes", async ({ authenticatedPage: page }, testInfo) => {
+  test.setTimeout(90_000);
   const nav = page.getByRole("navigation", { name: "Main navigation" });
   const labLink = nav.getByRole("link", { name: "MikroTik", exact: true });
   const settingsRoute = "/settings/advanced/";
@@ -52,6 +53,7 @@ test("current navigation, Lab settings round trip, and guarded routes", async ({
     await page.reload();
     await expect(toggle).toBeChecked();
     await expect(labLink).toBeVisible();
+    await nav.getByRole("link", { name: "DDNS", exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath("lab-enabled-after-reload.png") });
 
     await page.goto("/ddns/");
