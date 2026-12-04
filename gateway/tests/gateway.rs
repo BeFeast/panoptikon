@@ -2571,11 +2571,160 @@ fn dhcp_names_follow_ups_use_distinct_units() {
             .unwrap();
         assert!(st.success());
     }
+    // r6 #2: a new chain (`--first`, from the next apply or a rollback)
+    // must not reuse the name of a unit that may still be loaded.
+    for _ in 0..2 {
+        std::fs::write(
+            root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf"),
+            "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.150\"\n",
+        )
+        .unwrap();
+        let st = gw()
+            .args(["dhcp-names", "settle", "--first", "--root"])
+            .arg(root)
+            .env("PATH", &path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
     let log = std::fs::read_to_string(&calls).unwrap();
+    let units: Vec<&str> = log
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("--unit="))
+        .collect();
+    assert_eq!(units.len(), 5, "{log}");
     for n in 1..=3 {
         assert!(
-            log.contains(&format!("--unit=panoptikon-gw-dhcp-settle-{n} ")),
+            units[n - 1].starts_with(&format!("panoptikon-gw-dhcp-settle-{n}-")),
             "{log}"
         );
     }
+    let distinct: std::collections::BTreeSet<&str> = units.iter().copied().collect();
+    assert_eq!(distinct.len(), units.len(), "unit names reused:\n{log}");
+}
+
+/// r6 #3: a refused apply has no side effects at all: no state, lock,
+/// generation, link or unit (bootstrap runs only after the clean-host check).
+#[cfg(unix)]
+#[test]
+fn refused_apply_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let (a, _) = trees(tmp.path());
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join(NFT), "stock ruleset\n").unwrap();
+    let before = snapshot(&root);
+    let out = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "30", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&a)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("etc/nftables.conf"));
+    assert_eq!(snapshot(&root), before);
+}
+
+/// Every path under `root` with its symlink target or content.
+fn snapshot(root: &Path) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let what = if m.file_type().is_symlink() {
+                format!("-> {}", std::fs::read_link(&p).unwrap().display())
+            } else if m.is_dir() {
+                stack.push(p.clone());
+                "dir".into()
+            } else {
+                String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned()
+            };
+            v.push((rel, what));
+        }
+    }
+    v.sort();
+    v
+}
+
+/// r6 #1: a rebuild that changes the runtime file leaves a reload owed, so
+/// the settle after the service actions reloads unbound even when unbound
+/// itself was not restarted (only `dhcp-event` changed, or DHCP removed).
+/// With DHCP removed, the rebuild still takes the DHCP lock.
+#[test]
+fn dhcp_names_changes_always_reach_unbound() {
+    let files = rendered();
+    let tmp = dhcp_root(&files, None);
+    let root = tmp.path();
+    let names = root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf");
+    let bin = tempfile::tempdir().unwrap();
+    let calls = bin.path().join("calls.log");
+    let path = stub_bin(
+        bin.path(),
+        &[
+            (
+                "unbound-control",
+                format!(
+                    "#!/bin/sh\necho \"unbound-control $*\" >> {}\n",
+                    calls.display()
+                ),
+            ),
+            ("systemd-run", "#!/bin/sh\nexit 0\n".to_string()),
+        ],
+    );
+    let run = |args: &[&str]| {
+        gw().args(["dhcp-names"])
+            .args(args)
+            .arg("--root")
+            .arg(root)
+            .env("PATH", &path)
+            .status()
+            .unwrap()
+    };
+    let reloads = || {
+        std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .matches("-q reload")
+            .count()
+    };
+    // Hook present: a lease the file lacks (e.g. register_dhcp turned on).
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        format!(
+            "{} 02:00:00:00:00:51 10.99.0.120 laptop *\n",
+            epoch_now() + 3600
+        ),
+    )
+    .unwrap();
+    std::fs::write(&names, "").unwrap();
+    assert!(run(&["rebuild"]).success()); // apply's config step
+    assert!(names_of(root).contains("laptop"));
+    assert!(run(&["settle", "--first"]).success()); // after the services
+    assert_eq!(reloads(), 1, "the rebuilt names were never loaded");
+
+    // DHCP removed: the hook is gone through `active`.
+    std::fs::remove_file(root.join("usr/local/lib/panoptikon-gw/dhcp-event")).unwrap();
+    let lockp = root.join("run/panoptikon-gw-dhcp-names.lock");
+    std::fs::create_dir_all(lockp.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lockp)
+        .unwrap();
+    held.lock().unwrap();
+    let st = run(&["rebuild"]);
+    assert_eq!(st.code(), Some(75), "an in-flight event holds the lock");
+    assert!(
+        names_of(root).contains("laptop"),
+        "written without the lock"
+    );
+    drop(held);
+    assert!(run(&["rebuild"]).success());
+    assert!(!names_of(root).contains("local-data"));
+    assert!(run(&["settle", "--first"]).success());
+    assert_eq!(reloads(), 2, "the emptied names were never loaded");
 }
