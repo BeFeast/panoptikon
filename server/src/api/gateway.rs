@@ -17,7 +17,7 @@
 
 use axum::{
     body::Bytes,
-    extract::{OriginalUri, Query, State},
+    extract::{rejection::BytesRejection, OriginalUri, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -262,7 +262,7 @@ pub async fn proxy(
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let user: SessionUser = match session_user(&state.db, &headers).await {
         Ok(Some(u)) => u,
@@ -323,6 +323,16 @@ pub async fn proxy(
             "Send Content-Type: application/json when request origin headers are absent.",
         );
     }
+    let body = match body {
+        Ok(body) => body,
+        Err(error) => {
+            return err(
+                error.status(),
+                "bad_request",
+                "Invalid gateway request body.",
+            )
+        }
+    };
     let client = match state.gateway_clients.get(&state.db).await {
         Ok(c) => c,
         Err(e) => return gateway_error_response(&e),
@@ -836,6 +846,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 415, "originless form writes must be refused");
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("admin-tok"))
+            .header("content-type", "application/json")
+            .body(vec![b' '; 2 * 1024 * 1024 + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 413);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "bad_request");
+        assert_eq!(v["source"], "controller");
 
         // Paths outside the allow-list never reach the gateway.
         let r = http

@@ -418,6 +418,12 @@ pub async fn status(
 /// Auth middleware: protects routes by checking the session cookie.
 pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let token = extract_session_token(&req);
+    let path = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1")
+        .unwrap_or(req.uri().path());
+    let gateway_path = path == "/gateway" || path.starts_with("/gateway/");
 
     let session_row = if let Some(ref token) = token {
         match sqlx::query("SELECT 1 FROM sessions WHERE token = ? AND expires_at > datetime('now')")
@@ -428,6 +434,13 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
             Ok(row) => row,
             Err(e) => {
                 tracing::error!(error = %e, "DB error in auth middleware");
+                if gateway_path {
+                    return super::gateway::err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal",
+                        "Session lookup failed",
+                    );
+                }
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         }
@@ -446,16 +459,7 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
 
     // These routes expose gateway management or control who can use it.
     // The general API CORS layer mirrors Origin, including sibling domains.
-    let path = req
-        .uri()
-        .path()
-        .strip_prefix("/api/v1")
-        .unwrap_or(req.uri().path());
-    if (path == "/gateway"
-        || path.starts_with("/gateway/")
-        || path == "/settings"
-        || path == "/users"
-        || path.starts_with("/users/"))
+    if (gateway_path || path == "/settings" || path == "/users" || path.starts_with("/users/"))
         && !same_origin_browser_request(&req)
     {
         return super::gateway::err(
