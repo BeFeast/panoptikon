@@ -212,7 +212,7 @@ test.describe("Mesh health page", () => {
     let posted = "";
     await page.route("**/api/v1/mesh/manage/nodes/*/reboot", (route) => {
       posted = route.request().url();
-      expect(route.request().postDataJSON()).toEqual({ confirmed: true });
+      expect(route.request().postDataJSON()).toEqual({ confirmed: true, observed_at: expect.any(String) });
       return route.fulfill({
         status: 202,
         contentType: "application/json",
@@ -249,7 +249,7 @@ test.describe("Mesh health page", () => {
     await page.getByTestId("fix-drift").click();
     await dialog.getByRole("button", { name: "Reapply settings" }).click();
     await expect(page.getByTestId("mesh-health-notice")).toContainText("Fix started for 192.0.2.52");
-    expect(requests).toEqual([{ node: "192.0.2.52", confirmed: true }]);
+    expect(requests).toEqual([{ node: "192.0.2.52", confirmed: true, observed_at: expect.any(String) }]);
     await page.screenshot({ path: "tests/screenshots/mesh-health-fix-requested.png" });
   });
 

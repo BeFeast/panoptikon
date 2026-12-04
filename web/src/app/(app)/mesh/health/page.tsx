@@ -192,6 +192,8 @@ export default function MeshHealthPage() {
   const [fixNode, setFixNode] = useState<string | null>(null);
   const [pendingReboot, setPendingReboot] = useState<MeshManagedNode | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmationPoll, setConfirmationPoll] = useState<string | null>(null);
+
 
   const [form, setForm] = useState<MeshManageConfig | null>(null);
   const [savedForm, setSavedForm] = useState<string>("");
@@ -231,6 +233,7 @@ export default function MeshHealthPage() {
   const dirty = form !== null && JSON.stringify(form) !== savedForm;
   const actionRunning = data?.running_action != null;
   const manageEnabled = data?.config.manage_enabled ?? false;
+  const confirmationCurrent = confirmationPoll !== null && confirmationPoll === data?.polled_at;
 
   const latencyStats = useMemo(() => {
     const out: Record<string, { series: number[]; max: number | null; med: number | null; fails: number }> = {};
@@ -247,11 +250,11 @@ export default function MeshHealthPage() {
   }, [latency]);
 
   async function handleFix() {
-    if (!fixNode) return;
+    if (!fixNode || !confirmationCurrent || !confirmationPoll) return;
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fixMeshDrift(fixNode);
+      const res = await fixMeshDrift(fixNode, confirmationPoll);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {
@@ -264,11 +267,11 @@ export default function MeshHealthPage() {
   async function handleReboot() {
     const node = pendingReboot;
     setPendingReboot(null);
-    if (!node) return;
+    if (!node || !confirmationCurrent || !confirmationPoll) return;
     setBusy(true);
     setNotice(null);
     try {
-      const res = await rebootMeshNode(node.ip);
+      const res = await rebootMeshNode(node.ip, confirmationPoll);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {
@@ -458,7 +461,10 @@ export default function MeshHealthPage() {
               data-testid="fix-drift"
               disabled={busy || actionRunning || fixDisabledReason !== null}
               title={fixDisabledReason ?? "Reapply radio settings to one node"}
-              onClick={() => setFixNode(fixableNodes[0]?.ip ?? null)}
+              onClick={() => {
+                setConfirmationPoll(data.polled_at);
+                setFixNode(fixableNodes[0]?.ip ?? null);
+              }}
             >
               <Wrench className="mr-1.5 h-3.5 w-3.5" />
               Fix
@@ -579,7 +585,10 @@ export default function MeshHealthPage() {
                         data-testid={`reboot-${n.ip}`}
                         disabled={busy || actionRunning || !r.allowed}
                         title={r.reason ?? "Reboot this node (guarded)"}
-                        onClick={() => setPendingReboot(n)}
+                        onClick={() => {
+                          setConfirmationPoll(data.polled_at);
+                          setPendingReboot(n);
+                        }}
                       >
                         <Power className="mr-1 h-3.5 w-3.5" />
                         Reboot
@@ -880,7 +889,9 @@ export default function MeshHealthPage() {
           <AlertDialogHeader>
             <AlertDialogTitle className="t-h2">Reapply radio settings?</AlertDialogTitle>
             <AlertDialogDescription className="t-small">
-              Clients on the selected node may briefly lose Wi-Fi.
+              {confirmationCurrent
+                ? "Clients on the selected node may briefly lose Wi-Fi."
+                : "Mesh health refreshed. Close this dialog and select the node again."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <div className="space-y-2">
@@ -902,7 +913,10 @@ export default function MeshHealthPage() {
             <AlertDialogCancel className="btn">Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="btn"
-              disabled={busy || actionRunning || !data.fix.allowed || !fixableNodes.some((node) => node.ip === fixNode)}
+              disabled={
+                !confirmationCurrent || busy || actionRunning || !data.fix.allowed
+                || !fixableNodes.some((node) => node.ip === fixNode)
+              }
               onClick={handleFix}
             >
               Reapply settings
@@ -920,15 +934,19 @@ export default function MeshHealthPage() {
           <AlertDialogHeader>
             <AlertDialogTitle className="t-h2">Reboot {pendingReboot ? nodeLabel(pendingReboot) : ""}?</AlertDialogTitle>
             <AlertDialogDescription className="t-small">
-              Clients on this node lose Wi-Fi for 2–3 minutes. Panoptikon checks the node again before
-              sending the reboot, then verifies that it comes back (fast login, uptime reset). The node
-              cannot be rebooted again for 12 hours.
+              {confirmationCurrent
+                ? "Clients on this node lose Wi-Fi while it restarts. The node cannot be rebooted again for 12 hours."
+                : "Mesh health refreshed. Close this dialog and select the node again."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel className="btn">Cancel</AlertDialogCancel>
             <AlertDialogAction
               onClick={handleReboot}
+              disabled={
+                !confirmationCurrent || busy || actionRunning
+                || !data.nodes.some((node) => node.ip === pendingReboot?.ip && node.reboot.allowed)
+              }
               style={{ background: "#fb7185", borderColor: "#fb7185", color: "#ffffff" }}
               className="btn"
               data-testid="confirm-reboot"

@@ -2140,20 +2140,22 @@ export function updateMeshManageConfig(
 }
 
 export function fixMeshDrift(
-  node: string
+  node: string,
+  observedAt: string
 ): Promise<import("./types").MeshActionStarted> {
   return apiPost<import("./types").MeshActionStarted>(
     "/api/v1/mesh/manage/fix",
-    { node, confirmed: true }
+    { node, confirmed: true, observed_at: observedAt }
   );
 }
 
 export function rebootMeshNode(
-  ip: string
+  ip: string,
+  observedAt: string
 ): Promise<import("./types").MeshActionStarted> {
   return apiPost<import("./types").MeshActionStarted>(
     `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/reboot`,
-    { confirmed: true }
+    { confirmed: true, observed_at: observedAt }
   );
 }
 

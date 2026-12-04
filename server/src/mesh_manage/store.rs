@@ -98,12 +98,20 @@ pub async fn insert_action(
 /// Mark that the reboot request of an action is about to be sent. The
 /// caller must not send it when this fails (the cooldown would be lost).
 pub async fn mark_reboot_sent(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    let res =
-        sqlx::query("UPDATE mesh_actions SET reboot_sent = 1, reboot_sent_at = ? WHERE id = ?")
-            .bind(ts(Utc::now()))
-            .bind(id)
-            .execute(db)
-            .await?;
+    let now = Utc::now();
+    let res = sqlx::query(
+        "UPDATE mesh_actions AS action SET reboot_sent = 1, reboot_sent_at = ?
+         WHERE id = ? AND reboot_sent = 0 AND NOT EXISTS (
+             SELECT 1 FROM mesh_actions AS recent WHERE recent.kind = 'reboot'
+             AND recent.node_ip = action.node_ip AND recent.reboot_sent = 1
+             AND COALESCE(recent.reboot_sent_at, recent.requested_at) >= ?
+         )",
+    )
+    .bind(ts(now))
+    .bind(id)
+    .bind(ts(now - super::guards::REBOOT_COOLDOWN))
+    .execute(db)
+    .await?;
     if res.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);
     }

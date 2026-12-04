@@ -13,6 +13,8 @@ Two operator actions on the house mesh, from `/mesh/health`:
 
 The operator selects a node and explicitly confirms each action.
 
+Both actions require explicit confirmation of a node in the current mesh observation.
+
 ## Invariants
 
 1. **Nothing is written while management is off or inside the quiet window.**

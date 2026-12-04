@@ -5,7 +5,7 @@
 //! management switch and the quiet window are re-read under the write gate,
 //! which the settings endpoint also holds while it changes them.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -114,6 +114,19 @@ fn check_snapshot(manager: &MeshManager, cfg: &MeshConfig) -> Result<super::Mesh
     Ok(snapshot)
 }
 
+fn confirmed_node(
+    manager: &MeshManager,
+    cfg: &MeshConfig,
+    ip: &str,
+    observed_at: DateTime<Utc>,
+) -> Result<NodeSnapshot, Refusal> {
+    let snapshot = check_snapshot(manager, cfg)?;
+    if snapshot.polled_at != observed_at {
+        return Err(Refusal::TargetChanged);
+    }
+    snapshot.node(ip).cloned().ok_or(Refusal::UnknownNode)
+}
+
 /// Check the identity captured at admission, including the current neighbour
 /// entry for a satellite. This also runs before the job's first authenticated read.
 fn check_identity(
@@ -207,6 +220,7 @@ pub async fn start_fix(
     db: &SqlitePool,
     manager: &Arc<MeshManager>,
     ip: &str,
+    observed_at: DateTime<Utc>,
 ) -> Result<Option<i64>, StartError> {
     let cfg = MeshConfig::load(db).await;
     let admitted = check_fix(
@@ -215,8 +229,7 @@ pub async fn start_fix(
         manager.action_busy(),
         cfg.quiet_window,
     )
-    .and_then(|()| check_snapshot(manager, &cfg))
-    .and_then(|snapshot| snapshot.node(ip).cloned().ok_or(Refusal::UnknownNode));
+    .and_then(|()| confirmed_node(manager, &cfg, ip, observed_at));
     let node = match admitted {
         Ok(node) => node,
         Err(refusal) => {
@@ -539,7 +552,12 @@ async fn fix_node(
                 errors.push(e.to_string());
                 break;
             }
-            Err(e) => errors.push(format!("set_wifi {}: {e}", plan.label)),
+            Err(e) => {
+                errors.push(format!("set_wifi {}: {e}", plan.label));
+                // The router could have applied the settings before dropping
+                // the connection. Do not start another radio restart.
+                break;
+            }
         }
     }
     if applied.is_empty() {
@@ -665,6 +683,7 @@ pub async fn start_reboot(
     db: &SqlitePool,
     manager: &Arc<MeshManager>,
     ip: &str,
+    observed_at: DateTime<Utc>,
 ) -> Result<i64, StartError> {
     let cfg = MeshConfig::load(db).await;
     // Check the guards first, so a refused reboot never holds the action
@@ -685,10 +704,13 @@ pub async fn start_reboot(
         record_refusal(db, "reboot", ip, &refusal).await;
         return Err(refusal.into());
     }
-    let node = check_snapshot(manager, &cfg)?
-        .node(ip)
-        .cloned()
-        .ok_or(Refusal::TargetChanged)?;
+    let node = match confirmed_node(manager, &cfg, ip, observed_at) {
+        Ok(node) => node,
+        Err(refusal) => {
+            record_refusal(db, "reboot", ip, &refusal).await;
+            return Err(refusal.into());
+        }
+    };
     let id = store::insert_action(db, "reboot", ip, "running", None)
         .await
         .map_err(|e| StartError::Internal(e.to_string()))?;
@@ -1063,6 +1085,63 @@ mod tests {
             .await
             .unwrap()
             .expect("snapshot")
+    }
+
+    fn latest_observation(manager: &MeshManager) -> DateTime<Utc> {
+        manager
+            .snapshot()
+            .map(|snapshot| snapshot.polled_at)
+            .unwrap_or_default()
+    }
+
+    async fn start_fix(
+        db: &SqlitePool,
+        manager: &Arc<MeshManager>,
+        ip: &str,
+    ) -> Result<Option<i64>, StartError> {
+        super::start_fix(db, manager, ip, latest_observation(manager)).await
+    }
+
+    async fn start_reboot(
+        db: &SqlitePool,
+        manager: &Arc<MeshManager>,
+        ip: &str,
+    ) -> Result<i64, StartError> {
+        super::start_reboot(db, manager, ip, latest_observation(manager)).await
+    }
+
+    #[tokio::test]
+    async fn mesh_actions_refuse_confirmation_of_a_previous_poll() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        let first = poll(&m).await;
+        let mut replacement = first.clone();
+        replacement.polled_at += chrono::Duration::seconds(1);
+        m.manager.set_snapshot(Some(replacement));
+        assert!(matches!(
+            super::start_fix(&m.db, &m.manager, &m.sat_b.addr, first.polled_at).await,
+            Err(StartError::Refused(Refusal::TargetChanged))
+        ));
+        assert!(matches!(
+            super::start_reboot(&m.db, &m.manager, &m.sat_b.addr, first.polled_at).await,
+            Err(StartError::Refused(Refusal::TargetChanged))
+        ));
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+        assert_eq!(m.sat_b.reboots(), 0);
+    }
+
+    #[tokio::test]
+    async fn mesh_reboot_marker_rejects_a_second_dispatch_atomically() {
+        let m = mesh(true).await;
+        let first = store::insert_action(&m.db, "reboot", &m.primary.addr, "running", None)
+            .await
+            .unwrap();
+        let second = store::insert_action(&m.db, "reboot", &m.primary.addr, "running", None)
+            .await
+            .unwrap();
+        store::mark_reboot_sent(&m.db, first).await.unwrap();
+        assert!(store::mark_reboot_sent(&m.db, second).await.is_err());
+        assert!(!store::action(&m.db, second).await.unwrap().reboot_sent);
     }
 
     /// Wait until the action row is closed and the job released the lock.

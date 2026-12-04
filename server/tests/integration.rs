@@ -1324,7 +1324,7 @@ async fn test_mesh_management_writes_require_role() {
         client
             .post(format!("{base_url}/api/v1/mesh/manage/{path}"))
             .header("Cookie", cookie)
-            .json(&serde_json::json!({"node": "192.0.2.10", "confirmed": true}))
+            .json(&serde_json::json!({"node": "192.0.2.10", "confirmed": true, "observed_at":"2026-01-01T00:00:00Z"}))
             .send()
     };
 
@@ -1374,7 +1374,7 @@ async fn test_mesh_management_writes_require_role() {
         let request = || client.post(format!("{base_url}/api/v1/mesh/manage/{path}"));
         let unconfirmed = request()
             .header("Cookie", &operator)
-            .json(&serde_json::json!({"node": "192.0.2.10", "confirmed": false}))
+            .json(&serde_json::json!({"node": "192.0.2.10", "confirmed": false, "observed_at":"2026-01-01T00:00:00Z"}))
             .send()
             .await
             .unwrap();
@@ -1382,7 +1382,7 @@ async fn test_mesh_management_writes_require_role() {
         let from_sibling = request()
             .header("Cookie", &operator)
             .header("Sec-Fetch-Site", "same-site")
-            .json(&serde_json::json!({"node": "192.0.2.10", "confirmed": true}))
+            .json(&serde_json::json!({"node": "192.0.2.10", "confirmed": true, "observed_at":"2026-01-01T00:00:00Z"}))
             .send()
             .await
             .unwrap();
@@ -1520,7 +1520,7 @@ async fn test_reboot_of_unknown_node_is_audited() {
             "{base_url}/api/v1/mesh/manage/nodes/192.0.2.250/reboot"
         ))
         .header("Cookie", admin)
-        .json(&serde_json::json!({"confirmed":true}))
+        .json(&serde_json::json!({"confirmed":true, "observed_at":"2026-01-01T00:00:00Z"}))
         .send()
         .await
         .unwrap();

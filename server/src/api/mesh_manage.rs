@@ -384,11 +384,13 @@ fn start_error(e: StartError) -> Response {
 pub struct FixRequest {
     pub node: IpAddr,
     pub confirmed: bool,
+    pub observed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RebootRequest {
     pub confirmed: bool,
+    pub observed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]
@@ -409,7 +411,14 @@ pub async fn fix(
     if !body.confirmed {
         return AppError::Validation("Explicit confirmation is required.".into()).into_response();
     }
-    match actions::start_fix(&state.db, &state.mesh_manager, &body.node.to_string()).await {
+    match actions::start_fix(
+        &state.db,
+        &state.mesh_manager,
+        &body.node.to_string(),
+        body.observed_at,
+    )
+    .await
+    {
         Ok(None) => (
             StatusCode::OK,
             Json(ActionStarted {
@@ -458,7 +467,7 @@ pub async fn reboot(
         .await;
         return AppError::NotFound.into_response();
     }
-    match actions::start_reboot(&state.db, &state.mesh_manager, &ip).await {
+    match actions::start_reboot(&state.db, &state.mesh_manager, &ip, body.observed_at).await {
         Ok(id) => (
             StatusCode::ACCEPTED,
             Json(ActionStarted {
