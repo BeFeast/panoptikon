@@ -545,8 +545,21 @@ async fn change_retry_confirm_and_export_share_the_apply_generation() {
     let n = change["generation"].as_u64().unwrap();
     let id = change["id"].as_str().unwrap();
     assert_eq!(location, format!("/api/v1/changes/{id}"));
+    assert_eq!(change["status"], "applying");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let r = c.get(format!("{base}/changes/{id}")).send().await.unwrap();
+            let status: Value = r.json().await.unwrap();
+            if status["status"] == "pending" {
+                break;
+            }
+            assert_eq!(status["status"], "applying", "{status}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(Some(n), panoptikon_gw::apply::active_gen(&root));
-    assert_eq!(change["status"], "pending");
     assert!(change["steps"].as_array().unwrap().len() >= 2);
     assert_eq!(Store::new(&root).current_generation(), Some(old));
     assert!(Store::new(&root)

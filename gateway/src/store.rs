@@ -1296,11 +1296,11 @@ impl Store {
                 render::canonical_json(&state).as_bytes(),
             )?;
             self.save_meta(&meta)?;
-            crate::changes::stage(self, caller, generation)?;
             self.write(
                 &self.dir().join("pending.json"),
                 &serde_json::to_vec_pretty(&pending)?,
-            )
+            )?;
+            crate::changes::stage(self, caller, &pending)
         });
         match result {
             Ok(apply::ApplyResult::Armed(generation)) => {

@@ -1098,7 +1098,7 @@ pub async fn delete_access_list(
 }
 
 /// Build an [`NpmClient`] from current settings, or `None` if not configured.
-async fn get_npm_client(state: &AppState) -> Option<NpmClient> {
+pub(crate) async fn get_npm_client(state: &AppState) -> Option<NpmClient> {
     let url = get_setting(state, "npm_url").await?;
     let email = get_setting(state, "npm_email").await?;
     let password = get_setting(state, "npm_password").await?;

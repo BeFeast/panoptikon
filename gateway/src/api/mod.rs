@@ -229,8 +229,11 @@ impl AppState {
 
     /// Let the helper resolve a decided transaction before reading.
     async fn synced(&self) -> Result<(), StoreError> {
-        if self.store().pending().is_some() {
-            self.helper.call(Request::Sync).await?;
+        if let Some(pending) = self.store().pending() {
+            let engine = crate::apply::read_state(&self.root)?;
+            if engine.pending != Some(pending.generation) || store::now() >= pending.deadline {
+                self.helper.call(Request::Sync).await?;
+            }
         }
         Ok(())
     }
@@ -550,16 +553,35 @@ async fn submit_change(
     body: Bytes,
 ) -> ApiResult {
     let request = parse::<ChangeRequest>(&body)?;
-    let reply = st
-        .helper
-        .call(Request::SubmitChange {
-            request,
-            if_match: if_match(&headers),
-            key: idempotency_key(&headers),
-            caller: caller(&peer, &headers, "submitChange", None),
-        })
-        .await?;
-    change_reply(&st, reply)
+    let tag = if_match(&headers);
+    let key = idempotency_key(&headers);
+    let caller = caller(&peer, &headers, "submitChange", None);
+    let store = st.store();
+    if let Some(reply) = changes::accepted_submission(&store, &request, &tag, &key, &caller)? {
+        return send_change_reply(&st, reply);
+    }
+    let helper = st.helper.clone();
+    let submission = Request::SubmitChange {
+        request: request.clone(),
+        if_match: tag.clone(),
+        key: key.clone(),
+        caller: caller.clone(),
+    };
+    // The root helper keeps working even if the HTTP caller disconnects.
+    let mut work = tokio::spawn(async move { helper.call(submission).await });
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            result = &mut work => {
+                return change_reply(&st, result.map_err(|e| StoreError::internal(e.into()))??);
+            }
+            _ = tick.tick() => {
+                if let Some(reply) = changes::accepted_submission(&store, &request, &tag, &key, &caller)? {
+                    return send_change_reply(&st, reply);
+                }
+            }
+        }
+    }
 }
 
 async fn confirm_change(
@@ -606,6 +628,10 @@ async fn decide_change(
 
 fn change_reply(st: &AppState, value: Value) -> ApiResult {
     let reply: Reply = serde_json::from_value(value).map_err(|e| StoreError::internal(e.into()))?;
+    send_change_reply(st, reply)
+}
+
+fn send_change_reply(st: &AppState, reply: Reply) -> ApiResult {
     let status = StatusCode::from_u16(reply.status).map_err(|e| StoreError::internal(e.into()))?;
     let request_id = reply.body["request_id"].as_str().map(str::to_owned);
     let mut response = (status, Json(reply.body)).into_response();

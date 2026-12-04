@@ -27,6 +27,10 @@ pub mod audit;
 pub mod auth;
 pub mod caddy;
 pub mod caddy_admin;
+pub mod caddy_certificates;
+pub mod caddy_history;
+pub mod caddy_import;
+pub mod caddy_ops;
 pub mod cloudflare_tunnel;
 pub mod config_backups;
 pub mod dashboard;
@@ -85,6 +89,12 @@ pub struct AppState {
     pub caddy_http: reqwest::Client,
     /// Outcome of the last Caddy config push (shown on the Caddy page).
     pub caddy_sync: caddy_admin::SharedSyncState,
+    /// TLS certificate probe state (one cycle at a time).
+    pub caddy_probe: Arc<crate::caddy_probe::ProbeState>,
+    /// Upstream health, served-by and last per-host checks.
+    pub caddy_ops: caddy_ops::SharedOps,
+    /// Caddy access logs received over UDP.
+    pub caddy_logs: crate::caddy_logs::SharedAccessLogs,
     /// Long-lived Xiaomi MiWiFi clients, shared with the scanner so that the
     /// router sees one login per token lifetime rather than one per request.
     pub xiaomi_clients: Arc<crate::xiaomi::client::XiaomiClients>,
@@ -118,6 +128,9 @@ impl AppState {
                 .build()
                 .expect("caddy HTTP client"),
             caddy_sync: Default::default(),
+            caddy_probe: Default::default(),
+            caddy_ops: Default::default(),
+            caddy_logs: Default::default(),
             xiaomi_clients: scan_ctx.xiaomi_clients.clone(),
             mesh_manager: Arc::new(crate::mesh_manage::MeshManager::new(
                 scan_ctx.xiaomi_clients.clone(),
@@ -312,11 +325,44 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/adopt-live", post(caddy_admin::adopt_live))
         .route("/caddy/proxy-hosts", get(caddy::list))
         .route("/caddy/proxy-hosts", post(caddy::create))
+        .route("/caddy/proxy-hosts/{id}", get(caddy::get_one))
+        .route("/caddy/proxy-hosts/{id}/history", get(caddy_history::list))
+        .route(
+            "/caddy/proxy-hosts/{id}/history/{rev}/restore",
+            post(caddy_history::restore),
+        )
+        .route("/caddy/access-lists", get(caddy::list_access_lists))
+        .route("/caddy/access-lists", post(caddy::create_access_list))
+        .route("/caddy/access-lists/{id}", put(caddy::update_access_list))
+        .route(
+            "/caddy/access-lists/{id}",
+            delete(caddy::delete_access_list),
+        )
+        .route(
+            "/caddy/import-from-npm",
+            post(caddy_import::import_from_npm),
+        )
         .route("/caddy/proxy-hosts/{id}", put(caddy::update))
         .route("/caddy/proxy-hosts/{id}", delete(caddy::delete))
         .route("/caddy/proxy-hosts/{id}/toggle", post(caddy::toggle))
         .route("/caddy/sync", post(caddy_admin::sync))
         .route("/caddy/test-connection", post(caddy_admin::test_connection))
+        .route("/caddy/overview", get(caddy_ops::overview))
+        .route("/caddy/health/refresh", post(caddy_ops::refresh))
+        .route("/caddy/test", post(caddy_ops::test))
+        .route(
+            "/caddy/upstream-candidates",
+            get(caddy_ops::upstream_candidates),
+        )
+        .route("/caddy/proxy-hosts/bulk", post(caddy_ops::bulk))
+        .route("/caddy/proxy-hosts/{id}/check", post(caddy_ops::check))
+        .route("/caddy/proxy-hosts/{id}/route", get(caddy_ops::route))
+        .route("/caddy/proxy-hosts/{id}/logs", get(caddy_ops::logs))
+        .route("/caddy/certificates", get(caddy_certificates::list))
+        .route(
+            "/caddy/certificates/probe",
+            post(caddy_certificates::probe_now),
+        )
         // Unbound DNS
         .route("/unbound/dns-records", get(unbound::list))
         .route("/unbound/dns-records", post(unbound::create))

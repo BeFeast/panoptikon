@@ -66,7 +66,12 @@ const TLS: FieldDef[] = [
   { key: "caddy_dns_propagation_delay", id: "caddy-dns-propagation-delay", label: "Propagation delay", placeholder: "20s" },
   { key: "caddy_dns_propagation_timeout", id: "caddy-dns-propagation-timeout", label: "Propagation timeout", placeholder: "-1" },
   { key: "caddy_acme_ca", id: "caddy-acme-ca", label: "ACME directory (optional)", placeholder: "Let's Encrypt production" },
-  { key: "caddy_lane_zone", id: "caddy-lane-zone", label: "Verification lane zone", placeholder: "c.oklabs.uk", hint: "Every enabled host also answers on <name>.<lane> over TLS, so it can be checked before DNS moves" },
+  { key: "caddy_cert_probe_host", id: "cert-probe-host", label: "Certificate probe host (override)", placeholder: "Caddy LAN IP", hint: "Where the certificate probe connects (default: the Caddy LAN IP)" },
+  { key: "caddy_cert_probe_interval_secs", id: "cert-probe-interval", label: "Certificate probe interval (seconds)", placeholder: "21600", hint: "0 turns the periodic probe off; minimum 300" },
+  { key: "caddy_cert_expiry_threshold_days", id: "cert-expiry-threshold", label: "Certificate expiry alert threshold (days)", placeholder: "14", hint: "0 turns expiry alerts off" },
+  { key: "caddy_access_log_target", id: "caddy-access-log-target", label: "Access logs → Panoptikon (Caddy side)", placeholder: "udp/192.0.2.22:5514", hint: "Caddy streams JSON access logs here (nothing written to the Caddy host's disk)" },
+  { key: "caddy_access_log_listen", id: "caddy-access-log-listen", label: "Access-log listener (Panoptikon side)", placeholder: "0.0.0.0:5514" },
+  { key: "caddy_lane_zone", id: "caddy-lane-zone", label: "Verification lane zone", placeholder: "c.example.com", hint: "Every enabled host also answers on <name>.<lane> over TLS, so it can be checked before DNS moves" },
 ];
 
 const ALL_TEXT = [...CONNECTION, ...GATE, ...TLS];
@@ -93,6 +98,12 @@ function emptySettings(): CaddySettings {
     caddy_dns_propagation_delay: "20s",
     caddy_dns_propagation_timeout: "-1",
     caddy_lane_zone: "",
+    caddy_cert_probe_host: "",
+    caddy_cert_probe_port: "",
+    caddy_cert_probe_interval_secs: "",
+    caddy_cert_expiry_threshold_days: "",
+    caddy_access_log_target: "",
+    caddy_access_log_listen: "",
   };
 }
 

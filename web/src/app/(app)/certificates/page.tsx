@@ -1,50 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import {
-  Shield,
-  Plus,
-  RefreshCw,
-  Trash2,
-  Upload,
-  Loader2,
-  AlertTriangle,
-  CheckCircle,
-  Clock,
-  XCircle,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { RefreshCw, ShieldAlert, ShieldCheck, Shield } from "lucide-react";
 import { toast } from "sonner";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-  CardDescription,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
-import { Label } from "@/components/ui/label";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import {
   Table,
   TableBody,
@@ -54,605 +17,260 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import {
-  fetchNpmCertificates,
-  fetchNpmStatus,
-  createLetsEncryptCert,
-  uploadCustomCert,
-  renewNpmCertificate,
-  deleteNpmCertificate,
-} from "@/lib/api";
-import type { NpmCertificate, NpmConnectionStatus } from "@/lib/types";
-import { HelpTooltip } from "@/components/HelpTooltip";
-import { EmptyState } from "@/components/EmptyState";
-import { ErrorState } from "@/components/ErrorState";
-import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { PageTransition } from "@/components/PageTransition";
+import { HelpTooltip } from "@/components/HelpTooltip";
+import { EmptyState } from "@/components/EmptyState";
+import { ErrorState } from "@/components/ErrorState";
+import { fetchCaddyCertificates, probeCaddyCertificates } from "@/lib/api";
+import type { CaddyCertificate, CaddyCertificatesResponse } from "@/lib/types";
+import { timeAgo } from "@/lib/format";
 
-// ─── Status badge helpers ──────────────────────────────────
+const STATUS_TONE: Record<CaddyCertificate["status"], string> = {
+  ok: "border-[#4ade80]/30 bg-[#4ade80]/10 text-[#4ade80]",
+  expiring: "border-[#fbbf24]/40 bg-[#fbbf24]/10 text-[#fbbf24]",
+  expired: "border-[#fb7185]/40 bg-[#fb7185]/10 text-[#fb7185]",
+  error: "border-[#fb7185]/40 bg-[#fb7185]/10 text-[#fb7185]",
+};
 
-function statusColor(status: string) {
-  switch (status) {
-    case "valid":
-      return "border-[#4ade80]/30 bg-[#4ade80]/10 text-[#4ade80]";
+function statusText(c: CaddyCertificate): string {
+  switch (c.status) {
+    case "ok":
+      return "Valid";
     case "expiring":
-      return "border-[#fbbf24]/30 bg-[#fbbf24]/10 text-[#fbbf24]";
+      return `Expiring in ${c.days_remaining ?? 0}d`;
     case "expired":
-      return "border-[#fb7185]/30 bg-[#fb7185]/10 text-[#fb7185]";
+      return "Expired";
     default:
-      return "border-mesh-text-mute/30 bg-mesh-text-mute/10 text-mesh-text-dim";
+      return "Error";
   }
 }
 
-function StatusIcon({ status }: { status: string }) {
-  switch (status) {
-    case "valid":
-      return <CheckCircle className="h-3.5 w-3.5" />;
-    case "expiring":
-      return <AlertTriangle className="h-3.5 w-3.5" />;
-    case "expired":
-      return <XCircle className="h-3.5 w-3.5" />;
-    default:
-      return <Clock className="h-3.5 w-3.5" />;
-  }
+function formatExpiry(c: CaddyCertificate): string {
+  if (!c.not_after || c.days_remaining == null) return "—";
+  const date = c.not_after.slice(0, 10);
+  if (c.days_remaining < 0) return `${-c.days_remaining} days ago · ${date}`;
+  return `in ${c.days_remaining} days · ${date}`;
 }
 
-function formatDate(iso: string | null): string {
-  if (!iso) return "—";
-  try {
-    return new Date(iso).toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    });
-  } catch {
-    return iso;
-  }
+function formatInterval(secs: number): string {
+  if (secs === 0) return "manual only";
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs % 60 === 0) return `${secs / 60}m`;
+  return `${secs}s`;
 }
 
-// ─── Page ──────────────────────────────────────────────────
+/** Short issuer: the CN when present. */
+function issuerName(issuer: string | null): string {
+  if (!issuer) return "—";
+  const cn = issuer.split(",").map((p) => p.trim()).find((p) => p.startsWith("CN="));
+  return cn ? cn.slice(3) : issuer;
+}
 
 export default function CertificatesPage() {
-  const [certs, setCerts] = useState<NpmCertificate[]>([]);
-  const [npmStatus, setNpmStatus] = useState<NpmConnectionStatus | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<CaddyCertificatesResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [polling, setPolling] = useState(false);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Dialog state
-  const [leDialogOpen, setLeDialogOpen] = useState(false);
-  const [customDialogOpen, setCustomDialogOpen] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<NpmCertificate | null>(null);
-  const [renewingId, setRenewingId] = useState<number | null>(null);
-
-  // Let's Encrypt form
-  const [leDomains, setLeDomains] = useState("");
-  const [leEmail, setLeEmail] = useState("");
-  const [leDns, setLeDns] = useState(false);
-  const [leSubmitting, setLeSubmitting] = useState(false);
-
-  // Custom cert form
-  const [customName, setCustomName] = useState("");
-  const [customCert, setCustomCert] = useState("");
-  const [customKey, setCustomKey] = useState("");
-  const [customSubmitting, setCustomSubmitting] = useState(false);
-
-  const loadCerts = useCallback(async () => {
+  const load = useCallback(async () => {
     try {
-      const [statusResult, certsResult] = await Promise.all([
-        fetchNpmStatus(),
-        fetchNpmCertificates().catch(() => [] as NpmCertificate[]),
-      ]);
-      setNpmStatus(statusResult);
-      if (statusResult.configured && statusResult.reachable) {
-        setCerts(certsResult);
-      }
-    } catch {
-      // status fetch failed
-    } finally {
-      setLoading(false);
+      const d = await fetchCaddyCertificates();
+      setData(d);
+      setError(null);
+      return d;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load certificates");
+      return null;
     }
   }, []);
 
+  const startPolling = useCallback(() => {
+    setPolling(true);
+    if (pollRef.current) clearInterval(pollRef.current);
+    pollRef.current = setInterval(async () => {
+      const d = await load();
+      if (d && !d.probe_running) {
+        if (pollRef.current) clearInterval(pollRef.current);
+        pollRef.current = null;
+        setPolling(false);
+      }
+    }, 3000);
+  }, [load]);
+
   useEffect(() => {
-    loadCerts();
-  }, [loadCerts]);
-
-  // ─── Handlers ──────────────────────────────────────────
-
-  async function handleCreateLetsEncrypt() {
-    const domains = leDomains
-      .split(",")
-      .map((d) => d.trim())
-      .filter(Boolean);
-    if (domains.length === 0 || !leEmail) return;
-
-    setLeSubmitting(true);
-    try {
-      await createLetsEncryptCert({
-        domain_names: domains,
-        email: leEmail,
-        dns_challenge: leDns,
-      });
-      toast.success("Let's Encrypt certificate requested");
-      setLeDialogOpen(false);
-      setLeDomains("");
-      setLeEmail("");
-      setLeDns(false);
-      loadCerts();
-    } catch (e) {
-      toast.error(
-        `Failed to request certificate: ${e instanceof Error ? e.message : "Unknown error"}`
-      );
-    } finally {
-      setLeSubmitting(false);
-    }
-  }
-
-  async function handleUploadCustom() {
-    if (!customName || !customCert || !customKey) return;
-
-    setCustomSubmitting(true);
-    try {
-      await uploadCustomCert({
-        nice_name: customName,
-        certificate: customCert,
-        certificate_key: customKey,
-      });
-      toast.success("Custom certificate uploaded");
-      setCustomDialogOpen(false);
-      setCustomName("");
-      setCustomCert("");
-      setCustomKey("");
-      loadCerts();
-    } catch (e) {
-      toast.error(
-        `Failed to upload certificate: ${e instanceof Error ? e.message : "Unknown error"}`
-      );
-    } finally {
-      setCustomSubmitting(false);
-    }
-  }
-
-  async function handleRenew(cert: NpmCertificate) {
-    setRenewingId(cert.id);
-    try {
-      await renewNpmCertificate(cert.id);
-      toast.success(`Certificate "${cert.nice_name}" renewed`);
-      loadCerts();
-    } catch (e) {
-      toast.error(
-        `Failed to renew: ${e instanceof Error ? e.message : "Unknown error"}`
-      );
-    } finally {
-      setRenewingId(null);
-    }
-  }
-
-  async function handleDelete() {
-    if (!deleteTarget) return;
-    try {
-      await deleteNpmCertificate(deleteTarget.id);
-      toast.success(`Certificate "${deleteTarget.nice_name}" deleted`);
-      setDeleteTarget(null);
-      loadCerts();
-    } catch (e) {
-      toast.error(
-        `Failed to delete: ${e instanceof Error ? e.message : "Unknown error"}`
-      );
-    }
-  }
-
-  function handleCertFileRead(
-    setter: (v: string) => void,
-    file: File | undefined
-  ) {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") setter(reader.result);
+    load().then((d) => {
+      if (d?.probe_running) startPolling();
+    });
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current);
     };
-    reader.readAsText(file);
+  }, [load, startPolling]);
+
+  async function probe() {
+    try {
+      await probeCaddyCertificates();
+      toast.success("Probe started");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "";
+      if (msg.includes("409")) {
+        toast.info("Probe already running");
+      } else {
+        toast.error(msg || "Failed to start probe");
+        return;
+      }
+    }
+    startPolling();
   }
 
-  // ─── Render ────────────────────────────────────────────
-
-  if (loading) {
-    return (
-      <div className="space-y-8">
-        <div className="flex items-center justify-between">
-          <Skeleton className="h-8 w-48" />
-          <Skeleton className="h-9 w-32" />
-        </div>
-        <Skeleton className="h-64 w-full" />
-      </div>
-    );
-  }
-
-  if (!npmStatus?.configured) {
-    return (
-      <EmptyState
-        icon={Shield}
-        title="Caddy Not Configured"
-        description="Configure your Caddy connection in Settings to manage SSL certificates."
-        actionLabel="Open Settings"
-        actionHref="/settings"
-      />
-    );
-  }
-
-  if (!npmStatus.reachable) {
-    return (
-      <ErrorState
-        message="Could not connect to your Caddy instance. Check your settings and ensure the service is running."
-        onRetry={loadCerts}
-      />
-    );
-  }
-
-  const expiringCount = certs.filter(
-    (c) => c.status === "expiring" || c.status === "expired"
-  ).length;
+  const running = polling || !!data?.probe_running;
+  const counts = useMemo(() => {
+    const c = { ok: 0, expiring: 0, expired: 0, error: 0 };
+    data?.certificates.forEach((x) => (c[x.status] += 1));
+    return c;
+  }, [data]);
 
   return (
-    <div className="space-y-8">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="t-display" style={{ margin: 0 }}>
-              SSL Certificates
-            </h1>
-            <HelpTooltip text="View and manage SSL/TLS certificates provisioned through Caddy. Request free Let's Encrypt certs or upload your own." />
-          </div>
-          <p className="text-sm text-mesh-text-dim">
-            Manage SSL certificates via Caddy
-          </p>
-        </div>
-        <div className="flex gap-2">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="outline" onClick={() => setLeDialogOpen(true)}>
-                <Plus className="mr-1.5 h-3.5 w-3.5" />
-                Let&apos;s Encrypt
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent className="max-w-xs">
-              Request a free SSL certificate from Let&apos;s Encrypt via DNS challenge
-            </TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="outline" onClick={() => setCustomDialogOpen(true)}>
-                <Upload className="mr-1.5 h-3.5 w-3.5" />
-                Upload Custom
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent className="max-w-xs">
-              Upload your own SSL certificate and private key
-            </TooltipContent>
-          </Tooltip>
-        </div>
-      </div>
-
-      {/* Expiry warning banner */}
-      {expiringCount > 0 && (
-        <div className="flex items-center gap-2 rounded-md border border-[#fbbf24]/30 bg-[#fbbf24]/10 px-4 py-3">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#fbbf24]" />
-          <p className="text-sm text-[#fbbf24]">
-            {expiringCount} certificate{expiringCount > 1 ? "s" : ""}{" "}
-            {expiringCount > 1 ? "are" : "is"} expiring or expired.
-          </p>
-        </div>
-      )}
-
-      {/* Certificates table */}
-      <Card>
-        <CardHeader>
+    <PageTransition>
+      <div className="mx-auto max-w-6xl space-y-6 py-8">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-md border border-mesh-accent/20 bg-mesh-accent/10">
-              <Shield className="h-4 w-4 text-mesh-accent" />
-            </div>
-            <div>
-              <CardTitle className="text-base text-mesh-text">
-                Certificates ({certs.length})
-              </CardTitle>
-              <CardDescription className="text-xs text-mesh-text-mute">
-                All SSL certificates managed by Caddy
-              </CardDescription>
-            </div>
+            <h1 className="t-display text-white">SSL Certificates</h1>
+            <HelpTooltip text="What each hostname is actually served with: a TLS handshake per name, on the Caddy host (via caddy) and where the name resolves today (via dns). Chain validity is recorded, not required." />
           </div>
-        </CardHeader>
-        <CardContent>
-          {certs.length === 0 ? (
-            <EmptyState
-              icon={Shield}
-              title="No certificates yet"
-              description="Request a free Let's Encrypt certificate or upload your own using the buttons above."
-            />
-          ) : (
-            <div className="overflow-x-auto">
+          <Button size="sm" onClick={probe} disabled={running}>
+            <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${running ? "animate-spin" : ""}`} />
+            {running ? "Probing…" : "Probe now"}
+          </Button>
+        </div>
+
+        {data && (
+          <p className="text-xs text-mesh-text-mute" data-testid="cert-probe-status">
+            Last probe: {data.last_probe_at ? timeAgo(data.last_probe_at) : "never"} · every{" "}
+            {formatInterval(data.interval_secs)} · target {data.probe_host}:{data.probe_port} ·
+            alert below {data.threshold_days} days
+          </p>
+        )}
+
+        {data && data.certificates.length > 0 && (
+          <div className="flex flex-wrap gap-2" data-testid="cert-counts">
+            <Badge variant="outline" className={STATUS_TONE.ok}>{counts.ok} valid</Badge>
+            <Badge variant="outline" className={STATUS_TONE.expiring}>{counts.expiring} expiring</Badge>
+            <Badge variant="outline" className={STATUS_TONE.expired}>{counts.expired} expired</Badge>
+            <Badge variant="outline" className={STATUS_TONE.error}>{counts.error} errors</Badge>
+          </div>
+        )}
+
+        {error && !data ? (
+          <ErrorState message={error} onRetry={load} />
+        ) : (
+          <Card>
+            <CardContent className="p-0">
               <Table>
                 <TableHeader>
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead className="text-mesh-text-dim">Name</TableHead>
-                    <TableHead className="text-mesh-text-dim">Domains</TableHead>
-                    <TableHead className="text-mesh-text-dim">Provider</TableHead>
+                  <TableRow className="border-mesh-border-strong hover:bg-transparent">
+                    <TableHead className="text-mesh-text-dim">Domain</TableHead>
+                    <TableHead className="text-mesh-text-dim">Via</TableHead>
+                    <TableHead className="text-mesh-text-dim">Issuer</TableHead>
                     <TableHead className="text-mesh-text-dim">Expires</TableHead>
+                    <TableHead className="text-mesh-text-dim">Chain</TableHead>
                     <TableHead className="text-mesh-text-dim">Status</TableHead>
-                    <TableHead className="text-right text-mesh-text-dim">
-                      Actions
-                    </TableHead>
+                    <TableHead className="text-mesh-text-dim">Probed</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {certs.map((cert) => (
-                    <TableRow key={cert.id}>
-                      <TableCell className="font-medium text-mesh-text">
-                        {cert.nice_name}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap gap-1">
-                          {cert.domain_names.map((d) => (
-                            <Badge key={d} variant="outline" className="text-xs">
-                              {d}
-                            </Badge>
-                          ))}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-mesh-text-dim">
-                        {cert.provider === "letsencrypt"
-                          ? "Let's Encrypt"
-                          : cert.provider === "other"
-                            ? "Custom"
-                            : cert.provider}
-                      </TableCell>
-                      <TableCell className="text-mesh-text-dim">
-                        <span>{formatDate(cert.expires_on)}</span>
-                        {cert.days_remaining !== null && (
-                          <span className="ml-1.5 text-xs text-mesh-text-mute">
-                            ({cert.days_remaining}d)
-                          </span>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <Badge
-                          className={`gap-1 ${statusColor(cert.status)}`}
-                        >
-                          <StatusIcon status={cert.status} />
-                          {cert.status}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          {cert.provider === "letsencrypt" && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handleRenew(cert)}
-                              disabled={renewingId === cert.id}
-                              className="h-8 px-2 text-mesh-text-dim hover:text-mesh-text"
-                              title="Renew"
-                            >
-                              {renewingId === cert.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <RefreshCw className="h-3.5 w-3.5" />
-                              )}
-                            </Button>
-                          )}
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setDeleteTarget(cert)}
-                            className="h-8 px-2 text-mesh-text-dim hover:text-[#fb7185]"
-                            title="Delete"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </div>
+                  {!data ? (
+                    Array.from({ length: 4 }).map((_, i) => (
+                      <TableRow key={i} className="border-mesh-border-strong">
+                        {Array.from({ length: 7 }).map((__, j) => (
+                          <TableCell key={j}>
+                            <Skeleton className="h-4 w-24 bg-mesh-surface-1" />
+                          </TableCell>
+                        ))}
+                      </TableRow>
+                    ))
+                  ) : data.certificates.length === 0 ? (
+                    <TableRow className="hover:bg-transparent">
+                      <TableCell colSpan={7} className="py-12">
+                        <EmptyState
+                          icon={Shield}
+                          title="No TLS hosts yet"
+                          description="Certificates appear here for every TLS-enabled proxy host after the next probe."
+                        />
+                        <p className="mt-2 text-center text-xs">
+                          <Link href="/caddy/" className="text-mesh-primary hover:underline">
+                            Manage proxy hosts
+                          </Link>
+                        </p>
                       </TableCell>
                     </TableRow>
-                  ))}
+                  ) : (
+                    data.certificates.map((c) => (
+                      <TableRow
+                        key={`${c.domain}-${c.via}`}
+                        data-testid="cert-row"
+                        className="border-mesh-border-strong hover:bg-mesh-surface-2/55"
+                      >
+                        <TableCell className="font-medium">
+                          <a
+                            href={`https://${c.domain}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-mesh-primary hover:underline"
+                          >
+                            {c.domain}
+                          </a>
+                        </TableCell>
+                        <TableCell className="text-xs text-mesh-text-dim">
+                          <span title={c.endpoint ?? undefined}>{c.via}</span>
+                        </TableCell>
+                        <TableCell className="text-xs text-mesh-text-dim">
+                          <span title={c.issuer ?? undefined}>{issuerName(c.issuer)}</span>
+                        </TableCell>
+                        <TableCell className="text-xs text-mesh-text tabular-nums">
+                          {formatExpiry(c)}
+                        </TableCell>
+                        <TableCell>
+                          {c.chain_valid == null ? (
+                            <span className="text-mesh-text-mute">—</span>
+                          ) : c.chain_valid ? (
+                            <ShieldCheck className="h-4 w-4 text-[#4ade80]" aria-label="Chain trusted" />
+                          ) : (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <ShieldAlert className="h-4 w-4 text-[#fbbf24]" aria-label="Chain not trusted" />
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                Chain not trusted by the public root store (internal CA or self-signed)
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant="outline"
+                            className={STATUS_TONE[c.status]}
+                            title={c.error ?? undefined}
+                            data-testid="cert-status"
+                          >
+                            {statusText(c)}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs text-mesh-text-mute">
+                          {timeAgo(c.probed_at)}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
                 </TableBody>
               </Table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Let's Encrypt Dialog */}
-      <Dialog open={leDialogOpen} onOpenChange={setLeDialogOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Request Let&apos;s Encrypt Certificate</DialogTitle>
-            <DialogDescription>
-              Provide domain names and an email for Let&apos;s Encrypt
-              validation.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="le-domains" className="text-xs text-mesh-text-dim">
-                Domain Names (comma-separated)
-              </Label>
-              <Input
-                id="le-domains"
-                value={leDomains}
-                onChange={(e) => setLeDomains(e.target.value)}
-                placeholder="example.com, *.example.com"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="le-email" className="text-xs text-mesh-text-dim">
-                Email
-              </Label>
-              <Input
-                id="le-email"
-                type="email"
-                value={leEmail}
-                onChange={(e) => setLeEmail(e.target.value)}
-                placeholder="admin@example.com"
-              />
-            </div>
-            <label className="flex items-center gap-2 text-sm text-mesh-text">
-              <input
-                type="checkbox"
-                checked={leDns}
-                onChange={(e) => setLeDns(e.target.checked)}
-                className="rounded border-mesh-border-strong"
-              />
-              Use DNS challenge
-            </label>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setLeDialogOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={handleCreateLetsEncrypt}
-              disabled={!leDomains.trim() || !leEmail.trim() || leSubmitting}
-            >
-              {leSubmitting && (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              )}
-              Request Certificate
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Upload Custom Certificate Dialog */}
-      <Dialog open={customDialogOpen} onOpenChange={setCustomDialogOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Upload Custom Certificate</DialogTitle>
-            <DialogDescription>
-              Upload PEM-encoded certificate and private key files, or paste
-              them directly.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-1.5">
-              <Label
-                htmlFor="custom-name"
-                className="text-xs text-mesh-text-dim"
-              >
-                Certificate Name
-              </Label>
-              <Input
-                id="custom-name"
-                value={customName}
-                onChange={(e) => setCustomName(e.target.value)}
-                placeholder="My Certificate"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <Label
-                  htmlFor="custom-cert"
-                  className="text-xs text-mesh-text-dim"
-                >
-                  Certificate (PEM)
-                </Label>
-                <label className="cursor-pointer text-xs text-mesh-accent hover:text-mesh-text">
-                  <input
-                    type="file"
-                    accept=".pem,.crt,.cer"
-                    className="hidden"
-                    onChange={(e) =>
-                      handleCertFileRead(setCustomCert, e.target.files?.[0])
-                    }
-                  />
-                  Choose file
-                </label>
-              </div>
-              <Textarea
-                id="custom-cert"
-                value={customCert}
-                onChange={(e) => setCustomCert(e.target.value)}
-                rows={4}
-                className="font-mono text-xs"
-                placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <Label
-                  htmlFor="custom-key"
-                  className="text-xs text-mesh-text-dim"
-                >
-                  Private Key (PEM)
-                </Label>
-                <label className="cursor-pointer text-xs text-mesh-accent hover:text-mesh-text">
-                  <input
-                    type="file"
-                    accept=".pem,.key"
-                    className="hidden"
-                    onChange={(e) =>
-                      handleCertFileRead(setCustomKey, e.target.files?.[0])
-                    }
-                  />
-                  Choose file
-                </label>
-              </div>
-              <Textarea
-                id="custom-key"
-                value={customKey}
-                onChange={(e) => setCustomKey(e.target.value)}
-                rows={4}
-                className="font-mono text-xs"
-                placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
-              />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setCustomDialogOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={handleUploadCustom}
-              disabled={
-                !customName.trim() ||
-                !customCert.trim() ||
-                !customKey.trim() ||
-                customSubmitting
-              }
-            >
-              {customSubmitting && (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              )}
-              Upload Certificate
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Delete Confirmation */}
-      <AlertDialog
-        open={!!deleteTarget}
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete Certificate</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to delete &ldquo;{deleteTarget?.nice_name}
-              &rdquo;? This action cannot be undone. Any proxy hosts using this
-              certificate will lose their SSL configuration.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={handleDelete}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </div>
+            </CardContent>
+          </Card>
+        )}
+      </div>
+    </PageTransition>
   );
 }

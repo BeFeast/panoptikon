@@ -120,6 +120,12 @@ pub struct CaddySettings {
     pub dns_propagation_timeout: String,
     pub lane_zone: String,
     pub gate_fingerprint: String,
+    pub cert_probe_host: String,
+    pub cert_probe_port: String,
+    pub cert_probe_interval_secs: String,
+    pub cert_expiry_threshold_days: String,
+    pub access_log_target: String,
+    pub access_log_listen: String,
 }
 
 impl CaddySettings {
@@ -178,6 +184,16 @@ impl CaddySettings {
                 .unwrap_or_else(|| DEFAULT_PROPAGATION_TIMEOUT.to_string()),
             lane_zone: g("caddy_lane_zone").await.unwrap_or_default(),
             gate_fingerprint: g("caddy_gate_fingerprint").await.unwrap_or_default(),
+            cert_probe_host: g("caddy_cert_probe_host").await.unwrap_or_default(),
+            cert_probe_port: g("caddy_cert_probe_port").await.unwrap_or_default(),
+            cert_probe_interval_secs: g("caddy_cert_probe_interval_secs")
+                .await
+                .unwrap_or_default(),
+            cert_expiry_threshold_days: g("caddy_cert_expiry_threshold_days")
+                .await
+                .unwrap_or_default(),
+            access_log_target: g("caddy_access_log_target").await.unwrap_or_default(),
+            access_log_listen: g("caddy_access_log_listen").await.unwrap_or_default(),
             admin_url,
         }
     }
@@ -200,6 +216,7 @@ impl CaddySettings {
             dns_propagation_delay: self.dns_propagation_delay.clone(),
             dns_propagation_timeout: self.dns_propagation_timeout.trim().parse().ok(),
             lane_zone: self.lane_zone.clone(),
+            access_log_target: self.access_log_target.clone(),
             hosts,
         }
     }
@@ -307,26 +324,51 @@ pub(crate) async fn fetch_live_config(
 // ─── Hosts ──────────────────────────────────────────────────
 
 pub(crate) async fn load_enabled_hosts(state: &AppState) -> Result<Vec<ProxyHostRow>, String> {
-    let rows: Vec<(String, String, String, i64, String, i64)> = sqlx::query_as(
-        "SELECT id, domain, forward_host, forward_port, forward_scheme, tls_enabled \
-         FROM caddy_proxy_hosts WHERE enabled = 1 ORDER BY domain",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| format!("failed to load proxy hosts: {e}"))?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, domain, forward_host, forward_port, forward_scheme, tls)| ProxyHostRow {
-                id,
-                domain,
-                forward_host,
-                forward_port: u16::try_from(forward_port).unwrap_or(0),
-                forward_scheme,
-                tls_enabled: tls != 0,
-            },
-        )
-        .collect())
+    super::caddy::load_generator_rows(state).await
+}
+
+/// Would the config still generate with `row` replacing host `id` (or added)?
+/// Only host-level problems are reported (duplicate names, zones the DNS
+/// token does not cover, invalid fields); a gate that is not configured yet
+/// is not the host's fault, so neutral gate values are used for the check.
+pub(crate) async fn check_host_generates(
+    state: &AppState,
+    id: Option<&str>,
+    row: Option<ProxyHostRow>,
+) -> Result<(), AppError> {
+    let s = CaddySettings::load(state).await;
+    let mut rows = load_enabled_hosts(state)
+        .await
+        .map_err(AppError::Internal)?;
+    if let Some(id) = id {
+        rows.retain(|r| r.id != id);
+    }
+    rows.extend(row);
+    let mut input = s.input(rows);
+    input.admin_listen = DEFAULT_ADMIN_LISTEN.into();
+    input.lan_ip = "127.0.0.1".into();
+    input.gate_port = 2019;
+    input.gate_host = String::new();
+    input.allowed_ranges = vec!["127.0.0.1/32".into()];
+    input.admin_user = "check".into();
+    input.admin_password_hash = "$2b$04$check".into();
+    if input.acme_email.trim().is_empty() {
+        input.acme_email = "check@example.invalid".into();
+    }
+    if !valid_token_placeholder(&input.dns_token_placeholder) {
+        input.dns_token_placeholder = DEFAULT_TOKEN_PLACEHOLDER.into();
+    }
+    input.dns_provider = "cloudflare".into();
+    if input.dns_resolvers.is_empty() {
+        input.dns_resolvers = split_list(DEFAULT_RESOLVERS);
+    }
+    match build_caddy_config(&input) {
+        Err(
+            e @ (crate::caddy::ConfigError::Host { .. }
+            | crate::caddy::ConfigError::ZoneNotAllowed(_)),
+        ) => Err(AppError::Validation(e.to_string())),
+        _ => Ok(()),
+    }
 }
 
 // ─── Sync state & errors ────────────────────────────────────
@@ -1012,6 +1054,12 @@ pub struct CaddySettingsView {
     pub caddy_dns_propagation_delay: String,
     pub caddy_dns_propagation_timeout: String,
     pub caddy_lane_zone: String,
+    pub caddy_cert_probe_host: String,
+    pub caddy_cert_probe_port: String,
+    pub caddy_cert_probe_interval_secs: String,
+    pub caddy_cert_expiry_threshold_days: String,
+    pub caddy_access_log_target: String,
+    pub caddy_access_log_listen: String,
 }
 
 impl From<&CaddySettings> for CaddySettingsView {
@@ -1038,6 +1086,12 @@ impl From<&CaddySettings> for CaddySettingsView {
             caddy_dns_propagation_delay: s.dns_propagation_delay.clone(),
             caddy_dns_propagation_timeout: s.dns_propagation_timeout.clone(),
             caddy_lane_zone: s.lane_zone.clone(),
+            caddy_cert_probe_host: s.cert_probe_host.clone(),
+            caddy_cert_probe_port: s.cert_probe_port.clone(),
+            caddy_cert_probe_interval_secs: s.cert_probe_interval_secs.clone(),
+            caddy_cert_expiry_threshold_days: s.cert_expiry_threshold_days.clone(),
+            caddy_access_log_target: s.access_log_target.clone(),
+            caddy_access_log_listen: s.access_log_listen.clone(),
         }
     }
 }
@@ -1068,6 +1122,12 @@ pub struct UpdateCaddySettings {
     pub caddy_dns_propagation_delay: Option<String>,
     pub caddy_dns_propagation_timeout: Option<String>,
     pub caddy_lane_zone: Option<String>,
+    pub caddy_cert_probe_host: Option<String>,
+    pub caddy_cert_probe_port: Option<String>,
+    pub caddy_cert_probe_interval_secs: Option<String>,
+    pub caddy_cert_expiry_threshold_days: Option<String>,
+    pub caddy_access_log_target: Option<String>,
+    pub caddy_access_log_listen: Option<String>,
 }
 
 fn validate_update(b: &UpdateCaddySettings) -> Result<(), AppError> {
@@ -1141,6 +1201,65 @@ fn validate_update(b: &UpdateCaddySettings) -> Result<(), AppError> {
             );
         }
     }
+    let num = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::parse::<u64>)
+    };
+    if let Some(r) = num(&b.caddy_cert_probe_port) {
+        if !matches!(r, Ok(1..=65535)) {
+            return bad("caddy_cert_probe_port must be 1-65535".into());
+        }
+    }
+    if let Some(r) = num(&b.caddy_cert_probe_interval_secs) {
+        match r {
+            Ok(0) => {}
+            Ok(n) if n >= crate::caddy_probe::MIN_INTERVAL_SECS => {}
+            _ => {
+                return bad("caddy_cert_probe_interval_secs must be 0 (off) or at least 300".into())
+            }
+        }
+    }
+    if let Some(r) = num(&b.caddy_cert_expiry_threshold_days) {
+        if !matches!(r, Ok(0..=3650)) {
+            return bad("caddy_cert_expiry_threshold_days must be 0-3650".into());
+        }
+    }
+    if let Some(h) = b
+        .caddy_cert_probe_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if h.parse::<std::net::IpAddr>().is_err() && !valid_hostname(h) {
+            return bad("caddy_cert_probe_host must be an IP or hostname".into());
+        }
+    }
+    if let Some(t) = b
+        .caddy_access_log_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let addr = t.strip_prefix("udp/").or_else(|| t.strip_prefix("tcp/"));
+        if addr
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            .is_none()
+        {
+            return bad("caddy_access_log_target must look like udp/192.0.2.22:5514".into());
+        }
+    }
+    if let Some(l) = b
+        .caddy_access_log_listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        if l.parse::<std::net::SocketAddr>().is_err() {
+            return bad("caddy_access_log_listen must be ip:port, e.g. 0.0.0.0:5514".into());
+        }
+    }
     if let Some(l) = b.caddy_admin_listen.as_deref() {
         if l.trim().is_empty() {
             return bad("caddy_admin_listen must not be empty".into());
@@ -1163,7 +1282,7 @@ pub async fn update_settings(
         set_setting(&state, "caddy_managed", if m { "true" } else { "false" }).await?;
         info!(caddy_managed = m, "Caddy managed toggle updated");
     }
-    let strings: [(&str, &Option<String>); 16] = [
+    let strings: [(&str, &Option<String>); 22] = [
         ("caddy_admin_url", &b.caddy_admin_url),
         ("caddy_admin_resolve_ip", &b.caddy_admin_resolve_ip),
         ("caddy_admin_user", &b.caddy_admin_user),
@@ -1189,6 +1308,18 @@ pub async fn update_settings(
             &b.caddy_dns_propagation_timeout,
         ),
         ("caddy_lane_zone", &b.caddy_lane_zone),
+        ("caddy_cert_probe_host", &b.caddy_cert_probe_host),
+        ("caddy_cert_probe_port", &b.caddy_cert_probe_port),
+        (
+            "caddy_cert_probe_interval_secs",
+            &b.caddy_cert_probe_interval_secs,
+        ),
+        (
+            "caddy_cert_expiry_threshold_days",
+            &b.caddy_cert_expiry_threshold_days,
+        ),
+        ("caddy_access_log_target", &b.caddy_access_log_target),
+        ("caddy_access_log_listen", &b.caddy_access_log_listen),
     ];
     for (key, value) in strings {
         if let Some(v) = value {
@@ -1216,6 +1347,9 @@ pub async fn update_settings(
         }
         set_setting(&state, "caddy_admin_password_hash", &hash).await?;
         info!("Caddy admin password updated (hash stored)");
+    }
+    if b.caddy_access_log_listen.is_some() {
+        crate::caddy_logs::ensure_listener(&state).await;
     }
     Ok(Json(CaddySettingsView::from(
         &CaddySettings::load(&state).await,
@@ -1444,7 +1578,7 @@ mod tests {
                 ..Default::default()
             },
             UpdateCaddySettings {
-                caddy_acme_zones: Some("a.b.oklabs.uk".into()),
+                caddy_acme_zones: Some("a.b.example.com".into()),
                 ..Default::default()
             },
         ] {

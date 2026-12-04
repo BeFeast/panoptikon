@@ -222,7 +222,7 @@ fn generation_change(store: &Store, id: &str, change: &mut Value) -> SResult<()>
     Ok(())
 }
 
-pub fn stage(store: &Store, caller: &store::Caller, generation: u64) -> SResult<()> {
+pub fn stage(store: &Store, caller: &store::Caller, pending: &store::Pending) -> SResult<()> {
     if let Some(id) = caller
         .target
         .as_deref()
@@ -230,11 +230,51 @@ pub fn stage(store: &Store, caller: &store::Caller, generation: u64) -> SResult<
     {
         let path = change_file(store, id);
         if let Some(mut change) = read(path.clone())? {
-            change["generation"] = json!(generation);
+            change["generation"] = json!(pending.generation);
+            change["deadline"] = json!(pending.deadline);
+            change["state_diff"] = json!(pending.state_diff);
+            change["rendered_diff"] = json!(pending.rendered_diff);
+            change["status"] = json!("applying");
+            change["server_time"] = json!(store::now());
             write(store, path, &change)?;
+            let receipt_path = receipt_path(store, id);
+            if let Some(mut receipt) = load_receipt(store, id)? {
+                // Called under both apply locks, after rollback has been armed
+                // and before the generation can become active.
+                receipt.reply = Some(accepted(id, change));
+                write(store, receipt_path, &receipt)?;
+            }
         }
     }
     Ok(())
+}
+
+fn receipt_path(store: &Store, id: &str) -> PathBuf {
+    store.dir().join("receipts").join(format!("{id}.json"))
+}
+
+fn load_receipt(store: &Store, id: &str) -> SResult<Option<Receipt>> {
+    read(receipt_path(store, id))?
+        .map(|value| serde_json::from_value(value).map_err(|e| StoreError::internal(e.into())))
+        .transpose()
+}
+
+fn submit_fingerprint(request: &ChangeRequest, tag: &Option<String>) -> Value {
+    json!(["submitChange", tag, request])
+}
+
+pub fn accepted_submission(
+    store: &Store,
+    request: &ChangeRequest,
+    tag: &Option<String>,
+    key: &str,
+    caller: &store::Caller,
+) -> SResult<Option<Reply>> {
+    let id = key_id(caller, key)?;
+    let fingerprint = sha256_hex(submit_fingerprint(request, tag).to_string().as_bytes());
+    Ok(load_receipt(store, &id)?
+        .filter(|entry| entry.fingerprint == fingerprint)
+        .and_then(|entry| entry.reply))
 }
 
 pub fn get(store: &Store, id: &str) -> SResult<Value> {
@@ -328,7 +368,7 @@ fn once(
 ) -> SResult<Value> {
     let id = key_id(caller, key)?;
     let _lock = lock(store)?;
-    let path = store.dir().join("receipts").join(format!("{id}.json"));
+    let path = receipt_path(store, &id);
     let fingerprint = sha256_hex(fingerprint.to_string().as_bytes());
     let replay = if let Some(value) = read(path.clone())? {
         let previous: Receipt =
@@ -355,7 +395,10 @@ fn once(
         )?;
         false
     };
-    let reply = execute(&id, replay).unwrap_or_else(failure);
+    let result = execute(&id, replay).unwrap_or_else(failure);
+    let reply = load_receipt(store, &id)?
+        .and_then(|entry| entry.reply)
+        .unwrap_or(result);
     write(
         store,
         path,
@@ -374,7 +417,7 @@ pub fn submit(
     key: &str,
     caller: &store::Caller,
 ) -> SResult<Value> {
-    let fingerprint = json!(["submitChange", &tag, &request]);
+    let fingerprint = submit_fingerprint(&request, &tag);
     once(store, caller, key, fingerprint, |id, replay| {
         if replay {
             store.sync_locked()?;
