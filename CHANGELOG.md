@@ -13,6 +13,16 @@
   per node is kept for 30 days. Satellites get credentials only when their
   IP answers with the MAC the primary's topology names. Nothing writes to a
   router. See [docs/XIAOMI-MESH-MANAGEMENT.md](docs/XIAOMI-MESH-MANAGEMENT.md).
+- **Xiaomi mesh write actions** (#941, off by default) — on `/mesh/health`,
+  "Fix" re-applies radio settings on drifted nodes only and "Reboot" reboots
+  one node behind guards (one action at a time, 12 h cooldown, quiet window
+  checked at send time, every expected node present and healthy, uptime of at
+  least 30 min, verification by login latency and uptime reset). Enabled with
+  `xiaomi_mesh_manage_enabled=1` by an admin. See
+  [docs/design/mesh-write-actions.md](docs/design/mesh-write-actions.md).
+- **User administration is admin-only** — creating, changing or deleting
+  users now needs the `admin` role; before, any signed-in account could change
+  roles, including its own.
 - **Daily MiWiFi login budget** — every router client is held to a hard
   per-node daily limit of login POSTs (default 60, UTC day). Each POST is
   reserved in SQLite before it is sent, so restarts cannot reset it and a

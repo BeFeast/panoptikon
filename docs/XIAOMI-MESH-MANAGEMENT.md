@@ -1,13 +1,15 @@
 # Xiaomi mesh health
 
-Status: **current**, read-only. Panoptikon polls every node of the Xiaomi
-mesh, compares it with a desired state, alerts on drift and degraded nodes,
-keeps login latency history and enforces a hard per-node daily login budget.
-Nothing in this feature writes to a router. Write actions (re-applying radio
-settings, guarded node reboot) are **planned** as a separate change.
+Status: health monitoring is **current** and read-only. Write actions
+(re-applying radio settings, guarded node reboot) are **current but off by
+default** (`xiaomi_mesh_manage_enabled=0`); see
+[design/mesh-write-actions.md](design/mesh-write-actions.md) for their
+guards.
 
-Page: `/mesh/health` (linked from the Mesh topology toolbar). API (GET only):
-`/api/v1/mesh/manage/state`, `/config`, `/latency`.
+Page: `/mesh/health` (linked from the Mesh topology toolbar). API:
+`GET /api/v1/mesh/manage/state`, `/config`, `/latency`, `/actions`;
+`PUT /config` (admin); `POST /fix`, `POST /nodes/{ip}/reboot` (admin or
+operator).
 
 ## What is polled
 
@@ -57,8 +59,7 @@ Wi-Fi restarts); one alert per episode, one "resolved" alert at the end. A
 node degraded in two polls in a row, a missing satellite and a used-up login
 budget alert too.
 
-This change has no endpoint to edit these settings; they are read from the
-`settings` table with the defaults above.
+They are edited on `/mesh/health` (admin only, saved atomically).
 
 ## Login budget
 
@@ -95,6 +96,5 @@ With healthy tokens Panoptikon logs in about 48 times per node per day (one
 renewal every 30 min, shared by scanner, API pages and poller), plus one extra
 POST after each restart on a BE3600; the budget of 60 caps only Panoptikon. An
 external monitor that logs in on every 15-minute run adds its own ~96 per node
-per day, so the router sees both while they run side by side. This feature
-does not reboot or reconfigure anything, so it cannot conflict with an
-external tool's write actions.
+per day, so the router sees both while they run side by side. Before enabling
+write actions, stop the external tool's own writes (see the design note).
