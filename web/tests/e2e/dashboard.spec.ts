@@ -4,7 +4,7 @@ import type { Page } from '@playwright/test';
 async function mockDashboardData(page: Page) {
   const now = new Date().toISOString();
 
-  await page.route('**/api/v1/dashboard/stats', async (route) => {
+  await page.route('**/api/v1/dashboard/stats*', async (route) => {
     await route.fulfill({
       contentType: 'application/json',
       body: JSON.stringify({
@@ -37,16 +37,6 @@ async function mockDashboardData(page: Page) {
     });
   });
 
-  await page.route('**/api/v1/traffic/history**', async (route) => {
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify([
-        { minute: now, rx_bps: 500_000, tx_bps: 100_000 },
-        { minute: now, rx_bps: 1_250_000, tx_bps: 250_000 },
-      ]),
-    });
-  });
-
   await page.route('**/api/v1/devices', async (route) => {
     await route.fulfill({
       contentType: 'application/json',
@@ -68,23 +58,6 @@ async function mockDashboardData(page: Page) {
           vendor: 'Synology',
           mdns_services: null,
           is_online: true,
-        },
-      ]),
-    });
-  });
-
-  await page.route('**/api/v1/dashboard/top-devices**', async (route) => {
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify([
-        {
-          id: 'dev-core-switch',
-          name: 'Core Switch',
-          hostname: 'core-gateway',
-          ip: '10.0.0.2',
-          vendor: 'MikroTik',
-          rx_bps: 900_000,
-          tx_bps: 125_000,
         },
       ]),
     });
@@ -147,13 +120,11 @@ test.describe('Dashboard', () => {
     // "Agents" and "Alerts" so we scope to mesh-kpi components for the
     // disambiguated checks.
     const kpis = page.locator('[data-component="mesh-kpi"]');
-    await expect(kpis).toHaveCount(6, { timeout: 15000 });
+    await expect(kpis).toHaveCount(4, { timeout: 15000 });
     await expect(kpis.filter({ hasText: 'Devices online' })).toHaveCount(1);
-    await expect(kpis.filter({ hasText: 'Throughput' })).toHaveCount(1);
+    await expect(kpis.filter({ hasText: 'Gateway' })).toHaveCount(1);
     await expect(kpis.filter({ hasText: 'Agents' })).toHaveCount(1);
     await expect(kpis.filter({ hasText: 'Alerts' })).toHaveCount(1);
-    await expect(kpis.filter({ hasText: 'WAN latency' })).toHaveCount(1);
-    await expect(kpis.filter({ hasText: 'DNS blocks' })).toHaveCount(1);
 
     await page.screenshot({ path: 'tests/screenshots/dashboard-hero.png', fullPage: true });
   });
@@ -170,9 +141,7 @@ test.describe('Dashboard', () => {
     await expect(devicesKpi).toContainText('2');
     await expect(devicesKpi).toContainText('/ 2');
 
-    // Throughput card should show an Mbps unit.
-    const throughputKpi = kpis.filter({ hasText: 'Throughput' });
-    await expect(throughputKpi).toContainText('Mbps');
+    await expect(kpis.filter({ hasText: 'Gateway' })).toContainText('Gateway not configured');
 
     await page.screenshot({ path: 'tests/screenshots/dashboard-kpi-values.png', fullPage: true });
   });
@@ -188,32 +157,14 @@ test.describe('Dashboard', () => {
     await page.screenshot({ path: 'tests/screenshots/dashboard-actions.png', fullPage: true });
   });
 
-  test('WAN traffic card renders title, legend and range tabs', async ({ page }) => {
+  test('legacy router status and traffic are excluded from Dashboard', async ({ page }) => {
     await openDashboard(page);
-    await page.waitForLoadState('networkidle');
+    const dashboard = page.getByTestId('dashboard-root');
+    await expect(dashboard.getByText('Gateway not configured')).toBeVisible();
+    await expect(dashboard.getByText('WAN traffic', { exact: true })).toHaveCount(0);
+    await expect(dashboard.getByText('Top talkers · 24h', { exact: true })).toHaveCount(0);
 
-    await expect(page.getByRole('heading', { name: 'WAN traffic', level: 3 })).toBeVisible({ timeout: 10000 });
-    // Legend text is rendered as adjacent inline spans (e.g. "RX 1") — use a substring match.
-    await expect(page.getByText(/RX\s+/).first()).toBeVisible();
-    await expect(page.getByText(/TX\s+/).first()).toBeVisible();
-    // Range tabs.
-    for (const r of ['1h', '6h', '24h', '7d']) {
-      await expect(page.getByRole('button', { name: r, exact: true })).toBeVisible();
-    }
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-wan-traffic.png', fullPage: true });
-  });
-
-  test('top talkers table lists device rows with IP', async ({ page }) => {
-    await openDashboard(page);
-    await page.waitForLoadState('networkidle');
-
-    await expect(page.getByText('Top talkers · 24h')).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText('Core Switch', { exact: true })).toBeVisible();
-    await expect(page.getByText('10.0.0.2')).toBeVisible();
-    await expect(page.getByTestId('top-talker-row').first()).toBeVisible();
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-top-talkers.png', fullPage: true });
+    await page.screenshot({ path: 'tests/screenshots/dashboard-gateway-unconfigured.png', fullPage: true });
   });
 
   test('topology mini card renders with footer counts', async ({ page }) => {

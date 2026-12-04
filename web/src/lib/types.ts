@@ -646,6 +646,7 @@ export interface SettingsData {
   default_router: string | null;
   // Advanced / Legacy
   show_legacy_routers: boolean;
+  ui_lab_enabled: boolean;
 }
 
 // ─── Nginx Proxy Manager ─────────────────────────────────

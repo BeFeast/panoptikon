@@ -42,11 +42,9 @@ export function EmptyState({
       <p className="mt-2 max-w-sm text-sm text-mesh-text-mute">{description}</p>
       {actionLabel && (actionHref || onAction) && (
         actionHref ? (
-          <a href={actionHref}>
-            <Button className="mt-5" size="sm">
-              {actionLabel}
-            </Button>
-          </a>
+          <Button className="mt-5" size="sm" asChild>
+            <a href={actionHref}>{actionLabel}</a>
+          </Button>
         ) : (
           <Button className="mt-5" size="sm" onClick={onAction}>
             {actionLabel}

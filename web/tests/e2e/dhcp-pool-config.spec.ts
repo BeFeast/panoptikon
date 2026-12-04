@@ -1,4 +1,4 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login } from "../../e2e/fixtures";
 
 /**
  * Mock MikroTik APIs so the DHCP pool configuration UI renders in CI

@@ -47,6 +47,7 @@ pub mod mesh;
 pub mod mesh_manage;
 pub mod metrics;
 pub mod mikrotik;
+mod modules;
 pub mod nat;
 pub mod npm;
 pub mod openvpn;
@@ -235,6 +236,7 @@ pub fn router(state: AppState) -> Router {
         // Settings
         .route("/settings", get(settings::get_settings))
         .route("/settings", patch(settings::update_settings))
+        .route("/modules", get(modules::get_modules))
         .route("/settings/test-webhook", post(settings::test_webhook))
         .route("/settings/test-email", post(settings::test_email))
         .route("/settings/netflow-status", get(settings::netflow_status))
@@ -756,7 +758,10 @@ pub fn router(state: AppState) -> Router {
         .merge(metrics_route)
         .nest(
             "/api/v1",
-            public_routes.merge(agent_ws).merge(protected_routes),
+            public_routes
+                .merge(agent_ws)
+                .merge(protected_routes)
+                .fallback(|| async { AppError::NotFound }),
         )
         .fallback(serve_static_asset)
         .layer(cors)

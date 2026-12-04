@@ -16,7 +16,7 @@ async function stubShellData(page: Page) {
   await page.route("**/api/v1/version", async (route) => {
     await route.fulfill({ json: { version: "0.6.103" } });
   });
-  await page.route("**/api/v1/dashboard/stats", async (route) => {
+  await page.route("**/api/v1/dashboard/stats*", async (route) => {
     await route.fulfill({
       json: {
         router_status: "online",

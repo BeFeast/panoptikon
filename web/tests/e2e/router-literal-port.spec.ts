@@ -1,4 +1,4 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login } from "../../e2e/fixtures";
 
 /**
  * E2E coverage for the literal port of `router-page.jsx` + `router-header.jsx`.
