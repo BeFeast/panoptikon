@@ -159,8 +159,10 @@ test.describe("Mesh health page", () => {
     await page.goto("/mesh/health/");
     await expect(page.getByTestId("mesh-desired-vs-actual")).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId("read-only-badge")).toBeVisible();
-    await expect(page.getByRole("button", { name: /reboot|fix|save/i })).toHaveCount(0);
-    await expect(page.locator("input, select, [role='switch']")).toHaveCount(0);
+    // Scoped to the page: the app shell has its own search box.
+    const content = page.getByTestId("mesh-health-page");
+    await expect(content.getByRole("button", { name: /reboot|fix|save/i })).toHaveCount(0);
+    await expect(content.locator("input, select, textarea, [role='switch']")).toHaveCount(0);
     await page.screenshot({ path: "tests/screenshots/mesh-health-read-only.png" });
   });
 
