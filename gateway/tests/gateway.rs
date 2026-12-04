@@ -3110,6 +3110,7 @@ fn management_api_zones_and_drop_logging() {
         "CapabilityBoundingSet=\n",
         "ProtectSystem=strict",
         "PrivateTmp=yes",
+        "BindsTo=nftables.service",
         "--listen 10.99.0.1:8443",
         "--allow-cn panoptikon-controller",
     ] {

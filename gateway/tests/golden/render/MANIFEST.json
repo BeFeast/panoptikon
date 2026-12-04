@@ -111,7 +111,7 @@
     {
       "path": "etc/systemd/system/panoptikon-gw-api.service",
       "mode": "0644",
-      "sha256": "8101dab5af858c44b27c4a10e1e0a8a80decf34697f998d25870056c9a5b73d6"
+      "sha256": "525250f7137e2757dd7746c9529a2b6c6f52da0610d5a74f0e7ab8fb7452a1f8"
     },
     {
       "path": "etc/systemd/system/panoptikon-gw-ddns-force.service",
