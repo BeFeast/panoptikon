@@ -90,6 +90,26 @@ the configuration before the services start. The transaction is marked
 `rolled-back` only when every step succeeded. Otherwise it stays
 `rolling-back` and the next guard, boot or apply retries it.
 
+Boot recovery gates startup: `apply` also installs drop-ins
+(`Requires=`/`After=` the recovery unit) for nftables, unbound, dnsmasq,
+chrony and `ppp@wan`, and the recovery unit runs before `systemd-sysctl`.
+If recovery fails, those units do not start with candidate files: the WAN
+stays down (fail closed), no ruleset is loaded, and the gateway stays
+reachable over SSH on the LAN and on the hypervisor console. Every
+directory the journal creates and every removal is made durable (fsync of
+the parent, in dependency order). The confirmed inventory is the
+transaction's own `installed` list; `installed.json` only caches it.
+`confirm` after the deadline is refused under the lock, so a confirm queued
+behind a slow install never overrides the rollback. The runtime DHCP names
+file is snapshotted with every transaction that touches DNS and restored on
+rollback, then reconciled. `dhcp-event reconcile` waits at most 5 s for its
+lock (unbound's `ExecStartPre` ignores a failure; `apply` treats it as one),
+and a failed publish fails the script.
+
+Journals written by the first apply (up to 1fd0b13: a `decision` file, a
+`rolled-back` marker, `installed.json` as a bare array) are read as-is and
+migrated: a confirmed one stays confirmed and is never rolled back.
+
 A transaction left undecided after its deadline + 60 s (guards gone) is
 rolled back by the next `apply` instead of blocking it. Transaction ids are
 `<seconds>-<pid>-<nanos>-<n>`, and the directory is created exclusively, so
@@ -121,10 +141,13 @@ an id is never reused. Secret templates (`*.template`) are never installed.
   disabled rules and scopes) are warnings and are recorded in
   `source.warnings`. `system` is only checked for keys that change traffic
   (DNS servers, IPv6, NAT reflection); users, web GUI and time zone are ignored.
-- Port forwards are imported only when pfSense lets their traffic through:
+- Port forwards are imported only when pfSense lets their traffic through
+  (desired states written before this rule lack `nat.port_forwards[].filter`
+  and no longer load: re-import them from `config.xml`):
   `associated-rule-id` = `pass` (the redirect passes itself), or an enabled
-  WAN pass rule associated with it that matches its protocol, target and
-  port. A missing, disabled or different rule, or no association ("None"),
+  WAN pass rule associated with it that is exactly the redirect's pass:
+  interface wan, IPv4, source any, destination the target address and port,
+  no negation, no policy gateway. A missing, disabled or different rule, or no association ("None"),
   fails the import. The rendered DNAT matches only traffic to the PPP
   interface's own address (`fib daddr . iif type local`), as pfSense's `wanip`.
 - Secret-bearing settings (e.g. a DHCP TSIG `ddnsdomainkey`) are refused

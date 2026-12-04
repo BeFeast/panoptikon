@@ -2232,3 +2232,343 @@ fn rollback_restores_symlinks() {
         std::path::PathBuf::from(target)
     );
 }
+
+// ------------------------------------------------------------------ review r2
+
+/// The on-disk journal of the r1 apply (1fd0b13): `current`, `tx/<id>/tx.json`
+/// without `services`/`symlink`, `decision` = confirm|rollback, a
+/// `rolled-back` marker, `backup/`, and `installed.json` as a bare array.
+fn write_r1_journal(root: &Path, id: &str, decision: Option<&str>) {
+    let dir = root.join("var/lib/panoptikon-gw/apply");
+    let tx = dir.join("tx").join(id);
+    std::fs::create_dir_all(tx.join("backup/etc")).unwrap();
+    std::fs::write(
+        tx.join("tx.json"),
+        format!(
+            r#"{{
+  "id": "{id}",
+  "created": 1700000000,
+  "deadline": 1700000300,
+  "files": [
+    {{ "path": "etc/legacy-removed.conf", "existed": true, "mode": 420 }},
+    {{ "path": "etc/legacy-installed.conf", "existed": true, "mode": 420 }}
+  ],
+  "installed": ["etc/legacy-installed.conf"]
+}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(tx.join("backup/etc/legacy-removed.conf"), "OLD\n").unwrap();
+    std::fs::write(tx.join("backup/etc/legacy-installed.conf"), "OLD\n").unwrap();
+    if let Some(d) = decision {
+        std::fs::write(tx.join("decision"), d).unwrap();
+    }
+    std::fs::write(dir.join("current"), id).unwrap();
+    std::fs::write(
+        dir.join("installed.json"),
+        "[\n  \"etc/legacy-installed.conf\"\n]",
+    )
+    .unwrap();
+    // What the confirmed r1 transaction left on disk.
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/legacy-installed.conf"), "CONFIRMED\n").unwrap();
+}
+
+/// r2 B4: upgrading from r1 must never roll back an r1 transaction that was
+/// confirmed. On 4b733d3 the missing `state` file read as `installing`, so the
+/// next apply (deadline long past) restored the r1 backup.
+#[test]
+fn upgrade_from_r1_journal_keeps_the_confirmed_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let id = "1700000000-4242";
+    write_r1_journal(&root, id, Some("confirm"));
+    let a = tmp.path().join("a");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    let mut child = start_apply(&root, &a, "30");
+    let cur = root.join("var/lib/panoptikon-gw/apply/current");
+    wait_for(
+        || {
+            let c = std::fs::read_to_string(&cur).unwrap_or_default();
+            c != id && apply_state(&root, &c) == "installed"
+        },
+        "new transaction installed",
+    );
+    let ok = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(child.wait().unwrap().success());
+    // Nothing of the r1 backup came back.
+    assert!(
+        !root.join("etc/legacy-removed.conf").exists(),
+        "r1 backup restored"
+    );
+    assert_eq!(apply_state(&root, id), "confirmed");
+    // The r1 inventory was honoured: its file is not part of the new tree.
+    assert!(!root.join("etc/legacy-installed.conf").exists());
+
+    // A legacy rolled-back transaction stays rolled back.
+    let root2 = tmp.path().join("root2");
+    write_r1_journal(&root2, id, Some("rollback"));
+    std::fs::write(
+        root2
+            .join("var/lib/panoptikon-gw/apply/tx")
+            .join(id)
+            .join("rolled-back"),
+        "1700000400\n",
+    )
+    .unwrap();
+    assert_eq!(apply_state(&root2, id), "rolled-back");
+    let st = gw()
+        .args(["_recover", "--root"])
+        .arg(&root2)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(!root2.join("etc/legacy-removed.conf").exists());
+    assert_eq!(
+        tree_text(&root2, "etc/legacy-installed.conf"),
+        "CONFIRMED\n"
+    );
+}
+
+/// r2 B3: a confirm that arrives after the deadline (guard delayed) is
+/// refused under the lock; the guard then rolls back.
+#[test]
+fn late_confirm_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let a = tmp.path().join("a");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    let mut child = start_apply(&root, &a, "2");
+    let cur = root.join("var/lib/panoptikon-gw/apply/current");
+    wait_for(
+        || apply_state(&root, &std::fs::read_to_string(&cur).unwrap_or_default()) == "installed",
+        "installed",
+    );
+    child.kill().unwrap(); // the in-process watcher is gone: the guard is "delayed"
+    child.wait().unwrap();
+    let id = std::fs::read_to_string(&cur).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let late = gw()
+        .args(["confirm", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        !late.status.success(),
+        "a confirm after the deadline must fail"
+    );
+    assert!(String::from_utf8_lossy(&late.stderr).contains("past its deadline"));
+    assert_eq!(apply_state(&root, &id), "installed");
+    let st = gw()
+        .args(["_post", "--root"])
+        .arg(&root)
+        .args(["--tx", id.trim()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(apply_state(&root, &id), "rolled-back");
+}
+
+/// r2 B1: the confirmed inventory is the transaction's own record; a stale
+/// installed.json (crash between the confirm and the cache write) does not
+/// make the next apply keep files the confirmed tree no longer has.
+#[test]
+fn confirmed_inventory_survives_a_stale_installed_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    let mut no_ddns = import_fixture();
+    no_ddns.ddns.clear();
+    render::write_tree(&render::render(&no_ddns, None).unwrap(), &b).unwrap();
+    let cur = root.join("var/lib/panoptikon-gw/apply/current");
+    let run = |tree: &Path| {
+        let before = std::fs::read_to_string(&cur).unwrap_or_default();
+        let mut child = start_apply(&root, tree, "30");
+        wait_for(
+            || {
+                let c = std::fs::read_to_string(&cur).unwrap_or_default();
+                c != before && apply_state(&root, &c) == "installed"
+            },
+            "installed",
+        );
+        assert!(gw()
+            .args(["confirm", "--root"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(child.wait().unwrap().success());
+    };
+    run(&a);
+    assert!(root
+        .join("usr/local/lib/panoptikon-gw/ddns-update")
+        .exists());
+    // Crash after `confirmed` was committed, before installed.json was written.
+    std::fs::write(
+        root.join("var/lib/panoptikon-gw/apply/installed.json"),
+        "[]",
+    )
+    .unwrap();
+    run(&b);
+    assert!(
+        !root
+            .join("usr/local/lib/panoptikon-gw/ddns-update")
+            .exists(),
+        "a file of the confirmed tree that the new tree drops must be removed"
+    );
+}
+
+/// r2 non-blocking: a symlink target that is not UTF-8 is restored byte for byte.
+#[cfg(unix)]
+#[test]
+fn rollback_restores_non_utf8_symlink_targets() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    let a = tmp.path().join("a");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    let target = std::ffi::OsStr::from_bytes(b"../run/stub-\xff\xfe.conf");
+    std::os::unix::fs::symlink(target, root.join("etc/resolv.conf")).unwrap();
+    let st = start_apply(&root, &a, "2").wait().unwrap();
+    assert_eq!(st.code(), Some(1));
+    let got = std::fs::read_link(root.join("etc/resolv.conf")).unwrap();
+    assert_eq!(got.as_os_str().as_bytes(), target.as_bytes());
+}
+
+/// r2 B7: the runtime DHCP names are part of the transaction: a rollback
+/// brings back the registrations the candidate pruned.
+#[test]
+fn rollback_restores_runtime_dhcp_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let runtime = root.join("var/lib/unbound/panoptikon/dhcp-dynamic.conf");
+    std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    let original = "server:\n\tlocal-data: \"laptop.home.example.test. A 10.99.0.120\"\n";
+    std::fs::write(&runtime, original).unwrap();
+    let a = tmp.path().join("a");
+    render::write_tree(&render::render(&import_fixture(), None).unwrap(), &a).unwrap();
+    let mut child = start_apply(&root, &a, "2");
+    let cur = root.join("var/lib/panoptikon-gw/apply/current");
+    wait_for(
+        || apply_state(&root, &std::fs::read_to_string(&cur).unwrap_or_default()) == "installed",
+        "installed",
+    );
+    // What reconcile against the candidate would have done.
+    std::fs::write(&runtime, "server:\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&runtime).unwrap(), original);
+}
+
+/// r2 B5: the associated pass rule must not be narrower or different in
+/// ways the rendered firewall would widen.
+#[test]
+fn associated_pass_rule_must_match_the_redirect_exactly() {
+    let base = fixture_xml();
+    let https = |from: &str, to: &str| -> String {
+        let at = base
+            .find("<descr><![CDATA[NAT HTTPS to ingress]]></descr>")
+            .unwrap();
+        let start = base[..at].rfind("<rule>").unwrap();
+        let end = at + base[at..].find("</rule>").unwrap();
+        let rule = &base[start..end];
+        assert!(rule.contains(from), "{from}");
+        format!(
+            "{}{}{}",
+            &base[..start],
+            rule.replacen(from, to, 1),
+            &base[end..]
+        )
+    };
+    for (from, to, needle) in [
+        (
+            "<source>\n\t\t\t\t<any></any>\n\t\t\t</source>",
+            "<source>\n\t\t\t\t<address>198.51.100.0/24</address>\n\t\t\t</source>",
+            "source <address> instead of any",
+        ),
+        (
+            "<ipprotocol>inet</ipprotocol>",
+            "<ipprotocol>inet46</ipprotocol>",
+            "address family",
+        ),
+        (
+            "<port>443</port>\n\t\t\t</destination>",
+            "<port>443</port>\n\t\t\t\t<not></not>\n\t\t\t</destination>",
+            "destination <address>, <not>, <port>",
+        ),
+    ] {
+        refused_with(&https(from, to), needle);
+    }
+}
+
+/// r2 B6: reconcile waits at most 5 s for the lock and then fails without
+/// touching the file, so unbound's ExecStartPre (which ignores the exit) and
+/// apply (which propagates it) never hang.
+#[test]
+fn reconcile_lock_wait_is_bounded() {
+    if !["sh", "awk", "flock", "mktemp"].iter().all(|t| have(t)) {
+        eprintln!("SKIPPED reconcile_lock_wait_is_bounded: tools missing");
+        return;
+    }
+    let files = rendered();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let names = dir.join("dhcp-dynamic.conf");
+    let lockp = dir.join("lock");
+    let body = "server:\n\tlocal-data: \"nas.home.example.test. A 10.99.0.123\"\n";
+    std::fs::write(&names, body).unwrap();
+    let script = content(&files, "usr/local/lib/panoptikon-gw/dhcp-event")
+        .replace(
+            "NAMES_FILE=\"/var/lib/unbound/panoptikon/dhcp-dynamic.conf\"",
+            &format!("NAMES_FILE=\"{}\"", names.display()),
+        )
+        .replace(
+            "LOCK=\"/run/panoptikon-gw-dhcp-names.lock\"",
+            &format!("LOCK=\"{}\"", lockp.display()),
+        );
+    let script_path = dir.join("dhcp-event");
+    std::fs::write(&script_path, script).unwrap();
+    let path = stub_bin(dir, &[("logger", "#!/bin/sh\nexit 0\n".to_string())]);
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lockp)
+        .unwrap();
+    held.lock().unwrap();
+    let t0 = std::time::Instant::now();
+    let st = Command::new("sh")
+        .arg(&script_path)
+        .arg("reconcile")
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    let took = t0.elapsed();
+    assert_eq!(st.code(), Some(75), "busy lock must fail reconcile");
+    assert!(took < std::time::Duration::from_secs(10), "waited {took:?}");
+    assert_eq!(std::fs::read_to_string(&names).unwrap(), body);
+    drop(held);
+    let st = Command::new("sh")
+        .arg(&script_path)
+        .arg("reconcile")
+        .env("PATH", &path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(!std::fs::read_to_string(&names)
+        .unwrap()
+        .contains("nas.home"));
+}

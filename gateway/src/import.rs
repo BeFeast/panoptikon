@@ -75,6 +75,47 @@ pub fn decode_entities(s: &str) -> String {
     out
 }
 
+/// Ways an associated pfSense pass rule differs from the only shape the
+/// rendered firewall reproduces: pass, interface wan, IPv4, source any (no
+/// negation), destination exactly the target address and port (no
+/// negation), no policy gateway. Protocol, address and port equality are
+/// checked against the redirect separately.
+fn associated_rule_differences(r: XNode<'_>) -> Vec<String> {
+    let mut d = Vec::new();
+    if !matches!(txt(r, "type").as_str(), "" | "pass") {
+        d.push(format!("type {:?}", txt(r, "type")));
+    }
+    if txt(r, "interface") != "wan" {
+        d.push(format!("interface {:?}", txt(r, "interface")));
+    }
+    if !matches!(txt(r, "ipprotocol").as_str(), "" | "inet") {
+        d.push(format!("address family {:?}", txt(r, "ipprotocol")));
+    }
+    match el(r, "source") {
+        Some(src) => {
+            let kids: Vec<&str> = elements(src).map(|c| c.tag_name().name()).collect();
+            if kids != ["any"] {
+                d.push(format!("source <{}> instead of any", kids.join(">, <")));
+            }
+        }
+        None => d.push("no source".into()),
+    }
+    match el(r, "destination") {
+        Some(dst) => {
+            let mut kids: Vec<&str> = elements(dst).map(|c| c.tag_name().name()).collect();
+            kids.sort_unstable();
+            if kids != ["address", "port"] {
+                d.push(format!("destination <{}>", kids.join(">, <")));
+            }
+        }
+        None => d.push("no destination".into()),
+    }
+    if opt_txt(r, "gateway").is_some() {
+        d.push("policy gateway".into());
+    }
+    d
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -1776,8 +1817,12 @@ impl<'a> Importer<'a, '_> {
     }
 
     /// Filter rules associated with a NAT redirect, by association id:
-    /// (enabled, protocol, destination address, destination port).
-    fn associated_filter_rules(&mut self) -> BTreeMap<String, (bool, String, String, String)> {
+    /// (enabled, protocol, destination address, destination port, ways the
+    /// rule differs from the only supported shape).
+    #[allow(clippy::type_complexity)]
+    fn associated_filter_rules(
+        &mut self,
+    ) -> BTreeMap<String, (bool, String, String, String, Vec<String>)> {
         let mut m = BTreeMap::new();
         if let Some(f) = self.section("filter") {
             for r in els(f, "rule") {
@@ -1790,6 +1835,7 @@ impl<'a> Importer<'a, '_> {
                             txt(r, "protocol"),
                             dest.map(|d| txt(d, "address")).unwrap_or_default(),
                             dest.map(|d| txt(d, "port")).unwrap_or_default(),
+                            associated_rule_differences(r),
                         ),
                     );
                 }
@@ -1831,7 +1877,14 @@ impl<'a> Importer<'a, '_> {
                         ));
                         None
                     }
-                    Some((true, proto, addr, port)) => {
+                    Some((true, _, _, _, diffs)) if !diffs.is_empty() => {
+                        self.err(format!(
+                            "{who}: associated filter rule {id:?} is not a plain WAN pass of the redirect ({}); importing it would widen it",
+                            diffs.join("; ")
+                        ));
+                        None
+                    }
+                    Some((true, proto, addr, port, _)) => {
                         let want_proto = protocol.map(|p| p.as_str()).unwrap_or_default();
                         let want_addr = target.map(|t| t.to_string()).unwrap_or_default();
                         let want_port = local.map(|p| p.to_string()).unwrap_or_default();
