@@ -244,6 +244,9 @@ pub fn gateway_error_response(e: &GatewayError) -> Response {
                 "The gateway API connection is misconfigured. Check the Controller settings.",
             )
         }
+        GatewayError::InvalidServerPins(m) => {
+            err(StatusCode::SERVICE_UNAVAILABLE, "gateway_misconfigured", m)
+        }
         GatewayError::Unreachable(m) => {
             tracing::warn!(error = %m, "gateway API unreachable");
             err(
