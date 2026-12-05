@@ -95,7 +95,8 @@ impl std::fmt::Display for AppError {
             AppError::NotFound => write!(f, "Resource not found"),
             AppError::Unauthorized => write!(f, "Authentication required"),
             AppError::Database(e) => write!(f, "{e}"),
-            AppError::Validation(m)
+            AppError::Forbidden(m)
+            | AppError::Validation(m)
             | AppError::Conflict(m)
             | AppError::UnprocessableEntity(m)
             | AppError::PreconditionRequired(m)
