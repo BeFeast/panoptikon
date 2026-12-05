@@ -22,7 +22,7 @@ triggers listed per function below.
 
 This confirms the 2026-12-03 direction in #943 ("start with Panoptikon
 managing standard daemons") with evidence from Gateway v0. Gateway v0 has been
-the production router since 2026-12-04 on exactly this stack (cutover record: `docs/CUTOVER.md`, open in
+the production router since 2026-12-04 on exactly this stack (cutover record: [`docs/CUTOVER.md`](CUTOVER.md), merged in
 [PR #964](https://git.oklabs.uk/BeFeast/panoptikon/pulls/964)).
 
 Status language follows
