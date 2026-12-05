@@ -43,13 +43,10 @@ test.afterEach(async ({ page }, info) => {
       headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
     });
     // A conflict can mean the deadline already took ownership of the rollback.
-    await expect.poll(async () => {
-      const changes = await page.request.get("/api/v1/gateway/changes?limit=1");
-      return changes.ok() ? changes.headers()["x-panoptikon-pending"] : `HTTP ${changes.status()}`;
-    }, {
-      message: `Gateway fixture still has a pending change after cleanup of ${pending} (rollback HTTP ${response.status()})`,
+    await expect.poll(() => changeStatus(page, pending), {
+      message: `Gateway change ${pending} did not settle after cleanup (rollback HTTP ${response.status()})`,
       timeout: GATEWAY_APPLY_TIMEOUT,
-    }).toBeUndefined();
+    }).toMatch(/^(rolled_back|confirmed|failed)$/);
   }
 });
 
