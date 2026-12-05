@@ -1,264 +1,192 @@
-import { test, expect, login } from '../../e2e/fixtures';
-import type { Page } from '@playwright/test';
+import { test, expect, login } from "../../e2e/fixtures";
+import { mockDashboard, PENDING_CHANGE_TITLE } from "../../e2e/dashboard-fixture";
+import type { Page } from "@playwright/test";
 
-async function mockDashboardData(page: Page) {
-  const now = new Date().toISOString();
-
-  await page.route('**/api/v1/dashboard/stats*', async (route) => {
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify({
-        router_status: 'connected',
-        router_type: 'mikrotik',
-        devices_online: 2,
-        devices_total: 2,
-        alerts_unread: 1,
-        wan_rx_bps: 1_250_000,
-        wan_tx_bps: 250_000,
-        critical_online: 1,
-        critical_total: 2,
-      }),
-    });
-  });
-
-  await page.route('**/api/v1/alerts?limit=*', async (route) => {
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify([
-        {
-          id: 'alert-dashboard-render',
-          type: 'device_offline',
-          message: 'Core switch uplink saturated',
-          severity: 'WARNING',
-          is_read: false,
-          created_at: now,
-        },
-      ]),
-    });
-  });
-
-  await page.route('**/api/v1/devices', async (route) => {
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify([
-        {
-          id: 'dev-core-switch',
-          mac: '00:11:22:33:44:55',
-          name: 'Core Switch',
-          hostname: 'core-gateway',
-          vendor: 'MikroTik',
-          mdns_services: null,
-          is_online: true,
-        },
-        {
-          id: 'dev-nas',
-          mac: '00:11:22:33:44:66',
-          name: 'Storage NAS',
-          hostname: 'storage-nas',
-          vendor: 'Synology',
-          mdns_services: null,
-          is_online: true,
-        },
-      ]),
-    });
-  });
-
-  await page.route('**/api/v1/topology/graph', async (route) => {
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify({
-        router: {
-          router_type: 'mikrotik',
-          is_online: true,
-          wan_ip: '198.51.100.10',
-          hostname: 'edge-mikrotik',
-          version: '7.16',
-        },
-        devices: [
-          {
-            id: 'dev-core-switch',
-            mac: '00:11:22:33:44:55',
-            name: 'Core Switch',
-            hostname: 'core-gateway',
-            vendor: 'MikroTik',
-            is_online: true,
-            ips: ['10.0.0.2'],
-          },
-          {
-            id: 'dev-nas',
-            mac: '00:11:22:33:44:66',
-            name: 'Storage NAS',
-            hostname: 'storage-nas',
-            vendor: 'Synology',
-            is_online: false,
-            ips: ['10.0.0.10'],
-          },
-        ],
-        positions: [],
-      }),
-    });
-  });
-}
+/**
+ * Overview (/dashboard) on the module shell: module strip with desired /
+ * applied / observed per module, WAN, DNS, DHCP, Ingress, mesh, the pending
+ * change, "Needs a decision", alerts and recent changes. Every source is
+ * mocked (CI has no Gateway, Caddy hosts or mesh).
+ */
 
 async function openDashboard(page: Page) {
-  await mockDashboardData(page);
-  await login(page);
+  await page.goto("/dashboard/");
+  await expect(page.getByTestId("dashboard-title")).toHaveText("Home network", { timeout: 15000 });
 }
 
-test.describe('Dashboard', () => {
-  test('dashboard hero renders core.lan title and KPI row', async ({ page }) => {
-    await openDashboard(page);
-    await expect(page.getByTestId('dashboard-title')).toHaveText('core.lan');
-    // "Overview" appears both in the eyebrow and the layout breadcrumb,
-    // so accept any match here.
-    await expect(page.getByText('Overview', { exact: true }).first()).toBeVisible();
+function tile(page: Page, group: string) {
+  return page.locator(`[data-testid="module-tile"][data-module="${group}"]`);
+}
 
-    // Wait for API calls to settle so KPIs leave their loading state.
-    await page.waitForLoadState('networkidle');
-
-    // KPI labels from the design handoff. The sidebar nav also surfaces
-    // "Agents" and "Alerts" so we scope to mesh-kpi components for the
-    // disambiguated checks.
-    const kpis = page.locator('[data-component="mesh-kpi"]');
-    await expect(kpis).toHaveCount(4, { timeout: 15000 });
-    await expect(kpis.filter({ hasText: 'Devices online' })).toHaveCount(1);
-    await expect(kpis.filter({ hasText: 'Gateway' })).toHaveCount(1);
-    await expect(kpis.filter({ hasText: 'Agents' })).toHaveCount(1);
-    await expect(kpis.filter({ hasText: 'Alerts' })).toHaveCount(1);
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-hero.png', fullPage: true });
+test.describe("Dashboard overview", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await login(page);
   });
 
-  test('KPI row resolves to backend-derived values', async ({ page }) => {
+  test("tiles and cards render from module state endpoints", async ({ page }) => {
+    test.setTimeout(60_000);
+    await mockDashboard(page, "full");
     await openDashboard(page);
-    await expect(page.getByTestId('dashboard-title')).toHaveText('core.lan');
-    await page.waitForLoadState('networkidle');
 
-    // Devices online: "2 / 2" split across value + unit; assert both visible.
-    const kpis = page.locator('[data-component="mesh-kpi"]');
-    const devicesKpi = kpis.filter({ hasText: 'Devices online' });
-    await expect(devicesKpi).toBeVisible({ timeout: 15000 });
-    await expect(devicesKpi).toContainText('2');
-    await expect(devicesKpi).toContainText('/ 2');
+    // Module strip, in registry order.
+    const tiles = page.getByTestId("module-tile");
+    await expect(tiles).toHaveCount(5);
+    await expect(tiles.getByTestId("module-tile-title")).toHaveText(["Gateway", "Ingress", "Wi-Fi", "Network", "Fleet"]);
 
-    await expect(kpis.filter({ hasText: 'Gateway' })).toContainText('Gateway not configured');
+    const gw = tile(page, "gateway");
+    await expect(gw.getByTestId("module-tile-status")).toHaveText("in sync", { timeout: 15000 });
+    await expect(gw.getByTestId("tile-desired")).toHaveText("generation 14 confirmed");
+    await expect(gw.getByTestId("tile-applied")).toHaveText("generation 14 active");
+    await expect(gw.getByTestId("tile-observed")).toHaveText("3 checks match");
+    await expect(gw).toHaveAttribute("href", /\/gateway\/?$/);
 
-    await page.screenshot({ path: 'tests/screenshots/dashboard-kpi-values.png', fullPage: true });
+    const ingress = tile(page, "ingress");
+    await expect(ingress.getByTestId("module-tile-status")).toHaveText("in sync");
+    await expect(ingress.getByTestId("tile-desired")).toHaveText("4 enabled hosts");
+    await expect(ingress.getByTestId("tile-applied")).toHaveText("6 routes in Caddy");
+    await expect(ingress.getByTestId("tile-observed")).toHaveText("drift 0");
+
+    const wifi = tile(page, "wifi");
+    await expect(wifi.getByTestId("module-tile-status")).toHaveText("1 drift");
+    await expect(wifi.getByTestId("tile-desired")).toHaveText("4 nodes · 5 GHz 160 MHz ch 40");
+    await expect(wifi.getByTestId("tile-observed")).toHaveText("4/4 up · 3/3 satellites wired · 1 drift");
+
+    await expect(tile(page, "network").getByTestId("tile-applied")).toHaveText("2 DHCP reservations");
+    await expect(tile(page, "network").getByTestId("tile-observed")).toHaveText("69 online");
+    await expect(tile(page, "fleet").getByTestId("module-tile-status")).toHaveText("1 offline");
+
+    // KPI row.
+    await expect(page.locator('[data-kpi="gateway"]')).toContainText("gen 14");
+    await expect(page.locator('[data-kpi="devices"]')).toContainText("69");
+    await expect(page.locator('[data-kpi="devices"]')).toContainText("/ 236");
+    await expect(page.locator('[data-kpi="alerts"]')).toContainText("12");
+
+    // WAN: status, IP, monitor latency/loss and throughput from counter deltas.
+    await expect(page.getByTestId("wan-ip")).toHaveText("198.51.100.24");
+    await expect(page.getByTestId("wan-link")).toHaveText("up");
+    await expect(page.getByTestId("wan-monitor")).toContainText("loss 0 %");
+    await expect(page.getByTestId("wan-monitor")).toContainText("RTT 3 ms");
+    await expect(page.getByTestId("wan-rx")).not.toHaveText("—");
+
+    // DNS / DHCP summary.
+    await expect(page.getByTestId("dns-dot")).toHaveText("on");
+    await expect(page.getByTestId("dns-overrides")).toHaveText("3");
+    await expect(page.getByTestId("dhcp-pool")).toHaveText("192.0.2.100–149");
+    await expect(page.getByTestId("dhcp-used")).toHaveText("10");
+    await expect(page.getByTestId("dhcp-reservations")).toHaveText("2");
+
+    // Ingress: hosts by health and certificate expiry.
+    await expect(page.getByTestId("ingress-total")).toHaveText("5");
+    await expect(page.getByTestId("ingress-health")).toContainText("pass 1");
+    await expect(page.getByTestId("ingress-health")).toContainText("fail 1");
+    await expect(page.getByTestId("ingress-health")).toContainText("dead upstream 1");
+    await expect(page.getByTestId("cert-soonest")).toHaveText("nas.lan · 6 d");
+
+    // Mesh: four nodes, drift on one.
+    await expect(page.getByTestId("mesh-node")).toHaveCount(4);
+    await expect(page.getByTestId("mesh-node").nth(2)).toContainText("5 GHz bandwidth 80, desired 160");
+    await expect(page.getByTestId("mesh-node").nth(2)).toHaveAttribute("data-tone", "warn");
+
+    // Needs a decision: worst first.
+    const decisions = page.getByTestId("decision");
+    await expect(decisions.first()).toHaveAttribute("data-key", "ingress-broken");
+    await expect(page.getByTestId("decisions-card")).toContainText(`Confirm or roll back: ${PENDING_CHANGE_TITLE}`);
+    await expect(page.getByTestId("decisions-card")).toContainText("1 certificate expires within 14 d (first: nas.lan, 6 d)");
+    await expect(page.getByTestId("decisions-card")).toContainText("Mesh node Floor 2: 5 GHz bandwidth is 80, desired 160");
+    await expect(page.getByTestId("decisions-card")).toContainText("1 of 2 Fleet agents offline");
+
+    // Alerts and recent changes.
+    await expect(page.getByTestId("alerts-unread")).toHaveText("12 unread");
+    await expect(page.getByTestId("alert-row")).toHaveCount(2);
+    await expect(page.getByTestId("change-row")).toHaveCount(3);
+    await expect(page.getByTestId("change-row").nth(1)).toContainText("rolled back");
+
+    // Throughput needs two Gateway samples (10 s apart).
+    await expect(page.getByTestId("wan-collecting")).toBeHidden({ timeout: 25000 });
+    await expect(page.getByTestId("wan-rate")).toContainText("Mbps");
+    await page.screenshot({ path: "tests/screenshots/dashboard-overview-dark.png", fullPage: true });
+    // The app scrolls inside <main>: capture the lower cards too.
+    await page.getByTestId("mesh-card").scrollIntoViewIfNeeded();
+    await page.screenshot({ path: "tests/screenshots/dashboard-overview-dark-lower.png" });
   });
 
-  test('header action chips render (filter, Add device, Run scan)', async ({ page }) => {
+  test("pending change shows on the dashboard and confirms from there", async ({ page }) => {
+    const mocks = await mockDashboard(page, "full");
     await openDashboard(page);
-    await expect(page.getByTestId('dashboard-title')).toHaveText('core.lan');
 
-    await expect(page.getByText('last 24h')).toBeVisible();
-    await expect(page.getByText('Add device')).toBeVisible();
-    await expect(page.getByText('Run scan')).toBeVisible();
+    const card = page.getByTestId("pending-card");
+    await expect(card.getByTestId("pending-title")).toHaveText(PENDING_CHANGE_TITLE, { timeout: 15000 });
+    await expect(card.getByTestId("pending-countdown")).toHaveText(/^\d:\d\d$/);
+    // Same change in the global banner.
+    await expect(page.getByTestId("change-banner")).toHaveAttribute("data-state", "pending");
 
-    await page.screenshot({ path: 'tests/screenshots/dashboard-actions.png', fullPage: true });
+    await card.getByRole("button", { name: "Diff" }).click();
+    await expect(page.getByRole("dialog")).toContainText("enabled");
+    await page.keyboard.press("Escape");
+
+    await card.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByTestId("change-banner")).toHaveAttribute("data-state", "confirmed", { timeout: 15000 });
+    await expect(card.getByTestId("pending-none")).toBeVisible();
+    expect(mocks.confirms).toEqual(["chg-pending"]);
+    await page.screenshot({ path: "tests/screenshots/dashboard-pending-confirmed.png", fullPage: true });
   });
 
-  test('legacy router status and traffic are excluded from Dashboard', async ({ page }) => {
+  test("absent modules show empty states, never fake data", async ({ page }) => {
+    await mockDashboard(page, "absent");
     await openDashboard(page);
-    const dashboard = page.getByTestId('dashboard-root');
-    await expect(dashboard.getByText('Gateway not configured')).toBeVisible();
-    await expect(dashboard.getByText('WAN traffic', { exact: true })).toHaveCount(0);
-    await expect(dashboard.getByText('Top talkers · 24h', { exact: true })).toHaveCount(0);
 
-    await page.screenshot({ path: 'tests/screenshots/dashboard-gateway-unconfigured.png', fullPage: true });
+    const gw = tile(page, "gateway");
+    await expect(gw.getByTestId("module-tile-status")).toHaveText("not configured", { timeout: 15000 });
+    await expect(gw.getByTestId("module-tile-empty")).toContainText("Gateway not configured");
+    expect(await gw.getAttribute("href")).toBeNull();
+    await expect(tile(page, "wifi").getByTestId("module-tile-status")).toHaveText("not configured");
+    await expect(tile(page, "fleet").getByTestId("module-tile-status")).toHaveText("no agents");
+
+    await expect(page.getByTestId("wan-empty")).toBeVisible();
+    await expect(page.getByTestId("dns-empty")).toBeVisible();
+    await expect(page.getByTestId("dhcp-empty")).toBeVisible();
+    await expect(page.getByTestId("ingress-empty")).toBeVisible();
+    await expect(page.getByTestId("mesh-empty")).toContainText("Mesh not configured");
+    await expect(page.getByTestId("pending-none")).toBeVisible();
+    await expect(page.getByTestId("decisions-none")).toBeVisible();
+    await expect(page.getByTestId("alerts-none")).toBeVisible();
+    await expect(page.getByTestId("changes-none")).toBeVisible();
+    await expect(page.locator('[data-kpi="gateway"]')).toContainText("not configured");
+
+    // No numbers that only a Gateway could provide.
+    await expect(page.getByTestId("wan-ip")).toHaveCount(0);
+    await expect(page.getByTestId("dhcp-pool")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/dashboard-empty-states.png", fullPage: true });
   });
 
-  test('topology mini card renders with footer counts', async ({ page }) => {
+  test("tiles and decisions link to their modules", async ({ page }) => {
+    await mockDashboard(page, "full", { pending: false });
     await openDashboard(page);
-    await page.waitForLoadState('networkidle');
 
-    await expect(page.getByRole('heading', { name: 'Topology', level: 3 })).toBeVisible({ timeout: 10000 });
-    await expect(page.getByRole('link', { name: 'open →' })).toBeVisible();
-    await expect(page.getByText(/\d+ devices/).first()).toBeVisible();
+    await expect(tile(page, "wifi")).toHaveAttribute("href", /\/mesh\/health\/?$/);
+    await expect(tile(page, "fleet")).toHaveAttribute("href", /\/agents\/?$/);
 
-    await page.screenshot({ path: 'tests/screenshots/dashboard-topo.png', fullPage: true });
+    await tile(page, "ingress").click();
+    await expect(page).toHaveURL(/\/caddy\/?$/);
+
+    await openDashboard(page);
+    await page.getByTestId("decisions-card").getByRole("link", { name: /certificate expires/ }).click();
+    await expect(page).toHaveURL(/\/certificates\/?$/);
+
+    await openDashboard(page);
+    await page.getByTestId("changes-card").getByRole("link", { name: "All" }).click();
+    await expect(page).toHaveURL(/\/changes\/?$/);
   });
 
-  test('recent events panel renders alert rows', async ({ page }) => {
+  test("light theme", async ({ page }) => {
+    await mockDashboard(page, "full");
     await openDashboard(page);
-    await page.waitForLoadState('networkidle');
-
-    await expect(page.getByText('Recent events', { exact: true })).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText('Core switch uplink saturated')).toBeVisible();
-    await expect(page.getByTestId('recent-event-row').first()).toBeVisible();
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-events.png', fullPage: true });
-  });
-
-  test('subnet utilization grid renders subnet card derived from topology', async ({ page }) => {
-    await openDashboard(page);
-    await page.waitForLoadState('networkidle');
-
-    await expect(page.getByText('Subnet utilization', { exact: true })).toBeVisible({ timeout: 10000 });
-    await expect(page.getByTestId('subnet-card').first()).toBeVisible();
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-subnets.png', fullPage: true });
-  });
-
-  test('dashboard stats API responds within 2 seconds', async ({ page }) => {
-    await openDashboard(page);
-    const start = Date.now();
-    const response = await page.request.get('/api/v1/dashboard/stats');
-    const elapsed = Date.now() - start;
-
-    expect(response.ok()).toBeTruthy();
-    expect(elapsed).toBeLessThan(2000);
-
-    const data = await response.json();
-    expect(data).toHaveProperty('router_status');
-    expect(data).toHaveProperty('devices_online');
-    expect(data).toHaveProperty('wan_rx_bps');
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-fast-api.png' });
-  });
-
-  test('dashboard stats API returns critical device counts (#518)', async ({ page }) => {
-    await openDashboard(page);
-    const response = await page.request.get('/api/v1/dashboard/stats');
-    expect(response.ok()).toBeTruthy();
-    const data = await response.json();
-
-    expect(data).toHaveProperty('critical_online');
-    expect(data).toHaveProperty('critical_total');
-    expect(typeof data.critical_online).toBe('number');
-    expect(typeof data.critical_total).toBe('number');
-    expect(data.critical_online).toBeGreaterThanOrEqual(0);
-    expect(data.critical_total).toBeGreaterThanOrEqual(0);
-    expect(data.critical_online).toBeLessThanOrEqual(data.critical_total);
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-critical-stats-api.png' });
-  });
-
-  test('responsive layout collapses to single column on mobile', async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 812 });
-    await openDashboard(page);
-    // On a 375px viewport the sidebar may collapse with a redirect lag;
-    // give the hero a generous timeout instead of asserting immediately.
-    await expect(page.getByTestId('dashboard-title')).toHaveText('core.lan', { timeout: 20000 });
-
-    // Header eyebrow still visible. The sidebar nav also renders "Overview"
-    // but is hidden on mobile, so filter to a visible match.
-    const overviewMatches = page.getByText('Overview', { exact: true });
-    await expect(async () => {
-      const count = await overviewMatches.count();
-      let anyVisible = false;
-      for (let i = 0; i < count; i++) {
-        if (await overviewMatches.nth(i).isVisible()) {
-          anyVisible = true;
-          break;
-        }
-      }
-      expect(anyVisible).toBe(true);
-    }).toPass({ timeout: 10000 });
-
-    // KPI card label survives mobile breakpoint.
-    const kpis = page.locator('[data-component="mesh-kpi"]');
-    await expect(kpis.filter({ hasText: 'Devices online' })).toBeVisible({ timeout: 10000 });
-
-    await page.screenshot({ path: 'tests/screenshots/dashboard-mobile.png', fullPage: true });
+    await expect(tile(page, "gateway").getByTestId("module-tile-status")).toHaveText("in sync", { timeout: 15000 });
+    await page.getByTestId("theme-toggle").click();
+    await expect(page.locator("html")).toHaveClass(/\blight\b/);
+    await expect(page.getByTestId("wan-card")).toHaveCSS("background-color", "rgb(255, 255, 255)");
+    await expect(page.getByTestId("dashboard-title")).toHaveCSS("color", "rgb(10, 22, 48)");
+    await page.screenshot({ path: "tests/screenshots/dashboard-overview-light.png", fullPage: true });
   });
 });

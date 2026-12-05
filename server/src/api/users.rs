@@ -530,6 +530,33 @@ mod role_escalation_tests {
             .unwrap();
         assert_eq!(r.status(), 403);
 
+        // Nor anywhere else in the Controller API: settings, Caddy, devices.
+        for (method, path) in [
+            (reqwest::Method::POST, "/api/v1/settings/vacuum"),
+            (reqwest::Method::PATCH, "/api/v1/settings"),
+            (reqwest::Method::POST, "/api/v1/caddy/sync"),
+            (reqwest::Method::PATCH, "/api/v1/devices/some-device"),
+        ] {
+            let r = http
+                .request(method.clone(), format!("{base}{path}"))
+                .header("cookie", cookie("ro"))
+                .header("origin", base.as_str())
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "read-only {method} {path}");
+        }
+        // Reads stay open to the read-only role.
+        let r = http
+            .get(format!("{base}/api/v1/settings"))
+            .header("cookie", cookie("ro"))
+            .header("origin", base.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
         // The admin can.
         let r = http
             .put(format!("{base}/api/v1/users/{op}"))
