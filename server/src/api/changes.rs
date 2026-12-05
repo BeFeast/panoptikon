@@ -262,7 +262,7 @@ pub async fn insert(state: &AppState, c: NewChange) -> Result<Change, AppError> 
 pub async fn insert_db(db: &SqlitePool, c: NewChange) -> Result<Change, AppError> {
     let id = uuid::Uuid::new_v4().to_string();
     let mut conn = db.acquire().await.map_err(db_err)?;
-    insert_row(&mut *conn, &id, &c).await?;
+    insert_row(&mut conn, &id, &c).await?;
     drop(conn);
     load_db(db, &id).await?.ok_or(AppError::NotFound)
 }
@@ -277,8 +277,8 @@ pub async fn insert_with_restore_reservation(
 ) -> Result<Change, AppError> {
     let id = uuid::Uuid::new_v4().to_string();
     let mut tx = db.begin().await.map_err(db_err)?;
-    insert_row(&mut *tx, &id, &c).await?;
-    let reserved = crate::xiaomi::ledger::reserve_restore_slot(&mut *tx, node, &id)
+    insert_row(&mut tx, &id, &c).await?;
+    let reserved = crate::xiaomi::ledger::reserve_restore_slot(&mut tx, node, &id)
         .await
         .map_err(db_err)?;
     if !reserved {

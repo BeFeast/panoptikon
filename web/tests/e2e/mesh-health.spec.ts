@@ -221,7 +221,8 @@ test.describe("Mesh health page", () => {
     let posted = "";
     await page.route("**/api/v1/mesh/manage/nodes/*/reboot", (route) => {
       posted = route.request().url();
-      expect(route.request().postDataJSON()).toEqual({ confirmed: true, observed_at: expect.any(String) });
+      // The node is named by the MAC the page showed (null in this fixture).
+      expect(route.request().postDataJSON()).toEqual({ confirmed: true, observed_at: expect.any(String), expected_mac: null });
       return route.fulfill({
         status: 202,
         contentType: "application/json",

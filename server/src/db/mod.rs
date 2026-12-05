@@ -210,7 +210,10 @@ fn added_column(stmt: &str) -> Option<(String, String)> {
     } else {
         words.get(4)?
     };
-    let clean = |w: &str| w.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string();
+    let clean = |w: &str| {
+        w.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
+            .to_string()
+    };
     Some((clean(words[2]), clean(column)))
 }
 
