@@ -1054,3 +1054,41 @@ fn existing_blackhole_overrides_do_not_block_other_changes() {
         .iter()
         .any(|w| w.contains("blocked.") && w.contains("unspecified")));
 }
+
+/// Restoring a generation that already ran (with a loopback override that a
+/// later generation removed) only warns: the check compares against the
+/// restored generation itself.
+#[test]
+fn restore_of_a_generation_with_a_loopback_override_only_warns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut base = merged_fixture();
+    let domain = base.dns.host_overrides[0].domain.clone();
+    base.dns
+        .host_overrides
+        .push(host_override("ads", &domain, "127.0.0.1"));
+    cli_apply(&root, base.clone()).unwrap();
+    let st = Store::new(&root);
+    st.confirm(&cli()).unwrap();
+    let with_ads = st.current_generation().unwrap();
+
+    let mut next = base.clone();
+    next.dns.host_overrides.retain(|h| h.host != "ads");
+    cli_apply(&root, next).unwrap();
+    st.confirm(&cli()).unwrap();
+
+    let caller = Caller {
+        by: "cli:test".into(),
+        op: "restore".into(),
+        ..Default::default()
+    };
+    let out = st.restore(with_ads, None, 600, &caller).unwrap();
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.starts_with("dns_override_unusual_address") && w.contains("127.0.0.1")),
+        "{:?}",
+        out.warnings
+    );
+}
