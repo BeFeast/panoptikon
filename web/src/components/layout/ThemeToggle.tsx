@@ -1,6 +1,6 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { Moon, Sun } from "lucide-react";
 
 export const THEME_KEY = "panoptikon-theme";
@@ -35,6 +35,19 @@ export function applyTheme(theme: Theme) {
 /** Top-bar button: dark (navy/cobalt/cyan) ↔ light. */
 export function ThemeToggle() {
   const theme = useSyncExternalStore(subscribe, readTheme, () => "dark" as Theme);
+  // Hydration may reset the <html> class the boot script set: re-apply the
+  // stored choice once mounted.
+  useEffect(() => {
+    let stored: string | null = null;
+    try {
+      stored = localStorage.getItem(THEME_KEY);
+    } catch {
+      return;
+    }
+    if (stored === "light" || stored === "dark") {
+      if (readTheme() !== stored) applyTheme(stored);
+    }
+  }, []);
   const next: Theme = theme === "light" ? "dark" : "light";
   return (
     <button

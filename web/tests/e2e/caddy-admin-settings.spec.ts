@@ -20,11 +20,8 @@ const STATUS_BASE = {
 };
 
 async function openCaddy(page: import("@playwright/test").Page) {
-  await page.goto("/caddy/");
-  await expect(
-    page.getByRole("heading", { name: "Caddy Reverse Proxy", level: 1 }),
-  ).toBeVisible({ timeout: 15000 });
-  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.goto("/settings/caddy/");
+  await expect(page.getByRole("heading", { name: "Caddy settings", level: 1 })).toBeVisible({ timeout: 15000 });
   await expect(page.locator("#caddy-lan-ip")).toBeVisible({ timeout: 15000 });
 }
 
@@ -52,7 +49,6 @@ test.describe("Caddy admin settings", () => {
 
     await page.reload();
     await page.waitForLoadState("networkidle");
-    await page.getByRole("tab", { name: "Settings" }).click();
     await expect(page.locator("#caddy-admin-user")).toHaveValue("panoptikon-e2e", { timeout: 15000 });
     await expect(page.locator("#caddy-lan-ip")).toHaveValue("10.10.0.32");
     await expect(page.locator("#caddy-admin-gate-port")).toHaveValue("2029");

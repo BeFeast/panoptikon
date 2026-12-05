@@ -1,709 +1,717 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import Link from "next/link";
-import {
-  Activity,
-  CheckCircle,
-  AlertCircle,
-  Copy,
-  Globe,
-  Loader2,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Search,
-  Stethoscope,
-  Trash2,
-  Zap,
-} from "lucide-react";
+import { useRouter } from "next/navigation";
+import { Activity, ExternalLink, Info, MoreHorizontal, Plus, Search } from "lucide-react";
 import { toast } from "sonner";
-import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
-import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import { PageTransition } from "@/components/PageTransition";
-import { moduleRoute } from "@/modules/registry";
-import { HelpTooltip } from "@/components/HelpTooltip";
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/EmptyState";
-import {
-  bulkCaddyHosts,
-  checkCaddyHost,
-  deleteCaddyProxyHost,
-  fetchCaddyOverview,
-  fetchCaddyProxyHosts,
-  fetchCaddyStatus,
-  refreshCaddyHealth,
-  syncCaddyConfig,
-  testCaddyConnection,
-  toggleCaddyProxyHost,
-} from "@/lib/api";
-import type { CaddyOverview, CaddyProxyHost, CaddyStatus } from "@/lib/types";
-import { CaddySettingsCard } from "@/components/caddy/CaddySettingsCard";
-import { CaddySyncStatusBadge } from "@/components/caddy/CaddySyncStatusBadge";
 import { CaddyPlanDialog } from "@/components/caddy/CaddyPlanDialog";
 import { NpmImportDialog } from "@/components/caddy/NpmImportDialog";
-import { AccessListsPanel } from "@/components/caddy/AccessListsPanel";
+import { HostBadges } from "@/components/caddy/HostCells";
+import { ApplyChangeDialog, useChange } from "@/components/changes";
+import { ModuleStateCard } from "@/components/ingress/ModuleStateCard";
+import { moduleRoute } from "@/modules/registry";
 import {
-  CertCell,
-  HealthCell,
-  HostBadges,
-  ServedByCell,
-  certState,
-  healthState,
-} from "@/components/caddy/HostCells";
+  VERDICT_LABEL,
+  formatDay,
+  isPrivateName,
+  laneVerdict,
+  tlsSubject,
+  upstreamDown,
+  upstreamUrl,
+  zoneOf,
+  type Verdict,
+} from "@/components/ingress/hostState";
+import {
+  fetchCaddyAccessLists,
+  fetchCaddyOverview,
+  fetchCaddyProxyHosts,
+  refreshCaddyHealth,
+} from "@/lib/api";
+import {
+  fetchIngressState,
+  planIngressChange,
+  type ChangePlan,
+  type IngressOp,
+  type IngressState,
+} from "@/lib/changes";
+import type { CaddyAccessList, CaddyOverview, CaddyOverviewHost, CaddyProxyHost } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
-type Quick = "all" | "enabled" | "disabled" | "caddy" | "npm" | "down" | "cert" | "review";
-type SortKey = "domain" | "upstream" | "latency" | "cert" | "updated";
-
+type Chip = "all" | "ready" | "broken" | "fail" | "disabled" | "review";
 const ANY = "any";
+
+const CHIPS: { key: Chip; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "ready", label: "Ready for Caddy" },
+  { key: "broken", label: "Broken on NPM too" },
+  { key: "fail", label: "FAIL" },
+  { key: "disabled", label: "Disabled" },
+  { key: "review", label: "Review" },
+];
+
+const VERDICT_TONE: Record<Verdict, string> = {
+  pass: "bg-status-online/15 text-status-online",
+  fail: "bg-status-warning/15 text-status-warning",
+  broken: "bg-status-offline/15 text-status-offline",
+  disabled: "bg-mesh-surface-3 text-mesh-text-mute",
+  unchecked: "bg-mesh-surface-3 text-mesh-text-dim",
+};
 
 function isTyping(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null;
+  return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+}
+
+function matchesChip(chip: Chip, h: CaddyProxyHost, o: CaddyOverviewHost | undefined): boolean {
+  switch (chip) {
+    case "all":
+      return true;
+    case "ready":
+      return laneVerdict(h, o) === "pass";
+    case "broken":
+      return h.enabled && upstreamDown(h, o);
+    case "fail":
+      return laneVerdict(h, o) === "fail";
+    case "disabled":
+      return !h.enabled;
+    case "review":
+      return h.needs_review;
+  }
+}
+
+function Select({
+  id,
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  options: [string, string][];
+}) {
   return (
-    !!t &&
-    (t.tagName === "INPUT" ||
-      t.tagName === "TEXTAREA" ||
-      t.isContentEditable ||
-      t.getAttribute("role") === "combobox")
+    <select
+      id={id}
+      aria-label={label}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="h-9 min-w-0 rounded-md border border-mesh-border-strong bg-mesh-bg px-3 text-sm text-mesh-text focus:border-mesh-accent focus:outline-none"
+    >
+      {options.map(([v, l]) => (
+        <option key={v} value={v}>
+          {l}
+        </option>
+      ))}
+    </select>
   );
 }
 
-const QUICK: { key: Quick; label: string }[] = [
-  { key: "all", label: "All" },
-  { key: "enabled", label: "Enabled" },
-  { key: "disabled", label: "Disabled" },
-  { key: "caddy", label: "On Caddy" },
-  { key: "npm", label: "On NPM" },
-  { key: "down", label: "Upstream down" },
-  { key: "cert", label: "Cert issues" },
-  { key: "review", label: "Needs review" },
-];
+function HealthCell({ h, o }: { h: CaddyProxyHost; o: CaddyOverviewHost | undefined }) {
+  if (!h.enabled) {
+    return (
+      <div data-testid="health-cell" data-state="disabled">
+        <span className="inline-flex items-center gap-1.5 text-sm text-mesh-text-dim">
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-mesh-text-mute" />
+          disabled
+        </span>
+        <div className="font-mono text-[11px] text-mesh-text-mute">disabled in Panoptikon</div>
+      </div>
+    );
+  }
+  if (h.kind === "redirect") {
+    return (
+      <div data-testid="health-cell" data-state="redirect">
+        <span className="inline-flex items-center gap-1.5 text-sm text-mesh-text">
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-status-online" />
+          {h.redirect_code}
+        </span>
+        <div className="truncate font-mono text-[11px] text-mesh-text-mute">→ {h.redirect_to}</div>
+      </div>
+    );
+  }
+  const up = o?.last_check?.upstream ?? o?.health;
+  if (!up) {
+    return (
+      <span data-testid="health-cell" data-state="unknown" className="text-sm text-mesh-text-mute">
+        not checked
+      </span>
+    );
+  }
+  const http = o?.last_check?.upstream_http;
+  return (
+    <div data-testid="health-cell" data-state={up.reachable ? "up" : "down"} title={up.error ?? `checked ${up.checked_at}`}>
+      <span className="inline-flex items-center gap-1.5 text-sm text-mesh-text">
+        <span aria-hidden className={cn("h-1.5 w-1.5 rounded-full", up.reachable ? "bg-status-online" : "bg-status-offline")} />
+        {up.reachable ? (http?.status ? String(http.status) : "up") : "upstream down"}
+      </span>
+      <div className="font-mono text-[11px] text-mesh-text-mute">
+        {up.reachable ? `${up.latency_ms ?? 0} ms` : (up.error ?? "no connection").slice(0, 40)}
+      </div>
+    </div>
+  );
+}
 
-export default function CaddyPage() {
+function LaneCell({ h, o }: { h: CaddyProxyHost; o: CaddyOverviewHost | undefined }) {
+  const v = laneVerdict(h, o);
+  return (
+    <div data-testid="lane-cell" data-verdict={v}>
+      <span className={cn("inline-block rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold", VERDICT_TONE[v])}>
+        {VERDICT_LABEL[v]}
+      </span>
+      {o?.lane_name && <div className="mt-0.5 break-all font-mono text-[11px] text-mesh-text-mute">{o.lane_name}</div>}
+    </div>
+  );
+}
+
+function TlsCell({ h, o, loadedAt }: { h: CaddyProxyHost; o: CaddyOverviewHost | undefined; loadedAt: number }) {
+  if (!h.tls_enabled) {
+    return (
+      <div data-testid="tls-cell" data-state="http">
+        <div className="text-sm text-mesh-text">HTTP</div>
+        <div className="font-mono text-[11px] text-mesh-text-mute">{isPrivateName(h.domain) ? "private TLD" : "no TLS"}</div>
+      </div>
+    );
+  }
+  const cert = o?.cert;
+  const tone =
+    cert?.status === "ok" ? "text-mesh-text-mute" : cert?.status === "expiring" ? "text-status-warning" : "text-status-offline";
+  const expiry =
+    cert?.days_remaining !== null && cert?.days_remaining !== undefined
+      ? formatDay(new Date(loadedAt + cert.days_remaining * 86_400_000).toISOString())
+      : null;
+  return (
+    <div data-testid="tls-cell" data-state={cert?.status ?? "unprobed"}>
+      <div className="font-mono text-sm text-mesh-text">{tlsSubject(h.domain)}</div>
+      <div className={cn("font-mono text-[11px]", cert ? tone : "text-mesh-text-mute")} title={cert?.error ?? cert?.issuer ?? ""}>
+        {cert
+          ? cert.status === "error"
+            ? "probe error"
+            : `${cert.via === "dns" ? "live" : "Caddy"} until ${expiry} · ${cert.days_remaining}d`
+          : "not probed yet"}
+      </div>
+    </div>
+  );
+}
+
+function ServedByCell({ o }: { o: CaddyOverviewHost | undefined }) {
+  const s = o?.served_by?.state;
+  const label = s === "caddy" ? "Caddy" : s === "npm" ? "NPM" : s === "other" ? "other" : s === "unresolved" ? "no DNS" : "—";
+  return (
+    <span
+      data-testid="served-cell"
+      data-state={s ?? "unknown"}
+      title={o?.served_by?.ips.join(", ")}
+      className={cn(
+        "inline-block rounded border px-1.5 py-0.5 font-mono text-[11px]",
+        s === "caddy" ? "border-status-online/40 text-status-online" : "border-mesh-border-strong text-mesh-text-dim",
+      )}
+    >
+      {label}
+    </span>
+  );
+}
+
+export default function IngressHostsPage() {
   const router = useRouter();
+  const { pending, revision } = useChange();
   const [hosts, setHosts] = useState<CaddyProxyHost[] | null>(null);
   const [overview, setOverview] = useState<CaddyOverview | null>(null);
-  const [caddyStatus, setCaddyStatus] = useState<CaddyStatus | null>(null);
+  const [state, setState] = useState<IngressState | null>(null);
+  const [acls, setAcls] = useState<CaddyAccessList[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [loadedAt, setLoadedAt] = useState(0);
   const [search, setSearch] = useState("");
-  const [quick, setQuick] = useState<Quick>("all");
-  const [servedFilter, setServedFilter] = useState(ANY);
-  const [healthFilter, setHealthFilter] = useState(ANY);
-  const [certFilter, setCertFilter] = useState(ANY);
-  const [sourceFilter, setSourceFilter] = useState(ANY);
-  const [tagFilter, setTagFilter] = useState(ANY);
-  const [sort, setSort] = useState<SortKey>("domain");
+  const [chip, setChip] = useState<Chip>("all");
+  const [zone, setZone] = useState(ANY);
+  const [served, setServed] = useState(ANY);
+  const [tlsAccess, setTlsAccess] = useState(ANY);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [pendingDelete, setPendingDelete] = useState<CaddyProxyHost[] | null>(null);
-  const [syncing, setSyncing] = useState(false);
-  const [testing, setTesting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [checking, setChecking] = useState<Set<string>>(new Set());
   const [showPlan, setShowPlan] = useState(false);
   const [showImport, setShowImport] = useState(false);
-  const [tab, setTab] = useState("hosts");
+  const [apply, setApply] = useState<{ op: IngressOp; plan: ChangePlan } | null>(null);
+  const [planning, setPlanning] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
-
-  const refreshStatus = useCallback(async () => {
-    try {
-      setCaddyStatus(await fetchCaddyStatus());
-    } catch {
-      // advisory
-    }
-  }, []);
-
-  const loadOverview = useCallback(async () => {
-    try {
-      setOverview(await fetchCaddyOverview());
-    } catch {
-      // live columns are advisory
-    }
-  }, []);
 
   const load = useCallback(async () => {
     try {
-      setHosts(await fetchCaddyProxyHosts());
-    } catch {
-      toast.error("Failed to load proxy hosts");
+      const [h, o, l] = await Promise.all([fetchCaddyProxyHosts(), fetchCaddyOverview(), fetchCaddyAccessLists().catch(() => [])]);
+      setHosts(h);
+      setOverview(o);
+      setAcls(l);
+      setLoadedAt(Date.now());
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setHosts((prev) => prev ?? []);
     }
-    loadOverview();
-    refreshStatus();
-  }, [loadOverview, refreshStatus]);
+    fetchIngressState().then(setState).catch(() => {});
+  }, []);
 
+  // Reload on every change transition (apply, confirm, rollback, timer).
   useEffect(() => {
     load();
-    const interval = setInterval(load, 30_000);
-    return () => clearInterval(interval);
-  }, [load]);
+  }, [load, revision]);
 
-  // Keyboard: "/" focuses search, "n" opens a new host.
   useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      if (e.metaKey || e.ctrlKey || e.altKey || isTyping(e)) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "/") {
         e.preventDefault();
-        setTab("hosts");
-        setTimeout(() => searchRef.current?.focus(), 0);
+        searchRef.current?.focus();
       } else if (e.key === "n") {
         e.preventDefault();
         router.push(`${moduleRoute("caddy-add-host")}/`);
       }
-    }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [router]);
 
-  const ov = useMemo(() => {
-    const m = new Map<string, CaddyOverview["hosts"][number]>();
-    overview?.hosts.forEach((h) => m.set(h.id, h));
-    return m;
-  }, [overview]);
+  const byId = useMemo(() => new Map((overview?.hosts ?? []).map((o) => [o.id, o])), [overview]);
+  const aclName = useMemo(() => new Map(acls.map((a) => [a.id, a.name])), [acls]);
+  const pendingIds = useMemo(
+    () => new Set(pending?.module === "ingress" ? pending.host_ids : []),
+    [pending],
+  );
 
-  const allTags = useMemo(() => {
-    const s = new Set<string>();
-    hosts?.forEach((h) => h.tags.forEach((t) => s.add(t)));
-    return [...s].sort();
-  }, [hosts]);
+  const zones = useMemo(
+    () => Array.from(new Set((hosts ?? []).map((h) => zoneOf(h.domain)))).sort(),
+    [hosts],
+  );
 
   const counts = useMemo(() => {
-    const c: Record<Quick, number> = { all: 0, enabled: 0, disabled: 0, caddy: 0, npm: 0, down: 0, cert: 0, review: 0 };
-    hosts?.forEach((h) => {
-      const o = ov.get(h.id);
-      c.all++;
-      if (h.enabled) c.enabled++;
-      else c.disabled++;
-      if (o?.served_by?.state === "caddy") c.caddy++;
-      if (o?.served_by?.state === "npm") c.npm++;
-      if (healthState(o?.health) === "down") c.down++;
-      const cs = certState(o, h);
-      if (cs === "expiring" || cs === "expired" || cs === "error") c.cert++;
-      if (h.needs_review) c.review++;
-    });
+    const c: Record<Chip, number> = { all: 0, ready: 0, broken: 0, fail: 0, disabled: 0, review: 0 };
+    for (const h of hosts ?? []) for (const k of CHIPS) if (matchesChip(k.key, h, byId.get(h.id))) c[k.key] += 1;
     return c;
-  }, [hosts, ov]);
+  }, [hosts, byId]);
+
+  const deadHosts = useMemo(
+    () => (hosts ?? []).filter((h) => h.enabled && upstreamDown(h, byId.get(h.id))),
+    [hosts, byId],
+  );
 
   const filtered = useMemo(() => {
-    if (!hosts) return null;
-    const q = search.trim().toLowerCase();
-    const out = hosts.filter((h) => {
-      const o = ov.get(h.id);
-      if (q) {
-        const hay = [h.domain, ...h.aliases, `${h.forward_host}:${h.forward_port}`, h.redirect_to ?? "", ...h.tags, h.notes ?? ""]
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      const hs = healthState(o?.health);
-      const cs = certState(o, h);
-      if (quick === "enabled" && !h.enabled) return false;
-      if (quick === "disabled" && h.enabled) return false;
-      if (quick === "caddy" && o?.served_by?.state !== "caddy") return false;
-      if (quick === "npm" && o?.served_by?.state !== "npm") return false;
-      if (quick === "down" && hs !== "down") return false;
-      if (quick === "cert" && !["expiring", "expired", "error"].includes(cs)) return false;
-      if (quick === "review" && !h.needs_review) return false;
-      if (servedFilter !== ANY && (o?.served_by?.state ?? "unknown") !== servedFilter) return false;
-      if (healthFilter !== ANY && hs !== healthFilter) return false;
-      if (certFilter !== ANY && cs !== certFilter) return false;
-      if (sourceFilter !== ANY && h.source !== sourceFilter) return false;
-      if (tagFilter !== ANY && !h.tags.includes(tagFilter)) return false;
-      return true;
+    const q = search.trim().toLowerCase().replace(/^#/, "");
+    return (hosts ?? []).filter((h) => {
+      const o = byId.get(h.id);
+      if (!matchesChip(chip, h, o)) return false;
+      if (zone !== ANY && zoneOf(h.domain) !== zone) return false;
+      if (served !== ANY && (o?.served_by?.state ?? "unknown") !== served) return false;
+      if (tlsAccess === "tls" && !h.tls_enabled) return false;
+      if (tlsAccess === "http" && h.tls_enabled) return false;
+      if (tlsAccess === "expiring" && !(o?.cert && o.cert.status !== "ok")) return false;
+      if (tlsAccess === "acl" && !h.access_list_id) return false;
+      if (tlsAccess === "public" && h.access_list_id) return false;
+      if (!q) return true;
+      return [h.domain, ...h.aliases, upstreamUrl(h), h.forward_host, String(h.npm_id ?? ""), ...h.tags, o?.lane_name ?? ""]
+        .some((s) => s.toLowerCase().includes(q));
     });
-    const latency = (h: CaddyProxyHost) => ov.get(h.id)?.health?.latency_ms ?? Number.MAX_SAFE_INTEGER;
-    const certDays = (h: CaddyProxyHost) => ov.get(h.id)?.cert?.days_remaining ?? Number.MAX_SAFE_INTEGER;
-    out.sort((a, b) => {
-      switch (sort) {
-        case "upstream":
-          return `${a.forward_host}:${a.forward_port}`.localeCompare(`${b.forward_host}:${b.forward_port}`);
-        case "latency":
-          return latency(a) - latency(b);
-        case "cert":
-          return certDays(a) - certDays(b);
-        case "updated":
-          return b.updated_at.localeCompare(a.updated_at);
-        default:
-          return a.domain.localeCompare(b.domain);
-      }
-    });
-    return out;
-  }, [hosts, ov, search, quick, servedFilter, healthFilter, certFilter, sourceFilter, tagFilter, sort]);
+  }, [hosts, byId, chip, zone, served, tlsAccess, search]);
 
-  const visibleIds = filtered?.map((h) => h.id) ?? [];
-  const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id));
+  const visibleSelected = filtered.filter((h) => selected.has(h.id));
+  const allVisibleSelected = filtered.length > 0 && visibleSelected.length === filtered.length;
 
-  function toggleSelect(id: string) {
+  const toggleOne = (id: string) =>
     setSelected((prev) => {
-      const n = new Set(prev);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
     });
-  }
 
-  async function handleToggle(host: CaddyProxyHost) {
+  const planChange = async (op: IngressOp) => {
+    setPlanning(true);
     try {
-      const updated = await toggleCaddyProxyHost(host.id, !host.enabled);
-      setHosts((prev) => prev?.map((h) => (h.id === updated.id ? updated : h)) ?? null);
-      toast.success(`${host.domain} ${updated.enabled ? "enabled" : "disabled"}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to toggle proxy host");
-    } finally {
-      refreshStatus();
-    }
-  }
-
-  async function handleCheck(host: CaddyProxyHost) {
-    setChecking((s) => new Set(s).add(host.id));
-    try {
-      const r = await checkCaddyHost(host.id);
-      const caddyPart = r.via_caddy
-        ? r.caddy_ready
-          ? "Caddy ready"
-          : `Caddy not ready${r.via_caddy.error ? `: ${r.via_caddy.error}` : r.via_caddy.status ? ` (HTTP ${r.via_caddy.status})` : ""}`
-        : null;
-      const parts = [
-        r.upstream.reachable ? `upstream ${r.upstream.latency_ms} ms` : `upstream down (${r.upstream.error})`,
-        caddyPart,
-        `served by ${r.served_by.state}`,
-      ].filter(Boolean);
-      (r.upstream.reachable ? toast.success : toast.error)(`${host.domain}: ${parts.join(" · ")}`);
-      loadOverview();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Check failed");
-    } finally {
-      setChecking((s) => {
-        const n = new Set(s);
-        n.delete(host.id);
-        return n;
-      });
-    }
-  }
-
-  async function handleBulk(action: "enable" | "disable" | "delete", ids = [...selected]) {
-    try {
-      const res = await bulkCaddyHosts(ids, action);
-      const failed = res.filter((r) => !r.ok);
-      if (failed.length) {
-        toast.error(`${failed.length} of ${ids.length} failed: ${failed[0].error ?? ""}`);
-      } else {
-        toast.success(`${action === "enable" ? "Enabled" : action === "disable" ? "Disabled" : "Deleted"} ${ids.length} hosts`);
+      const plan = await planIngressChange(op);
+      if (plan.fields.length === 0) {
+        toast.info("Nothing to change: the selected hosts are already in that state.");
+        return;
       }
-      setSelected(new Set());
-      load();
+      setApply({ op, plan });
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Bulk action failed");
-    }
-  }
-
-  async function handleDelete() {
-    if (!pendingDelete) return;
-    try {
-      if (pendingDelete.length === 1) {
-        await deleteCaddyProxyHost(pendingDelete[0].id);
-        toast.success(`Deleted ${pendingDelete[0].domain}`);
-        setHosts((prev) => prev?.filter((h) => h.id !== pendingDelete[0].id) ?? null);
-      } else {
-        await handleBulk("delete", pendingDelete.map((h) => h.id));
-      }
-    } catch {
-      toast.error("Failed to delete proxy host");
+      toast.error((e instanceof Error ? e.message : String(e)).replace(/^API error \d+: /, ""));
     } finally {
-      setPendingDelete(null);
-      refreshStatus();
+      setPlanning(false);
     }
-  }
+  };
 
-  async function handleSync() {
-    if (caddyStatus?.managed) {
-      setShowPlan(true);
-      return;
-    }
-    setSyncing(true);
-    try {
-      const r = await syncCaddyConfig();
-      if (r.skipped) toast.info("Sync skipped: Caddy is unmanaged");
-      else if (r.ok) toast.success(`Caddy config synced (${r.route_count} routes)`);
-      else toast.error(`Caddy sync failed: ${r.error}`);
-    } catch {
-      toast.error("Failed to sync config to Caddy");
-    } finally {
-      setSyncing(false);
-      refreshStatus();
-    }
-  }
+  const bulk = (kind: "enable" | "disable" | "delete", ids: string[]) =>
+    planChange(kind === "delete" ? { op: "delete", ids } : { op: "toggle", ids, enabled: kind === "enable" });
 
-  async function handleTestConnection() {
-    setTesting(true);
-    try {
-      const result = await testCaddyConnection();
-      (result.success ? toast.success : toast.error)(result.message);
-      refreshStatus();
-    } catch {
-      toast.error("Failed to test connection");
-    } finally {
-      setTesting(false);
-    }
-  }
-
-  async function handleRefreshHealth() {
+  const refreshHealth = async () => {
     setRefreshing(true);
     try {
       await refreshCaddyHealth();
-      await loadOverview();
-    } catch {
-      toast.error("Re-check failed");
+      await load();
+      toast.success("Upstreams re-checked");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Re-check failed");
     } finally {
       setRefreshing(false);
     }
-  }
+  };
+
+  const proxyCount = (hosts ?? []).filter((h) => h.kind === "proxy").length;
+  const redirectCount = (hosts ?? []).filter((h) => h.kind === "redirect").length;
+  const enabledCount = (hosts ?? []).filter((h) => h.enabled).length;
+  const readyCount = counts.ready;
 
   return (
-    <PageTransition>
-      <div className="mx-auto max-w-7xl space-y-6 py-8">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <h1 className="t-h1 text-white">Caddy Reverse Proxy</h1>
-            <HelpTooltip text="Every host Caddy serves, with live upstream health, the certificate users get, and where the name is served today (NPM or Caddy). Shortcuts: / search, n new host." />
+    <div className="space-y-4" data-testid="ingress-hosts">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+        <div className="min-w-0">
+          <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.2em] text-mesh-text-mute">
+            Ingress · reverse proxy
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {caddyStatus && <CaddySyncStatusBadge status={caddyStatus} />}
-            {caddyStatus && (
-              <Badge
-                variant="outline"
-                className={caddyStatus.reachable ? "border-[#4ade80]/30 text-[#4ade80]" : "border-[#fb7185]/30 text-[#fb7185]"}
-              >
-                {caddyStatus.reachable ? <CheckCircle className="mr-1 h-3 w-3" /> : <AlertCircle className="mr-1 h-3 w-3" />}
-                {caddyStatus.reachable ? "Connected" : "Unreachable"}
-              </Badge>
+          <h1 className="t-h1 mt-1 text-mesh-text">Hosts</h1>
+          <p className="mt-1 text-sm text-mesh-text-dim" data-testid="hosts-subtitle">
+            {hosts === null ? (
+              <Skeleton className="h-4 w-96" />
+            ) : (
+              <>
+                {hosts.length} hosts ({proxyCount} proxy, {redirectCount} redirect).{" "}
+                {overview?.npm_ip ? `LAN is served by NPM ${overview.npm_ip}; ` : ""}
+                Caddy{overview?.caddy_ip ? ` ${overview.caddy_ip}` : ""} is ready for {readyCount} of {enabledCount} enabled.
+              </>
             )}
-            <Button variant="outline" size="sm" onClick={handleTestConnection} disabled={testing}>
-              {testing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Zap className="mr-1.5 h-3.5 w-3.5" />}
-              Test Connection
-            </Button>
-            <Button variant="outline" size="sm" onClick={handleSync} disabled={syncing}>
-              {syncing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1.5 h-3.5 w-3.5" />}
-              Sync to Caddy
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setShowImport(true)}>
-              Import from NPM
-            </Button>
-            <Button size="sm" asChild>
-              <Link href={`${moduleRoute("caddy-add-host")}/`} title="New host (n)">
-                <Plus className="mr-1.5 h-3.5 w-3.5" />
-                Add Host
-              </Link>
-            </Button>
-          </div>
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" aria-label="More actions">
+                <MoreHorizontal className="h-4 w-4" />
+                More
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => setShowPlan(true)}>Plan &amp; sync to Caddy…</DropdownMenuItem>
+              <DropdownMenuItem onSelect={refreshHealth}>Re-check all upstreams</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setShowImport(true)}>Import from NPM…</DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => router.push("/caddy/access-lists/")}>Access lists</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => router.push("/settings/caddy/")}>Caddy settings</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <Button asChild>
+            <Link href={`${moduleRoute("caddy-add-host")}/`} title="New host (n)">
+              <Plus className="h-4 w-4" />
+              Add host
+            </Link>
+          </Button>
+        </div>
+      </div>
+
+      <div className={cn("grid gap-4", deadHosts.length > 0 && "xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]")}>
+        <ModuleStateCard state={state} />
+        {deadHosts.length > 0 && (
+          <section
+            data-testid="dead-hosts-callout"
+            className="rounded-lg border border-status-warning/50 bg-status-warning/10 p-4"
+          >
+            <div className="flex gap-2.5">
+              <Info aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-mesh-text" />
+              <div className="min-w-0 text-sm text-mesh-text">
+                <p className="font-semibold">
+                  {deadHosts.length} host{deadHosts.length === 1 ? "" : "s"} answer neither through NPM nor through Caddy.
+                </p>
+                <p className="mt-0.5 text-mesh-text-dim">
+                  Their upstream does not accept connections, so both proxies return an error.
+                </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button size="sm" variant="outline" onClick={() => setChip("broken")}>
+                    Show {deadHosts.length}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={planning || pending !== null}
+                    onClick={() => bulk("disable", deadHosts.map((h) => h.id))}
+                  >
+                    Disable all {deadHosts.length}…
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+      </div>
+
+      <section className="mesh-card rounded-lg">
+        <div className="grid gap-2 border-b border-mesh-border p-3 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))]">
+          <label className="relative block">
+            <Search aria-hidden className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-mesh-text-mute" />
+            <input
+              ref={searchRef}
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Domain, upstream, #id… ( / )"
+              aria-label="Search hosts"
+              className="h-9 w-full rounded-md border border-mesh-border-strong bg-mesh-bg pl-9 pr-3 text-sm text-mesh-text placeholder:text-mesh-text-mute focus:border-mesh-accent focus:outline-none"
+            />
+          </label>
+          <Select
+            id="filter-zone"
+            label="Zone"
+            value={zone}
+            onChange={setZone}
+            options={[[ANY, "All zones"], ...zones.map((z): [string, string] => [z, z])]}
+          />
+          <Select
+            id="filter-served"
+            label="Served by"
+            value={served}
+            onChange={setServed}
+            options={[
+              [ANY, "Served by: any"],
+              ["npm", "Served by: NPM"],
+              ["caddy", "Served by: Caddy"],
+              ["other", "Served by: other"],
+              ["unresolved", "Served by: no DNS"],
+              ["unknown", "Served by: not checked"],
+            ]}
+          />
+          <Select
+            id="filter-tls"
+            label="TLS and access"
+            value={tlsAccess}
+            onChange={setTlsAccess}
+            options={[
+              [ANY, "TLS & access: any"],
+              ["tls", "TLS on"],
+              ["http", "HTTP only"],
+              ["expiring", "Certificate issue"],
+              ["acl", "Access list"],
+              ["public", "Public"],
+            ]}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2 border-b border-mesh-border px-3 py-2.5">
+          {CHIPS.map((c) => (
+            <button
+              key={c.key}
+              type="button"
+              data-testid={`chip-${c.key}`}
+              aria-pressed={chip === c.key}
+              onClick={() => setChip(c.key)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px] transition-colors",
+                chip === c.key
+                  ? "border-mesh-accent bg-mesh-primary-soft text-mesh-text"
+                  : "border-mesh-border-strong text-mesh-text-dim hover:border-mesh-accent/60",
+              )}
+            >
+              {c.label}
+              <b className="font-mono text-[11px]">{counts[c.key]}</b>
+            </button>
+          ))}
+          <span className="ml-auto text-[13px] text-mesh-text-mute" data-testid="shown-count">
+            {filtered.length} of {hosts?.length ?? 0} shown
+          </span>
         </div>
 
-        <Tabs value={tab} onValueChange={setTab}>
-          <TabsList>
-            <TabsTrigger value="hosts">Hosts</TabsTrigger>
-            <TabsTrigger value="access">Access lists</TabsTrigger>
-            <TabsTrigger value="settings">Settings</TabsTrigger>
-          </TabsList>
+        {selected.size > 0 && (
+          <div data-testid="bulk-bar" className="flex flex-wrap items-center gap-2 border-b border-mesh-border bg-mesh-surface-2/60 px-3 py-2">
+            <span className="text-sm text-mesh-text">{selected.size} selected</span>
+            <Button size="sm" variant="outline" disabled={planning || pending !== null} onClick={() => bulk("enable", [...selected])}>
+              Enable
+            </Button>
+            <Button size="sm" variant="outline" disabled={planning || pending !== null} onClick={() => bulk("disable", [...selected])}>
+              Disable
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="text-status-offline"
+              disabled={planning || pending !== null}
+              onClick={() => bulk("delete", [...selected])}
+            >
+              Delete
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
+              Clear
+            </Button>
+            {pending && <span className="text-xs text-status-warning">A change is pending: confirm or roll it back first.</span>}
+          </div>
+        )}
 
-          <TabsContent value="hosts" className="space-y-4 pt-4">
-            <div className="flex flex-wrap gap-2" data-testid="quick-filters">
-              {QUICK.map((q) => (
-                <button
-                  key={q.key}
-                  type="button"
-                  data-testid={`quick-${q.key}`}
-                  onClick={() => setQuick(q.key)}
-                  className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                    quick === q.key
-                      ? "border-mesh-primary/60 bg-mesh-primary/10 text-white"
-                      : "border-mesh-border-strong text-mesh-text-dim hover:text-white"
-                  }`}
-                >
-                  {q.label} <span className="tabular-nums text-mesh-text-mute">{counts[q.key]}</span>
-                </button>
-              ))}
-            </div>
+        {error && (
+          <p role="alert" className="border-b border-mesh-border px-4 py-2 text-sm text-status-offline">
+            {error}
+          </p>
+        )}
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[16rem] flex-1">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-mesh-text-mute" />
-                <Input
-                  ref={searchRef}
-                  placeholder="Filter by domain or upstream..."
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  className="pl-10"
-                  aria-label="Search hosts"
-                />
-              </div>
-              <FilterSelect id="filter-served" value={servedFilter} onChange={setServedFilter} label="Served by"
-                options={[["caddy", "Caddy"], ["npm", "NPM"], ["other", "Other"], ["unresolved", "No DNS"]]} />
-              <FilterSelect id="filter-health" value={healthFilter} onChange={setHealthFilter} label="Health"
-                options={[["up", "Up"], ["down", "Down"], ["unknown", "Unknown"]]} />
-              <FilterSelect id="filter-cert" value={certFilter} onChange={setCertFilter} label="Certificate"
-                options={[["ok", "Valid"], ["expiring", "Expiring"], ["expired", "Expired"], ["error", "Error"], ["none", "HTTP / none"]]} />
-              <FilterSelect id="filter-source" value={sourceFilter} onChange={setSourceFilter} label="Source"
-                options={[["manual", "Manual"], ["npm-import", "NPM import"]]} />
-              {allTags.length > 0 && (
-                <FilterSelect id="filter-tag" value={tagFilter} onChange={setTagFilter} label="Tag"
-                  options={allTags.map((t) => [t, t])} />
-              )}
-              <Select value={sort} onValueChange={(v) => setSort(v as SortKey)}>
-                <SelectTrigger id="sort-hosts" className="h-9 w-40" aria-label="Sort">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="domain">Sort: domain</SelectItem>
-                  <SelectItem value="upstream">Sort: upstream</SelectItem>
-                  <SelectItem value="latency">Sort: latency</SelectItem>
-                  <SelectItem value="cert">Sort: cert expiry</SelectItem>
-                  <SelectItem value="updated">Sort: last change</SelectItem>
-                </SelectContent>
-              </Select>
-              <Button variant="ghost" size="sm" onClick={handleRefreshHealth} disabled={refreshing} title="Re-check every upstream now">
-                <Activity className={`mr-1.5 h-3.5 w-3.5 ${refreshing ? "animate-pulse" : ""}`} />
-                Re-check all
-              </Button>
-            </div>
-
-            {selected.size > 0 && (
-              <div className="mesh-card-2 flex flex-wrap items-center gap-2 rounded-md px-3 py-2" data-testid="bulk-bar">
-                <span className="text-xs text-mesh-text">{selected.size} selected</span>
-                <Button size="sm" variant="outline" onClick={() => handleBulk("enable")}>Enable</Button>
-                <Button size="sm" variant="outline" onClick={() => handleBulk("disable")}>Disable</Button>
-                <Button size="sm" variant="outline" onClick={() => hosts?.filter((h) => selected.has(h.id)).forEach(handleCheck)}>
-                  Check
-                </Button>
-                <Button size="sm" variant="outline" className="text-[#fb7185]"
-                  onClick={() => setPendingDelete(hosts?.filter((h) => selected.has(h.id)) ?? [])}>
-                  Delete
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>Clear</Button>
-              </div>
-            )}
-
-            <Card>
-              <CardContent className="p-0">
-                <Table>
-                  <TableHeader>
-                    <TableRow className="border-mesh-border-strong hover:bg-transparent">
-                      <TableHead className="w-8">
-                        <input
-                          type="checkbox"
-                          aria-label="Select all"
-                          checked={allSelected}
-                          onChange={() => setSelected(allSelected ? new Set() : new Set(visibleIds))}
-                        />
-                      </TableHead>
-                      <TableHead className="text-mesh-text-dim">Domain</TableHead>
-                      <TableHead className="text-mesh-text-dim">Upstream</TableHead>
-                      <TableHead className="text-mesh-text-dim">Health</TableHead>
-                      <TableHead className="text-mesh-text-dim">TLS</TableHead>
-                      <TableHead className="text-mesh-text-dim">Served by</TableHead>
-                      <TableHead className="text-mesh-text-dim">Status</TableHead>
-                      <TableHead className="text-right text-mesh-text-dim">Actions</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filtered === null ? (
-                      Array.from({ length: 4 }).map((_, i) => (
-                        <TableRow key={i} className="border-mesh-border-strong">
-                          {Array.from({ length: 8 }).map((__, j) => (
-                            <TableCell key={j}>
-                              <Skeleton className="h-4 w-20 bg-mesh-surface-1" />
-                            </TableCell>
-                          ))}
-                        </TableRow>
-                      ))
-                    ) : filtered.length === 0 ? (
-                      <TableRow className="border-mesh-border-strong hover:bg-transparent">
-                        <TableCell colSpan={8} className="py-12 text-center">
-                          {hosts && hosts.length > 0 ? (
-                            <span className="text-mesh-text-mute">No hosts match your filter.</span>
-                          ) : (
-                            <EmptyState
-                              icon={Globe}
-                              title="No proxy hosts configured yet"
-                              description="Add a host or import everything from Nginx Proxy Manager."
-                            />
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      filtered.map((host) => {
-                        const o = ov.get(host.id);
-                        return (
-                          <TableRow key={host.id} data-testid="host-row" className="border-mesh-border-strong hover:bg-mesh-surface-2/55">
-                            <TableCell>
-                              <input
-                                type="checkbox"
-                                aria-label={`Select ${host.domain}`}
-                                checked={selected.has(host.id)}
-                                onChange={() => toggleSelect(host.id)}
-                              />
-                            </TableCell>
-                            <TableCell className="max-w-[22rem] font-medium text-white">
-                              <a
-                                href={`https://${host.domain}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-mesh-primary hover:underline"
-                              >
-                                {host.domain}
-                              </a>
-                              <div className="mt-0.5">
-                                <HostBadges host={host} />
-                              </div>
-                            </TableCell>
-                            <TableCell className="text-xs text-mesh-text-dim">
-                              {host.kind === "redirect"
-                                ? `→ ${host.redirect_to}`
-                                : `${host.forward_scheme}://${host.forward_host}:${host.forward_port}`}
-                            </TableCell>
-                            <TableCell>
-                              {host.kind === "redirect" ? (
-                                <span className="text-xs text-mesh-text-mute">—</span>
-                              ) : (
-                                <HealthCell health={o?.health} />
-                              )}
-                            </TableCell>
-                            <TableCell>
-                              <CertCell o={o} host={host} />
-                            </TableCell>
-                            <TableCell>
-                              <ServedByCell o={o} host={host} />
-                            </TableCell>
-                            <TableCell>
-                              <Switch checked={host.enabled} onCheckedChange={() => handleToggle(host)} aria-label={`Enable ${host.domain}`} />
-                            </TableCell>
-                            <TableCell className="text-right">
-                              <div className="flex justify-end gap-1">
-                                <Button variant="ghost" size="sm" title="Edit" aria-label={`Edit ${host.domain}`}
-                                  className="h-8 w-8 p-0 text-mesh-text-dim hover:text-white"
-                                  onClick={() => router.push(`/caddy/host/?id=${host.id}`)}>
-                                  <Pencil className="h-3.5 w-3.5" />
-                                </Button>
-                                <Button variant="ghost" size="sm" title="Check upstream and Caddy path" aria-label={`Check ${host.domain}`}
-                                  className="h-8 w-8 p-0 text-mesh-text-dim hover:text-white"
-                                  disabled={checking.has(host.id)} onClick={() => handleCheck(host)}>
-                                  {checking.has(host.id) ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Stethoscope className="h-3.5 w-3.5" />}
-                                </Button>
-                                <Button variant="ghost" size="sm" title="Clone" aria-label={`Clone ${host.domain}`}
-                                  className="h-8 w-8 p-0 text-mesh-text-dim hover:text-white"
-                                  onClick={() => router.push(`/caddy/host/?clone=${host.id}`)}>
-                                  <Copy className="h-3.5 w-3.5" />
-                                </Button>
-                                <Button variant="ghost" size="sm" title="Delete" aria-label={`Delete ${host.domain}`}
-                                  className="h-8 w-8 p-0 text-mesh-text-dim hover:text-[#fb7185]"
-                                  onClick={() => setPendingDelete([host])}>
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
-                              </div>
-                            </TableCell>
-                          </TableRow>
-                        );
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[980px] text-left" data-testid="hosts-table">
+            <thead>
+              <tr className="border-b border-mesh-border font-mono text-[10px] uppercase tracking-[0.14em] text-mesh-text-mute">
+                <th className="w-10 px-3 py-3">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all shown"
+                    checked={allVisibleSelected}
+                    onChange={() =>
+                      setSelected((prev) => {
+                        const next = new Set(prev);
+                        if (allVisibleSelected) filtered.forEach((h) => next.delete(h.id));
+                        else filtered.forEach((h) => next.add(h.id));
+                        return next;
                       })
+                    }
+                    className="h-4 w-4 accent-[color:var(--accent-cyan)]"
+                  />
+                </th>
+                <th className="px-3 py-3 font-semibold">Domain</th>
+                <th className="px-3 py-3 font-semibold">Upstream</th>
+                <th className="px-3 py-3 font-semibold">Health</th>
+                <th className="px-3 py-3 font-semibold">Lane</th>
+                <th className="px-3 py-3 font-semibold">TLS</th>
+                <th className="px-3 py-3 font-semibold">Access</th>
+                <th className="px-3 py-3 font-semibold">Served by</th>
+              </tr>
+            </thead>
+            <tbody>
+              {hosts === null &&
+                Array.from({ length: 6 }).map((_, i) => (
+                  <tr key={i} className="border-b border-mesh-border">
+                    <td colSpan={8} className="px-3 py-3">
+                      <Skeleton className="h-8 w-full" />
+                    </td>
+                  </tr>
+                ))}
+              {filtered.map((h) => {
+                const o = byId.get(h.id);
+                const isPending = pendingIds.has(h.id);
+                return (
+                  <tr
+                    key={h.id}
+                    data-testid="host-row"
+                    data-host-id={h.id}
+                    data-enabled={h.enabled}
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("a,button,input,label")) return;
+                      router.push(`/caddy/host/?id=${encodeURIComponent(h.id)}`);
+                    }}
+                    className={cn(
+                      "cursor-pointer border-b border-mesh-border align-top transition-colors hover:bg-mesh-surface-2/50",
+                      selected.has(h.id) && "bg-mesh-primary-soft",
+                      !h.enabled && "opacity-80",
                     )}
-                  </TableBody>
-                </Table>
-              </CardContent>
-            </Card>
-          </TabsContent>
+                  >
+                    <td className="px-3 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${h.domain}`}
+                        checked={selected.has(h.id)}
+                        onChange={() => toggleOne(h.id)}
+                        className="mt-1 h-4 w-4 accent-[color:var(--accent-cyan)]"
+                      />
+                    </td>
+                    <td className="px-3 py-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Link
+                          href={`/caddy/host/?id=${encodeURIComponent(h.id)}`}
+                          className="font-mono text-sm font-semibold text-mesh-text hover:text-mesh-accent"
+                          data-testid="host-link"
+                        >
+                          {h.domain}
+                        </Link>
+                        <a
+                          href={`${h.tls_enabled ? "https" : "http"}://${h.domain}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Open ${h.domain}`}
+                          title={`Open ${h.domain} in a new tab`}
+                          className="text-mesh-text-mute hover:text-mesh-accent"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                        {isPending && (
+                          <span
+                            data-testid="row-pending"
+                            className="rounded bg-status-warning/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-status-warning"
+                          >
+                            awaiting confirm
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-mesh-text-mute">
+                        {h.npm_id ? `#${h.npm_id}` : h.source === "manual" ? "manual" : h.source}
+                        {h.aliases.length > 0 && ` · ${h.aliases.slice(0, 2).join(", ")}${h.aliases.length > 2 ? " …" : ""}`}
+                      </div>
+                      <div className="mt-1">
+                        <HostBadges host={h} />
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 font-mono text-[13px] text-mesh-text">
+                      <span className="break-all">{upstreamUrl(h)}</span>
+                    </td>
+                    <td className="px-3 py-3">
+                      <HealthCell h={h} o={o} />
+                    </td>
+                    <td className="px-3 py-3">
+                      <LaneCell h={h} o={o} />
+                    </td>
+                    <td className="px-3 py-3">
+                      <TlsCell h={h} o={o} loadedAt={loadedAt} />
+                    </td>
+                    <td className="px-3 py-3 text-sm text-mesh-text" data-testid="access-cell">
+                      {h.access_list_id ? (aclName.get(h.access_list_id) ?? "access list") : "public"}
+                    </td>
+                    <td className="px-3 py-3">
+                      <ServedByCell o={o} />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {hosts !== null && hosts.length === 0 && !error && (
+          <EmptyState
+            icon={Activity}
+            title="No hosts yet"
+            description="Add a host or import the proxy hosts from NPM."
+          />
+        )}
+        {hosts !== null && hosts.length > 0 && filtered.length === 0 && (
+          <p className="px-4 py-6 text-center text-sm text-mesh-text-mute">No host matches these filters.</p>
+        )}
+      </section>
 
-          <TabsContent value="access" className="pt-4">
-            <AccessListsPanel />
-          </TabsContent>
-
-          <TabsContent value="settings" className="pt-4">
-            <CaddySettingsCard onSaved={refreshStatus} />
-          </TabsContent>
-        </Tabs>
-
-        <NpmImportDialog open={showImport} onOpenChange={setShowImport} onImported={load} />
-        <CaddyPlanDialog open={showPlan} onOpenChange={setShowPlan} onPushed={load} />
-
-        <AlertDialog open={pendingDelete !== null} onOpenChange={(open) => !open && setPendingDelete(null)}>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle className="text-white">Delete Proxy Host</AlertDialogTitle>
-              <AlertDialogDescription>
-                {pendingDelete?.length === 1 ? (
-                  <>
-                    Are you sure you want to delete{" "}
-                    <span className="font-medium text-white">{pendingDelete[0].domain}</span>?
-                  </>
-                ) : (
-                  <>Delete {pendingDelete?.length} hosts?</>
-                )}{" "}
-                The definition stays in the change history and can be restored.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction onClick={handleDelete} className="bg-[#fb7185] text-white hover:bg-[#fb7185]">
-                Delete
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+      <div className="flex justify-end">
+        <Button variant="ghost" size="sm" onClick={refreshHealth} disabled={refreshing}>
+          <Activity className={cn("h-3.5 w-3.5", refreshing && "animate-pulse")} />
+          Re-check all upstreams
+        </Button>
       </div>
-    </PageTransition>
-  );
-}
 
-function FilterSelect({
-  id,
-  value,
-  onChange,
-  label,
-  options,
-}: {
-  id: string;
-  value: string;
-  onChange: (v: string) => void;
-  label: string;
-  options: string[][];
-}) {
-  return (
-    <Select value={value} onValueChange={onChange}>
-      <SelectTrigger id={id} className="h-9 w-40" aria-label={label}>
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value={ANY}>{label}: any</SelectItem>
-        {options.map(([v, l]) => (
-          <SelectItem key={v} value={v}>
-            {label}: {l}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+      <ApplyChangeDialog
+        open={apply !== null}
+        onOpenChange={(o) => !o && setApply(null)}
+        plan={apply?.plan ?? null}
+        request={apply?.op ?? null}
+        subtitle={apply ? `${apply.plan.fields.length} host${apply.plan.fields.length === 1 ? "" : "s"} · ${apply.plan.summary}` : undefined}
+        onApplied={() => setSelected(new Set())}
+      />
+      <NpmImportDialog open={showImport} onOpenChange={setShowImport} onImported={load} />
+      <CaddyPlanDialog open={showPlan} onOpenChange={setShowPlan} onPushed={load} />
+    </div>
   );
 }

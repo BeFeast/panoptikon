@@ -55,8 +55,9 @@ export const modules: readonly ModuleEntry[] = [
   { id: "gateway-dhcp", title: "DHCP", route: "/gateway/dhcp", icon: Network, group: "gateway", backend: "gateway", status: "current", capability: "gateway:dhcp" },
   { id: "gateway-port-forwards", title: "Port forwards", route: "/gateway/port-forwards", icon: ArrowRightLeft, group: "gateway", backend: "gateway", status: "current", capability: "gateway:port-forwards" },
 
-  { id: "caddy", title: "Caddy", route: "/caddy", icon: Server, group: "ingress", backend: "caddy", status: "current" },
+  { id: "caddy", title: "Hosts", route: "/caddy", icon: Globe, group: "ingress", backend: "caddy", status: "current" },
   { id: "caddy-add-host", title: "Add host", route: "/caddy/new", icon: Plus, group: "ingress", backend: "caddy", status: "current", menu: false },
+  { id: "caddy-access-lists", title: "Access lists", route: "/caddy/access-lists", icon: Shield, group: "ingress", backend: "caddy", status: "current" },
   { id: "certificates", title: "Certificates", route: "/certificates", icon: Shield, group: "ingress", backend: "controller", status: "current" },
   { id: "cloudflare-tunnel", title: "Cloudflare tunnel", route: "/cloudflare-tunnel", icon: Cloud, group: "ingress", backend: "cloudflare", status: "current" },
   { id: "npm", title: "NPM", route: "/npm", icon: Server, group: "ingress", backend: "npm", status: "current" },

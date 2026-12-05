@@ -45,9 +45,9 @@ export const settingsNav: SettingsNavGroup[] = [
         description: "Manage local DNS A records via Unbound.",
       },
       {
-        href: "/caddy",
+        href: "/settings/caddy",
         title: "Caddy",
-        description: "Manage reverse proxy hosts and edge routing.",
+        description: "Caddy admin API, admin gate, TLS automation and certificate probe.",
       },
       {
         href: "/settings/cloudflare-tunnel",
