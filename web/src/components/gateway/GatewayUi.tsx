@@ -40,16 +40,30 @@ export function useGateway<T>(path: string | null) {
 }
 
 /**
- * The baseline of a settings form: the values it was opened with. Edits are
- * planned against it, so a change confirmed by someone else after the form
- * loaded is refused by the edit's stale check instead of being reverted.
- * When the Gateway's value moves, the baseline follows silently if the form
- * is untouched (`load` refills it) or already shows the new value (our own
- * change landed); otherwise `stale` is set and `reload()` drops the draft.
+ * The baseline of a settings form: the confirmed values it was opened with.
+ * Edits are planned against it, so a change confirmed by someone else after
+ * the form loaded is refused by the edit's stale check instead of being
+ * reverted. When the confirmed value moves, the baseline follows silently if
+ * the form is untouched (`load` refills it) or already shows the new value
+ * (our own change landed); otherwise `stale` is set and `reload()` drops the
+ * draft. A value served while a Gateway change awaits its decision is not
+ * confirmed: the baseline never follows it, and after a rollback the draft
+ * stays as it was.
  */
 export function useBaseline<T>(fresh: T, current: T, same: (a: T, b: T) => boolean, load: (fresh: T) => void) {
+  const { pending, outcome } = useChange();
+  const gwPending = pending?.module === "gateway";
+  const confirmed = outcome?.module === "gateway" && outcome.status === "confirmed";
   const [base, setBase] = useState(fresh);
-  const moved = !same(fresh, base);
+  // Last value seen while a change was pending. Until the refetch after a
+  // rollback replaces it, it is still the undecided value.
+  const [undecided, setUndecided] = useState<T | null>(null);
+  const waiting = gwPending || (!confirmed && undecided !== null && same(fresh, undecided));
+  useEffect(() => {
+    if (gwPending) setUndecided(fresh);
+    else if (undecided !== null && (confirmed || !same(fresh, undecided))) setUndecided(null);
+  }, [gwPending, confirmed, fresh, undecided, same]);
+  const moved = !waiting && !same(fresh, base);
   const landed = moved && same(fresh, current);
   const untouched = moved && same(current, base);
   useEffect(() => {

@@ -892,10 +892,12 @@ components:
       description: |
         Stable machine-readable value. Standard mappings are bad_request 400,
         unauthorized 401, forbidden or client_not_allowed 403, not_found 404,
-        method_not_allowed 405, conflicts 409, etag_mismatch 412,
+        method_not_allowed 405, conflicts 409 (lease_conflict: a new or moved
+        DHCP reservation takes an address another client leases), etag_mismatch 412,
         json_required 415, invalid_state or protected_field 422, required
         preconditions 428, internal 500, upstream or apply failures 502,
-        unavailable 503, and timeout 504. The HTTP status is authoritative.
+        unavailable 503 (leases_unavailable: no stable lease snapshot, retry),
+        and timeout 504. The HTTP status is authoritative.
         Clients must handle unknown codes generically.
       x-known-codes:
         - bad_request
@@ -919,6 +921,8 @@ components:
         - json_required
         - invalid_state
         - protected_field
+        - lease_conflict
+        - leases_unavailable
         - if_match_required
         - idempotency_key_required
         - internal

@@ -676,30 +676,6 @@ fn validate_nat(s: &DesiredState, i: &mut Issues) {
             None => i.error(format!("outbound mapping {:?}: not a CIDR", m.source)),
         }
     }
-    // First match wins in the srcnat chain (rendered in list order, as pf
-    // evaluates outbound rules): a mapping whose traffic an earlier one
-    // fully covers never applies.
-    for (b_idx, b) in n.outbound_mappings.iter().enumerate() {
-        let Some(a) = n.outbound_mappings[..b_idx]
-            .iter()
-            .find(|a| outbound_covers(a, b))
-        else {
-            continue;
-        };
-        if a.static_port != b.static_port {
-            i.error(format!(
-                "outbound mapping {}: the earlier mapping {} matches all of its traffic first, so its static-port setting never applies; remove it or narrow the earlier mapping",
-                outbound_label(b),
-                outbound_label(a)
-            ));
-        } else {
-            i.warn(format!(
-                "outbound mapping {}: the earlier mapping {} matches all of its traffic first; it has no effect",
-                outbound_label(b),
-                outbound_label(a)
-            ));
-        }
-    }
     for (a_idx, a) in n.port_forwards.iter().enumerate() {
         let who = format!("port forward {} {}", a.protocol.as_str(), a.external_port);
         if a.external_port == 0 || a.target_port == 0 {
@@ -736,23 +712,115 @@ fn outbound_label(m: &OutboundMapping) -> String {
     out
 }
 
-/// Every packet `b` matches is matched by `a` (source network, protocol,
-/// source port). Unparseable sources are reported elsewhere.
-pub fn outbound_covers(a: &OutboundMapping, b: &OutboundMapping) -> bool {
-    let (Some((a_ip, a_prefix)), Some((b_ip, b_prefix))) =
-        (parse_cidr(&a.source), parse_cidr(&b.source))
-    else {
+const P_TCP: u8 = 1;
+const P_UDP: u8 = 2;
+const P_OTHER: u8 = 4;
+
+/// Protocols a mapping matches: TCP, UDP, everything else.
+fn proto_set(p: Option<Protocol>) -> u8 {
+    match p {
+        None => P_TCP | P_UDP | P_OTHER,
+        Some(Protocol::Tcp) => P_TCP,
+        Some(Protocol::Udp) => P_UDP,
+        Some(Protocol::TcpUdp) => P_TCP | P_UDP,
+    }
+}
+
+/// Source network as (aligned network, prefix).
+fn net_of(source: &str) -> Option<(u32, u8)> {
+    let (ip, prefix) = parse_cidr(source)?;
+    Some((u32::from(ip) & u32::from(prefix_mask(prefix)), prefix))
+}
+
+fn net_contains(a: (u32, u8), b: (u32, u8)) -> bool {
+    a.1 <= b.1 && b.0 & u32::from(prefix_mask(a.1)) == a.0
+}
+
+/// The union of `nets` contains `target`.
+fn nets_cover(nets: &[(u32, u8)], target: (u32, u8)) -> bool {
+    if nets.iter().any(|n| net_contains(*n, target)) {
+        return true;
+    }
+    if target.1 >= 32 || !nets.iter().any(|n| net_contains(target, *n)) {
         return false;
-    };
-    let mask = u32::from(prefix_mask(a_prefix));
-    let source = a_prefix <= b_prefix && u32::from(b_ip) & mask == u32::from(a_ip) & mask;
-    let protocol = match (a.protocol, b.protocol) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(pa), Some(pb)) => pa == pb || pa == Protocol::TcpUdp,
-    };
-    let port = a.source_port.is_none() || a.source_port == b.source_port;
-    source && protocol && port
+    }
+    let p = target.1 + 1;
+    let half = 1u32 << (32 - u32::from(p));
+    nets_cover(nets, (target.0, p)) && nets_cover(nets, (target.0 | half, p))
+}
+
+/// The earlier mappings that together match every packet of mapping `idx`
+/// (first match wins: source network, protocol, source port), or `None`
+/// when some of its traffic still reaches it.
+pub fn outbound_shadowers(list: &[OutboundMapping], idx: usize) -> Option<Vec<usize>> {
+    let b = &list[idx];
+    let target = net_of(&b.source)?;
+    let mut used = BTreeSet::new();
+    for bit in [P_TCP, P_UDP, P_OTHER] {
+        if proto_set(b.protocol) & bit == 0 {
+            continue;
+        }
+        let mut nets = Vec::new();
+        for (i, a) in list[..idx].iter().enumerate() {
+            // A port-specific rule covers only that port.
+            let port = a.source_port.is_none() || a.source_port == b.source_port;
+            match net_of(&a.source) {
+                Some(n)
+                    if proto_set(a.protocol) & bit != 0
+                        && port
+                        && (net_contains(n, target) || net_contains(target, n)) =>
+                {
+                    nets.push(n);
+                    used.insert(i);
+                }
+                _ => {}
+            }
+        }
+        if !nets_cover(&nets, target) {
+            return None;
+        }
+    }
+    Some(used.into_iter().collect())
+}
+
+/// Outbound mappings that never apply because earlier ones match all of
+/// their traffic. Only shadowing this generation introduces is an error (a
+/// new or changed mapping, or one that was reachable before) and only when
+/// it loses a different static-port setting. Shadowing already in the
+/// running configuration, such as imported pfSense rule order, is a warning
+/// so it never blocks unrelated changes. Rules are never reordered.
+pub fn outbound_shadowing(current: Option<&DesiredState>, next: &DesiredState) -> Issues {
+    let mut i = Issues::default();
+    let list = &next.nat.outbound_mappings;
+    let before: &[OutboundMapping] = current.map_or(&[], |c| &c.nat.outbound_mappings);
+    for idx in 0..list.len() {
+        let Some(by) = outbound_shadowers(list, idx) else {
+            continue;
+        };
+        let b = &list[idx];
+        let existing = before
+            .iter()
+            .position(|m| m == b)
+            .is_some_and(|j| outbound_shadowers(before, j).is_some());
+        let labels = by
+            .iter()
+            .map(|&k| outbound_label(&list[k]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let loses = by.iter().any(|&k| list[k].static_port != b.static_port);
+        if loses && !existing {
+            i.error(format!(
+                "outbound mapping {}: earlier mappings ({labels}) match all of its traffic first, so its static-port setting never applies; remove it or narrow the earlier mappings",
+                outbound_label(b)
+            ));
+        } else {
+            i.warn(format!(
+                "outbound mapping {}: earlier mappings ({labels}) match all of its traffic first; it has no effect",
+                outbound_label(b)
+            ));
+        }
+    }
+    i
 }
 
 /// One line of the dnsmasq lease file (`expiry mac ip hostname client-id`).
@@ -780,15 +848,12 @@ pub fn parse_lease_file(text: &str) -> Vec<LeaseLine> {
         .collect()
 }
 
-/// Reservations that are new or move to another address in `next` and take
-/// an address with an active lease of another client: dnsmasq would hand the
-/// same address to two clients until that lease ends.
-pub fn reservation_lease_conflicts(
+/// Reservations of `next` that are new or moved (MAC or address differs
+/// from every reservation of `current`).
+pub fn new_or_moved_reservations<'a>(
     current: Option<&DesiredState>,
-    next: &DesiredState,
-    leases: &[LeaseLine],
-    now: u64,
-) -> Vec<String> {
+    next: &'a DesiredState,
+) -> Vec<&'a Reservation> {
     let Some(d) = &next.dhcp else {
         return Vec::new();
     };
@@ -801,11 +866,23 @@ pub fn reservation_lease_conflicts(
                 .collect()
         })
         .unwrap_or_default();
+    d.reservations
+        .iter()
+        .filter(|r| !existing.contains(&(r.mac.clone(), r.ip)))
+        .collect()
+}
+
+/// Reservations that are new or move to another address in `next` and take
+/// an address with an active lease of another client: dnsmasq would hand the
+/// same address to two clients until that lease ends.
+pub fn reservation_lease_conflicts(
+    current: Option<&DesiredState>,
+    next: &DesiredState,
+    leases: &[LeaseLine],
+    now: u64,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for r in &d.reservations {
-        if existing.contains(&(r.mac.clone(), r.ip)) {
-            continue;
-        }
+    for r in new_or_moved_reservations(current, next) {
         let mac = normalize_mac(&r.mac).unwrap_or_else(|| r.mac.clone());
         if let Some(l) = leases
             .iter()
@@ -887,82 +964,166 @@ mod tests {
         }
     }
 
-    /// Review of #961, finding 2: a static-port mapping appended after a
-    /// broader masquerade mapping never matches (first rule wins).
+    fn with(mut s: DesiredState, extra: &[OutboundMapping]) -> DesiredState {
+        s.nat.outbound_mappings.extend(extra.iter().cloned());
+        s
+    }
+
+    fn shadow_errors(i: &Issues, needle: &str) -> bool {
+        i.errors.iter().any(|e| e.contains(needle))
+    }
+
+    /// Review of #961: a static-port mapping appended after a broader
+    /// masquerade mapping never matches (first rule wins) and is refused.
     #[test]
-    fn shadowed_static_port_mapping_is_refused() {
-        let mut s = golden();
+    fn new_shadowed_static_port_mapping_is_refused() {
+        let base = golden();
+        assert!(outbound_shadowing(Some(&base), &base).errors.is_empty());
+        let broad = mapping("10.99.0.32/27", None, None, false);
+        let narrow = mapping("10.99.0.44/32", Some(Protocol::Udp), Some(51820), true);
+        let next = with(base.clone(), &[broad.clone(), narrow.clone()]);
+        let i = outbound_shadowing(Some(&base), &next);
         assert!(
-            !validate_state(&s).has_errors(),
-            "{}",
-            validate_state(&s).report()
-        );
-        s.nat
-            .outbound_mappings
-            .push(mapping("10.99.0.32/27", None, None, false));
-        s.nat.outbound_mappings.push(mapping(
-            "10.99.0.44/32",
-            Some(Protocol::Udp),
-            Some(51820),
-            true,
-        ));
-        let i = validate_state(&s);
-        assert!(
-            i.errors
-                .iter()
-                .any(|e| e.contains("outbound mapping 10.99.0.44/32 udp:51820")
-                    && e.contains("earlier mapping 10.99.0.32/27")),
+            shadow_errors(
+                &i,
+                "outbound mapping 10.99.0.44/32 udp:51820: earlier mappings (10.99.0.32/27)"
+            ),
             "{}",
             i.report()
         );
-
         // More specific first: both apply, nothing to report.
-        let n = s.nat.outbound_mappings.len();
-        s.nat.outbound_mappings.swap(n - 2, n - 1);
-        let i = validate_state(&s);
+        let next = with(base.clone(), &[narrow, broad]);
+        let i = outbound_shadowing(Some(&base), &next);
         assert!(
-            !i.errors.iter().any(|e| e.contains("outbound mapping")),
+            i.errors.is_empty() && i.warnings.is_empty(),
             "{}",
             i.report()
         );
-
         // Same static-port setting: redundant, only a warning.
-        let mut s = golden();
-        s.nat.outbound_mappings.push(mapping(
-            "10.99.0.150/32",
-            Some(Protocol::Udp),
-            Some(3074),
-            true,
-        ));
-        let i = validate_state(&s);
-        assert!(!i.has_errors(), "{}", i.report());
+        let next = with(
+            base.clone(),
+            &[mapping(
+                "10.99.0.150/32",
+                Some(Protocol::Udp),
+                Some(3074),
+                true,
+            )],
+        );
+        let i = outbound_shadowing(Some(&base), &next);
+        assert!(i.errors.is_empty(), "{}", i.report());
         assert!(i
             .warnings
             .iter()
             .any(|w| w.contains("10.99.0.150/32 udp:3074") && w.contains("no effect")));
     }
 
+    /// Re-review of #961, finding 1: shadowing already in the running
+    /// configuration (imported rule order) never blocks an unrelated change;
+    /// shadowing the change introduces still does.
     #[test]
-    fn outbound_cover_rules() {
-        let any = mapping("10.99.0.0/24", None, None, false);
+    fn existing_shadowing_is_only_a_warning() {
+        let live = with(
+            golden(),
+            &[
+                mapping("10.99.0.32/27", None, None, false),
+                mapping("10.99.0.44/32", Some(Protocol::Udp), Some(51820), true),
+            ],
+        );
+        // Unrelated DNS edit on top of the live order.
+        let mut next = live.clone();
+        next.dns.dnssec = !next.dns.dnssec;
+        let i = outbound_shadowing(Some(&live), &next);
+        assert!(i.errors.is_empty(), "{}", i.report());
+        assert!(
+            i.warnings
+                .iter()
+                .any(|w| w.contains("10.99.0.44/32 udp:51820")),
+            "{}",
+            i.report()
+        );
+        // The same order also passes validate_state (import, CLI check).
+        assert!(!validate_state(&next)
+            .errors
+            .iter()
+            .any(|e| e.contains("outbound")));
+        // A new shadowed mapping in the same generation is refused.
+        let next = with(
+            live.clone(),
+            &[mapping("10.99.0.45/32", Some(Protocol::Tcp), None, true)],
+        );
+        let i = outbound_shadowing(Some(&live), &next);
+        assert!(
+            shadow_errors(&i, "outbound mapping 10.99.0.45/32 tcp"),
+            "{}",
+            i.report()
+        );
+        assert!(!shadow_errors(&i, "10.99.0.44/32"), "{}", i.report());
+        // Worsened: a mapping that applied before gets shadowed by a new earlier rule.
+        let reachable = with(
+            golden(),
+            &[mapping(
+                "10.99.0.44/32",
+                Some(Protocol::Udp),
+                Some(51820),
+                true,
+            )],
+        );
+        let mut next = reachable.clone();
+        next.nat
+            .outbound_mappings
+            .insert(0, mapping("10.99.0.0/24", None, None, false));
+        let i = outbound_shadowing(Some(&reachable), &next);
+        assert!(
+            shadow_errors(&i, "outbound mapping 10.99.0.44/32 udp:51820"),
+            "{}",
+            i.report()
+        );
+        // No current state (bootstrap): everything counts as new.
+        assert!(!outbound_shadowing(None, &live).errors.is_empty());
+    }
+
+    /// Re-review of #961, finding 3: earlier TCP and UDP rules together
+    /// shadow a TCP+UDP mapping; coverage is the union of earlier rules.
+    #[test]
+    fn coverage_is_the_union_of_earlier_mappings() {
+        let list = |v: &[OutboundMapping]| v.to_vec();
         let tcp = mapping("10.99.0.0/24", Some(Protocol::Tcp), None, false);
-        let both = mapping("10.99.0.0/24", Some(Protocol::TcpUdp), None, false);
-        let udp_port = mapping("10.99.0.44/32", Some(Protocol::Udp), Some(500), true);
-        let host_any = mapping("10.99.0.44/32", None, None, true);
-        assert!(outbound_covers(&any, &udp_port));
-        assert!(outbound_covers(&both, &udp_port));
-        assert!(!outbound_covers(&tcp, &udp_port));
-        assert!(!outbound_covers(&tcp, &host_any));
-        assert!(!outbound_covers(&udp_port, &host_any));
-        assert!(outbound_covers(&host_any, &udp_port));
-        assert!(!outbound_covers(
-            &mapping("10.99.0.0/28", None, None, false),
-            &udp_port
-        ));
-        assert!(outbound_covers(
-            &mapping("0.0.0.0/0", None, None, false),
-            &udp_port
-        ));
+        let udp = mapping("10.99.0.0/24", Some(Protocol::Udp), None, false);
+        let both = mapping("10.99.0.44/32", Some(Protocol::TcpUdp), None, true);
+        assert_eq!(
+            outbound_shadowers(&list(&[tcp.clone(), udp.clone(), both.clone()]), 2),
+            Some(vec![0, 1])
+        );
+        assert_eq!(
+            outbound_shadowers(&list(&[tcp.clone(), both.clone()]), 1),
+            None
+        );
+        // Any protocol needs rules for every protocol, not only TCP and UDP.
+        let any = mapping("10.99.0.44/32", None, None, true);
+        assert_eq!(
+            outbound_shadowers(&list(&[tcp.clone(), udp.clone(), any]), 2),
+            None
+        );
+        // Two halves of a network cover it.
+        let lo = mapping("10.99.0.0/25", None, None, false);
+        let hi = mapping("10.99.0.128/25", None, None, false);
+        let net = mapping("10.99.0.0/24", Some(Protocol::Udp), Some(500), true);
+        assert!(outbound_shadowers(&list(&[lo.clone(), hi, net.clone()]), 2).is_some());
+        assert!(outbound_shadowers(&list(&[lo, net.clone()]), 1).is_none());
+        // A port-specific rule covers only that port.
+        let port = mapping("10.99.0.0/24", Some(Protocol::Udp), Some(500), false);
+        assert!(outbound_shadowers(&list(&[port.clone(), net.clone()]), 1).is_some());
+        let all_ports = mapping("10.99.0.44/32", Some(Protocol::Udp), None, true);
+        assert!(outbound_shadowers(&list(&[port, all_ports]), 1).is_none());
+        // Shadowing by a split pair is refused when it loses static port.
+        let base = golden();
+        let next = with(base.clone(), &[tcp, udp, both]);
+        let i = outbound_shadowing(Some(&base), &next);
+        assert!(
+            shadow_errors(&i, "outbound mapping 10.99.0.44/32 tcp/udp: earlier mappings (10.99.0.0/24 tcp, 10.99.0.0/24 udp)"),
+            "{}",
+            i.report()
+        );
     }
 
     /// Review of #961, finding 3: a reservation must not take an address

@@ -88,6 +88,11 @@ type RawState = Record<string, any>;
  * and confirm. Used to move the Gateway under an open form.
  */
 async function concurrentChange(page: Page, edit: (state: RawState) => void) {
+  await decide(page, await submitChange(page, edit), "confirm");
+}
+
+/** Submit another operator's change; returns its id once it awaits a decision. */
+async function submitChange(page: Page, edit: (state: RawState) => void): Promise<string> {
   const read = await page.request.get("/api/v1/gateway/desired-state");
   expect(read.ok(), await read.text()).toBeTruthy();
   const state = (await read.json()) as RawState;
@@ -98,19 +103,31 @@ async function concurrentChange(page: Page, edit: (state: RawState) => void) {
   });
   expect(submit.ok(), await submit.text()).toBeTruthy();
   const id = ((await submit.json()) as { id: string }).id;
-  const path = `/api/v1/gateway/changes/${encodeURIComponent(id)}`;
+  await expect.poll(async () => changeStatus(page, id), { timeout: 30_000 }).toBe("pending");
+  return id;
+}
+
+async function changeStatus(page: Page, id: string): Promise<string> {
+  return ((await (await page.request.get(`/api/v1/gateway/changes/${encodeURIComponent(id)}`)).json()) as { status: string }).status;
+}
+
+/** Confirm or roll back a pending change and wait until it is decided. */
+async function decide(page: Page, id: string, verb: "confirm" | "rollback") {
+  const done = verb === "confirm" ? "confirmed" : "rolled_back";
   await expect
     .poll(
       async () => {
-        const status = ((await (await page.request.get(path)).json()) as { status: string }).status;
+        const status = await changeStatus(page, id);
         if (status === "pending") {
-          await page.request.post(`${path}/confirm`, { headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" } });
+          await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(id)}/${verb}`, {
+            headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
+          });
         }
         return status;
       },
       { timeout: 30_000, intervals: [500, 1000] },
     )
-    .toBe("confirmed");
+    .toBe(done);
 }
 
 /** Dry run of an edited desired state on the Gateway (nothing is applied). */
@@ -354,7 +371,27 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
     s.nat.outbound_mappings.push({ source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "shadowed" });
   });
   expect(shadowed.valid).toBe(false);
-  expect(shadowed.errors.join(" ")).toContain("outbound mapping 10.99.0.44/32 udp:51820: the earlier mapping 10.99.0.32/27");
+  expect(shadowed.errors.join(" ")).toContain("outbound mapping 10.99.0.44/32 udp:51820: earlier mappings (10.99.0.32/27)");
+
+  // Re-review of #961, finding 3: separate TCP and UDP rules together cover a TCP+UDP mapping.
+  const split = (m: RawState) => m.description === "split e2e";
+  await concurrentChange(page, (s) => {
+    s.nat.outbound_mode = "hybrid";
+    s.nat.outbound_mappings.push({ source: "10.99.0.32/27", protocol: "tcp", static_port: false, description: "split e2e" });
+    s.nat.outbound_mappings.push({ source: "10.99.0.32/27", protocol: "udp", static_port: false, description: "split e2e" });
+  });
+  const splitRun = await dryRun(page, (s) =>
+    s.nat.outbound_mappings.push({ source: "10.99.0.44/32", protocol: "tcp/udp", static_port: true, description: "covered by the split" }),
+  );
+  expect(splitRun.valid).toBe(false);
+  expect(splitRun.errors.join(" ")).toContain("outbound mapping 10.99.0.44/32 tcp/udp: earlier mappings (10.99.0.32/27 tcp, 10.99.0.32/27 udp)");
+  await page.goto("/gateway/port-forwards/new/?type=outbound");
+  await page.locator("#ob-source").fill("10.99.0.44");
+  await page.getByRole("radio", { name: "TCP + UDP" }).click();
+  await expect(page.getByTestId("ob-source-error")).toContainText("Already covered by 10.99.0.32/27/tcp + 10.99.0.32/27/udp");
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+  await shoot(page, info, "outbound-split-shadowed");
+  await concurrentChange(page, (s) => (s.nat.outbound_mappings = s.nat.outbound_mappings.filter((m: RawState) => !split(m))));
 
   // Outbound NAT: a static-port mapping.
   await page.goto("/gateway/port-forwards/new/?type=outbound");
@@ -396,7 +433,7 @@ test("Gateway resolver settings: a concurrent change is never reverted; Apply, C
   await expect(upstream).toHaveValue("8.8.8.8, 8.8.4.4");
   await expect(dnssec).toHaveAttribute("aria-checked", "true");
   await dnssec.click();
-  await expect(page.getByTestId("what-changes")).not.toContainText("upstream_servers");
+  await expect(page.getByTestId("what-changes")).not.toContainText(/upstream servers/i);
   await checkAndApply(page);
   await confirm(page);
   await expect(page.getByTestId("stale-note")).toHaveCount(0);
@@ -429,7 +466,7 @@ test("Gateway DHCP scope: a concurrent change is never reverted; Apply, Confirm,
   await expect(maxLease).toHaveValue("43200");
   await expect(lease).toHaveValue("7200");
   await lease.fill("3600");
-  await expect(page.getByTestId("what-changes")).not.toContainText("max_lease_secs");
+  await expect(page.getByTestId("what-changes")).not.toContainText(/max lease/i);
   await checkAndApply(page);
   await confirm(page);
 
@@ -441,4 +478,31 @@ test("Gateway DHCP scope: a concurrent change is never reverted; Apply, Confirm,
     s.dhcp.default_lease_secs = 7200;
     s.dhcp.max_lease_secs = 86400;
   });
+});
+
+test("Gateway resolver settings: a pending change equal to the draft, then rolled back, keeps the draft", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  await page.goto("/gateway/dns/?tab=resolver");
+  const dnssec = page.locator("#dns-dnssec");
+  await expect(dnssec).toHaveAttribute("aria-checked", "true");
+  await dnssec.click();
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+
+  // Another operator applies the same value but does not confirm it.
+  const id = await submitChange(page, (s) => (s.dns.dnssec = false));
+  await expect(banner(page)).toHaveAttribute("data-state", "pending", { timeout: 30_000 });
+  await refocus(page);
+  await decide(page, id, "rollback");
+  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
+  for (let n = 0; n < 3; n++) {
+    await refocus(page);
+    await page.waitForTimeout(1_000);
+  }
+
+  // The draft is still a change against the confirmed value.
+  await expect(page.getByTestId("stale-note")).toHaveCount(0);
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByTestId("what-changes")).toContainText(/dnssec/i);
+  await expect(page.getByRole("button", { name: "Check", exact: true }).last()).toBeEnabled();
+  await shoot(page, info, "dns-resolver-after-foreign-rollback");
 });

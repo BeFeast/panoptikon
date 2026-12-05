@@ -1120,19 +1120,36 @@ impl Store {
     }
 
     /// New or moved DHCP reservations that take an address with an active
-    /// lease of another client (dnsmasq lease file on this root; a missing
-    /// file means no leases).
+    /// lease of another client. The dnsmasq lease file is read only when the
+    /// generation adds or moves a reservation, as a stable snapshot (dnsmasq
+    /// rewrites it in place); a missing file means no leases. `Err` = no
+    /// trustworthy snapshot: retry. Rollbacks never get here (they switch
+    /// stored generations in `apply`).
     pub fn lease_conflicts(
         &self,
         current: Option<&DesiredState>,
         next: &DesiredState,
-    ) -> Vec<String> {
-        let text = std::fs::read_to_string(
-            self.root
-                .join(render::DNSMASQ_LEASES.trim_start_matches('/')),
-        )
-        .unwrap_or_default();
-        check::reservation_lease_conflicts(current, next, &check::parse_lease_file(&text), now())
+    ) -> std::result::Result<Vec<String>, String> {
+        if check::new_or_moved_reservations(current, next).is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = self
+            .root
+            .join(render::DNSMASQ_LEASES.trim_start_matches('/'));
+        let text = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            _ => crate::dhcpnames::read_leases_stable(&path).map_err(|e| {
+                format!(
+                    "could not read a stable copy of the DHCP lease file to check the new reservations ({e:#}); try again"
+                )
+            })?,
+        };
+        Ok(check::reservation_lease_conflicts(
+            current,
+            next,
+            &check::parse_lease_file(&text),
+            now(),
+        ))
     }
 
     /// Validate and render `state` and compare with the current state and
@@ -1147,8 +1164,11 @@ impl Store {
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
         }
-        for e in self.lease_conflicts(current.as_ref().map(|(_, c)| c), &state) {
-            issues.error(e);
+        let cur = current.as_ref().map(|(_, c)| c);
+        issues.extend(check::outbound_shadowing(cur, &state));
+        match self.lease_conflicts(cur, &state) {
+            Ok(conflicts) => conflicts.into_iter().for_each(|e| issues.error(e)),
+            Err(e) => issues.error(e),
         }
         let protected_fields = match (&current, enforce_protected) {
             (Some((_, c)), true) => protected_changes(c, &state),
@@ -1291,15 +1311,35 @@ impl Store {
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
         }
-        for e in self.lease_conflicts(current.as_ref().map(|(_, c)| c), &state) {
-            issues.error(e);
-        }
+        let cur = current.as_ref().map(|(_, c)| c);
+        issues.extend(check::outbound_shadowing(cur, &state));
         if issues.has_errors() {
             return self.refuse(
                 caller,
                 StoreError::new(422, "invalid_state", "the desired state is invalid")
                     .with_details(issues.errors),
             );
+        }
+        let what = match req.restored_from {
+            Some(n) => format!("restoring generation {n}"),
+            None => "this change".to_string(),
+        };
+        match self.lease_conflicts(cur, &state) {
+            Err(e) => {
+                return self.refuse(caller, StoreError::new(503, "leases_unavailable", e));
+            }
+            Ok(conflicts) if !conflicts.is_empty() => {
+                return self.refuse(
+                    caller,
+                    StoreError::new(
+                        409,
+                        "lease_conflict",
+                        format!("{what} is blocked: {}", conflicts.join("; ")),
+                    )
+                    .with_details(conflicts),
+                );
+            }
+            Ok(_) => {}
         }
         let new_etag = etag(&state);
         let state_diff = match &current {

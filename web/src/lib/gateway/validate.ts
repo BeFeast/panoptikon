@@ -295,21 +295,53 @@ export function validateDomainOverride(
   return e;
 }
 
+type Net = [network: number, prefix: number];
+
+function netOf(source: string): Net | null {
+  const [ip, p] = source.split("/");
+  const prefix = Number(p);
+  if (!isIPv4(ip ?? "") || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null;
+  const size = 2 ** (32 - prefix);
+  return [Math.floor(ipToInt(ip) / size) * size, prefix];
+}
+
+const netContains = (a: Net, b: Net) => a[1] <= b[1] && Math.floor(b[0] / 2 ** (32 - a[1])) * 2 ** (32 - a[1]) === a[0];
+
+function netsCover(nets: Net[], target: Net): boolean {
+  if (nets.some((n) => netContains(n, target))) return true;
+  if (target[1] >= 32 || !nets.some((n) => netContains(target, n))) return false;
+  const p = target[1] + 1;
+  return netsCover(nets, [target[0], p]) && netsCover(nets, [target[0] + 2 ** (32 - p), p]);
+}
+
+const PROTOS = ["tcp", "udp", "other"] as const;
+const protoMatches = (p: ForwardProtocol | null, bit: (typeof PROTOS)[number]) => !p || p === bit || (p === "tcp/udp" && bit !== "other");
+
 /**
- * Every packet `b` matches is matched by `a` (source CIDR, protocol, source
- * port). Mirrors the Gateway check: outbound mappings are evaluated in list
- * order and the first match wins, so a covered mapping never applies.
+ * The earlier mappings that together match every packet of `value` placed
+ * after `earlier` (source CIDR, protocol, source port), or null when some
+ * of its traffic still reaches it. Mirrors the Gateway check: mappings are
+ * evaluated in list order and the first match wins, so a covered mapping
+ * never applies.
  */
-export function outboundCovers(a: OutboundMapping, b: OutboundMapping): boolean {
-  const [aIp, aPrefix] = a.source.split("/");
-  const [bIp, bPrefix] = b.source.split("/");
-  const ap = Number(aPrefix);
-  const bp = Number(bPrefix);
-  if (!isIPv4(aIp ?? "") || !isIPv4(bIp ?? "") || !Number.isInteger(ap) || !Number.isInteger(bp)) return false;
-  const source = ap <= bp && inSubnet(bIp, aIp, ap);
-  const protocol = !a.protocol || (!!b.protocol && (a.protocol === b.protocol || a.protocol === "tcp/udp"));
-  const port = !a.source_port || a.source_port === b.source_port;
-  return source && protocol && port;
+export function outboundShadowers(earlier: OutboundMapping[], value: OutboundMapping): OutboundMapping[] | null {
+  const target = netOf(value.source);
+  if (!target) return null;
+  const used = new Set<OutboundMapping>();
+  for (const bit of PROTOS) {
+    if (!protoMatches(value.protocol, bit)) continue;
+    const nets: Net[] = [];
+    for (const a of earlier) {
+      const n = netOf(a.source);
+      const port = !a.source_port || a.source_port === value.source_port;
+      if (n && port && protoMatches(a.protocol, bit) && (netContains(n, target) || netContains(target, n))) {
+        nets.push(n);
+        used.add(a);
+      }
+    }
+    if (!netsCover(nets, target)) return null;
+  }
+  return earlier.filter((m) => used.has(m));
 }
 
 /** A lease that has not ended (`expires` 0 = never), at `now` in seconds. */

@@ -987,3 +987,107 @@ async fn exports_created_before_the_api_group_are_reshared() {
     assert_eq!(export_ids(&c, &s, 0, 10).await, vec![generation]);
     assert_eq!(std::fs::metadata(&export).unwrap().mode() & 0o777, 0o640);
 }
+
+fn write_lease(root: &Path, mac: &str, ip: std::net::Ipv4Addr) {
+    std::fs::create_dir_all(root.join("var/lib/misc")).unwrap();
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        format!("{} {mac} {ip} other *\n", store::now() + 3600),
+    )
+    .unwrap();
+}
+
+/// Re-review of #961, finding 2: rollback switches stored generations and
+/// never runs the lease check, even when a lease now conflicts with the
+/// generation it goes back to.
+#[test]
+fn rollback_ignores_lease_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let kept = base.dhcp.as_ref().unwrap().reservations[0].clone();
+    let mut next = base.clone();
+    next.dhcp.as_mut().unwrap().reservations.remove(0);
+    cli_apply(&root, next).unwrap();
+    write_lease(&root, "02:00:00:00:00:99", kept.ip);
+    Store::new(&root).rollback(&cli()).unwrap();
+    let (_, current) = Store::new(&root).current().unwrap().unwrap();
+    assert!(current.dhcp.unwrap().reservations.contains(&kept));
+}
+
+/// Re-review of #961, finding 2: restoring a historic generation goes
+/// through apply; a lease conflict there names the reservation and address.
+#[test]
+fn restore_reports_the_blocking_lease() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let first = Store::new(&root).current_generation().unwrap();
+    let kept = base.dhcp.as_ref().unwrap().reservations[0].clone();
+    let mut next = base.clone();
+    next.dhcp.as_mut().unwrap().reservations.remove(0);
+    cli_apply(&root, next).unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+    write_lease(&root, "02:00:00:00:00:99", kept.ip);
+    let st = Store::new(&root);
+    let (_, current) = st.current().unwrap().unwrap();
+    let e = st
+        .restore(first, Some(store::etag(&current)), 60, &cli())
+        .unwrap_err();
+    assert_eq!(
+        (e.status, e.error.as_str()),
+        (409, "lease_conflict"),
+        "{e:?}"
+    );
+    assert!(
+        e.message
+            .starts_with(&format!("restoring generation {first} is blocked"))
+            && e.message.contains(&format!("{} ({})", kept.mac, kept.ip))
+            && e.message.contains("02:00:00:00:00:99"),
+        "{}",
+        e.message
+    );
+}
+
+/// Re-review of #961, finding 2: an unreadable lease file is a retryable
+/// refusal for a generation that adds a reservation, and is not read at all
+/// for other changes.
+#[test]
+fn unreadable_leases_block_only_new_reservations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    // A directory in place of the file: every read fails.
+    std::fs::create_dir_all(root.join("var/lib/misc/dnsmasq.leases")).unwrap();
+    let mut add = base.clone();
+    add.dhcp
+        .as_mut()
+        .unwrap()
+        .reservations
+        .push(panoptikon_gw::model::Reservation {
+            mac: "02:00:00:00:00:98".into(),
+            ip: "10.99.0.44".parse().unwrap(),
+            hostname: None,
+            description: None,
+            default_lease_secs: None,
+            max_lease_secs: None,
+            from_overlay: false,
+        });
+    let e = cli_apply(&root, add.clone()).unwrap_err();
+    assert_eq!(
+        (e.status, e.error.as_str()),
+        (503, "leases_unavailable"),
+        "{e:?}"
+    );
+    let dry = Store::new(&root).dry_run(add, false).unwrap();
+    assert!(
+        !dry.valid && dry.errors.iter().any(|e| e.contains("try again")),
+        "{dry:?}"
+    );
+    let mut dns = base.clone();
+    dns.dns.host_overrides[0].description = Some("lease file not needed".into());
+    cli_apply(&root, dns).unwrap();
+}

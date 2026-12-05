@@ -12,7 +12,7 @@ import { Field, GatewayChangeForm, Segmented, type LocalCheck } from "./GatewayC
 import { forwardEdit, outboundEdit, outboundId } from "@/lib/gateway/edits";
 import { gwPaths } from "@/lib/gateway/labels";
 import type { DesiredState, ForwardProtocol, OutboundMapping, PortForward, Reservation } from "@/lib/gateway/types";
-import { forwardId, inSubnet, ipToInt, isIPv4, outboundCovers, validatePortForward } from "@/lib/gateway/validate";
+import { forwardId, inSubnet, ipToInt, isIPv4, outboundShadowers, validatePortForward } from "@/lib/gateway/validate";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
 const PROTOCOLS: { value: ForwardProtocol; label: string }[] = [
@@ -162,7 +162,8 @@ export function OutboundForm() {
   const dup = outbound?.mappings.some((m) => outboundId(m) === outboundId(value));
   // New mappings go last and the first matching mapping wins: one covered by
   // an existing mapping never applies (the Gateway refuses it as well).
-  const cover = !dup && sourceOk ? outbound?.mappings.find((m) => outboundCovers(m, value)) : undefined;
+  const covering = !dup && sourceOk && outbound ? outboundShadowers(outbound.mappings, value) : null;
+  const coverText = covering ? covering.map((m) => `${outboundId(m)}${m.static_port ? " (static port)" : " (randomized ports)"}`).join(", ") : "";
   const checks: LocalCheck[] = [
     { key: "source", title: "Source", state: !d.source ? "idle" : sourceOk ? "ok" : "bad", detail: sourceOk ? `${source} inside the LAN` : "An address or CIDR inside the LAN." },
     { key: "port", title: "Source port", state: portOk ? "ok" : "bad", detail: portOk ? (port ? `${port} keeps its port on the way out` : "every port of this source keeps its number") : "Port 1–65535." },
@@ -170,9 +171,9 @@ export function OutboundForm() {
     {
       key: "shadow",
       title: "Earlier mappings",
-      state: cover ? "bad" : "ok",
-      detail: cover
-        ? `${outboundId(cover)}${cover.static_port ? " (static port)" : " (randomized ports)"} matches all of this traffic first, so this mapping would never apply. Narrow or remove that mapping first.`
+      state: covering ? "bad" : "ok",
+      detail: covering
+        ? `${coverText} ${covering.length === 1 ? "matches" : "together match"} all of this traffic first, so this mapping would never apply. Narrow or remove ${covering.length === 1 ? "that mapping" : "those mappings"} first.`
         : "no earlier mapping matches this traffic first",
     },
     ...(outbound?.outbound_mode === "automatic" ? [{ key: "mode", title: "Outbound mode", state: "warn" as const, detail: "Switches from automatic to hybrid: automatic NAT stays for everything else." }] : []),
@@ -201,7 +202,7 @@ export function OutboundForm() {
         id="ob-source"
         label="Source (LAN address or CIDR)"
         help="Outgoing traffic from here keeps its source port (games, VoIP, WireGuard behind NAT)."
-        error={cover ? `Already covered by ${outboundId(cover)}: mappings apply in order and the first match wins.` : null}
+        error={covering ? `Already covered by ${covering.map(outboundId).join(" + ")}: mappings apply in order and the first match wins.` : null}
       >
         <Input id="ob-source" className="font-mono" value={d.source} onChange={(e) => set("source", e.target.value)} placeholder={lan?.address ?? ""} />
       </Field>
