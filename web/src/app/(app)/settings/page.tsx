@@ -97,6 +97,7 @@ const SETTINGS_GROUPS: TileGroup[] = [
     label: "Security",
     accent: "var(--accent-violet)",
     items: [
+      { id: "gateway-api", icon: <Lock size={15} />, name: "Gateway API", desc: "Configure the Gateway connection and server key pins.", href: "/settings/gateway", meta: "", status: "inactive" },
       { id: "password", icon: <Lock size={15} />, name: "Password", desc: "Change your login password.", href: "/settings/password", meta: "", status: "inactive" },
       { id: "sessions", icon: <Eye size={15} />, name: "Users", desc: "Manage user accounts and roles.", href: "/settings/users", meta: "", status: "inactive" },
     ],
