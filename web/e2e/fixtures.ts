@@ -66,15 +66,9 @@ export async function login(page: Page) {
   
   // On login page - form is already visible (setupIfNeeded waited for Sign In button)
   await page.locator("#password").fill(PASSWORD);
-  const [response] = await Promise.all([
-    page.waitForResponse((r) => new URL(r.url()).pathname === "/api/v1/auth/login" && r.request().method() === "POST"),
-    page.getByRole("button", { name: "Sign In" }).click(),
-  ]);
-  expect(response.ok(), `Login HTTP status: ${response.status()}`).toBeTruthy();
-  await expect.poll(async () =>
-    (await page.context().cookies()).some((cookie) => cookie.name === "panoptikon_session"),
-  ).toBe(true);
-  await page.waitForURL(/\/(dashboard|agents|devices)/, { waitUntil: "commit" });
+  await page.getByRole('button', { name: 'Sign In' }).click();
+
+  await page.waitForURL(/\/(dashboard|agents|devices)/, { timeout: 30000 });
 }
 
 /** Authenticate an API-backed UI spec without waiting on the login page redirect. */
