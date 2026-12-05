@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::net::UdpSocket;
+use std::{collections::HashMap, net::UdpSocket};
 
 use super::{AppError, AppState};
 
@@ -37,6 +37,9 @@ pub struct Device {
     pub is_online: bool,
     /// Current IP address(es) from device_ips table
     pub ips: Vec<String>,
+    /// Last observation of each current IP, independent of the device last seen time.
+    #[serde(default)]
+    pub ip_seen_at: HashMap<String, String>,
     /// mDNS/Bonjour discovered service types (comma-separated)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mdns_services: Option<String>,
@@ -155,7 +158,7 @@ pub struct CreateDevice {
 }
 
 /// Request body for updating a device.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct UpdateDevice {
     pub name: Option<String>,
     pub icon: Option<String>,
@@ -209,6 +212,7 @@ impl Device {
             last_seen_at: row.try_get("last_seen_at")?,
             is_online: row.try_get::<i32, _>("is_online").unwrap_or(0) != 0,
             ips: vec![], // populated after query
+            ip_seen_at: HashMap::new(),
             mdns_services: row.try_get("mdns_services").unwrap_or(None),
             agent,
             muted_until: row.try_get("muted_until").unwrap_or(None),
@@ -297,7 +301,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<Device>>, Ap
     // Fetch current IPs for all devices in one query
     if !devices.is_empty() {
         let ip_rows = sqlx::query(
-            "SELECT device_id, ip FROM device_ips WHERE is_current = 1 ORDER BY device_id",
+            "SELECT device_id, ip, seen_at FROM device_ips WHERE is_current = 1 ORDER BY device_id",
         )
         .fetch_all(&state.db)
         .await
@@ -307,6 +311,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<Device>>, Ap
             let device_id: String = ip_row.try_get("device_id").unwrap_or_default();
             let ip: String = ip_row.try_get("ip").unwrap_or_default();
             if let Some(dev) = devices.iter_mut().find(|d| d.id == device_id) {
+                dev.ip_seen_at.insert(ip.clone(), ip_row.get("seen_at"));
                 dev.ips.push(ip);
             }
         }
@@ -444,14 +449,16 @@ pub async fn get_one(
         .map_err(|e| AppError::Internal(format!("Failed to parse device row: {e}")))?;
 
     // Fetch current IPs for the device.
-    let ip_rows = sqlx::query("SELECT ip FROM device_ips WHERE device_id = ? AND is_current = 1")
-        .bind(&id)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
+    let ip_rows =
+        sqlx::query("SELECT ip, seen_at FROM device_ips WHERE device_id = ? AND is_current = 1")
+            .bind(&id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
 
     for ip_row in ip_rows {
         let ip: String = ip_row.try_get("ip").unwrap_or_default();
+        device.ip_seen_at.insert(ip.clone(), ip_row.get("seen_at"));
         device.ips.push(ip);
     }
 
@@ -466,9 +473,24 @@ fn generate_manual_mac() -> String {
     // Set locally administered bit (bit 1 of first octet) and clear multicast bit (bit 0)
     let first = (bytes[0] | 0x02) & 0xFE;
     format!(
-        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         first, bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
     )
+}
+
+fn canonical_device_mac(mac: Option<&str>) -> Result<String, AppError> {
+    let Some(mac) = mac.map(str::trim).filter(|mac| !mac.is_empty()) else {
+        return Ok(generate_manual_mac());
+    };
+    let hex = mac.replace([':', '-'], "").to_ascii_lowercase();
+    if hex.len() != 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Validation("Enter a valid MAC address.".into()));
+    }
+    Ok((0..12)
+        .step_by(2)
+        .map(|i| &hex[i..i + 2])
+        .collect::<Vec<_>>()
+        .join(":"))
 }
 
 /// POST /api/v1/devices — create a new device.
@@ -481,10 +503,7 @@ pub async fn create(
     let is_manual = body.is_manual.unwrap_or(false);
 
     // For manual devices, MAC is optional — generate a unique locally-administered one if missing
-    let mac = match &body.mac {
-        Some(m) if !m.is_empty() => m.clone(),
-        _ => generate_manual_mac(),
-    };
+    let mac = canonical_device_mac(body.mac.as_deref())?;
 
     let name = body.custom_name.clone().or(body.name.clone());
 
@@ -521,6 +540,11 @@ pub async fn create(
     .execute(&state.db)
     .await
     .map_err(|e| {
+        if e.as_database_error()
+            .is_some_and(|e| e.is_unique_violation())
+        {
+            return AppError::Conflict("A device with that MAC address already exists.".into());
+        }
         tracing::error!("Failed to create device: {e}");
         AppError::Internal(e.to_string())
     })?;
@@ -529,20 +553,12 @@ pub async fn create(
     let mut ips = vec![];
     if let Some(ref ip) = body.ip {
         if !ip.is_empty() {
-            sqlx::query(
-                "INSERT OR IGNORE INTO device_ips (device_id, ip, first_seen_at, last_seen_at, is_current) \
-                 VALUES (?, ?, ?, ?, 1)",
-            )
-            .bind(&id)
-            .bind(ip)
-            .bind(&now)
-            .bind(&now)
-            .execute(&state.db)
-            .await
-            .map_err(|e| {
-                tracing::error!("Failed to insert device IP: {e}");
-                AppError::Internal(e.to_string())
-            })?;
+            insert_device_ip(&state.db, &id, ip, &now)
+                .await
+                .map_err(|e| {
+                    tracing::error!("Failed to insert device IP: {e}");
+                    AppError::Internal(e.to_string())
+                })?;
             ips.push(ip.clone());
         }
     }
@@ -558,8 +574,9 @@ pub async fn create(
         is_known: is_manual,
         is_favorite: false,
         first_seen_at: now.clone(),
-        last_seen_at: now,
+        last_seen_at: now.clone(),
         is_online: false,
+        ip_seen_at: ips.iter().map(|ip| (ip.clone(), now.clone())).collect(),
         ips,
         mdns_services: None,
         agent: None,
@@ -595,19 +612,119 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(device)))
 }
 
+/// Record `ip` as the current address of a device created by hand.
+pub(crate) async fn insert_device_ip(
+    db: &sqlx::SqlitePool,
+    device_id: &str,
+    ip: &str,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO device_ips (device_id, ip, seen_at, is_current) VALUES (?, ?, ?, 1)",
+    )
+    .bind(device_id)
+    .bind(ip)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// PATCH /api/v1/devices/:id — update device fields.
+///
+/// Absent fields keep their value. For the catalog fields `notes`,
+/// `location`, `owner` and `tags` an empty string clears the value.
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<UpdateDevice>,
 ) -> Result<StatusCode, AppError> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let affected = update_device_row(&state.db, &id, &body)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to update device {id}: {e}");
+            AppError::Internal(e.to_string())
+        })?;
 
+    if affected == 0 {
+        return Err(AppError::NotFound);
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddDeviceTag {
+    tag: String,
+}
+
+/// POST /api/v1/devices/:id/tags — append a tag to the current value.
+pub async fn add_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AddDeviceTag>,
+) -> Result<StatusCode, AppError> {
+    let tag = body.tag.trim().to_lowercase();
+    if tag.is_empty() || tag.contains(',') {
+        return Err(AppError::Validation("Enter one tag without commas.".into()));
+    }
+    if !append_device_tag(&state.db, &id, &tag).await? {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn append_device_tag(
+    db: &sqlx::SqlitePool,
+    id: &str,
+    tag: &str,
+) -> Result<bool, sqlx::Error> {
+    // Read under the write lock so another writer cannot update the tags
+    // between this query and the append.
+    let mut tx = db.begin().await?;
+    let Some(tags) = sqlx::query_scalar::<_, Option<String>>(
+        "UPDATE devices SET tags = tags WHERE id = ? RETURNING tags",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    let tags = tags.unwrap_or_default();
+    if !tags
+        .split(',')
+        .any(|existing| existing.trim().to_lowercase() == tag)
+    {
+        let updated = if tags.trim().is_empty() {
+            tag.to_string()
+        } else {
+            format!("{tags},{tag}")
+        };
+        sqlx::query("UPDATE devices SET tags = ?, updated_at = ? WHERE id = ?")
+            .bind(updated)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Apply an [`UpdateDevice`] to one row; returns the number of rows changed.
+pub(crate) async fn update_device_row(
+    db: &sqlx::SqlitePool,
+    id: &str,
+    body: &UpdateDevice,
+) -> Result<u64, sqlx::Error> {
+    let now = chrono::Utc::now().to_rfc3339();
     let result = sqlx::query(
         "UPDATE devices SET \
          name = COALESCE(?, name), \
          icon = COALESCE(?, icon), \
-         notes = COALESCE(?, notes), \
+         notes = CASE WHEN ? IS NULL THEN notes ELSE NULLIF(?, '') END, \
          is_known = COALESCE(?, is_known), \
          is_favorite = COALESCE(?, is_favorite), \
          is_critical = COALESCE(?, is_critical), \
@@ -617,9 +734,9 @@ pub async fn update(
          custom_vendor = COALESCE(?, custom_vendor), \
          custom_model = COALESCE(?, custom_model), \
          icon_override = COALESCE(?, icon_override), \
-         location = COALESCE(?, location), \
-         owner = COALESCE(?, owner), \
-         tags = COALESCE(?, tags), \
+         location = CASE WHEN ? IS NULL THEN location ELSE NULLIF(?, '') END, \
+         owner = CASE WHEN ? IS NULL THEN owner ELSE NULLIF(?, '') END, \
+         tags = CASE WHEN ? IS NULL THEN tags ELSE NULLIF(?, '') END, \
          cpu_manual = COALESCE(?, cpu_manual), \
          ram_manual = COALESCE(?, ram_manual), \
          disk_manual = COALESCE(?, disk_manual), \
@@ -632,6 +749,7 @@ pub async fn update(
     .bind(&body.name)
     .bind(&body.icon)
     .bind(&body.notes)
+    .bind(&body.notes)
     .bind(body.is_known.map(|v| v as i32))
     .bind(body.is_favorite.map(|v| v as i32))
     .bind(body.is_critical.map(|v| v as i32))
@@ -642,7 +760,10 @@ pub async fn update(
     .bind(&body.custom_model)
     .bind(&body.icon_override)
     .bind(&body.location)
+    .bind(&body.location)
     .bind(&body.owner)
+    .bind(&body.owner)
+    .bind(&body.tags)
     .bind(&body.tags)
     .bind(&body.cpu_manual)
     .bind(&body.ram_manual)
@@ -651,19 +772,10 @@ pub async fn update(
     .bind(&body.warranty_expiry)
     .bind(&body.serial_number)
     .bind(&now)
-    .bind(&id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to update device {id}: {e}");
-        AppError::Internal(e.to_string())
-    })?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::NotFound);
-    }
-
-    Ok(StatusCode::NO_CONTENT)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// DELETE /api/v1/devices/:id/custom — reset all manual overrides to auto-detected values.
@@ -1447,6 +1559,49 @@ mod tests {
         id
     }
 
+    #[test]
+    fn device_write_canonicalizes_mac() {
+        for raw in ["AA:BB:CC:DD:EE:FF", " AA-BB-CC-DD-EE-FF ", "AABBCCDDEEFF"] {
+            assert_eq!(
+                canonical_device_mac(Some(raw)).unwrap(),
+                "aa:bb:cc:dd:ee:ff"
+            );
+        }
+        assert!(matches!(
+            canonical_device_mac(Some("invalid")),
+            Err(AppError::Validation(_))
+        ));
+        let generated = canonical_device_mac(None).unwrap();
+        assert_eq!(canonical_device_mac(Some(&generated)).unwrap(), generated);
+    }
+
+    #[tokio::test]
+    async fn append_tag_keeps_existing_and_concurrent_edits() {
+        let pool = test_db().await;
+        let id = insert_test_device(&pool, "02:00:5e:00:00:72").await;
+        let changed = UpdateDevice {
+            tags: Some("Server, office printer".into()),
+            ..Default::default()
+        };
+        update_device_row(&pool, &id, &changed).await.unwrap();
+
+        let (a, b, retry) = tokio::join!(
+            append_device_tag(&pool, &id, "media"),
+            append_device_tag(&pool, &id, "iot"),
+            append_device_tag(&pool, &id, "media"),
+        );
+        assert!(a.unwrap() && b.unwrap() && retry.unwrap());
+        let tags: String = sqlx::query_scalar("SELECT tags FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let mut tags: Vec<_> = tags.split(',').map(str::trim).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, ["Server", "iot", "media", "office printer"]);
+        assert!(!append_device_tag(&pool, "missing", "media").await.unwrap());
+    }
+
     /// Helper: insert a test agent linked to a device and return its id.
     async fn insert_test_agent(pool: &sqlx::SqlitePool, device_id: &str) -> String {
         let id = uuid::Uuid::new_v4().to_string();
@@ -2091,5 +2246,100 @@ Nmap done: 1 IP address (1 host up) scanned in 0.42 seconds
             !scanned_at.is_empty(),
             "scanned_at should be auto-populated"
         );
+    }
+
+    async fn catalog_fields(
+        pool: &sqlx::SqlitePool,
+        id: &str,
+    ) -> (Option<String>, Option<String>, Option<String>, i32) {
+        let r = sqlx::query("SELECT owner, tags, notes, is_known FROM devices WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        (
+            r.get("owner"),
+            r.get("tags"),
+            r.get("notes"),
+            r.get::<i32, _>("is_known"),
+        )
+    }
+
+    #[tokio::test]
+    async fn update_sets_and_clears_catalog_fields() {
+        let pool = test_db().await;
+        let id = insert_test_device(&pool, "AA:BB:CC:00:11:22").await;
+
+        let set = UpdateDevice {
+            owner: Some("Alex".into()),
+            tags: Some("server,media".into()),
+            notes: Some("rack 2".into()),
+            is_known: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(update_device_row(&pool, &id, &set).await.unwrap(), 1);
+        assert_eq!(
+            catalog_fields(&pool, &id).await,
+            (
+                Some("Alex".into()),
+                Some("server,media".into()),
+                Some("rack 2".into()),
+                1
+            )
+        );
+
+        // Absent fields keep their value.
+        let only_tags = UpdateDevice {
+            tags: Some("server".into()),
+            ..Default::default()
+        };
+        update_device_row(&pool, &id, &only_tags).await.unwrap();
+        assert_eq!(
+            catalog_fields(&pool, &id).await,
+            (
+                Some("Alex".into()),
+                Some("server".into()),
+                Some("rack 2".into()),
+                1
+            )
+        );
+
+        // An empty string clears the value.
+        let clear = UpdateDevice {
+            owner: Some(String::new()),
+            tags: Some(String::new()),
+            notes: Some(String::new()),
+            ..Default::default()
+        };
+        update_device_row(&pool, &id, &clear).await.unwrap();
+        assert_eq!(catalog_fields(&pool, &id).await, (None, None, None, 1));
+
+        assert_eq!(
+            update_device_row(&pool, "missing", &only_tags)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn insert_device_ip_records_a_current_address() {
+        let pool = test_db().await;
+        let id = insert_test_device(&pool, "AA:BB:CC:00:11:33").await;
+        let now = chrono::Utc::now().to_rfc3339();
+        insert_device_ip(&pool, &id, "192.0.2.10", &now)
+            .await
+            .unwrap();
+        // A repeat is ignored, not an error.
+        insert_device_ip(&pool, &id, "192.0.2.10", &now)
+            .await
+            .unwrap();
+        let rows: Vec<(String, i32)> =
+            sqlx::query_as("SELECT ip, is_current FROM device_ips WHERE device_id = ?")
+                .bind(&id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, vec![("192.0.2.10".to_string(), 1)]);
     }
 }

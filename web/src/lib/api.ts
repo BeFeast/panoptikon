@@ -59,6 +59,7 @@ import type {
   PendingChangesResponse,
   SearchResponse,
   SettingsData,
+  GatewayConnectionSettings,
   SpeedTestResult,
   SpeedTestHistoryResponse,
   TopDevice,
@@ -555,7 +556,7 @@ export function updateSettings(body: {
   cloudflare_api_token?: string;
   cloudflare_account_id?: string;
   cloudflare_tunnel_id?: string;
-}): Promise<SettingsData> {
+} & Partial<Record<keyof GatewayConnectionSettings, string>>): Promise<SettingsData> {
   return apiPatch<SettingsData>("/api/v1/settings", body);
 }
 

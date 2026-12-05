@@ -39,6 +39,8 @@ pub struct ListAlertsQuery {
     /// Filter by alert type: new_device, device_online, device_offline, agent_offline, high_bandwidth.
     #[serde(rename = "type")]
     pub alert_type: Option<String>,
+    /// Only alerts of this device.
+    pub device_id: Option<String>,
 }
 
 /// Request body for acknowledging an alert.
@@ -113,6 +115,11 @@ pub async fn list(
         }
     }
 
+    let device_id = params.device_id.as_deref().filter(|d| !d.is_empty());
+    if device_id.is_some() {
+        conditions.push("device_id = ?".to_string());
+    }
+
     let where_clause = if conditions.is_empty() {
         String::new()
     } else {
@@ -124,14 +131,14 @@ pub async fn list(
          FROM alerts {where_clause} ORDER BY created_at DESC LIMIT ?"#
     );
 
-    let rows = sqlx::query(&query_str)
-        .bind(limit)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to list alerts: {e}");
-            AppError::Internal(e.to_string())
-        })?;
+    let mut query = sqlx::query(&query_str);
+    if let Some(d) = device_id {
+        query = query.bind(d);
+    }
+    let rows = query.bind(limit).fetch_all(&state.db).await.map_err(|e| {
+        tracing::error!("Failed to list alerts: {e}");
+        AppError::Internal(e.to_string())
+    })?;
 
     let alerts: Vec<Alert> = rows
         .into_iter()
@@ -139,6 +146,107 @@ pub async fn list(
         .collect();
 
     Ok(Json(alerts))
+}
+
+/// One group of alerts: same type for the same device (or agent).
+#[derive(Debug, Serialize, Deserialize, PartialEq, sqlx::FromRow)]
+pub struct AlertGroup {
+    /// Stable key: `type:device:<id>`, `type:agent:<id>` or `type:none`.
+    pub key: String,
+    #[serde(rename = "type")]
+    pub alert_type: String,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub agent_id: Option<String>,
+    /// Highest severity in the group.
+    pub severity: String,
+    pub count: i64,
+    pub unread: i64,
+    pub first_at: String,
+    pub last_at: String,
+    /// Id and message of the newest alert of the group.
+    pub latest_id: String,
+    pub latest_message: String,
+}
+
+/// `GET /api/v1/alerts/groups` response.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AlertGroups {
+    /// Alerts considered (after the status filter).
+    pub total: i64,
+    pub groups: Vec<AlertGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlertGroupsQuery {
+    /// active (default): not acknowledged; all: every alert.
+    pub status: Option<String>,
+}
+
+/// Group in SQLite and look up only the labels referenced by the result.
+pub async fn load_alert_groups(
+    db: &sqlx::SqlitePool,
+    status: Option<&str>,
+) -> Result<AlertGroups, sqlx::Error> {
+    let filter = if status == Some("all") {
+        ""
+    } else {
+        "WHERE acknowledged_at IS NULL"
+    };
+    let groups: Vec<AlertGroup> = sqlx::query_as(&format!(
+        r#"
+        WITH ranked AS (
+            SELECT id, type, device_id, agent_id, created_at, is_read,
+                   CASE severity WHEN 'CRITICAL' THEN 3 WHEN 'WARNING' THEN 2 ELSE 1 END AS severity_rank,
+                   row_number() OVER (
+                       PARTITION BY type, device_id, CASE WHEN device_id IS NULL THEN agent_id END
+                       ORDER BY created_at DESC, id DESC
+                   ) AS newest
+            FROM alerts {filter}
+        ), grouped AS (
+            SELECT type, device_id, CASE WHEN device_id IS NULL THEN agent_id END AS group_agent,
+                   count(*) AS count, sum(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
+                   min(created_at) AS first_at, max(created_at) AS last_at,
+                   max(severity_rank) AS severity_rank,
+                   max(CASE WHEN newest = 1 THEN id END) AS latest_id
+            FROM ranked
+            GROUP BY type, device_id, group_agent
+        )
+        SELECT g.type || CASE
+                   WHEN g.device_id IS NOT NULL THEN ':device:' || g.device_id
+                   WHEN g.group_agent IS NOT NULL THEN ':agent:' || g.group_agent
+                   ELSE ':none'
+               END AS key,
+               g.type AS alert_type, g.device_id, a.agent_id,
+               COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.name, ''), d.hostname) AS device_name,
+               CASE g.severity_rank WHEN 3 THEN 'CRITICAL' WHEN 2 THEN 'WARNING' ELSE 'INFO' END AS severity,
+               g.count, g.unread, g.first_at, g.last_at, g.latest_id, a.message AS latest_message
+        FROM grouped g
+        JOIN alerts a ON a.id = g.latest_id
+        LEFT JOIN devices d ON d.id = g.device_id
+        ORDER BY g.severity_rank DESC, g.last_at DESC, key
+        "#
+    ))
+    .fetch_all(db)
+    .await?;
+    Ok(AlertGroups {
+        total: groups.iter().map(|g| g.count).sum(),
+        groups,
+    })
+}
+
+/// GET /api/v1/alerts/groups — alerts folded by type and device.
+pub async fn groups(
+    State(state): State<AppState>,
+    Query(params): Query<AlertGroupsQuery>,
+) -> Result<Json<AlertGroups>, AppError> {
+    load_alert_groups(&state.db, params.status.as_deref())
+        .await
+        .map(Json)
+        .map_err(|e| {
+            tracing::error!("Failed to group alerts: {e}");
+            AppError::Internal(e.to_string())
+        })
 }
 
 /// POST /api/v1/alerts/:id/read — mark an alert as read.
@@ -810,5 +918,80 @@ mod tests {
             active_id, alert1,
             "The acknowledged alert should not appear in active filter"
         );
+    }
+
+    #[tokio::test]
+    async fn load_alert_groups_counts_old_critical_alert_beyond_recent_rows() {
+        let pool = test_db().await;
+        let device = insert_test_device(&pool, "02:00:5e:00:00:71").await;
+        sqlx::query(
+            "INSERT INTO alerts (id, type, device_id, message, severity, created_at)
+             VALUES ('old', 'device_offline', ?, 'Old critical', 'CRITICAL', '2026-12-01T09:00:00Z')",
+        )
+        .bind(&device)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 20001)
+             INSERT INTO alerts (id, type, device_id, message, severity, created_at, is_read)
+             SELECT printf('recent-%05d', n), 'device_offline', ?, 'Recent', 'WARNING', '2026-12-01T10:00:00Z', n % 2
+             FROM seq",
+        )
+        .bind(&device)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let result = load_alert_groups(&pool, None).await.unwrap();
+        assert_eq!(result.total, 20002);
+        let [group] = result.groups.as_slice() else {
+            panic!("expected one group")
+        };
+        assert_eq!(group.key, format!("device_offline:device:{device}"));
+        assert_eq!(group.count, 20002);
+        assert_eq!(group.unread, 10001);
+        assert_eq!(group.severity, "CRITICAL");
+        assert_eq!(group.first_at, "2026-12-01T09:00:00Z");
+        assert_eq!(group.last_at, "2026-12-01T10:00:00Z");
+        assert_eq!(group.latest_id, "recent-20001");
+        assert_eq!(group.latest_message, "Recent");
+    }
+
+    #[tokio::test]
+    async fn load_alert_groups_skips_acknowledged_unless_all() {
+        let pool = test_db().await;
+        let d1 = insert_test_device(&pool, "AA:BB:CC:DD:EE:71").await;
+        let d2 = insert_test_device(&pool, "AA:BB:CC:DD:EE:72").await;
+        sqlx::query("UPDATE devices SET custom_name = 'printer' WHERE id = ?")
+            .bind(&d2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            insert_test_alert(&pool, &d1, "device_offline", "WARNING").await;
+        }
+        let acked = insert_test_alert(&pool, &d2, "new_device", "INFO").await;
+        sqlx::query("UPDATE alerts SET acknowledged_at = datetime('now') WHERE id = ?")
+            .bind(&acked)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let active = load_alert_groups(&pool, None).await.unwrap();
+        assert_eq!(active.total, 5);
+        assert_eq!(active.groups.len(), 1);
+        assert_eq!(active.groups[0].count, 5);
+        assert_eq!(active.groups[0].device_name.as_deref(), Some("test-device"));
+
+        let all = load_alert_groups(&pool, Some("all")).await.unwrap();
+        assert_eq!(all.total, 6);
+        assert_eq!(all.groups.len(), 2);
+        let printer = all
+            .groups
+            .iter()
+            .find(|g| g.device_id.as_deref() == Some(d2.as_str()))
+            .unwrap();
+        assert_eq!(printer.device_name.as_deref(), Some("printer"));
     }
 }

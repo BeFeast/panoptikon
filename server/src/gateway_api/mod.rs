@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+mod tls;
+pub use tls::parse_server_pins;
+
 /// Settings key: base URL of the gateway API, e.g. `https://gw.example.test:8443`.
 pub const SETTING_URL: &str = "gateway_api_url";
 /// Settings key: PEM client certificate of the Controller (path on the Controller host).
@@ -28,6 +31,8 @@ pub const SETTING_CLIENT_CERT: &str = "gateway_api_client_cert_path";
 pub const SETTING_CLIENT_KEY: &str = "gateway_api_client_key_path";
 /// Settings key: PEM certificate of the gateway API CA (path).
 pub const SETTING_CA_CERT: &str = "gateway_api_ca_cert_path";
+/// Settings key: whitespace separated SHA-256 pins of the Gateway server SPKI.
+pub const SETTING_SERVER_PINS: &str = "gateway_api_server_pins";
 
 /// Timeout of reads.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,6 +68,7 @@ pub struct GatewaySettings {
     pub client_cert_path: Option<String>,
     pub client_key_path: Option<String>,
     pub ca_cert_path: Option<String>,
+    pub server_pins: Option<String>,
 }
 
 #[derive(Debug)]
@@ -71,6 +77,8 @@ pub enum GatewayError {
     NotConfigured,
     /// Settings are incomplete or the certificate files are unusable.
     Config(String),
+    /// Stored server pins are malformed.
+    InvalidServerPins(String),
     /// Connection, TLS or protocol failure talking to the gateway.
     Unreachable(String),
     /// The gateway did not answer in time.
@@ -81,7 +89,9 @@ impl std::fmt::Display for GatewayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GatewayError::NotConfigured => write!(f, "gateway API is not configured"),
-            GatewayError::Config(m) => write!(f, "gateway API settings: {m}"),
+            GatewayError::Config(m) | GatewayError::InvalidServerPins(m) => {
+                write!(f, "gateway API settings: {m}")
+            }
             GatewayError::Unreachable(m) => write!(f, "gateway API unreachable: {m}"),
             GatewayError::Timeout => write!(f, "gateway API timed out"),
         }
@@ -103,11 +113,12 @@ impl GatewaySettings {
     /// Read the settings; `None` when no gateway URL is set.
     pub async fn load(db: &sqlx::SqlitePool) -> Result<Option<Self>, sqlx::Error> {
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?)")
+            sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?)")
                 .bind(SETTING_URL)
                 .bind(SETTING_CLIENT_CERT)
                 .bind(SETTING_CLIENT_KEY)
                 .bind(SETTING_CA_CERT)
+                .bind(SETTING_SERVER_PINS)
                 .fetch_all(db)
                 .await?;
         let mut values: std::collections::HashMap<_, _> = rows.into_iter().collect();
@@ -119,6 +130,7 @@ impl GatewaySettings {
             client_cert_path: non_empty(values.remove(SETTING_CLIENT_CERT)),
             client_key_path: non_empty(values.remove(SETTING_CLIENT_KEY)),
             ca_cert_path: non_empty(values.remove(SETTING_CA_CERT)),
+            server_pins: values.remove(SETTING_SERVER_PINS).filter(|s| !s.is_empty()),
         }))
     }
 
@@ -391,6 +403,13 @@ fn read_file(what: &str, p: &Option<String>) -> Result<Vec<u8>, GatewayError> {
 impl GatewayClient {
     /// Build the client: mTLS identity and the gateway CA as the only trust root.
     pub fn build(settings: &GatewaySettings) -> Result<Self, GatewayError> {
+        let pins = settings
+            .server_pins
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(parse_server_pins)
+            .transpose()
+            .map_err(GatewayError::InvalidServerPins)?;
         settings.validate().map_err(GatewayError::Config)?;
         let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
@@ -402,22 +421,27 @@ impl GatewayClient {
             let cert = read_file("client certificate", &settings.client_cert_path)?;
             let key = read_file("client key", &settings.client_key_path)?;
             let ca = read_file("CA certificate", &settings.ca_cert_path)?;
-            let mut pem = cert;
-            if !pem.ends_with(b"\n") {
-                pem.push(b'\n');
+            builder = builder.https_only(true);
+            if let Some(pins) = pins {
+                builder =
+                    builder.use_preconfigured_tls(tls::pinned_config(&ca, &cert, &key, pins)?);
+            } else {
+                let mut pem = cert;
+                if !pem.ends_with(b"\n") {
+                    pem.push(b'\n');
+                }
+                pem.extend_from_slice(&key);
+                let identity = reqwest::Identity::from_pem(&pem).map_err(|e| {
+                    GatewayError::Config(format!("client certificate/key are not usable PEM: {e}"))
+                })?;
+                let ca = reqwest::Certificate::from_pem(&ca)
+                    .map_err(|e| GatewayError::Config(format!("CA certificate is not PEM: {e}")))?;
+                builder = builder
+                    .use_rustls_tls()
+                    .tls_built_in_root_certs(false)
+                    .add_root_certificate(ca)
+                    .identity(identity);
             }
-            pem.extend_from_slice(&key);
-            let identity = reqwest::Identity::from_pem(&pem).map_err(|e| {
-                GatewayError::Config(format!("client certificate/key are not usable PEM: {e}"))
-            })?;
-            let ca = reqwest::Certificate::from_pem(&ca)
-                .map_err(|e| GatewayError::Config(format!("CA certificate is not PEM: {e}")))?;
-            builder = builder
-                .use_rustls_tls()
-                .https_only(true)
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(ca)
-                .identity(identity);
         }
         let http = builder
             .build()
@@ -629,6 +653,7 @@ mod tests {
             client_cert_path: Some("/etc/panoptikon/gw/client.crt".into()),
             client_key_path: Some("/etc/panoptikon/gw/client.key".into()),
             ca_cert_path: Some("/etc/panoptikon/gw/ca.crt".into()),
+            server_pins: None,
         }
     }
 

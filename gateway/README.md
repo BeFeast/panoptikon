@@ -245,6 +245,33 @@ guards and the gateway console remain part of the rollout checklist. A raw
 local apply with no registered desired-state snapshot requires registration
 with `apply-state` before remote configuration changes can resume.
 
+### Rotate the Gateway API server key
+
+In the Controller, open **Settings → Gateway API**. The Controller uses the
+trust roots in `gateway_api_ca_cert_path` and verifies the name in the Gateway
+API URL. To also require a matching server public key, set
+`gateway_api_server_pins` to one or more `sha256/<base64>` pins separated by
+whitespace. Leave the field empty to use CA and hostname verification alone.
+
+Derive the pin from the leaf certificate using a trusted local copy:
+
+```bash
+set -o pipefail
+pin=$(openssl x509 -in gateway-server.crt -pubkey -noout |
+  openssl pkey -pubin -outform DER |
+  openssl dgst -sha256 -binary |
+  openssl base64 -A) &&
+  printf 'sha256/%s\n' "$pin"
+```
+
+1. Save the current and replacement key pins together in the Controller before
+   switching certificates.
+2. Install the replacement key and certificate on the Gateway, reload the
+   Gateway API listener and verify the Controller can read Gateway status.
+3. Remove the old pin and save. Verify status again. For a CA rotation, update
+   the CA bundle as well. If a CA is compromised, remove it from the trust
+   bundle at cutover and remove any compromised key pin.
+
 ## Import rules
 
 - `config.xml` is the only source. REST API v2 dumps in `--api-dir` (named

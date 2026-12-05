@@ -118,6 +118,9 @@ unsafe requests before changing the packet path.
 - **Native x86 Linux:** a Linux/Netlink adapter owns interfaces, addresses,
   routes, firewall/NAT, and related host networking through documented kernel
   APIs. Shelling out is not the primary contract.
+  Which data-plane functions stay managed standard daemons (pppd, nftables,
+  unbound, dnsmasq) and which become native code is recorded in
+  [`DATA-PLANE-STACK.md`](./DATA-PLANE-STACK.md).
 - **OpenWrt Edge:** an OpenWrt adapter integrates with `ubus` and UCI, respecting
   OpenWrt's configuration and service lifecycle. It is separately packaged and
   tested from the x86 build.
@@ -169,6 +172,14 @@ the reference appliance and does not define the supported Gateway architecture.
 | **3 — Recoverable x86 product** | Deliver commit-confirm, last-known-good reconciliation, upgrade/rollback, and out-of-band recovery | All blocking invariants pass repeatedly |
 | **4 — OpenWrt Edge** | Package the Edge profile and implement the `ubus`/UCI adapter on selected targets | Per-target capabilities, resource limits, upgrade and recovery HIL pass |
 | **5 — Productization** | Installer, lifecycle, observability, documentation, and support boundaries for the primary x86 Gateway | Release criteria and migration path are explicit |
+
+## pfSense cutover
+
+[`CUTOVER.md`](./CUTOVER.md) records the staged replacement of a pfSense VM by
+the Gateway v0 VM (shadow import, lab, shadow DNS, service peel-off, VM swap,
+out-of-band access, later hardware move) with the status of each stage.
+Gateway v0 renders configuration for standard Debian daemons; it does not ship
+routerd, native forwarding, commit-confirm or OpenWrt support.
 
 ## Explicit non-goals
 
