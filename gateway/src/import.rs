@@ -303,6 +303,7 @@ impl<'a> Importer<'a, '_> {
             dns,
             nat,
             ddns,
+            management: None,
         })
     }
 
@@ -873,6 +874,7 @@ impl<'a> Importer<'a, '_> {
     fn filter(&mut self) -> Firewall {
         let mut fw = Firewall {
             lan_to_wan_allowed: false,
+            log_drops: true,
         };
         let nat_ids: BTreeSet<String> = self
             .section("nat")
@@ -1277,6 +1279,7 @@ impl<'a> Importer<'a, '_> {
             upstream_servers: upstream.clone(),
             host_overrides: Vec::new(),
             domain_overrides: Vec::new(),
+            zones: Vec::new(),
             custom_options: None,
         };
         let Some(u) = self.section("unbound") else {
@@ -1402,6 +1405,7 @@ impl<'a> Importer<'a, '_> {
             upstream_servers: upstream,
             host_overrides,
             domain_overrides,
+            zones: Vec::new(),
             custom_options,
         }
     }
