@@ -1,6 +1,6 @@
 import {
   Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive,
-  Gauge, Globe, History, LayoutDashboard, Lock, MonitorSmartphone, Network, Router,
+  Gauge, Globe, History, LayoutDashboard, Lock, MonitorSmartphone, Network, Plus, Router,
   ScrollText, Search, Server, Settings, Share2, Shield, Workflow,
   type LucideIcon,
 } from "lucide-react";
@@ -56,6 +56,7 @@ export const modules: readonly ModuleEntry[] = [
   { id: "gateway-port-forwards", title: "Port forwards", route: "/gateway/port-forwards", icon: ArrowRightLeft, group: "gateway", backend: "gateway", status: "current", capability: "gateway:port-forwards" },
 
   { id: "caddy", title: "Caddy", route: "/caddy", icon: Server, group: "ingress", backend: "caddy", status: "current" },
+  { id: "caddy-add-host", title: "Add host", route: "/caddy/new", icon: Plus, group: "ingress", backend: "caddy", status: "current", menu: false },
   { id: "certificates", title: "Certificates", route: "/certificates", icon: Shield, group: "ingress", backend: "controller", status: "current" },
   { id: "cloudflare-tunnel", title: "Cloudflare tunnel", route: "/cloudflare-tunnel", icon: Cloud, group: "ingress", backend: "cloudflare", status: "current" },
   { id: "npm", title: "NPM", route: "/npm", icon: Server, group: "ingress", backend: "npm", status: "current" },
@@ -92,6 +93,13 @@ export const modules: readonly ModuleEntry[] = [
   { id: "tailscale", title: "Tailscale", route: "/settings/tailscale", icon: Cable, group: "lab", backend: "tailscale", status: "lab", menu: false },
   { id: "settings", title: "Settings", route: "/settings", icon: Settings, group: "settings", backend: "controller", status: "current" },
 ];
+
+/** Route of a registered module; pages link through this instead of hard-coding paths. */
+export function moduleRoute(id: string): `/${string}` {
+  const entry = modules.find((m) => m.id === id);
+  if (!entry) throw new Error(`unknown module ${id}`);
+  return entry.route;
+}
 
 function routeMatches(pathname: string, entry: Module): boolean {
   return pathname === entry.route || (!entry.exact && pathname.startsWith(`${entry.route}/`));

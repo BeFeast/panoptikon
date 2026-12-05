@@ -52,6 +52,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { PageTransition } from "@/components/PageTransition";
+import { moduleRoute } from "@/modules/registry";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { EmptyState } from "@/components/EmptyState";
 import {
@@ -174,7 +175,7 @@ export default function CaddyPage() {
         setTimeout(() => searchRef.current?.focus(), 0);
       } else if (e.key === "n") {
         e.preventDefault();
-        router.push("/caddy/host/");
+        router.push(`${moduleRoute("caddy-add-host")}/`);
       }
     }
     window.addEventListener("keydown", onKey);
@@ -416,7 +417,7 @@ export default function CaddyPage() {
               Import from NPM
             </Button>
             <Button size="sm" asChild>
-              <Link href="/caddy/host/" title="New host (n)">
+              <Link href={`${moduleRoute("caddy-add-host")}/`} title="New host (n)">
                 <Plus className="mr-1.5 h-3.5 w-3.5" />
                 Add Host
               </Link>

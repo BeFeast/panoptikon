@@ -27,6 +27,7 @@ import type {
   CaddyOverview,
   CaddyHostCheck,
   CaddyTestResult,
+  CaddyPrecheck,
   CaddyUpstreamCandidate,
   CaddyRouteView,
   CaddyHostLogs,
@@ -1633,6 +1634,17 @@ export function checkCaddyHost(id: string): Promise<CaddyHostCheck> {
   return request<CaddyHostCheck>(`/api/v1/caddy/proxy-hosts/${id}/check`, {
     method: "POST",
     timeoutMs: 45_000,
+  });
+}
+
+/** Cheap live checks for the Add host page: name clashes, TLS plan, lane name. */
+export function precheckCaddyHost(
+  host: CaddyProxyHostRequest,
+  id?: string,
+): Promise<CaddyPrecheck> {
+  return request<CaddyPrecheck>("/api/v1/caddy/precheck", {
+    method: "POST",
+    body: JSON.stringify({ id: id ?? null, host }),
   });
 }
 

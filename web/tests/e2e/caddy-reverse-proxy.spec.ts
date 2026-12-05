@@ -56,11 +56,11 @@ test.describe("Reverse Proxy UI", () => {
     await page.getByRole("option", { name: "Source: NPM import" }).click();
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toHaveCount(0);
 
-    // "n" opens a new host.
+    // "n" opens the Add host page.
     await page.locator("body").click();
     await page.keyboard.press("n");
-    await expect(page).toHaveURL(/\/caddy\/host\/?$/);
-    await expect(page.getByTestId("host-title")).toHaveText("New host");
+    await expect(page).toHaveURL(/\/caddy\/new\/?$/);
+    await expect(page.getByTestId("add-host-title")).toHaveText("Add host");
   });
 
   test("host page: test before save, create, reload", async ({ page }) => {
