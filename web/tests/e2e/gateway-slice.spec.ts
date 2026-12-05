@@ -45,6 +45,7 @@ test.afterEach(async ({ page }, info) => {
 });
 
 const banner = (page: Page) => page.getByTestId("change-banner");
+const STALE_VIEW = "The list changed on the Gateway since this page loaded. Reload and try again.";
 
 /** Dark and light screenshots of the current page (same switch as the theme toggle). */
 async function shoot(page: Page, info: TestInfo, name: string) {
@@ -332,7 +333,8 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await page.locator("#res-hostname").fill("slice-expiring");
   await checkAndApply(page, "slice-expiring");
   await page.getByRole("tab", { name: "Overview" }).click();
-  await expect(page.getByTestId("reservation-settings")).toContainText("slice-expiring");
+  // Overview shows the confirmed entry (one snapshot with Edit and Delete), not the pending value.
+  await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
   await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 40_000 });
   await expect(banner(page)).toContainText("rolled back automatically");
   await expect(banner(page).getByTestId("change-result")).toContainText("restored generation");
@@ -664,16 +666,73 @@ test("Gateway outbound NAT: a Delete from a stale list is refused and never remo
   // Operator 1 deletes row 1 of the three: the Gateway now has [A, B].
   await concurrentChange(page, (s) => s.nat.outbound_mappings.splice(base, 1));
 
-  // Operator 2 deletes row 1 in the stale view: refused with 412.
+  // Operator 2 deletes row 1 in the stale view: refused at Check, nothing is submitted.
   await row(base + 1).getByRole("button", { name: /^Delete row / }).click();
-  const dialog = page.getByTestId("gateway-apply-dialog");
-  await dialog.getByTestId("gateway-apply-submit").click();
-  await expect(dialog).toContainText("The list changed on the Gateway since this page loaded. Reload and try again.");
+  await expect(page.getByRole("alert").filter({ hasText: STALE_VIEW })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
   await shoot(page, info, "outbound-stale-delete");
-  await page.keyboard.press("Escape");
   const left = (await outboundOf(page)).slice(base);
   expect(left.map((m) => m.description)).toEqual(["stale e2e", "stale e2e broad"]);
 
   await page.unroute("**/api/v1/gateway/changes?*", hidePending);
   await concurrentChange(page, (s) => (s.nat.outbound_mappings = s.nat.outbound_mappings.slice(0, base)));
+});
+
+test("Gateway entry page: no Delete, Edit or Restore until its snapshot loads, none after it fails", async ({ page }) => {
+  test.setTimeout(60_000);
+  // Loading: the snapshot does not answer yet.
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  const hold = async (route: Route) => {
+    await held;
+    await route.continue();
+  };
+  await page.route("**/api/v1/gateway/desired-state", hold);
+  await page.goto("/gateway/port-forwards/rule/?id=tcp-443");
+  await page.waitForTimeout(1_500);
+  await expect(page.getByRole("button", { name: "Delete…" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "History" })).toHaveCount(0);
+  release();
+  await expect(page.getByRole("button", { name: "Delete…" })).toBeEnabled({ timeout: 15_000 });
+  await page.unroute("**/api/v1/gateway/desired-state", hold);
+
+  // Failed: the error, and still no actions.
+  const fail = (route: Route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: "Snapshot unavailable" }) });
+  await page.route("**/api/v1/gateway/desired-state", fail);
+  await page.reload();
+  await expect(page.getByText("Snapshot unavailable")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("button", { name: "Delete…" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "History" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "Edit" })).toHaveCount(0);
+  await page.unroute("**/api/v1/gateway/desired-state", fail);
+});
+
+test("Gateway entry page: Overview and Delete read the same snapshot; a changed rule is refused", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const hidePending = (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changes: [], pending_change_id: null }) })
+      : route.continue();
+  await page.route("**/api/v1/gateway/changes?*", hidePending);
+  await page.goto("/gateway/port-forwards/rule/?id=tcp-443");
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.30:443");
+
+  // Another operator points the rule elsewhere after the page loaded.
+  await concurrentChange(page, (s) => (s.nat.port_forwards.find((f: RawState) => f.protocol === "tcp" && f.external_port === 443).target = "10.99.0.31"));
+  // The page still shows what it would delete; Delete refuses instead of removing the moved rule.
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.30:443");
+  await page.getByRole("button", { name: "Delete…" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: STALE_VIEW })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
+  await shoot(page, info, "forward-stale-delete");
+  const kept = ((await (await page.request.get("/api/v1/gateway/desired-state")).json()) as RawState).nat.port_forwards.find(
+    (f: RawState) => f.protocol === "tcp" && f.external_port === 443,
+  );
+  expect(kept.target).toBe("10.99.0.31");
+
+  // A reload shows the new snapshot, consistently.
+  await page.unroute("**/api/v1/gateway/changes?*", hidePending);
+  await page.reload();
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.31:443");
+  await concurrentChange(page, (s) => (s.nat.port_forwards.find((f: RawState) => f.protocol === "tcp" && f.external_port === 443).target = "10.99.0.30"));
 });

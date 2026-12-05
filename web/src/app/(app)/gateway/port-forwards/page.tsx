@@ -208,7 +208,7 @@ function OutboundTab({ error: listError }: { error: unknown }) {
                   variant="ghost"
                   aria-label={`Delete row ${i + 1}: ${outboundId(m)}`}
                   disabled={!access.allowed || !!pending || action.running}
-                  onClick={() => void action.run(basedOn(outboundEdit("delete", m, undefined, i), snap.data?.etag))}
+                  onClick={() => void action.run(basedOn(outboundEdit("delete", m, undefined, i), snap.data))}
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>

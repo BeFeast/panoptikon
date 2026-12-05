@@ -17,6 +17,7 @@ import { useApiFetch } from "@/hooks/useApiFetch";
 import { gatewayCall, gatewayErrorText, gatewayGet } from "@/lib/gateway-ops";
 import { gwPaths } from "@/lib/gateway/labels";
 import type { DesiredState } from "@/lib/gateway/types";
+import type { DesiredSnapshot } from "@/lib/gateway/changes";
 import { cn } from "@/lib/utils";
 
 /**
@@ -45,11 +46,7 @@ function useGatewayFetch<T>(key: string | null, fetcher: () => Promise<T>) {
   return r;
 }
 
-/** The confirmed desired state with its ETag: one snapshot a view renders. */
-export interface DesiredSnapshot {
-  state: DesiredState;
-  etag: string | null;
-}
+export type { DesiredSnapshot };
 
 /**
  * `GET /desired-state` with its ETag. A list view renders its rows from this
@@ -99,17 +96,21 @@ export function useBaseline<T>(confirmed: T, current: T, same: (a: T, b: T) => b
 }
 
 /**
- * The entry an edit form, Delete or Restore starts from, read from the
- * confirmed snapshot (`useDesiredSnapshot`; never a pending generation),
- * with the snapshot's ETag for `basedOn`. `undefined` while loading; the
- * entry is `fallback` when it is not in the confirmed state. Keying the form
- * on it means a focus refetch that only reflects a pending generation never
- * resets the draft.
+ * One entry of an entry page, from the confirmed snapshot only: Overview,
+ * Edit, Delete and Restore all read it from the same snapshot and plan on
+ * it (`basedOn(edit, view)`). While the snapshot loads or after it failed
+ * there is no entry and no view; an entry missing from the snapshot is
+ * reported as missing, never borrowed from another request.
  */
-export function useConfirmedEntry<T>(select: (s: DesiredState) => T | null, fallback: T | null): { entry: T | null; etag: string | null } | undefined {
-  const snap = useDesiredSnapshot().data;
-  if (!snap) return undefined;
-  return { entry: select(snap.state) ?? fallback, etag: snap.etag };
+export function useSnapshotEntry<T>(select: (s: DesiredState) => T | null) {
+  const snap = useDesiredSnapshot();
+  const view = snap.data ?? null;
+  return {
+    view,
+    entry: view ? select(view.state) : null,
+    loading: !snap.data && !snap.error,
+    error: snap.data ? null : (snap.error ?? null),
+  };
 }
 
 export const STALE_TEXT = "Changed on the Gateway since this form loaded. Reload the current values before applying.";

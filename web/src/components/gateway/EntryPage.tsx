@@ -11,7 +11,7 @@ import { useChange } from "@/components/changes";
 import type { GatewayEdit } from "@/lib/gateway/changes";
 import { GatewayHeader, useCanWrite } from "@/components/gateway-ops/GatewayUi";
 import { useGatewayAction } from "./GatewayChangeForm";
-import { QueryTabs, useGenerationInfo, useTab } from "./GatewayUi";
+import { ErrorNote, QueryTabs, useGenerationInfo, useTab } from "./GatewayUi";
 
 const TABS = ["overview", "edit", "history"] as const;
 export type EntryTab = (typeof TABS)[number];
@@ -21,6 +21,7 @@ export function EntryPage({
   title,
   subtitle,
   loading,
+  error,
   missing,
   deleteEdit,
   deleteLabel = "Delete…",
@@ -33,6 +34,8 @@ export function EntryPage({
   title: string;
   subtitle?: ReactNode;
   loading: boolean;
+  /** The snapshot the page reads from failed: no actions, the error instead. */
+  error?: unknown;
   missing: boolean;
   /** The change that removes this entry. */
   deleteEdit: GatewayEdit | null;
@@ -63,14 +66,22 @@ export function EntryPage({
       </div>
     );
   }
+  if (error) {
+    return (
+      <div className="space-y-4">
+        <GatewayHeader back={back} title={title} mono status={status} />
+        <ErrorNote error={error} />
+      </div>
+    );
+  }
   if (missing) {
     return (
       <div className="space-y-4">
         <GatewayHeader back={back} title={title} mono status={status} />
         <div data-testid="entry-missing" className="mesh-card rounded-lg p-6 text-sm text-mesh-text-dim">
-          Not in the Gateway desired state.{" "}
+          Not in the confirmed Gateway state: it was removed or changed. Reload, or go{" "}
           <Link href={back.href} className="text-mesh-accent hover:underline">
-            Back to {back.label}
+            back to {back.label}
           </Link>
         </div>
       </div>

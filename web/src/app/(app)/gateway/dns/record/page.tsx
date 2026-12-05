@@ -10,7 +10,7 @@ import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
 import { basedOn } from "@/lib/gateway/changes";
 import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
-import { DesiredAppliedObserved, EntryValues, useConfirmedEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useSnapshotEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { gatewayCall, gatewayErrorText, type DnsAnswer } from "@/lib/gateway-ops";
 import { domainOverrideEdit, hostOverrideEdit, restoreEdit, zoneEdit } from "@/lib/gateway/edits";
 import { KIND_LABEL, KIND_TONE, gwPaths, recordHref } from "@/lib/gateway/labels";
@@ -39,13 +39,6 @@ function DnsRecord() {
   const reservations = useGateway<Reservation[]>(modules?.capabilities.includes("gateway:dhcp") ? gwPaths.dhcpReservations : null).data ?? [];
   const zoneList = zones.data?.zones ?? [];
 
-  const host = hosts.data?.find((h) => norm(hostFqdn(h)) === name) ?? null;
-  const zone = zones.data?.zones.find((z) => norm(z.name) === name) ?? null;
-  const domain = domains.data?.find((d) => norm(d.domain) === name) ?? null;
-  const loaded = kind === "host" ? hosts.data : kind === "zone" ? zones.data : domains.data;
-  const original: DnsOriginal | null =
-    kind === "host" && host ? { kind, entry: host } : kind === "zone" && zone ? { kind, entry: zone } : kind === "domain" && domain ? { kind, entry: domain } : null;
-
   const selectHost = useCallback((s: DesiredState) => s.dns.host_overrides.find((h) => norm(hostFqdn(h)) === name) ?? null, [name]);
   const selectZone = useCallback((s: DesiredState) => (s.dns.zones ?? []).find((z) => norm(z.name) === name) ?? null, [name]);
   const selectDomain = useCallback((s: DesiredState) => (s.dns.domain_overrides ?? []).find((d) => norm(d.domain) === name) ?? null, [name]);
@@ -65,8 +58,11 @@ function DnsRecord() {
     },
     [kind, selectHost, selectZone, selectDomain],
   );
-  const editable = useConfirmedEntry(selectOriginal, original);
-  const confirmed = editable?.entry ?? null;
+  // Overview, Edit, Delete and Restore read the record from one snapshot.
+  const { view, entry: original, loading, error } = useSnapshotEntry(selectOriginal);
+  const host = original?.kind === "host" ? original.entry : null;
+  const zone = original?.kind === "zone" ? original.entry : null;
+  const domain = original?.kind === "domain" ? original.entry : null;
   const label = kind === "host" ? "Host override" : kind === "zone" ? (zone ? KIND_LABEL[zone.kind] : "Zone") : "Domain override";
   const answer = kind === "host" && host ? host.ips.join(", ") : kind === "zone" && zone ? zone.ips.join(", ") || "public answer" : domain ? domain.servers.map((s) => s.ip).join(", ") : "";
   const description = original?.entry.description;
@@ -77,7 +73,8 @@ function DnsRecord() {
         back={{ href: `/gateway/dns/${kind === "zone" ? "?tab=zones" : kind === "domain" ? "?tab=domains" : ""}`, label: "DNS" }}
         title={name}
         subtitle={original ? [label, answer, description].filter(Boolean).join(" · ") : undefined}
-        loading={!loaded && !hosts.error && !zones.error && !domains.error}
+        loading={loading}
+        error={error}
         missing={!original}
         cloneHref={
           original
@@ -89,10 +86,7 @@ function DnsRecord() {
             : undefined
         }
         deleteEdit={
-          basedOn(
-            confirmed?.kind === "host" ? hostOverrideEdit("delete", confirmed.entry) : confirmed?.kind === "zone" ? zoneEdit("delete", confirmed.entry) : confirmed?.kind === "domain" ? domainOverrideEdit("delete", confirmed.entry) : null,
-            editable?.etag,
-          )
+          basedOn(host ? hostOverrideEdit("delete", host) : zone ? zoneEdit("delete", zone) : domain ? domainOverrideEdit("delete", domain) : null, view)
         }
         overview={
           original && (
@@ -143,14 +137,14 @@ function DnsRecord() {
             </div>
           )
         }
-        edit={confirmed && <DnsRecordForm key={JSON.stringify(confirmed.entry)} original={confirmed} baseEtag={editable?.etag} />}
+        edit={original && <DnsRecordForm key={JSON.stringify(original.entry)} original={original} view={view} />}
         history={
           kind === "host" ? (
-            <EntryHistory label={name} select={selectHost} current={confirmed?.kind === "host" ? confirmed.entry : host} restore={(v, c, g) => basedOn(restoreEdit(hostOverrideEdit, v, c, g), editable?.etag)} />
+            <EntryHistory label={name} select={selectHost} current={host} restore={(v, c, g) => basedOn(restoreEdit(hostOverrideEdit, v, c, g), view)} />
           ) : kind === "zone" ? (
-            <EntryHistory label={name} select={selectZone} current={confirmed?.kind === "zone" ? confirmed.entry : zone} restore={(v, c, g) => basedOn(restoreEdit(zoneEdit, v, c, g), editable?.etag)} />
+            <EntryHistory label={name} select={selectZone} current={zone} restore={(v, c, g) => basedOn(restoreEdit(zoneEdit, v, c, g), view)} />
           ) : (
-            <EntryHistory label={name} select={selectDomain} current={confirmed?.kind === "domain" ? confirmed.entry : domain} restore={(v, c, g) => basedOn(restoreEdit(domainOverrideEdit, v, c, g), editable?.etag)} />
+            <EntryHistory label={name} select={selectDomain} current={domain} restore={(v, c, g) => basedOn(restoreEdit(domainOverrideEdit, v, c, g), view)} />
           )
         }
       />

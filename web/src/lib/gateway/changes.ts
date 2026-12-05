@@ -13,6 +13,7 @@ import {
   GATEWAY_CONFIRM_SECS,
   gatewayCall,
   newGatewayIdempotencyKey,
+  STALE_VIEW_TEXT,
   submitGatewayChange,
   type DesiredState as RawDesiredState,
   type DryRunResult,
@@ -45,23 +46,35 @@ export interface GatewayEdit {
   /** Edit the copy of the desired state; throw an Error to refuse. */
   mutate: (state: DesiredState) => void;
   /**
-   * ETag of the snapshot the operator was looking at (a list or entry
-   * view). The plan submits with it as If-Match, so the Gateway refuses
-   * (412) when the state changed since the view loaded. Without it the
-   * ETag read at Check time is used (new entries, settings forms).
+   * The snapshot of the list or entry view the edit was made from. The
+   * plan is built from this snapshot only and applied only while the
+   * Gateway is still at it (see `planGatewayChange`). Absent for edits
+   * without a view (new entries, settings forms).
    */
-  baseEtag?: string | null;
+  view?: DesiredSnapshot;
 }
 
-/** The edit, planned on the ETag of the view it was made from. */
-export function basedOn<E extends GatewayEdit | null>(edit: E, etag: string | null | undefined): E {
-  return edit && etag ? { ...edit, baseEtag: etag } : edit;
+/** The confirmed desired state with its ETag, as one view rendered it. */
+export interface DesiredSnapshot {
+  state: DesiredState;
+  etag: string | null;
+}
+
+/**
+ * The edit, bound to the view snapshot it was made from. A view-based edit
+ * without a loaded snapshot is a bug, never a fallback to the ETag read at
+ * Check: it throws.
+ */
+export function basedOn<E extends GatewayEdit | null>(edit: E, view: DesiredSnapshot | null | undefined): E {
+  if (!edit) return edit;
+  if (!view?.etag) throw new Error("This change needs the snapshot of the page it was made on. Reload and try again.");
+  return { ...edit, view };
 }
 
 export interface GatewayPlan {
   edit: GatewayEdit;
   preview: DryRunResult;
-  /** If-Match: the edit's `baseEtag` when it has one, else the ETag read for the plan. */
+  /** If-Match: the view snapshot's ETag for a view-based edit, else the ETag read for the plan. */
   etag: string;
   generation: number | null;
   state: DesiredState;
@@ -73,15 +86,22 @@ export interface GatewayPlan {
   idempotencyKey: string;
 }
 
-/** Read the desired state, apply the edit to a copy and dry-run it on the Gateway. */
+/**
+ * Read the desired state, apply the edit to a copy and dry-run it on the
+ * Gateway. A view-based edit (`basedOn`) is refused unless the Gateway is
+ * still at the view's snapshot, and is applied to a copy of that snapshot.
+ */
 export async function planGatewayChange(edit: GatewayEdit): Promise<GatewayPlan> {
   const res = await gatewayCall<DesiredState>(gwPaths.desiredState);
   if (res.pending) throw new Error("Another Gateway change is awaiting a decision. Confirm or roll it back first.");
   if (!res.etag) throw new Error("The Gateway did not return a desired state ETag.");
-  const state = structuredClone(res.data);
+  // A view-based edit: only while the Gateway is still at the view's
+  // snapshot, and built from that snapshot, never from this fresh read.
+  if (edit.view && edit.view.etag !== res.etag) throw new Error(STALE_VIEW_TEXT);
+  const state = structuredClone(edit.view ? edit.view.state : res.data);
   edit.mutate(state);
   const { data: preview } = await gatewayCall<DryRunResult>(gwPaths.dryRun, { method: "POST", body: state });
-  return { edit, preview, etag: edit.baseEtag ?? res.etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow(), idempotencyKey: newGatewayIdempotencyKey() };
+  return { edit, preview, etag: edit.view?.etag ?? res.etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow(), idempotencyKey: newGatewayIdempotencyKey() };
 }
 
 /** Apply a reviewed plan; the returned change is pending until Confirm. */

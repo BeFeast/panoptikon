@@ -17,7 +17,7 @@ import { useChange } from "@/components/changes";
 import { useGateway } from "./GatewayUi";
 import { Field, GatewayChangeForm, Segmented, type LocalCheck } from "./GatewayChangeForm";
 import { domainOverrideEdit, hostOverrideEdit, zoneEdit } from "@/lib/gateway/edits";
-import { basedOn } from "@/lib/gateway/changes";
+import { basedOn, type DesiredSnapshot } from "@/lib/gateway/changes";
 import { KIND_HELP, gwPaths, recordHref } from "@/lib/gateway/labels";
 import type { DesiredState, DnsZone, DomainOverride, HostAlias, HostOverride, Reservation } from "@/lib/gateway/types";
 import {
@@ -98,11 +98,11 @@ export function DnsRecordForm({
   original,
   initialKind = "host",
   prefill,
-  baseEtag,
+  view,
 }: {
   original: DnsOriginal | null;
   /** The snapshot `original` was read from (see `basedOn`). */
-  baseEtag?: string | null;
+  view?: DesiredSnapshot | null;
   initialKind?: DnsKind;
   /** New record: start from these values (Clone). */
   prefill?: Partial<Pick<Draft, "address" | "aliases" | "description">>;
@@ -244,7 +244,7 @@ export function DnsRecordForm({
       formTitle={mode === "new" ? "New record" : `Edit ${DNS_KIND_LABEL[kind].toLowerCase()}`}
       formHint="one form for every DNS kind"
       checks={checks}
-      edit={basedOn(edit, baseEtag)}
+      edit={original ? basedOn(edit, view) : edit}
       incomplete={unchanged ? "No changes." : incomplete}
       diffHint="Unbound"
       emptyDiff={mode === "new" ? "Enter a name." : "Change a field to see the diff."}

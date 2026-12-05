@@ -9,7 +9,7 @@ import { useChange } from "@/components/changes";
 import { useGateway } from "./GatewayUi";
 import { Field, GatewayChangeForm, type LocalCheck } from "./GatewayChangeForm";
 import { reservationEdit } from "@/lib/gateway/edits";
-import { basedOn } from "@/lib/gateway/changes";
+import { basedOn, type DesiredSnapshot } from "@/lib/gateway/changes";
 import { gwPaths, reservationHref } from "@/lib/gateway/labels";
 import type { DesiredState, DhcpScope, Lease, Reservation } from "@/lib/gateway/types";
 import { isMac, leaseActive, normalizeMac, validateReservation } from "@/lib/gateway/validate";
@@ -26,8 +26,8 @@ const draftOf = (r: Reservation | null, prefill?: Partial<Draft>): Draft =>
     ? { mac: r.mac, ip: r.ip, hostname: r.hostname ?? "", description: r.description ?? "" }
     : { mac: "", ip: "", hostname: "", description: "", ...prefill };
 
-/** `baseEtag`: the snapshot `original` was read from (see `basedOn`). */
-export function ReservationForm({ original, prefill, baseEtag }: { original: Reservation | null; prefill?: Partial<Draft>; baseEtag?: string | null }) {
+/** `view`: the snapshot `original` was read from; an edit of an existing entry is planned on it (`basedOn`). */
+export function ReservationForm({ original, prefill, view }: { original: Reservation | null; prefill?: Partial<Draft>; view?: DesiredSnapshot | null }) {
   const router = useRouter();
   const [d, setD] = useState<Draft>(() => draftOf(original, prefill));
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD((x) => ({ ...x, [k]: v }));
@@ -89,7 +89,7 @@ export function ReservationForm({ original, prefill, baseEtag }: { original: Res
       formTitle={original ? "Edit reservation" : "New reservation"}
       formHint="dnsmasq · one MAC, one address"
       checks={checks}
-      edit={basedOn(edit, baseEtag)}
+      edit={original ? basedOn(edit, view) : edit}
       incomplete={unchanged ? "No changes." : incomplete}
       diffHint="dnsmasq"
       emptyDiff={original ? "Change a field to see the diff." : "Enter a MAC and an address."}

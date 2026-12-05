@@ -8,7 +8,7 @@ import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
 import { basedOn } from "@/lib/gateway/changes";
 import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
-import { DesiredAppliedObserved, EntryValues, useConfirmedEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useSnapshotEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { ReservationForm } from "@/components/gateway/ReservationForm";
 import { reservationEdit, restoreEdit } from "@/lib/gateway/edits";
 import { gwPaths, leaseLeft, recordHref } from "@/lib/gateway/labels";
@@ -26,17 +26,16 @@ export default function ReservationPage() {
 
 function ReservationDetail() {
   const mac = normalizeMac(useSearchParams().get("mac") ?? "");
-  const reservations = useGateway<Reservation[]>(gwPaths.dhcpReservations);
   const leases = useGateway<{ leases: Lease[] }>(gwPaths.dhcpLeases).data?.leases ?? [];
   const scope = useGateway<DhcpScope>(gwPaths.dhcpScope).data;
   const { data: modules } = useModuleConfiguration();
   const hosts = useGateway<HostOverride[]>(modules?.capabilities.includes("gateway:dns") ? gwPaths.dnsHosts : null).data ?? [];
   const { confirmed, pending } = useGenerationInfo();
-  const r = reservations.data?.find((x) => normalizeMac(x.mac) === mac) ?? null;
   const lease = leases.find((l) => normalizeMac(l.mac) === mac);
-  const names = r ? hosts.filter((h) => h.ips.includes(r.ip)) : [];
   const select = useCallback((s: DesiredState) => s.dhcp?.reservations.find((x) => normalizeMac(x.mac) === mac) ?? null, [mac]);
-  const editable = useConfirmedEntry(select, r);
+  // Overview, Edit, Delete and Restore read the reservation from one snapshot.
+  const { view, entry: r, loading, error } = useSnapshotEntry(select);
+  const names = r ? hosts.filter((h) => h.ips.includes(r.ip)) : [];
 
   return (
     <PageTransition>
@@ -44,9 +43,10 @@ function ReservationDetail() {
         back={{ href: "/gateway/dhcp/?tab=reservations", label: "DHCP" }}
         title={r?.hostname || mac}
         subtitle={r ? `DHCP reservation · ${r.ip} · ${mac}${r.description ? ` · ${r.description}` : ""}` : undefined}
-        loading={!reservations.data && !reservations.error}
+        loading={loading}
+        error={error}
         missing={!r}
-        deleteEdit={editable?.entry ? basedOn(reservationEdit("delete", editable.entry), editable.etag) : null}
+        deleteEdit={r ? basedOn(reservationEdit("delete", r), view) : null}
         overview={
           r && (
             <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
@@ -109,8 +109,8 @@ function ReservationDetail() {
             </div>
           )
         }
-        edit={editable?.entry && <ReservationForm key={JSON.stringify(editable.entry)} original={editable.entry} baseEtag={editable.etag} />}
-        history={<EntryHistory label={mac} select={select} current={editable?.entry ?? r} restore={(v, c, g) => basedOn(restoreEdit(reservationEdit, v, c, g), editable?.etag)} />}
+        edit={r && <ReservationForm key={JSON.stringify(r)} original={r} view={view} />}
+        history={<EntryHistory label={mac} select={select} current={r} restore={(v, c, g) => basedOn(restoreEdit(reservationEdit, v, c, g), view)} />}
       />
     </PageTransition>
   );
