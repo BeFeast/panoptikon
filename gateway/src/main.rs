@@ -133,7 +133,7 @@ enum Cmd {
         /// LAN address:port to bind (only this address).
         #[arg(long)]
         listen: std::net::SocketAddr,
-        /// Directory with ca.crt, server.crt, server.key.
+        /// Directory with ca.crt, server.crt, server.key and the optional clients.pins.
         #[arg(long)]
         tls_dir: PathBuf,
         /// Client certificate CN allowed to use the API. Repeatable.
@@ -242,7 +242,7 @@ enum PkiCmd {
         /// DNS SAN. Repeatable.
         #[arg(long)]
         dns: Vec<String>,
-        #[arg(long, default_value_t = 825)]
+        #[arg(long, default_value_t = pki::SERVER_DAYS)]
         days: u32,
     },
     /// Sign a client certificate (client.crt, client.key, ca.crt into OUT_DIR).
@@ -254,8 +254,13 @@ enum PkiCmd {
         /// Must be listed in management.api.allowed_client_cns.
         #[arg(long)]
         cn: String,
-        #[arg(long, default_value_t = 825)]
+        #[arg(long, default_value_t = pki::CLIENT_DAYS)]
         days: u32,
+    },
+    /// Print the clients.pins line (`<cn> sha256/<base64>`) of a client certificate.
+    Pin {
+        #[arg(long)]
+        cert: PathBuf,
     },
 }
 
@@ -658,6 +663,13 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                         "client.crt, client.key, ca.crt written to {}",
                         out_dir.display()
                     );
+                    eprintln!(
+                        "clients.pins line: {}",
+                        pki::pin_line(&out_dir.join(pki::CLIENT_CERT))?
+                    );
+                }
+                PkiCmd::Pin { cert } => {
+                    println!("{}", pki::pin_line(&cert)?);
                 }
             }
             Ok(ExitCode::SUCCESS)

@@ -290,6 +290,128 @@ async fn mtls_is_required_and_cn_is_checked() {
     assert_eq!(v["error"], "not_found");
 }
 
+/// A server that allows several client CNs (the default helper allows one).
+async fn start_allowing(root: &Path, tls_dir: &Path, cns: &[&str]) -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let st = AppState::new(
+        root.to_path_buf(),
+        Priv::InProcess(root.to_path_buf()),
+        cns.iter().map(|c| c.to_string()).collect(),
+    );
+    let tls = api::tls::server_config(tls_dir).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        api::tls::serve(listener, tls, api::router(st), async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    Server {
+        base: format!("https://127.0.0.1:{}/api/v1", addr.port()),
+        root: root.to_path_buf(),
+        _stop: tx,
+    }
+}
+
+async fn status_code(c: &reqwest::Client, server: &Server) -> (u16, Value) {
+    json_of(
+        c.get(format!("{}/status", server.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+fn pin(dir: &Path) -> String {
+    pki::pin_line(&dir.join(pki::CLIENT_CERT)).unwrap()
+}
+
+fn write_pins(tls_dir: &Path, lines: &[String]) {
+    let mut text = "# test pins\n".to_string();
+    for l in lines {
+        text.push_str(l);
+        text.push('\n');
+    }
+    std::fs::write(tls_dir.join(pki::CLIENT_PINS), text).unwrap();
+}
+
+/// #959: a pinned client key can be revoked alone. Planned rotation keeps
+/// the Controller connected; a distinct client is untouched by both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_key_pins_rotate_and_revoke_one_key() {
+    const BACKUP: &str = "panoptikon-backup";
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let ca = tmp.path().join("ca");
+    let rotated = tmp.path().join("rotated");
+    pki::issue(&ca, &rotated, pki::Kind::Client, CN, &[], &[], 30).unwrap();
+    let backup = tmp.path().join("backup");
+    pki::issue(&ca, &backup, pki::Kind::Client, BACKUP, &[], &[], 30).unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let srv = start_allowing(&root, &p.server, &[CN, BACKUP]).await;
+
+    // One reqwest client per identity: each keeps its connection open, so
+    // the checks below also cover connections made before a pin change.
+    let old = client(&p.server, Some(&p.client));
+    let new = client(&p.server, Some(&rotated));
+    let other = client(&p.server, Some(&backup));
+    let all = [(&old, "old"), (&new, "new"), (&other, "backup")];
+
+    // Before migration (no pin file): CA and CN only, as in v1.1.
+    for (c, who) in all {
+        assert_eq!(status_code(c, &srv).await.0, 200, "{who}");
+    }
+
+    // Migration: pin the keys in use. An unlisted key of an allowed CN fails.
+    write_pins(&p.server, &[pin(&p.client), pin(&backup)]);
+    assert_eq!(status_code(&old, &srv).await.0, 200);
+    assert_eq!(status_code(&other, &srv).await.0, 200);
+    let (code, v) = status_code(&new, &srv).await;
+    assert_eq!(code, 403, "{v}");
+    assert_eq!(v["error"], "client_key_not_pinned");
+
+    // Planned rotation, overlap: both Controller keys are pinned.
+    write_pins(&p.server, &[pin(&p.client), pin(&rotated), pin(&backup)]);
+    for (c, who) in all {
+        assert_eq!(status_code(c, &srv).await.0, 200, "{who}");
+    }
+
+    // The old key is removed (planned retirement or emergency revocation):
+    // it fails on its open connection and on a fresh one; the others work.
+    write_pins(&p.server, &[pin(&rotated), pin(&backup)]);
+    let (code, v) = status_code(&old, &srv).await;
+    assert_eq!(code, 403, "{v}");
+    assert_eq!(v["error"], "client_key_not_pinned");
+    let (code, _) = status_code(&client(&p.server, Some(&p.client)), &srv).await;
+    assert_eq!(code, 403);
+    let (code, v) = status_code(&new, &srv).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["desired"]["generation"], 2);
+    assert_eq!(status_code(&other, &srv).await.0, 200);
+
+    // A key pinned under another CN does not count for its own CN.
+    let backup_pin = pin(&backup).split_once(' ').unwrap().1.to_string();
+    write_pins(&p.server, &[pin(&rotated), format!("{CN} {backup_pin}")]);
+    assert_eq!(status_code(&other, &srv).await.0, 403);
+    assert_eq!(status_code(&new, &srv).await.0, 200);
+
+    // A broken pin file trusts nobody, and refuses to start a server.
+    std::fs::write(p.server.join(pki::CLIENT_PINS), "garbage\n").unwrap();
+    for (c, who) in all {
+        assert_eq!(status_code(c, &srv).await.0, 403, "{who}");
+    }
+    assert!(api::tls::server_config(&p.server).is_err());
+
+    // Local recovery: rewrite the file (or remove it) as root on the gateway.
+    std::fs::remove_file(p.server.join(pki::CLIENT_PINS)).unwrap();
+    assert_eq!(status_code(&new, &srv).await.0, 200);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_only_endpoints_and_strict_arguments() {
     let tmp = tempfile::tempdir().unwrap();
