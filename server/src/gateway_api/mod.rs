@@ -373,7 +373,13 @@ pub struct GatewayClient {
     base_url: String,
     http: reqwest::Client,
     status_snapshot: Mutex<Option<(Value, Option<i64>)>>,
+    caps_cache: Mutex<Option<(std::time::Instant, Value)>>,
 }
+
+/// How long [`GatewayClient::capabilities_for_menu`] reuses a discovery answer.
+pub const CAPABILITIES_TTL: Duration = Duration::from_secs(30);
+/// Discovery budget of `GET /api/v1/modules`: the UI shell waits for it.
+pub const CAPABILITIES_MENU_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn read_file(what: &str, p: &Option<String>) -> Result<Vec<u8>, GatewayError> {
     let p = p
@@ -420,6 +426,7 @@ impl GatewayClient {
             base_url: settings.base_url.trim_end_matches('/').to_string(),
             http,
             status_snapshot: Mutex::new(None),
+            caps_cache: Mutex::new(None),
         })
     }
 
@@ -528,6 +535,23 @@ impl GatewayClient {
             .call_json(GatewayRequest::new(Method::GET, "/capabilities"))
             .await?
             .0)
+    }
+
+    /// `GET /capabilities` for the module menu: a successful answer is reused
+    /// for [`CAPABILITIES_TTL`], and a slow gateway costs at most
+    /// [`CAPABILITIES_MENU_TIMEOUT`] (then `None`, i.e. no Gateway modules).
+    pub async fn capabilities_for_menu(&self) -> Option<Value> {
+        if let Some((at, caps)) = self.caps_cache.lock().await.as_ref() {
+            if at.elapsed() < CAPABILITIES_TTL {
+                return Some(caps.clone());
+            }
+        }
+        let caps = tokio::time::timeout(CAPABILITIES_MENU_TIMEOUT, self.capabilities())
+            .await
+            .ok()?
+            .ok()?;
+        *self.caps_cache.lock().await = Some((std::time::Instant::now(), caps.clone()));
+        Some(caps)
     }
 
     pub async fn remember_status(&self, status: Value) {
