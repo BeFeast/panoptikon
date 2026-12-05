@@ -794,7 +794,12 @@ pub fn reservation_lease_conflicts(
     };
     let existing: BTreeSet<(String, Ipv4Addr)> = current
         .and_then(|c| c.dhcp.as_ref())
-        .map(|c| c.reservations.iter().map(|r| (r.mac.clone(), r.ip)).collect())
+        .map(|c| {
+            c.reservations
+                .iter()
+                .map(|r| (r.mac.clone(), r.ip))
+                .collect()
+        })
         .unwrap_or_default();
     let mut out = Vec::new();
     for r in &d.reservations {
@@ -867,7 +872,12 @@ mod tests {
         serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
     }
 
-    fn mapping(source: &str, protocol: Option<Protocol>, port: Option<u16>, static_port: bool) -> OutboundMapping {
+    fn mapping(
+        source: &str,
+        protocol: Option<Protocol>,
+        port: Option<u16>,
+        static_port: bool,
+    ) -> OutboundMapping {
         OutboundMapping {
             source: source.into(),
             protocol,
@@ -882,13 +892,26 @@ mod tests {
     #[test]
     fn shadowed_static_port_mapping_is_refused() {
         let mut s = golden();
-        assert!(!validate_state(&s).has_errors(), "{}", validate_state(&s).report());
-        s.nat.outbound_mappings.push(mapping("10.99.0.32/27", None, None, false));
-        s.nat.outbound_mappings.push(mapping("10.99.0.44/32", Some(Protocol::Udp), Some(51820), true));
+        assert!(
+            !validate_state(&s).has_errors(),
+            "{}",
+            validate_state(&s).report()
+        );
+        s.nat
+            .outbound_mappings
+            .push(mapping("10.99.0.32/27", None, None, false));
+        s.nat.outbound_mappings.push(mapping(
+            "10.99.0.44/32",
+            Some(Protocol::Udp),
+            Some(51820),
+            true,
+        ));
         let i = validate_state(&s);
         assert!(
-            i.errors.iter().any(|e| e.contains("outbound mapping 10.99.0.44/32 udp:51820")
-                && e.contains("earlier mapping 10.99.0.32/27")),
+            i.errors
+                .iter()
+                .any(|e| e.contains("outbound mapping 10.99.0.44/32 udp:51820")
+                    && e.contains("earlier mapping 10.99.0.32/27")),
             "{}",
             i.report()
         );
@@ -897,14 +920,26 @@ mod tests {
         let n = s.nat.outbound_mappings.len();
         s.nat.outbound_mappings.swap(n - 2, n - 1);
         let i = validate_state(&s);
-        assert!(!i.errors.iter().any(|e| e.contains("outbound mapping")), "{}", i.report());
+        assert!(
+            !i.errors.iter().any(|e| e.contains("outbound mapping")),
+            "{}",
+            i.report()
+        );
 
         // Same static-port setting: redundant, only a warning.
         let mut s = golden();
-        s.nat.outbound_mappings.push(mapping("10.99.0.150/32", Some(Protocol::Udp), Some(3074), true));
+        s.nat.outbound_mappings.push(mapping(
+            "10.99.0.150/32",
+            Some(Protocol::Udp),
+            Some(3074),
+            true,
+        ));
         let i = validate_state(&s);
         assert!(!i.has_errors(), "{}", i.report());
-        assert!(i.warnings.iter().any(|w| w.contains("10.99.0.150/32 udp:3074") && w.contains("no effect")));
+        assert!(i
+            .warnings
+            .iter()
+            .any(|w| w.contains("10.99.0.150/32 udp:3074") && w.contains("no effect")));
     }
 
     #[test]
@@ -920,8 +955,14 @@ mod tests {
         assert!(!outbound_covers(&tcp, &host_any));
         assert!(!outbound_covers(&udp_port, &host_any));
         assert!(outbound_covers(&host_any, &udp_port));
-        assert!(!outbound_covers(&mapping("10.99.0.0/28", None, None, false), &udp_port));
-        assert!(outbound_covers(&mapping("0.0.0.0/0", None, None, false), &udp_port));
+        assert!(!outbound_covers(
+            &mapping("10.99.0.0/28", None, None, false),
+            &udp_port
+        ));
+        assert!(outbound_covers(
+            &mapping("0.0.0.0/0", None, None, false),
+            &udp_port
+        ));
     }
 
     /// Review of #961, finding 3: a reservation must not take an address
@@ -951,14 +992,43 @@ mod tests {
         };
         let now = 1000;
         // Active lease of another MAC: refused.
-        let e = reservation_lease_conflicts(Some(&current), &add("10.99.0.44", "aa:bb:cc:00:09:01"), &leases, now);
+        let e = reservation_lease_conflicts(
+            Some(&current),
+            &add("10.99.0.44", "aa:bb:cc:00:09:01"),
+            &leases,
+            now,
+        );
         assert_eq!(e.len(), 1, "{e:?}");
-        assert!(e[0].contains("10.99.0.44 is leased to another client (02:00:00:00:00:55)"), "{e:?}");
+        assert!(
+            e[0].contains("10.99.0.44 is leased to another client (02:00:00:00:00:55)"),
+            "{e:?}"
+        );
         // Infinite lease: refused.
-        assert_eq!(reservation_lease_conflicts(Some(&current), &add("10.99.0.46", "aa:bb:cc:00:09:01"), &leases, now).len(), 1);
+        assert_eq!(
+            reservation_lease_conflicts(
+                Some(&current),
+                &add("10.99.0.46", "aa:bb:cc:00:09:01"),
+                &leases,
+                now
+            )
+            .len(),
+            1
+        );
         // Expired lease, or the leaseholder itself: allowed.
-        assert!(reservation_lease_conflicts(Some(&current), &add("10.99.0.45", "aa:bb:cc:00:09:01"), &leases, now).is_empty());
-        assert!(reservation_lease_conflicts(Some(&current), &add("10.99.0.44", "02:00:00:00:00:55"), &leases, now).is_empty());
+        assert!(reservation_lease_conflicts(
+            Some(&current),
+            &add("10.99.0.45", "aa:bb:cc:00:09:01"),
+            &leases,
+            now
+        )
+        .is_empty());
+        assert!(reservation_lease_conflicts(
+            Some(&current),
+            &add("10.99.0.44", "02:00:00:00:00:55"),
+            &leases,
+            now
+        )
+        .is_empty());
         // Unchanged reservations are not re-checked.
         let next = add("10.99.0.44", "aa:bb:cc:00:09:01");
         assert!(reservation_lease_conflicts(Some(&next), &next, &leases, now).is_empty());

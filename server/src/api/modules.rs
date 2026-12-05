@@ -52,7 +52,10 @@ const GATEWAY_MODULES: &[(&str, &[&str])] = &[
         "gateway:dhcp",
         &["getDhcpScope", "listDhcpReservations", "listDhcpLeases"],
     ),
-    ("gateway:port-forwards", &["listPortForwards", "getOutboundNat"]),
+    (
+        "gateway:port-forwards",
+        &["listPortForwards", "getOutboundNat"],
+    ),
     (
         "gateway:write",
         &[
@@ -202,7 +205,10 @@ mod tests {
             let mut ops = ALL.to_vec();
             ops.extend(PAGE_OPS.iter().filter(|op| **op != missing));
             let c = module_capabilities(Some(&caps("1.1.0", &ops)));
-            assert!(!c.contains(&hidden), "{hidden} listed without {missing}: {c:?}");
+            assert!(
+                !c.contains(&hidden),
+                "{hidden} listed without {missing}: {c:?}"
+            );
             assert!(c.contains(&"gateway:dhcp"), "{c:?}");
         }
     }

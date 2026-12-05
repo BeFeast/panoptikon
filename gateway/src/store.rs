@@ -1122,7 +1122,11 @@ impl Store {
     /// New or moved DHCP reservations that take an address with an active
     /// lease of another client (dnsmasq lease file on this root; a missing
     /// file means no leases).
-    pub fn lease_conflicts(&self, current: Option<&DesiredState>, next: &DesiredState) -> Vec<String> {
+    pub fn lease_conflicts(
+        &self,
+        current: Option<&DesiredState>,
+        next: &DesiredState,
+    ) -> Vec<String> {
         let text = std::fs::read_to_string(
             self.root
                 .join(render::DNSMASQ_LEASES.trim_start_matches('/')),
