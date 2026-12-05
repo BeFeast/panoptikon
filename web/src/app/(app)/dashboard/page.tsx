@@ -15,11 +15,8 @@ import {
   fetchCriticalDevices,
   fetchDashboardStats,
   fetchDevices,
-  fetchDnsQueryStats,
   fetchRecentAlerts,
-  fetchTopDevices,
   fetchTopologyGraph,
-  fetchTrafficHistory,
 } from "@/lib/api";
 import type {
   Agent,
@@ -27,10 +24,7 @@ import type {
   CriticalDevice,
   DashboardStats,
   Device,
-  DnsQueryStats,
-  TopDevice,
   TopologyGraph,
-  TrafficHistoryPoint,
 } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
 import { PageTransition } from "@/components/PageTransition";
@@ -42,11 +36,11 @@ import {
   KPI,
   SevDot,
   Spark,
-  StatusDot,
   type Severity,
 } from "@/components/mesh";
 import { ErrorState } from "@/components/mesh/state";
-import { TrafficChart } from "@/components/dashboard/TrafficChart";
+import { moduleAvailability, modules } from "@/modules/registry";
+import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 import { TopoMini } from "@/components/dashboard/TopoMini";
 
 // ─── Token literals (mesh direction, byte-exact from tokens.css) ──────
@@ -58,23 +52,7 @@ const T = {
   statusOnline: "#4ade80",
   statusOffline: "#fb7185",
   statusWarning: "#fbbf24",
-  statusInfo: "#38bdf8",
 } as const;
-
-// ─── Compact integer formatting (12300 → "12.3k") ──────
-
-function formatCompactCount(n: number): string {
-  if (!Number.isFinite(n) || n < 0) return "—";
-  if (n < 1_000) return String(n);
-  if (n < 1_000_000) return `${(n / 1_000).toFixed(1)}k`;
-  if (n < 1_000_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  return `${(n / 1_000_000_000).toFixed(1)}B`;
-}
-
-// Convert raw bps → Mbps integer (rounded for compactness).
-function bpsToMbps(bps: number): number {
-  return Math.round(bps / 1_000_000);
-}
 
 // Map backend Alert severity → mesh SevDot severity.
 function mapAlertSeverity(s: Alert["severity"]): Severity {
@@ -230,44 +208,16 @@ function CriticalDevicesDialog({
   );
 }
 
-// ─── Build a Spark series from a raw bps series (rx + tx). ──
-
-function trafficSpark(
-  history: TrafficHistoryPoint[] | null,
-  kind: "rx" | "tx" | "sum",
-): number[] {
-  if (!history || history.length === 0) return [0, 0, 0, 0, 0];
-  return history.map((p) => {
-    if (kind === "rx") return p.rx_bps;
-    if (kind === "tx") return p.tx_bps;
-    return p.rx_bps + p.tx_bps;
-  });
-}
-
-// Synthetic per-device spark from current rate (no per-device history API yet).
-function devicePlaceholderSpark(rate: number): number[] {
-  const base = Math.max(1, rate);
-  return [base * 0.6, base * 0.7, base * 0.85, base * 0.9, base, base * 0.95];
-}
-
 // ─── Page ───────────────────────────────────────────────
 
 export default function DashboardPage() {
   const [criticalDialogOpen, setCriticalDialogOpen] = useState(false);
-  const [trafficRange, setTrafficRange] = useState<"1h" | "6h" | "24h" | "7d">("1h");
-  const trafficMinutes =
-    trafficRange === "1h"
-      ? 60
-      : trafficRange === "6h"
-        ? 360
-        : trafficRange === "24h"
-          ? 1440
-          : 10080;
+  const { data: moduleConfiguration, error: moduleError } = useModuleConfiguration();
 
   const swrOpts = { refreshInterval: 30_000 } as const;
 
   const { data: stats, mutate: mutateStats } = useApiFetch<DashboardStats>(
-    "/api/v1/dashboard/stats",
+    "/api/v1/dashboard/stats?include_legacy_router=false",
     fetchDashboardStats,
     swrOpts,
   );
@@ -276,19 +226,9 @@ export default function DashboardPage() {
     () => fetchRecentAlerts(6).then((a) => (Array.isArray(a) ? a : [])),
     swrOpts,
   );
-  const { data: trafficHistory, error: trafficError, mutate: mutateTraffic } = useApiFetch<TrafficHistoryPoint[]>(
-    `/api/v1/dashboard/traffic?range=${trafficRange}`,
-    () => fetchTrafficHistory(trafficMinutes),
-    swrOpts,
-  );
   const { data: devices, error: devicesError, mutate: mutateDevices } = useApiFetch<Device[]>(
     "/api/v1/dashboard/devices",
     () => fetchDevices().then((d) => (Array.isArray(d) ? d : [])),
-    swrOpts,
-  );
-  const { data: topDevices, error: topDevicesError, mutate: mutateTopDevices } = useApiFetch<TopDevice[]>(
-    "/api/v1/dashboard/top-devices",
-    () => fetchTopDevices(5).then((d) => (Array.isArray(d) ? d : [])),
     swrOpts,
   );
   const { data: topology, error: topologyError, mutate: mutateTopology } = useApiFetch<TopologyGraph>(
@@ -301,11 +241,6 @@ export default function DashboardPage() {
     () => fetchAgents().then((a) => (Array.isArray(a) ? a : [])),
     swrOpts,
   );
-  const { data: dnsStats, error: dnsStatsError } = useApiFetch<DnsQueryStats>(
-    "/api/v1/dns-queries/stats?hours=24",
-    () => fetchDnsQueryStats(24),
-    swrOpts,
-  );
 
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
@@ -313,9 +248,7 @@ export default function DashboardPage() {
   const revalidateAll = () => {
     mutateStats();
     mutateAlerts();
-    mutateTraffic();
     mutateDevices();
-    mutateTopDevices();
     mutateTopology();
   };
 
@@ -351,11 +284,9 @@ export default function DashboardPage() {
     return subnets.size || null;
   }, [topology]);
 
-  const totalThroughputMbps = stats ? bpsToMbps(stats.wan_rx_bps + stats.wan_tx_bps) : null;
   const onlineAgents = agents?.filter((a) => a.is_online).length ?? null;
   const totalAgents = agents?.length ?? null;
   const events = alerts ?? null;
-  const talkers = topDevices ?? null;
 
   return (
     <PageTransition>
@@ -389,8 +320,8 @@ export default function DashboardPage() {
             </h1>
             <div className="t-small mono" style={{ color: "var(--text-mute)" }}>
               {topology
-                ? `10.0.0.0/16  ·  ${subnetCount ?? "—"} subnets  ·  ${stats?.devices_total ?? "—"} known`
-                : `10.0.0.0/16  ·  —  ·  — known`}
+                ? `${subnetCount ?? "—"} subnets · ${stats?.devices_total ?? "—"} known devices`
+                : "Loading network summary…"}
               {/* TODO: backend gap — uptime not surfaced via /dashboard/stats yet */}
             </div>
           </div>
@@ -411,113 +342,53 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* ── KPI row (6 cards) ──────────────────────── */}
         <div
           className="dashboard-kpi-grid"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(6, 1fr)",
-            gap: 10,
-          }}
+          style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 10 }}
         >
-          <KPI
-            label="Devices online"
-            value={stats ? String(stats.devices_online) : "—"}
-            unit={stats ? `/ ${stats.devices_total}` : ""}
-            spark={
-              <Spark
-                data={trafficSpark(trafficHistory, "sum").slice(-28)}
-                width={120}
-                height={26}
-                color={T.statusOnline}
-              />
+          {modules.flatMap((entry) => {
+            switch (entry.dashboardTile) {
+              case "gateway": {
+                const available = moduleAvailability(entry, moduleConfiguration) === "available";
+                const status = moduleError
+                  ? "Status unavailable"
+                  : available ? "Available" : "Gateway not configured";
+                const tile = (
+                  <KPI
+                    label={entry.title}
+                    value={moduleConfiguration || moduleError
+                      ? <span className="text-sm">{status}</span>
+                      : <Skeleton className="h-4 w-24" />}
+                  />
+                );
+                return available
+                  ? <Link key={entry.id} href={entry.route}>{tile}</Link>
+                  : <div key={entry.id}>{tile}</div>;
+              }
+              case "devices":
+                return (
+                  <Link key={entry.id} href={entry.route}>
+                    <KPI label={`${entry.title} online`} value={stats?.devices_online ?? "—"} unit={stats && `/ ${stats.devices_total}`} />
+                  </Link>
+                );
+              case "agents":
+                return (
+                  <Link key={entry.id} href={entry.route}>
+                    <KPI label={entry.title} value={agentsError ? "—" : onlineAgents ?? "—"} unit={totalAgents !== null ? `/ ${totalAgents}` : undefined} />
+                  </Link>
+                );
+              case "alerts":
+                return (
+                  <Link key={entry.id} href={entry.route}>
+                    <KPI label={entry.title} value={stats?.alerts_unread ?? "—"} unit="open" accent={stats && stats.alerts_unread > 0 ? T.statusOffline : undefined} />
+                  </Link>
+                );
+              default:
+                return [];
             }
-          />
-          <KPI
-            label="Throughput"
-            value={totalThroughputMbps !== null ? String(totalThroughputMbps) : "—"}
-            unit="Mbps"
-            spark={
-              <Spark
-                data={trafficSpark(trafficHistory, "sum").slice(-28)}
-                width={120}
-                height={26}
-                color={T.statusInfo}
-              />
-            }
-            accent={T.statusInfo}
-          />
-          <KPI
-            label="Agents"
-            value={agentsError ? "—" : onlineAgents !== null ? String(onlineAgents) : "—"}
-            unit={totalAgents !== null ? `/ ${totalAgents}` : ""}
-            spark={
-              <Spark
-                data={[0.8, 0.9, 0.95, 1, 0.9, 1]}
-                width={120}
-                height={26}
-                color={T.statusOnline}
-              />
-            }
-          />
-          <KPI
-            label="Alerts"
-            value={stats ? String(stats.alerts_unread) : "—"}
-            unit="open"
-            spark={
-              <Spark
-                data={[0, 1, 0, 1, 2, 1, 0, 1]}
-                width={120}
-                height={26}
-                color={
-                  stats && stats.alerts_unread > 0
-                    ? T.statusOffline
-                    : T.statusOnline
-                }
-              />
-            }
-            accent={
-              stats && stats.alerts_unread > 0 ? T.statusOffline : undefined
-            }
-          />
-          <KPI
-            label="WAN latency"
-            value="—"
-            unit="ms"
-            /* TODO: backend gap — /api/v1/dashboard/stats does not expose wan_latency_ms */
-            spark={
-              <Spark
-                data={[14, 15, 14, 13, 14, 12, 13, 14]}
-                width={120}
-                height={26}
-                color={T.statusOnline}
-              />
-            }
-            accent={T.statusOnline}
-          />
-          <KPI
-            label="DNS blocks"
-            value={
-              dnsStatsError
-                ? "—"
-                : dnsStats
-                  ? formatCompactCount(dnsStats.blocked_queries)
-                  : "—"
-            }
-            unit="24h"
-            spark={
-              <Spark
-                data={[20, 40, 35, 60, 80, 70, 90, 100]}
-                width={120}
-                height={26}
-                color="var(--accent-violet)"
-              />
-            }
-            accent="var(--accent-violet)"
-          />
+          })}
         </div>
 
-        {/* ── Main grid: traffic + top talkers / topology + events ── */}
         <div
           className="dashboard-main-grid"
           style={{
@@ -526,421 +397,162 @@ export default function DashboardPage() {
             gap: 12,
           }}
         >
-          {/* LEFT column */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {/* WAN traffic card */}
-            <div className="mesh-card" style={{ padding: "var(--card-pad)" }}>
-              <div
+          {/* Topology card */}
+          <div
+            className="mesh-card"
+            style={{
+              padding: "var(--card-pad)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <h3 className="t-h3">Topology</h3>
+              <Link
+                href="/topology"
                 style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  marginBottom: 10,
-                  flexWrap: "wrap",
-                  gap: 8,
+                  font: "500 11px var(--font-sans)",
+                  color: T.primary,
+                  textDecoration: "none",
                 }}
               >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 12,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <h3 className="t-h3">WAN traffic</h3>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      font: "500 11px var(--font-mono)",
-                      color: "var(--text-mute)",
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: 8,
-                          height: 2,
-                          background: T.statusInfo,
-                          borderRadius: 1,
-                        }}
-                      />{" "}
-                      RX{" "}
-                      <span style={{ color: "var(--text)" }}>
-                        {stats ? bpsToMbps(stats.wan_rx_bps) : "—"}
-                      </span>
-                    </span>
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: 8,
-                          height: 2,
-                          background: "var(--accent-violet)",
-                          borderRadius: 1,
-                        }}
-                      />{" "}
-                      TX{" "}
-                      <span style={{ color: "var(--text)" }}>
-                        {stats ? bpsToMbps(stats.wan_tx_bps) : "—"}
-                      </span>
-                    </span>
-                    <span style={{ color: "var(--text-faint)" }}>Mbps</span>
-                  </div>
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    gap: 4,
-                    background: "var(--surface-2)",
-                    padding: 2,
-                    borderRadius: "var(--radius-sm)",
-                    border: `var(--hairline) solid ${T.border}`,
-                  }}
-                >
-                  {(["1h", "6h", "24h", "7d"] as const).map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      onClick={() => setTrafficRange(r)}
-                      data-active={trafficRange === r ? "true" : "false"}
-                      style={{
-                        padding: "3px 8px",
-                        font: "500 11px var(--font-mono)",
-                        borderRadius: "var(--radius-xs)",
-                        color: trafficRange === r ? "var(--text)" : "var(--text-mute)",
-                        background: trafficRange === r ? "var(--surface-3)" : "transparent",
-                        border: "none",
-                        cursor: "pointer",
-                      }}
-                    >
-                      {r}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              {trafficError ? (
-                <div className="flex h-[200px] items-center justify-center">
-                  <ErrorState
-                    title="Failed to load traffic"
-                    onRetry={() => mutateTraffic()}
-                  />
-                </div>
-              ) : trafficHistory === null ? (
-                <Skeleton className="h-[200px] w-full" />
+                open →
+              </Link>
+            </div>
+            <div
+              className="mesh-card-2"
+              style={{
+                height: 220,
+                borderRadius: "var(--radius)",
+                padding: 10,
+              }}
+            >
+              {topologyError ? (
+                <ErrorState
+                  title="Failed to load topology"
+                  onRetry={() => mutateTopology()}
+                />
+              ) : topology === null ? (
+                <Skeleton className="h-full w-full" />
               ) : (
-                <TrafficChart history={trafficHistory} height={200} />
+                <TopoMini topology={topology} />
               )}
             </div>
-
-            {/* Top talkers table */}
-            <div className="mesh-card" style={{ padding: 0 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "12px 14px 10px",
-                }}
-              >
-                <h3 className="t-h3">Top talkers · 24h</h3>
-                <span
-                  className="t-small mono"
-                  style={{ color: "var(--text-mute)" }}
-                >
-                  {talkers ? `${talkers.length} of ${stats?.devices_total ?? "—"}` : "loading…"}
-                </span>
-              </div>
-              <div style={{ borderTop: `var(--hairline) solid ${T.border}` }}>
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1.4fr 1fr 80px 80px 1fr 60px",
-                    padding: "7px 14px",
-                    font: "500 10px var(--font-sans)",
-                    color: "var(--text-mute)",
-                    letterSpacing: "0.06em",
-                    textTransform: "uppercase",
-                    borderBottom: `var(--hairline) solid ${T.border}`,
-                  }}
-                >
-                  <span>Device</span>
-                  <span>IP</span>
-                  <span style={{ textAlign: "right" }}>RX MB/s</span>
-                  <span style={{ textAlign: "right" }}>TX MB/s</span>
-                  <span>Trend</span>
-                  <span style={{ textAlign: "right" }}>Mbps</span>
-                </div>
-                {topDevicesError ? (
-                  <div className="p-4">
-                    <ErrorState
-                      title="Failed to load top devices"
-                      onRetry={() => mutateTopDevices()}
-                    />
-                  </div>
-                ) : talkers === null ? (
-                  <div className="space-y-2 p-4">
-                    {Array.from({ length: 5 }).map((_, i) => (
-                      <Skeleton key={i} className="h-9 w-full" />
-                    ))}
-                  </div>
-                ) : talkers.length === 0 ? (
-                  <p
-                    className="px-4 py-6 text-center text-sm"
-                    style={{ color: "var(--text-mute)" }}
-                  >
-                    No device traffic recorded yet.
-                  </p>
-                ) : (
-                  talkers.map((d, i) => {
-                    const rxMb = (d.rx_bps / 1_000_000).toFixed(1);
-                    const txMb = (d.tx_bps / 1_000_000).toFixed(1);
-                    const mbps = bpsToMbps(d.rx_bps + d.tx_bps);
-                    return (
-                      <div
-                        key={d.id}
-                        data-testid="top-talker-row"
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "1.4fr 1fr 80px 80px 1fr 60px",
-                          padding: "8px 14px",
-                          borderBottom:
-                            i < talkers.length - 1
-                              ? `var(--hairline) solid ${T.border}`
-                              : "none",
-                          alignItems: "center",
-                          font: "400 12px var(--font-sans)",
-                        }}
-                      >
-                        <span
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 8,
-                          }}
-                        >
-                          <StatusDot status="online" size={6} pulse={i === 0} />
-                          <Link
-                            href={`/devices?id=${d.id}`}
-                            className="truncate"
-                            style={{ color: "var(--text)" }}
-                          >
-                            {d.name || d.hostname || d.vendor || "Unknown"}
-                          </Link>
-                        </span>
-                        <span
-                          className="mono"
-                          style={{ color: "var(--text-dim)" }}
-                        >
-                          {d.ip ?? "—"}
-                        </span>
-                        <span
-                          className="mono"
-                          style={{ textAlign: "right", color: "var(--text)" }}
-                        >
-                          {rxMb}
-                        </span>
-                        <span
-                          className="mono"
-                          style={{ textAlign: "right", color: "var(--text-dim)" }}
-                        >
-                          {txMb}
-                        </span>
-                        <span>
-                          <Spark
-                            data={devicePlaceholderSpark(d.rx_bps + d.tx_bps)}
-                            width={100}
-                            height={18}
-                            color={T.statusInfo}
-                          />
-                        </span>
-                        <span
-                          className="mono"
-                          style={{ textAlign: "right", color: "var(--text)" }}
-                        >
-                          {mbps}
-                        </span>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                font: "500 11px var(--font-mono)",
+                color: "var(--text-mute)",
+              }}
+            >
+              <span>{subnetCount ?? "—"} subnets</span>
+              <span>
+                {topology ? `${topology.devices.length} devices` : "— devices"}
+              </span>
+              <span>
+                {stats ? `${stats.devices_online} / ${stats.devices_total}` : "— / —"}
+              </span>
             </div>
           </div>
 
-          {/* RIGHT column */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {/* Topology card */}
+          {/* Recent events */}
+          <div className="mesh-card" style={{ padding: 0 }}>
             <div
-              className="mesh-card"
               style={{
-                padding: "var(--card-pad)",
                 display: "flex",
-                flexDirection: "column",
-                gap: 10,
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "12px 14px 10px",
               }}
             >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                }}
+              <h3 className="t-h3">Recent events</h3>
+              <span
+                className="t-small mono"
+                style={{ color: "var(--text-mute)" }}
               >
-                <h3 className="t-h3">Topology</h3>
-                <Link
-                  href="/topology"
-                  style={{
-                    font: "500 11px var(--font-sans)",
-                    color: T.primary,
-                    textDecoration: "none",
-                  }}
-                >
-                  open →
-                </Link>
-              </div>
-              <div
-                className="mesh-card-2"
-                style={{
-                  height: 220,
-                  borderRadius: "var(--radius)",
-                  padding: 10,
-                }}
-              >
-                {topologyError ? (
-                  <ErrorState
-                    title="Failed to load topology"
-                    onRetry={() => mutateTopology()}
-                  />
-                ) : topology === null ? (
-                  <Skeleton className="h-full w-full" />
-                ) : (
-                  <TopoMini topology={topology} />
-                )}
-              </div>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  font: "500 11px var(--font-mono)",
-                  color: "var(--text-mute)",
-                }}
-              >
-                <span>{subnetCount ?? "—"} subnets</span>
-                <span>
-                  {topology ? `${topology.devices.length} devices` : "— devices"}
-                </span>
-                <span>
-                  {stats ? `${stats.devices_online} / ${stats.devices_total}` : "— / —"}
-                </span>
-              </div>
+                last 1h
+              </span>
             </div>
-
-            {/* Recent events */}
-            <div className="mesh-card" style={{ padding: 0 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "12px 14px 10px",
-                }}
-              >
-                <h3 className="t-h3">Recent events</h3>
-                <span
-                  className="t-small mono"
+            <div style={{ borderTop: `var(--hairline) solid ${T.border}` }}>
+              {alertsError ? (
+                <div className="p-4">
+                  <ErrorState
+                    title="Failed to load events"
+                    onRetry={() => mutateAlerts()}
+                  />
+                </div>
+              ) : events === null ? (
+                <div className="space-y-2 p-4">
+                  {Array.from({ length: 5 }).map((_, i) => (
+                    <Skeleton key={i} className="h-9 w-full" />
+                  ))}
+                </div>
+              ) : events.length === 0 ? (
+                <p
+                  className="px-4 py-6 text-center text-sm"
                   style={{ color: "var(--text-mute)" }}
                 >
-                  last 1h
-                </span>
-              </div>
-              <div style={{ borderTop: `var(--hairline) solid ${T.border}` }}>
-                {alertsError ? (
-                  <div className="p-4">
-                    <ErrorState
-                      title="Failed to load events"
-                      onRetry={() => mutateAlerts()}
-                    />
-                  </div>
-                ) : events === null ? (
-                  <div className="space-y-2 p-4">
-                    {Array.from({ length: 5 }).map((_, i) => (
-                      <Skeleton key={i} className="h-9 w-full" />
-                    ))}
-                  </div>
-                ) : events.length === 0 ? (
-                  <p
-                    className="px-4 py-6 text-center text-sm"
-                    style={{ color: "var(--text-mute)" }}
+                  No recent events — all clear.
+                </p>
+              ) : (
+                events.slice(0, 6).map((e, i) => (
+                  <div
+                    key={e.id}
+                    data-testid="recent-event-row"
+                    style={{
+                      display: "flex",
+                      gap: 10,
+                      padding: "9px 14px",
+                      borderBottom:
+                        i < Math.min(events.length, 6) - 1
+                          ? `var(--hairline) solid ${T.border}`
+                          : "none",
+                      alignItems: "flex-start",
+                      font: "400 12px var(--font-sans)",
+                    }}
                   >
-                    No recent events — all clear.
-                  </p>
-                ) : (
-                  events.slice(0, 6).map((e, i) => (
-                    <div
-                      key={e.id}
-                      data-testid="recent-event-row"
+                    <span
+                      className="mono"
                       style={{
-                        display: "flex",
-                        gap: 10,
-                        padding: "9px 14px",
-                        borderBottom:
-                          i < Math.min(events.length, 6) - 1
-                            ? `var(--hairline) solid ${T.border}`
-                            : "none",
-                        alignItems: "flex-start",
-                        font: "400 12px var(--font-sans)",
+                        color: "var(--text-faint)",
+                        minWidth: 36,
+                        fontSize: 11,
                       }}
                     >
-                      <span
-                        className="mono"
+                      {formatAlertTime(e.created_at)}
+                    </span>
+                    <span style={{ marginTop: 5 }}>
+                      <SevDot severity={mapAlertSeverity(e.severity)} size={6} />
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div
                         style={{
-                          color: "var(--text-faint)",
-                          minWidth: 36,
-                          fontSize: 11,
+                          color: "var(--text)",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
                         }}
                       >
-                        {formatAlertTime(e.created_at)}
-                      </span>
-                      <span style={{ marginTop: 5 }}>
-                        <SevDot severity={mapAlertSeverity(e.severity)} size={6} />
-                      </span>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div
-                          style={{
-                            color: "var(--text)",
-                            whiteSpace: "nowrap",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
-                        >
-                          {e.message}
-                        </div>
-                        <div
-                          className="mono"
-                          style={{ color: "var(--text-mute)", fontSize: 10 }}
-                        >
-                          {alertSource(e)}
-                        </div>
+                        {e.message}
+                      </div>
+                      <div
+                        className="mono"
+                        style={{ color: "var(--text-mute)", fontSize: 10 }}
+                      >
+                        {alertSource(e)}
                       </div>
                     </div>
-                  ))
-                )}
-              </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

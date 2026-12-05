@@ -89,6 +89,9 @@ pub struct Revision {
     pub created_at: String,
     /// Whether this revision has a `before` snapshot to restore.
     pub restorable: bool,
+    /// The definition before this change (None on create). The Host page
+    /// submits it as a normal change so undo gets the confirm window too.
+    pub before: Option<Value>,
 }
 
 type RevisionRow = (
@@ -127,6 +130,10 @@ pub async fn list(
                     diff: diff.unwrap_or_default(),
                     created_at,
                     restorable: before.is_some(),
+                    before: before
+                        .as_deref()
+                        .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                        .filter(|v| !v.is_null()),
                 },
             )
             .collect(),
@@ -134,7 +141,7 @@ pub async fn list(
 }
 
 /// Write a full snapshot back (insert or replace by id).
-async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppError> {
+pub(crate) async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO caddy_proxy_hosts (id, domain, forward_host, forward_port, forward_scheme, enabled, \
            tls_enabled, kind, aliases, path_routes, force_https, hsts, hsts_subdomains, \
@@ -142,8 +149,9 @@ async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppE
            fallback_host_header, request_headers, request_headers_delete, extra_headers, \
            response_headers_delete, max_body_bytes, flush_immediately, block_exploits, access_list_id, \
            redirect_to, redirect_code, redirect_preserve_path, custom_routes, tags, notes, source, \
-           npm_id, npm_kind, npm_advanced_config, needs_review, review_reasons) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+           npm_id, npm_kind, npm_advanced_config, needs_review, review_reasons, \
+           upstream_read_timeout_ms, upstream_write_timeout_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET domain = excluded.domain, forward_host = excluded.forward_host, \
            forward_port = excluded.forward_port, forward_scheme = excluded.forward_scheme, \
            enabled = excluded.enabled, tls_enabled = excluded.tls_enabled, kind = excluded.kind, \
@@ -160,7 +168,8 @@ async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppE
            custom_routes = excluded.custom_routes, tags = excluded.tags, notes = excluded.notes, \
            source = excluded.source, npm_id = excluded.npm_id, npm_kind = excluded.npm_kind, \
            npm_advanced_config = excluded.npm_advanced_config, needs_review = excluded.needs_review, \
-           review_reasons = excluded.review_reasons, updated_at = datetime('now')",
+           review_reasons = excluded.review_reasons, upstream_read_timeout_ms = excluded.upstream_read_timeout_ms, \
+           upstream_write_timeout_ms = excluded.upstream_write_timeout_ms, updated_at = datetime('now')",
     )
     .bind(&h.id)
     .bind(&h.domain)
@@ -200,6 +209,8 @@ async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppE
     .bind(&h.npm_advanced_config)
     .bind(h.needs_review as i64)
     .bind(j(&h.review_reasons))
+    .bind(h.upstream_read_timeout_ms)
+    .bind(h.upstream_write_timeout_ms)
     .execute(&state.db)
     .await
     .map_err(|e| {

@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -47,6 +47,7 @@ pub const BOOT_OK: &str = "run/panoptikon-gw/boot-ok";
 /// Units recorded in each generation for the boot unit to (re)start.
 const GEN_UNITS: &str = ".units_to_enable.json";
 const GEN_MANIFEST: &str = ".manifest.json";
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct ApplyOptions {
@@ -54,7 +55,7 @@ pub struct ApplyOptions {
     /// for tests: no service actions and no systemd units.
     pub root: PathBuf,
     pub confirm_timeout: u64,
-    /// Also wait for the decision in this process (live: guards still armed).
+    /// The CLI will also watch for the decision (live: guards still armed).
     pub foreground: bool,
 }
 
@@ -432,6 +433,43 @@ fn verify_generation(root: &Path, n: u64) -> Result<()> {
     verify_gen_files(&base).with_context(|| format!("generation {n} failed integrity verification"))
 }
 
+/// Compare the live links, immutable files and required services with the
+/// apply generation. Runtime policy contents need a module-specific probe.
+pub fn observe(root: &Path) -> Value {
+    let n = active_gen(root);
+    let mut drift = Vec::new();
+    if let Some(n) = n {
+        if verify_generation(root, n).is_err() {
+            drift.push(serde_json::json!({"component":"files","code":"generation_integrity","message":"The active rendered files differ from their manifest."}));
+        }
+        for rel in gen_paths(root, n) {
+            if !is_our_link(root, &rel) {
+                drift.push(serde_json::json!({"component":"configuration","code":"managed_link","message":format!("Managed link {rel} differs from the applied generation.")}));
+            }
+        }
+        if is_live(root) {
+            let units: Vec<String> = std::fs::read(gen_path(root, n).join(GEN_UNITS))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            for unit in units
+                .iter()
+                .filter(|unit| GATED_UNITS.contains(&unit.as_str()))
+            {
+                if !unit_active(unit) {
+                    drift.push(serde_json::json!({"component":unit,"code":"inactive_unit","message":"An expected service is inactive."}));
+                }
+            }
+        }
+    }
+    serde_json::json!({
+        "generation": n,
+        "checked_at": n.map(|_| now_epoch()),
+        "matches_applied": (!drift.is_empty()).then_some(false),
+        "drift": drift,
+    })
+}
+
 fn verify_gen_files(base: &Path) -> Result<()> {
     if !std::fs::symlink_metadata(base)?.is_dir() {
         bail!("generation directory is not a directory");
@@ -732,6 +770,9 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     if any(&|p| p.starts_with("etc/systemd/")) {
         a.push(cmd(&["systemctl", "daemon-reload"]));
     }
+    if any(&|p| p.starts_with("etc/sysusers.d/")) {
+        a.push(cmd(&["systemd-sysusers"]));
+    }
     if any(&|p| p.starts_with("etc/tmpfiles.d/") || p.starts_with("etc/unbound/")) {
         a.push(cmd(&[
             "sh",
@@ -756,6 +797,23 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
         ]);
     }
     a
+}
+
+/// The API may be waiting for this apply to return its transaction ID.
+/// Restart it after the other service actions, outside the request process.
+fn api_restart(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
+    if !paths.contains("etc/systemd/system/panoptikon-gw-api.service") {
+        return Vec::new();
+    }
+    vec![cmd(&[
+        "systemd-run",
+        "--on-active=3",
+        "--collect",
+        "--quiet",
+        "/bin/sh",
+        "-c",
+        "if [ -f /etc/systemd/system/panoptikon-gw-api.service ]; then systemctl try-restart panoptikon-gw-api.service; else systemctl stop panoptikon-gw-api.service panoptikon-gw-priv.socket; fi",
+    ])]
 }
 
 /// After the services: rebuild again and reload unbound if anything changed
@@ -792,6 +850,7 @@ pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
         a.push(cmd(&["systemctl", "restart", u]));
     }
     a.extend(settle_actions(paths));
+    a.extend(api_restart(paths));
     a
 }
 
@@ -811,27 +870,48 @@ pub fn restore_actions(
         a.push(cmd(&["systemctl", verb, u]));
     }
     a.extend(settle_actions(paths));
+    a.extend(api_restart(paths));
     a
 }
 
 /// Run actions in order. An action whose program starts with `-` is
 /// optional: its failure is reported but does not stop the others.
 fn run_actions(root: &Path, actions: &[Vec<String>]) -> Result<()> {
+    run_actions_until(root, actions, None)
+}
+
+fn run_actions_until(root: &Path, actions: &[Vec<String>], deadline: Option<f64>) -> Result<()> {
     for a in actions {
         let (optional, prog) = match a[0].strip_prefix('-') {
             Some(p) => (true, p.to_string()),
             None => (false, a[0].clone()),
         };
         let line = format!("{prog} {}", a[1..].join(" "));
+        let timeout = match deadline {
+            Some(deadline) => {
+                let remaining = deadline - uptime();
+                if remaining <= 0.0 {
+                    bail!("the confirmation deadline expired during apply");
+                }
+                Duration::from_secs_f64(remaining).min(ACTION_TIMEOUT)
+            }
+            None => ACTION_TIMEOUT,
+        };
         let ok = if !is_live(root) {
             eprintln!("apply: (root {}) would run: {line}", root.display());
             !root.join(".panoptikon-gw-fail-actions").exists()
         } else {
-            Command::new(&prog)
-                .args(&a[1..])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+            match action_status(&prog, &a[1..], timeout) {
+                Ok(status) if status.success() => true,
+                Ok(status) => {
+                    eprintln!("apply: `{line}` exited with {status}");
+                    false
+                }
+                Err(error) => {
+                    eprintln!("apply: could not run `{line}`: {error}");
+                    false
+                }
+            }
         };
         if !ok {
             if optional {
@@ -844,12 +924,26 @@ fn run_actions(root: &Path, actions: &[Vec<String>]) -> Result<()> {
     Ok(())
 }
 
-fn unit_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
+/// GNU timeout limits the command and its process group, including shell
+/// children. Keep stdout reserved for the helper's JSON response.
+fn action_status(prog: &str, args: &[String], timeout: Duration) -> std::io::Result<ExitStatus> {
+    let seconds = format!("{:.3}s", timeout.as_secs_f64().max(0.001));
+    Command::new("timeout")
+        .args(["--kill-after=2s", "--", &seconds, prog])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+}
+
+fn unit_active(unit: &str) -> bool {
+    action_status(
+        "systemctl",
+        &cmd(&["is-active", "--quiet", unit]),
+        ACTION_TIMEOUT,
+    )
+    .map(|s| s.success())
+    .unwrap_or(false)
 }
 
 // ------------------------------------------------------------------ bootstrap
@@ -1064,9 +1158,61 @@ fn refuse_foreign(root: &Path, paths: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
+pub fn apply(
+    rendered: &Path,
+    opts: &ApplyOptions,
+    lock_store: impl FnOnce() -> Result<File>,
+) -> Result<ApplyResult> {
+    apply_inner(
+        rendered,
+        opts,
+        false,
+        || lock_store().map(Some),
+        |_, _| Ok(()),
+    )
+}
+
+/// Desired-state changes need a decision even when the rendered files match.
+/// Scratch roots can be advanced explicitly by the store without a watcher.
+pub fn apply_state(
+    rendered: &Path,
+    opts: &ApplyOptions,
+    record_candidate: impl FnOnce(u64, f64) -> Result<()>,
+) -> Result<ApplyResult> {
+    apply_inner(rendered, opts, true, || Ok(None), record_candidate)
+}
+
+/// Compare the candidate's installable files against the active generation.
+pub fn planned_changes(rendered: &Path, root: &Path) -> Result<BTreeSet<String>> {
+    let (new, _) = manifest_files(rendered)?;
+    let active = active_gen(root);
+    let old = active.map(|n| gen_paths(root, n)).unwrap_or_default();
+    let paths: BTreeSet<_> = old.iter().chain(new.keys()).cloned().collect();
+    Ok(paths
+        .into_iter()
+        .filter(|p| match new.get(p) {
+            Some(digest) => {
+                let Some(n) = active else { return true };
+                let installed = gen_path(root, n).join(p);
+                mode_of(&installed) != digest.mode
+                    || std::fs::read(installed)
+                        .map(|bytes| sha256_hex(&bytes) != digest.sha256)
+                        .unwrap_or(true)
+            }
+            None => true,
+        })
+        .collect())
+}
+
+fn apply_inner(
+    rendered: &Path,
+    opts: &ApplyOptions,
+    track_state: bool,
+    lock_store: impl FnOnce() -> Result<Option<File>>,
+    record_candidate: impl FnOnce(u64, f64) -> Result<()>,
+) -> Result<ApplyResult> {
     let root = opts.root.as_path();
-    if !is_live(root) && !opts.foreground {
+    if !is_live(root) && !opts.foreground && !track_state {
         bail!("--root other than / needs --foreground (no systemd units outside the live root)");
     }
     if is_live(root) && opts.confirm_timeout < 10 {
@@ -1083,6 +1229,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
     //    `active`) or absent. Checked before anything is written (lock,
     //    bootstrap included): a refused apply changes nothing.
     refuse_foreign(root, &new_paths)?;
+    let _store_lock = lock_store()?;
     let lock = lock(root)?;
     retry_restore(root)?;
     let st = read_state(root)?;
@@ -1152,7 +1299,7 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
             symlink_atomic(&root.join(rel), &link_target(rel))?;
         }
     }
-    if changed.is_empty() {
+    if changed.is_empty() && !track_state {
         let _ = std::fs::remove_dir_all(&gn);
         drop(lock);
         return Ok(ApplyResult::NothingToDo);
@@ -1193,8 +1340,26 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
             return Err(e.context("could not arm the rollback guards; nothing was switched"));
         }
     }
+    if let Err(e) = record_candidate(n, deadline) {
+        write_state(
+            root,
+            &State {
+                confirmed: Some(prev),
+                ..State::default()
+            },
+        )?;
+        reconcile_links(root)?;
+        return Err(e.context("could not record the candidate; nothing was switched"));
+    }
     switch(root, n)?;
-    if let Err(e) = run_actions(root, &actions_for(&changed)) {
+    let activated =
+        run_actions_until(root, &actions_for(&changed), Some(deadline)).and_then(|()| {
+            if uptime() >= deadline {
+                bail!("the confirmation deadline expired during apply");
+            }
+            Ok(())
+        });
+    if let Err(e) = activated {
         eprintln!("apply: {e:#}; rolling back");
         rollback_locked(root, false)?;
         return Err(e.context(format!("generation {n} rolled back")));
@@ -1209,9 +1374,6 @@ pub fn apply(rendered: &Path, opts: &ApplyOptions) -> Result<ApplyResult> {
         changed.len(),
         opts.confirm_timeout
     );
-    if opts.foreground {
-        return watch(root, n);
-    }
     Ok(ApplyResult::Armed(n))
 }
 
@@ -1315,8 +1477,20 @@ pub fn guard(root: &Path, n: u64) -> Result<()> {
 
 /// Manual rollback of the pending generation.
 pub fn rollback(root: &Path) -> Result<String> {
+    rollback_generation(root, None)
+}
+
+pub fn rollback_generation(root: &Path, expected: Option<u64>) -> Result<String> {
     let _lock = lock(root)?;
     let st = read_state(root)?;
+    if let Some(want) = expected {
+        if st.pending != Some(want) {
+            bail!(
+                "generation {want} is not the pending one ({:?})",
+                st.pending
+            );
+        }
+    }
     let Some(n) = st.pending else {
         bail!("no pending generation to roll back");
     };
@@ -1418,15 +1592,18 @@ pub fn confirm(root: &Path, expected: Option<u64>) -> Result<String> {
         ..State::default()
     };
     write_state(root, &new)?;
-    reconcile_links(root)?;
-    gc(root, &new);
+    match reconcile_links(root) {
+        Ok(()) => gc(root, &new),
+        Err(error) => {
+            eprintln!("apply: generation {n} confirmed; link cleanup needs retry: {error:#}")
+        }
+    }
     if is_live(root) {
-        let _ = Command::new("sh")
-            .args([
-                "-c",
-                &format!("systemctl stop 'panoptikon-gw-apply-deadline-{n}-*.timer' 2>/dev/null"),
-            ])
-            .status();
+        let _ = action_status(
+            "systemctl",
+            &cmd(&["stop", &format!("panoptikon-gw-apply-deadline-{n}-*.timer")]),
+            ACTION_TIMEOUT,
+        );
     }
     Ok(format!("generation {n} confirmed"))
 }
@@ -1501,6 +1678,19 @@ pub fn boot(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_apply_action_is_terminated() {
+        let started = std::time::Instant::now();
+        let status = action_status(
+            "sh",
+            &cmd(&["-c", "sleep 30 & wait"]),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(status.code(), Some(124));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn templates_are_not_part_of_a_generation() {

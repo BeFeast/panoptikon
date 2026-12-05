@@ -184,6 +184,79 @@ impl AccessLogStore {
     }
 }
 
+/// Filter for the access log across every host.
+#[derive(Debug, Default, Clone)]
+pub struct LineFilter {
+    /// Hostnames to keep (None = every host).
+    pub names: Option<Vec<String>>,
+    /// First digit of the status (2..=5).
+    pub status_class: Option<u16>,
+    /// Substring of the client address.
+    pub client: Option<String>,
+    /// Unix seconds, inclusive.
+    pub since: Option<f64>,
+    pub until: Option<f64>,
+}
+
+/// Lines per status class (`all` counts every class).
+#[derive(Debug, Default, Clone, Serialize, PartialEq, Eq)]
+pub struct ClassCounts {
+    pub all: u64,
+    pub s2xx: u64,
+    pub s3xx: u64,
+    pub s4xx: u64,
+    pub s5xx: u64,
+}
+
+impl LineFilter {
+    fn keeps_except_status(&self, l: &AccessLine) -> bool {
+        if let Some(names) = &self.names {
+            if !names.iter().any(|n| n == &l.host) {
+                return false;
+            }
+        }
+        if let Some(c) = self.client.as_deref().filter(|c| !c.is_empty()) {
+            if !l.remote_ip.contains(c) {
+                return false;
+            }
+        }
+        if self.since.is_some_and(|s| l.ts < s) || self.until.is_some_and(|u| l.ts > u) {
+            return false;
+        }
+        true
+    }
+}
+
+impl AccessLogStore {
+    /// Newest-first lines of every host that match `f`, and the per-class
+    /// counts of the lines that match every filter except the status class
+    /// (for the status chips).
+    pub fn query(&self, f: &LineFilter, limit: usize) -> (Vec<AccessLine>, ClassCounts) {
+        let mut counts = ClassCounts::default();
+        let mut lines: Vec<AccessLine> = Vec::new();
+        for l in self.lines.values().flatten() {
+            if !f.keeps_except_status(l) {
+                continue;
+            }
+            counts.all += 1;
+            let class = l.status / 100;
+            match class {
+                2 => counts.s2xx += 1,
+                3 => counts.s3xx += 1,
+                4 => counts.s4xx += 1,
+                5 => counts.s5xx += 1,
+                _ => {}
+            }
+            if f.status_class.is_none_or(|c| c == class) {
+                lines.push(l.clone());
+            }
+        }
+        lines.sort_by(|a, b| b.ts.partial_cmp(&a.ts).unwrap_or(std::cmp::Ordering::Equal));
+        lines.truncate(limit);
+        (lines, counts)
+    }
+}
+
 /// (Re)start the UDP listener to match `caddy_access_log_listen`.
 pub async fn ensure_listener(state: &AppState) {
     let want = crate::api::caddy_admin::get_setting(state, "caddy_access_log_listen").await;
@@ -255,5 +328,73 @@ mod tests {
         assert_eq!(total, 250);
         assert_eq!(minutes.iter().map(|m| m.s5xx).sum::<u64>(), 25);
         assert!(minutes[0].p95_ms >= minutes[0].p50_ms);
+    }
+
+    #[test]
+    fn query_filters_across_hosts() {
+        let mut s = AccessLogStore::default();
+        let base = parse_line(LINE).unwrap();
+        let mk = |host: &str, ts: f64, status: u16, ip: &str| AccessLine {
+            host: host.into(),
+            ts,
+            status,
+            remote_ip: ip.into(),
+            ..base.clone()
+        };
+        s.ingest(mk("a.example.com", 100.0, 200, "10.0.0.5"));
+        s.ingest(mk("a.example.com", 101.0, 502, "10.0.0.6"));
+        s.ingest(mk("b.example.com", 102.0, 404, "10.0.0.5"));
+        s.ingest(mk("b.example.com", 103.0, 301, "192.0.2.9"));
+
+        let (all, counts) = s.query(&LineFilter::default(), 100);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].ts, 103.0, "newest first across hosts");
+        assert_eq!(
+            counts,
+            ClassCounts {
+                all: 4,
+                s2xx: 1,
+                s3xx: 1,
+                s4xx: 1,
+                s5xx: 1
+            }
+        );
+
+        // Status class narrows the lines, not the chip counts.
+        let f = LineFilter {
+            status_class: Some(5),
+            ..Default::default()
+        };
+        let (lines, counts) = s.query(&f, 100);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].status, 502);
+        assert_eq!(counts.all, 4);
+
+        let f = LineFilter {
+            names: Some(vec!["b.example.com".into()]),
+            ..Default::default()
+        };
+        let (lines, counts) = s.query(&f, 100);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(counts.all, 2);
+
+        let f = LineFilter {
+            client: Some("10.0.0.5".into()),
+            ..Default::default()
+        };
+        assert_eq!(s.query(&f, 100).0.len(), 2);
+
+        let f = LineFilter {
+            since: Some(101.0),
+            until: Some(102.0),
+            ..Default::default()
+        };
+        let (lines, _) = s.query(&f, 100);
+        assert_eq!(
+            lines.iter().map(|l| l.ts).collect::<Vec<_>>(),
+            vec![102.0, 101.0]
+        );
+
+        assert_eq!(s.query(&LineFilter::default(), 2).0.len(), 2);
     }
 }

@@ -418,6 +418,12 @@ pub async fn status(
 /// Auth middleware: protects routes by checking the session cookie.
 pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let token = extract_session_token(&req);
+    let path = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1")
+        .unwrap_or(req.uri().path());
+    let gateway_path = path == "/gateway" || path.starts_with("/gateway/");
 
     let session_row = if let Some(ref token) = token {
         match sqlx::query("SELECT 1 FROM sessions WHERE token = ? AND expires_at > datetime('now')")
@@ -428,6 +434,13 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
             Ok(row) => row,
             Err(e) => {
                 tracing::error!(error = %e, "DB error in auth middleware");
+                if gateway_path {
+                    return super::gateway::err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal",
+                        "Session lookup failed",
+                    );
+                }
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         }
@@ -437,42 +450,131 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
 
     if session_row.is_none() {
         debug!("Auth middleware rejected request (no valid session)");
-        return StatusCode::UNAUTHORIZED.into_response();
+        return super::gateway::err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authentication required",
+        );
+    }
+
+    // These routes expose gateway management or control who can use it.
+    // The general API CORS layer mirrors Origin, including sibling domains.
+    if (gateway_path || path == "/settings" || path == "/users" || path.starts_with("/users/"))
+        && !same_origin_browser_request(&req)
+    {
+        return super::gateway::err(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "Use the Controller origin for this request",
+        );
     }
 
     next.run(req).await
 }
 
-/// Role of the session behind these request headers: `admin`, `operator`
-/// or `read-only`. The legacy single-password session (no user) is `admin`.
-/// `None` when there is no valid session.
-pub(crate) async fn session_role(
+fn same_origin_browser_request(req: &Request) -> bool {
+    let headers = req.headers();
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return false;
+    }
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        // CLI callers and same-origin browser GETs may send neither header.
+        return true;
+    };
+    let authority = headers
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let origin = origin
+        .to_str()
+        .ok()
+        .and_then(|s| s.parse::<axum::http::Uri>().ok());
+    origin.is_some_and(|origin| {
+        matches!(origin.scheme_str(), Some("http" | "https"))
+            && origin.path_and_query().is_none_or(|pq| pq.as_str() == "/")
+            && origin
+                .authority()
+                .zip(authority)
+                .is_some_and(|(a, host)| a.as_str().eq_ignore_ascii_case(host))
+    })
+}
+
+/// User behind a valid session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionUser {
+    /// `None` for the legacy single-admin session.
+    pub user_id: Option<String>,
+    pub username: String,
+    /// `admin`, `operator` or `read-only`.
+    pub role: String,
+}
+
+impl SessionUser {
+    /// May change configuration (everything but the `read-only` role).
+    pub fn can_write(&self) -> bool {
+        matches!(self.role.as_str(), "admin" | "operator")
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+}
+
+/// Resolve the user of the request's session. A legacy single-admin session
+/// (no `user_id`) is the `admin` user with the `admin` role. `None` when the
+/// session is missing, expired, or its user no longer exists.
+pub async fn session_user(
     db: &sqlx::SqlitePool,
-    headers: &axum::http::HeaderMap,
-) -> Option<String> {
-    // Role-protected writes are made by the same-origin UI or API clients.
-    // Cookies can accompany cross-origin requests from a sibling site.
+    headers: &HeaderMap,
+) -> Result<Option<SessionUser>, sqlx::Error> {
+    let Some(token) = session_token_from_headers(headers) else {
+        return Ok(None);
+    };
+    let row = sqlx::query(
+        "SELECT s.user_id AS user_id, u.username AS username, u.role AS role \
+         FROM sessions s LEFT JOIN users u ON u.id = s.user_id \
+         WHERE s.token = ? AND s.expires_at > datetime('now')",
+    )
+    .bind(&token)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let user_id: Option<String> = row.try_get("user_id")?;
+    if user_id.is_none() {
+        return Ok(Some(SessionUser {
+            user_id: None,
+            username: "admin".into(),
+            role: "admin".into(),
+        }));
+    }
+    let username: Option<String> = row.try_get("username")?;
+    let role: Option<String> = row.try_get("role")?;
+    Ok(match (username, role) {
+        (Some(username), Some(role)) => Some(SessionUser {
+            user_id,
+            username,
+            role,
+        }),
+        _ => None,
+    })
+}
+
+/// Role of the session behind these request headers: `admin`, `operator`
+/// or `read-only`. `None` when there is no valid session, or when the
+/// request comes from another site (cookies can accompany cross-origin
+/// requests from a sibling site; role-protected writes come from the
+/// same-origin UI or API clients).
+pub(crate) async fn session_role(db: &sqlx::SqlitePool, headers: &HeaderMap) -> Option<String> {
     if headers
         .get("sec-fetch-site")
         .is_some_and(|site| site != "same-origin" && site != "none")
     {
         return None;
     }
-    let token = token_from_headers(headers)?;
-    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT s.user_id, u.role FROM sessions s LEFT JOIN users u ON u.id = s.user_id \
-         WHERE s.token = ? AND s.expires_at > datetime('now')",
-    )
-    .bind(token)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-    match row? {
-        (None, _) => Some("admin".to_string()),
-        // A session whose user no longer exists has no role.
-        (Some(_), role) => role,
-    }
+    session_user(db, headers).await.ok().flatten().map(|u| u.role)
 }
 
 /// Server-side role check: `Ok` for a session whose role is in `allowed`,
@@ -480,14 +582,14 @@ pub(crate) async fn session_role(
 /// refused operation in the response.
 pub(crate) async fn require_role(
     db: &sqlx::SqlitePool,
-    headers: &axum::http::HeaderMap,
+    headers: &HeaderMap,
     allowed: &[&str],
     what: &str,
 ) -> Result<(), Response> {
     match session_role(db, headers).await.as_deref() {
         Some(r) if allowed.contains(&r) => Ok(()),
         Some(r) => {
-            warn!(role = r, what, "request refused for role");
+            tracing::warn!(role = r, what, "request refused for role");
             Err((
                 StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({
@@ -503,10 +605,11 @@ pub(crate) async fn require_role(
 
 /// Extract the session token from the Cookie header.
 fn extract_session_token(req: &Request) -> Option<String> {
-    token_from_headers(req.headers())
+    session_token_from_headers(req.headers())
 }
 
-fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+/// Extract the session token from request headers (Cookie).
+pub(crate) fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie_header.split(';') {
         let trimmed = part.trim();

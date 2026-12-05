@@ -76,9 +76,106 @@
     --shadow-pop: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px var(--border-strong);
     --shadow-glow: 0 0 0 1px var(--accent-cyan);
 
+    /* Tailwind mesh-* tokens (RGB triplets; see tailwind.config.ts) */
+    --mesh-bg: 6 15 37;
+    --mesh-surface-1: 9 22 51;
+    --mesh-surface-2: 14 33 72;
+    --mesh-surface-3: 22 48 101;
+    --mesh-border: rgba(96, 144, 212, 0.20);
+    --mesh-border-strong: rgba(96, 144, 212, 0.40);
+    --mesh-border-faint: rgba(120, 160, 220, 0.05);
+    --mesh-text: 233 240 252;
+    --mesh-text-dim: 152 174 207;
+    --mesh-text-mute: 93 119 153;
+    --mesh-text-faint: 58 82 120;
+    --mesh-accent: 56 189 248;
+    --mesh-ok: 74 222 128;
+    --mesh-warn: 251 191 36;
+    --mesh-bad: 251 113 133;
+    --mesh-primary: 37 99 235;
+    --mesh-primary-soft: rgba(37, 99, 235, 0.16);
+    --page-grid: rgba(96, 144, 212, 0.06);
+    --page-gradient: linear-gradient(180deg, #060f25 0%, #08142e 52%, #060f25 100%);
+    --card-shadow: 0 0 0 1px rgba(96, 144, 212, 0.20), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+
+    /* Change workflow (banner, diffs) */
+    --diff-add: #4ade80;
+    --diff-del: #fb7185;
+    --diff-add-bg: rgba(74, 222, 128, 0.10);
+    --diff-del-bg: rgba(251, 113, 133, 0.10);
+    --banner-pending-bg: #0b1a3a;
+    --banner-ok-bg: rgba(16, 185, 129, 0.08);
+    --banner-bad-bg: rgba(244, 63, 94, 0.08);
+
     --hairline: 1px;
     --motion-fast: 100ms cubic-bezier(0.2, 0.7, 0.3, 1);
     --motion: 160ms cubic-bezier(0.2, 0.7, 0.3, 1);
+  }
+
+  /* Light theme (toggle in the top bar; html.light). Same hues as the
+   * navy/cobalt/cyan dark palette, inverted lightness. */
+  html.light {
+    color-scheme: light;
+    --background: 216 33% 97%;
+    --foreground: 222 47% 14%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 47% 14%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 47% 14%;
+    --primary: 221 83% 53%;
+    --secondary: 216 38% 93%;
+    --secondary-foreground: 222 47% 14%;
+    --muted: 216 38% 93%;
+    --muted-foreground: 217 20% 40%;
+    --accent: 216 45% 90%;
+    --accent-foreground: 222 47% 14%;
+    --border: 216 28% 80%;
+    --input: 216 28% 80%;
+    --ring: 199 89% 40%;
+
+    --bg-page: #eef2f8;
+    --bg-app: #f4f7fb;
+    --surface-1: #ffffff;
+    --surface-2: #eef3fa;
+    --surface-3: #e1e9f5;
+    --border-faint: rgba(40, 70, 120, 0.06);
+    --border-strong: rgba(40, 70, 120, 0.28);
+    --text: #0f1c33;
+    --text-dim: #3c4f6e;
+    --text-mute: #5f7190;
+    --text-faint: #8a9ab3;
+    --accent-cyan: #0284c7;
+    --primary-soft: rgba(37, 99, 235, 0.10);
+    --shadow-pop: 0 16px 40px rgba(15, 28, 51, 0.18), 0 0 0 1px var(--border-strong);
+
+    --mesh-bg: 246 248 252;
+    --mesh-surface-1: 255 255 255;
+    --mesh-surface-2: 238 243 250;
+    --mesh-surface-3: 225 233 245;
+    --mesh-border: rgba(40, 70, 120, 0.16);
+    --mesh-border-strong: rgba(40, 70, 120, 0.30);
+    --mesh-border-faint: rgba(40, 70, 120, 0.06);
+    --mesh-text: 15 28 51;
+    --mesh-text-dim: 60 79 110;
+    --mesh-text-mute: 95 113 144;
+    --mesh-text-faint: 138 154 179;
+    --mesh-accent: 2 132 199;
+    --mesh-ok: 21 128 61;
+    --mesh-warn: 161 98 7;
+    --mesh-bad: 190 18 60;
+    --mesh-primary: 37 99 235;
+    --mesh-primary-soft: rgba(37, 99, 235, 0.10);
+    --page-grid: rgba(40, 70, 120, 0.05);
+    --page-gradient: linear-gradient(180deg, #f4f7fb 0%, #eef2f8 52%, #f4f7fb 100%);
+    --card-shadow: 0 1px 2px rgba(15, 28, 51, 0.06);
+
+    --diff-add: #15803d;
+    --diff-del: #be123c;
+    --diff-add-bg: rgba(22, 163, 74, 0.10);
+    --diff-del-bg: rgba(225, 29, 72, 0.08);
+    --banner-pending-bg: #fff7e6;
+    --banner-ok-bg: #ecfdf3;
+    --banner-bad-bg: #fdecef;
   }
 
   * {
@@ -87,11 +184,11 @@
 
   body {
     @apply text-foreground;
-    background-color: #060f25;
+    background-color: rgb(var(--mesh-bg));
     background-image:
-      linear-gradient(rgba(96, 144, 212, 0.06) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(96, 144, 212, 0.05) 1px, transparent 1px),
-      linear-gradient(180deg, #060f25 0%, #08142e 54%, #060f25 100%);
+      linear-gradient(var(--page-grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--page-grid) 1px, transparent 1px),
+      var(--page-gradient);
     background-size: 32px 32px, 32px 32px, auto;
     background-attachment: fixed;
     font-feature-settings: "rlig" 1, "calt" 1;
@@ -108,7 +205,7 @@
   background:
     radial-gradient(circle at 12% -18%, rgba(56, 189, 248, 0.08) 0%, transparent 32%),
     radial-gradient(circle at 86% -22%, rgba(37, 99, 235, 0.10) 0%, transparent 34%),
-    linear-gradient(180deg, #060f25 0%, #08142e 52%, #060f25 100%);
+    var(--page-gradient);
 }
 
 .app-mesh-bg::before {
@@ -389,22 +486,22 @@
  * elevation. Do NOT introduce ad-hoc "border-mesh-* bg-mesh-surface-*"
  * combos — CI guard in scripts/check-design-tokens.sh blocks regress. */
 .mesh-card {
-  background: #091633;
-  border: 1px solid rgba(96, 144, 212, 0.20);
+  background: rgb(var(--mesh-surface-1));
+  border: 1px solid var(--mesh-border);
   border-radius: 6px;
-  box-shadow: 0 0 0 1px rgba(96, 144, 212, 0.20), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  box-shadow: var(--card-shadow);
 }
 .mesh-card-2 {
-  background: #0e2148;
-  border: 1px solid rgba(96, 144, 212, 0.20);
+  background: rgb(var(--mesh-surface-2));
+  border: 1px solid var(--mesh-border);
   border-radius: 6px;
 }
 .mesh-hairline {
-  border-bottom: 1px solid rgba(96, 144, 212, 0.20);
+  border-bottom: 1px solid var(--mesh-border);
 }
 .mesh-divider {
   height: 1px;
-  background: rgba(96, 144, 212, 0.20);
+  background: var(--mesh-border);
 }
 
 /* ─────────────────────────────────────────────────────────────────────────

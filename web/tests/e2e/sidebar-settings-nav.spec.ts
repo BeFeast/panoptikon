@@ -5,6 +5,11 @@ async function stubShellData(page: Page) {
   await page.route("**/api/v1/**", async (route) => {
     const url = route.request().url();
 
+    if (url.endsWith("/api/v1/modules")) {
+      await route.fulfill({ json: { ui_lab_enabled: false, capabilities: ["controller"] } });
+      return;
+    }
+
     if (url.includes("/api/v1/auth/status")) {
       await route.fulfill({
         json: { authenticated: false, needs_setup: false, sso_enabled: false, sso_login_url: null },

@@ -17,6 +17,7 @@ pub struct ApiErrorBody {
 /// Implements [`IntoResponse`] so handlers can return `Result<T, AppError>`
 /// and axum will convert errors into structured JSON responses with the
 /// appropriate HTTP status code.
+#[derive(Debug)]
 pub enum AppError {
     /// Database query failed.
     Database(sqlx::Error),
@@ -24,6 +25,8 @@ pub enum AppError {
     NotFound,
     /// Authentication required (401).
     Unauthorized,
+    /// Authenticated, but the role may not do this (403).
+    Forbidden(String),
     /// Input validation failed (400).
     Validation(String),
     /// Resource conflict (409).
@@ -57,6 +60,7 @@ impl IntoResponse for AppError {
                 "unauthorized",
                 "Authentication required".to_string(),
             ),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
             AppError::Validation(msg) => (StatusCode::BAD_REQUEST, "validation_error", msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
             AppError::UnprocessableEntity(msg) => (
@@ -85,6 +89,25 @@ impl IntoResponse for AppError {
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
         };
         (status, Json(ApiErrorBody { code, message })).into_response()
+    }
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppError::NotFound => write!(f, "Resource not found"),
+            AppError::Unauthorized => write!(f, "Authentication required"),
+            AppError::Database(e) => write!(f, "{e}"),
+            AppError::Forbidden(m)
+            | AppError::Validation(m)
+            | AppError::Conflict(m)
+            | AppError::UnprocessableEntity(m)
+            | AppError::PreconditionRequired(m)
+            | AppError::Internal(m)
+            | AppError::BadGateway(m)
+            | AppError::ServiceUnavailable(m)
+            | AppError::TooManyRequests(m) => write!(f, "{m}"),
+        }
     }
 }
 

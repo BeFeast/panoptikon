@@ -11,7 +11,11 @@ deterministic config files from it. Tracking issue:
 
 - **Current (this crate):** importer, renderer, lease converter, validators
   and state diff. `apply`/`confirm` (timed automatic rollback, see below) is
-  implemented and tested against a scratch root; on a host it is unverified.
+  implemented and tested against a scratch root. The management API
+  (`serve`, contract [`api/openapi.yaml`](api/openapi.yaml)), its root
+  helper, the generation store and `pki` are implemented and tested over
+  mTLS on loopback against a scratch root; on a gateway host they are
+  unverified.
 - **Planned:** verifying `apply` on the lab Gateway VM; deploy tooling that
   fills the `*.template` secrets from Infisical and enables the units;
   cutover tooling; UI.
@@ -194,6 +198,42 @@ starting at each apply or rollback).
 unbound's `ExecStartPre` runs `rebuild` (5 s DHCP lock wait, never blocks
 startup).
 
+## Management API
+
+The [OpenAPI v1.1 contract](api/openapi.yaml) defines the Gateway management
+surface. The Gateway is authoritative for desired state and history. The
+Controller proxies the authenticated UI and automation. The Gateway listener
+requires a trusted client certificate and an allowed CN. It binds to the LAN
+address and depends on nftables. Its unprivileged process sends privileged work
+to a group-restricted systemd socket.
+
+- Discover supported version and operations with `GET /capabilities`.
+  Configuration and commands enter through `POST /changes`. All writes carry
+  `Idempotency-Key`. Configuration also carries the strong `If-Match` from
+  `GET /desired-state`.
+- Once rollback is armed, a configuration submission returns `202` and a
+  `Location` while the helper continues applying. Before deciding, read the
+  change and its steps at that location. Confirm and rollback name the change
+  in the URL and use their own keys. Reuse the same key to retry an ambiguous
+  submission or decision. Service actions have bounded run times and apply
+  respects the confirmation deadline. If the helper is interrupted after the
+  rollback is armed, the same change ID can be used to roll back early.
+- A desired-state snapshot and its rendered tree share the apply generation
+  number. `GET /status` reports desired, applied and observed state. Fine-grained
+  configuration reads describe applied state. `GET /desired-state` supplies
+  confirmed state. The Controller forwards `X-Panoptikon-Pending` for the current
+  confirmation window.
+- Confirm durably queues a redacted snapshot in the `GET /exports` feed.
+  A publication error leaves confirmation committed. Reading the feed retries
+  missing snapshots in order. A mirror consumer advances `after_generation`
+  after saving the copy. Pending and rolled-back generations never enter that
+  feed.
+
+Bootstrap and recovery still require local access. The automated rollback
+guards and the gateway console remain part of the rollout checklist. A raw
+local apply with no registered desired-state snapshot requires registration
+with `apply-state` before remote configuration changes can resume.
+
 ## Import rules
 
 - `config.xml` is the only source. REST API v2 dumps in `--api-dir` (named
@@ -301,6 +341,7 @@ and `MANIFEST.json` records the overlay hash.
 | `usr/local/lib/panoptikon-gw/lan-monitor`, `etc/panoptikon-gw/lan-monitor.conf`, `etc/systemd/system/panoptikon-gw-lan-monitor.{service,timer}` | only with `host.lan_monitor.targets`: every 30 s, 10 pings via the LAN NIC to each target, all targets in parallel; per target up / degraded (loss ≥ 10 % or RTT ≥ 50 ms) / down (≥ 20 % or ≥ 300 ms), the worst target sets the LAN state; same hysteresis as the WAN monitor; state with per-target results in `/var/lib/panoptikon-gw/lan-monitor.json`; the WAN alert command on change, with a `Home LAN ...` message |
 | `etc/tmpfiles.d/panoptikon-gw.conf` | directories that must exist before the daemons start (unbound runtime include, monitor state, apply transactions) |
 | `etc/chrony/conf.d/panoptikon.conf` | NTP for the LAN |
+| `etc/systemd/system/panoptikon-gw-api.service`, `etc/systemd/system/panoptikon-gw-priv{.socket,@.service}`, `etc/sysusers.d/panoptikon-gw.conf` | only with `management.api`: the mTLS API (unprivileged user) and its root helper socket; see [Management API](#management-api) |
 | `etc/systemd/resolved.conf.d/panoptikon.conf`, `etc/resolv.conf` | systemd-resolved gives up port 53 (no stub, LLMNR, mDNS) and asks unbound; the gateway's own resolver is `127.0.0.1` |
 | `MANIFEST.json` | every file with mode and sha256, the state and overlay hashes, and `units_to_enable` |
 
@@ -320,8 +361,8 @@ trust anchor); fill each `*.template` into the file without the suffix, mode 060
 
 ## Tests
 
-`cargo test -p panoptikon-gw` runs golden, semantic, secret-leak, script and
-CLI tests on synthetic fixtures in `tests/fixtures/` (documentation address
+`cargo test -p panoptikon-gw` runs golden, semantic, secret-leak, script,
+CLI and API tests (`tests/api.rs`: real mTLS on loopback, apply into a scratch root) on synthetic fixtures in `tests/fixtures/` (documentation address
 ranges, `example.test`, made-up MACs and secrets; never real data). Golden
 output lives in `tests/golden/`; after an intended change regenerate it with
 `UPDATE_GOLDEN=1 cargo test -p panoptikon-gw` and review the diff. CI also runs

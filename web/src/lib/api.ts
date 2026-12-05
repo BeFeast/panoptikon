@@ -27,6 +27,7 @@ import type {
   CaddyOverview,
   CaddyHostCheck,
   CaddyTestResult,
+  CaddyPrecheck,
   CaddyUpstreamCandidate,
   CaddyRouteView,
   CaddyHostLogs,
@@ -225,7 +226,7 @@ export async function apiDelete(path: string): Promise<void> {
 const DASHBOARD_TIMEOUT_MS = 3_000;
 
 export function fetchDashboardStats(): Promise<DashboardStats> {
-  return apiGet<DashboardStats>("/api/v1/dashboard/stats", {
+  return apiGet<DashboardStats>("/api/v1/dashboard/stats?include_legacy_router=false", {
     timeoutMs: DASHBOARD_TIMEOUT_MS,
   });
 }
@@ -524,6 +525,7 @@ export function fetchSettings(): Promise<SettingsData> {
 }
 
 export function updateSettings(body: {
+  ui_lab_enabled?: boolean;
   webhook_url?: string;
   scan_interval_seconds?: number;
   scan_subnets?: string;
@@ -1632,6 +1634,17 @@ export function checkCaddyHost(id: string): Promise<CaddyHostCheck> {
   return request<CaddyHostCheck>(`/api/v1/caddy/proxy-hosts/${id}/check`, {
     method: "POST",
     timeoutMs: 45_000,
+  });
+}
+
+/** Cheap live checks for the Add host page: name clashes, TLS plan, lane name. */
+export function precheckCaddyHost(
+  host: CaddyProxyHostRequest,
+  id?: string,
+): Promise<CaddyPrecheck> {
+  return request<CaddyPrecheck>("/api/v1/caddy/precheck", {
+    method: "POST",
+    body: JSON.stringify({ id: id ?? null, host }),
   });
 }
 

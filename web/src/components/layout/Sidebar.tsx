@@ -2,32 +2,12 @@
 
 /* eslint-disable react/jsx-no-comment-textnodes */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import type { LucideIcon } from "lucide-react";
-import {
-  Activity,
-  ArrowRightLeft,
-  Bell,
-  Box,
-  Cloud,
-  Cpu,
-  Gauge,
-  Globe,
-  LayoutDashboard,
-  LogOut,
-  MonitorSmartphone,
-  Network,
-  Router,
-  ScrollText,
-  Search as SearchIcon,
-  Server,
-  Settings as SettingsIcon,
-  Share2,
-  Shield,
-  Workflow,
-} from "lucide-react";
+import { LogOut, Search as SearchIcon } from "lucide-react";
+import { getNavigation, isModuleActive, type Module } from "@/modules/registry";
+import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 import { BrandMark } from "@/components/brand/BrandMark";
 import { StatusDot } from "@/components/mesh/StatusDot";
 import { ShortcutKey } from "@/components/ShortcutKey";
@@ -47,84 +27,6 @@ import type {
   SearchResponse,
   SearchSshTarget,
 } from "@/lib/types";
-
-/* --------------------------------------------------------------------------
- * Nav data — same shape used previously; per-item href + active match logic
- * is wired below. Icons map to lucide-react components (replacement for the
- * design'\''s <Icon name="..." /> primitive).
- * -------------------------------------------------------------------------- */
-
-interface NavItem {
-  href: string;
-  label: string;
-  icon: LucideIcon;
-  exact?: boolean;
-  badgeKind?: "alerts" | "agents" | "devices";
-}
-
-interface NavGroup {
-  key: string;
-  label: string;
-  items: NavItem[];
-}
-
-export const navGroups: NavGroup[] = [
-  {
-    key: "overview",
-    label: "Overview",
-    items: [
-      { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, exact: true },
-      { href: "/alerts", label: "Alerts", icon: Bell, badgeKind: "alerts" },
-      { href: "/audit-log", label: "Audit log", icon: ScrollText },
-    ],
-  },
-  {
-    key: "network",
-    label: "Network",
-    items: [
-      { href: "/devices", label: "Devices", icon: MonitorSmartphone, badgeKind: "devices" },
-      { href: "/assets", label: "Assets", icon: Box },
-      { href: "/topology", label: "Topology", icon: Network },
-      { href: "/qos", label: "QoS", icon: Gauge },
-      { href: "/nat", label: "NAT", icon: ArrowRightLeft },
-      { href: "/traffic", label: "Traffic", icon: Activity },
-    ],
-  },
-  {
-    key: "services",
-    label: "Services",
-    items: [
-      { href: "/router", label: "Router", icon: Router },
-      { href: "/dns-logs", label: "DNS", icon: Globe },
-      { href: "/dns-queries", label: "DNS queries", icon: SearchIcon },
-      { href: "/certificates", label: "Certificates", icon: Shield },
-      { href: "/caddy", label: "Caddy", icon: Server },
-      { href: "/vpn-status", label: "VPN status", icon: Shield },
-      { href: "/cloudflare-tunnel", label: "Cloudflare tunnel", icon: Cloud },
-      { href: "/services", label: "Services", icon: Share2 },
-    ],
-  },
-  {
-    key: "fleet",
-    label: "Fleet",
-    items: [
-      { href: "/agents", label: "Agents", icon: Cpu, badgeKind: "agents" },
-      { href: "/ssh-hosts", label: "SSH hosts", icon: Workflow },
-    ],
-  },
-];
-
-export const utilityNavItems: NavItem[] = [{
-  href: "/settings",
-  label: "Settings",
-  icon: SettingsIcon,
-}];
-
-export function isNavItemActive(pathname: string, item: NavItem): boolean {
-  if (!pathname) return false;
-  if (item.exact) return pathname === item.href || pathname === `${item.href}/`;
-  return pathname === item.href || pathname.startsWith(`${item.href}/`);
-}
 
 /* --------------------------------------------------------------------------
  * Server-version polling — drives the user-pill `core · {uptime}` line.
@@ -173,19 +75,6 @@ export function formatUptime(seconds: number | null): string {
   return `${m}m`;
 }
 
-/* --------------------------------------------------------------------------
- * Group collapse state (carried over from prior implementation; mesh nav
- * groups stay expanded by default but allow click-to-toggle).
- * -------------------------------------------------------------------------- */
-
-export function useGroupCollapse(groups: NavGroup[], _pathname: string) {
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const toggle = useCallback((key: string) => {
-    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
-  return { collapsed, toggle, allGroups: groups };
-}
-
 /* ==========================================================================
  * Sidebar — literal port of shell.jsx `function Sidebar(...)` (lines 42-147).
  * Conflict-resolved tokens:
@@ -199,6 +88,8 @@ export function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const wsConnected = useWsConnected();
   const serverStatus = useServerStatus();
+  const { data } = useModuleConfiguration();
+  const groups = getNavigation(data);
   const W = collapsed ? 56 : 224;
 
   return (
@@ -208,14 +99,12 @@ export function Sidebar() {
         flex: `0 0 ${W}px`,
         background: "var(--surface-1)",
         borderRight: "1px solid rgba(96,144,212,0.20)",
-        display: "flex",
-        flexDirection: "column",
         height: "100%",
         transition: "width var(--motion)",
         position: "relative",
         overflow: "hidden",
       }}
-      className="hidden md:flex"
+      className="hidden flex-col md:flex"
     >
       {/* Mesh direction decorative vertical rail (shell.jsx 58-63) */}
       {!collapsed && (
@@ -304,12 +193,13 @@ export function Sidebar() {
 
       {/* Nav groups (shell.jsx 103-122) */}
       <nav
+        aria-label="Main navigation"
         className="no-scrollbar"
         style={{ flex: 1, overflowY: "auto", padding: "6px 8px 12px" }}
       >
-        {navGroups.map((group) => (
+        {groups.map((group) => (
           <div key={group.key} style={{ marginBottom: 14 }}>
-            {!collapsed && (
+            {!collapsed && group.key !== "settings" && (
               <div
                 style={{
                   padding: "8px 6px 4px",
@@ -325,26 +215,15 @@ export function Sidebar() {
             <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
               {group.items.map((item) => (
                 <NavItemLink
-                  key={item.href}
+                  key={item.route}
                   item={item}
                   collapsed={collapsed}
-                  active={isNavItemActive(pathname, item)}
+                  active={isModuleActive(pathname, item)}
                 />
               ))}
             </div>
           </div>
         ))}
-        {/* Utility nav — pinned after groups, shared with mobile sidebar */}
-        <div style={{ marginTop: 8 }}>
-          {utilityNavItems.map((item) => (
-            <NavItemLink
-              key={item.href}
-              item={item}
-              collapsed={collapsed}
-              active={isNavItemActive(pathname, item)}
-            />
-          ))}
-        </div>
       </nav>
 
       {/* Footer — user + server health (shell.jsx 124-145) */}
@@ -457,16 +336,17 @@ function NavItemLink({
   collapsed,
   active,
 }: {
-  item: NavItem;
+  item: Module;
   collapsed: boolean;
   active: boolean;
 }) {
   const IconComp = item.icon;
   return (
     <Link
-      href={item.href}
-      aria-label={collapsed ? item.label : undefined}
-      title={collapsed ? item.label : undefined}
+      href={item.route}
+      aria-current={active ? "page" : undefined}
+      aria-label={collapsed ? item.title : undefined}
+      title={collapsed ? item.title : undefined}
       style={{
         position: "relative",
         display: "flex",
@@ -515,7 +395,7 @@ function NavItemLink({
             textOverflow: "ellipsis",
           }}
         >
-          {item.label}
+          {item.title}
         </span>
       )}
     </Link>

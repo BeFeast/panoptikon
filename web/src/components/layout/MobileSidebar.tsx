@@ -5,13 +5,9 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ChevronDown, Menu } from "lucide-react";
 import { cn } from "@/lib/utils";
-import {
-  isNavItemActive,
-  navGroups,
-  useGroupCollapse,
-  useServerStatus,
-  utilityNavItems,
-} from "./Sidebar";
+import { formatUptime, useServerStatus } from "./Sidebar";
+import { getNavigation, isModuleActive } from "@/modules/registry";
+import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 import { StatusDot } from "@/components/mesh/StatusDot";
 import {
   Sheet,
@@ -21,25 +17,14 @@ import {
 import { useWsConnected } from "@/components/providers/WebSocketProvider";
 import { BrandMark } from "@/components/brand/BrandMark";
 
-function formatUptime(seconds: number | null): string {
-  if (seconds == null || seconds < 0) return "—";
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return `${minutes}m`;
-}
-
 export function MobileSidebar() {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const wsConnected = useWsConnected();
   const serverStatus = useServerStatus();
-  const { collapsed: groupCollapsed, toggle: toggleGroup } = useGroupCollapse(
-    navGroups,
-    pathname,
-  );
+  const { data } = useModuleConfiguration();
+  const groups = getNavigation(data);
+  const [groupCollapsed, setGroupCollapsed] = useState<Record<string, boolean>>({});
 
   return (
     <>
@@ -66,23 +51,23 @@ export function MobileSidebar() {
           </div>
 
           {/* Navigation */}
-          <nav className="flex-1 overflow-y-auto p-2">
-            {navGroups.map((group) => {
+          <nav aria-label="Main navigation" className="flex-1 overflow-y-auto p-2">
+            {groups.map((group) => {
               const isCollapsed = groupCollapsed[group.key] ?? false;
               const hasActive = group.items.some((i) =>
-                isNavItemActive(pathname, i),
+                isModuleActive(pathname, i),
               );
 
               return (
                 <div key={group.key} className="mb-1">
-                  <div
+                  {group.key !== "settings" && <div
                     className={cn(
                       "flex w-full items-center gap-1 px-3 py-1.5",
                       group.key !== "network" && "mt-3 border-t border-dotted border-mesh-border-strong pt-2",
                     )}
                   >
                     <button
-                      onClick={() => toggleGroup(group.key)}
+                      onClick={() => setGroupCollapsed((state) => ({ ...state, [group.key]: !isCollapsed }))}
                       className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors text-mesh-text-mute hover:bg-mesh-surface-2/55 hover:text-mesh-text"
                       aria-label={`${isCollapsed ? "Expand" : "Collapse"} ${group.label}`}
                       aria-expanded={!isCollapsed}
@@ -102,7 +87,7 @@ export function MobileSidebar() {
                     >
                       {group.label}
                     </span>
-                  </div>
+                  </div>}
                   <div
                     className={cn(
                       "grid transition-all duration-200",
@@ -113,13 +98,14 @@ export function MobileSidebar() {
                   >
                     <div className="overflow-hidden">
                       {group.items.map((item) => {
-                        const active = isNavItemActive(pathname, item);
+                        const active = isModuleActive(pathname, item);
                         const Icon = item.icon;
 
                         return (
                           <Link
-                            key={item.href}
-                            href={item.href}
+                            key={item.route}
+                            href={item.route}
+                            aria-current={active ? "page" : undefined}
                             onClick={() => setOpen(false)}
                             className={cn(
                               "group/nav relative flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150",
@@ -132,7 +118,7 @@ export function MobileSidebar() {
                               <span className="absolute left-0 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-full bg-mesh-accent" />
                             )}
                             <Icon className="h-[18px] w-[18px] shrink-0 transition-transform duration-150 group-hover/nav:scale-105" />
-                            <span>{item.label}</span>
+                            <span>{item.title}</span>
                           </Link>
                         );
                       })}
@@ -142,33 +128,6 @@ export function MobileSidebar() {
               );
             })}
 
-            {/* Utility nav — pinned after groups */}
-            <div className="mt-1 border-t border-mesh-border pt-1">
-              {utilityNavItems.map((item) => {
-                const active = isNavItemActive(pathname, item);
-                const Icon = item.icon;
-
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    onClick={() => setOpen(false)}
-                    className={cn(
-                      "group/nav relative flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150",
-                      active
-                        ? "bg-mesh-accent/10 text-mesh-accent"
-                        : "text-mesh-text-dim hover:bg-mesh-surface-2/55 hover:text-white",
-                    )}
-                  >
-                    {active && (
-                      <span className="absolute left-0 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-full bg-mesh-accent" />
-                    )}
-                    <Icon className="h-[18px] w-[18px] shrink-0 transition-transform duration-150 group-hover/nav:scale-105" />
-                    <span>{item.label}</span>
-                  </Link>
-                );
-              })}
-            </div>
           </nav>
 
           {/* Footer — user pill (per shell.jsx 122-144). */}

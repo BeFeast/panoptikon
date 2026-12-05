@@ -112,7 +112,7 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         ),
         file("etc/chrony/conf.d/panoptikon.conf", 0o644, chrony(state)),
         file("etc/sysctl.d/90-panoptikon-gw.conf", 0o644, sysctl(state)),
-        file(TMPFILES_PATH.trim_start_matches('/'), 0o644, tmpfiles()),
+        file(TMPFILES_PATH.trim_start_matches('/'), 0o644, tmpfiles(state)),
         file(
             "etc/systemd/resolved.conf.d/panoptikon.conf",
             0o644,
@@ -168,7 +168,7 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         ));
         files.push(file(
             WAN_MONITOR_CONF.trim_start_matches('/'),
-            0o644,
+            0o600,
             wan_monitor_conf(state),
         ));
         files.push(file(
@@ -191,7 +191,7 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
         ));
         files.push(file(
             LAN_MONITOR_CONF.trim_start_matches('/'),
-            0o644,
+            0o600,
             lan_monitor_conf(state, m),
         ));
         files.push(file(
@@ -205,6 +205,16 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
             timer,
         ));
     }
+    files.push(file(
+        "etc/ppp/ip-up.d/40-panoptikon-wan-up",
+        0o755,
+        wan_up_hook(state, true),
+    ));
+    files.push(file(
+        "etc/ppp/ip-down.d/40-panoptikon-wan-up",
+        0o755,
+        wan_up_hook(state, false),
+    ));
     if !state.ddns.is_empty() {
         files.push(file("etc/ppp/ip-up.d/50-ddns", 0o755, ddns_hook(state)));
         files.push(file(
@@ -239,6 +249,28 @@ pub fn render(base: &DesiredState, overlay: Option<&Overlay>) -> Result<Vec<Rend
                 "# {HEADER}\n# Template for {DDNS_TOKEN_PATH} (mode 0600). Filled at deploy time.\n{}\n",
                 placeholder(&state.ddns[0].token_ref)
             ),
+        ));
+    }
+    if let Some(api) = state.api() {
+        files.push(file(
+            "etc/sysusers.d/panoptikon-gw.conf",
+            0o644,
+            api_sysusers(),
+        ));
+        files.push(file(
+            &format!("etc/systemd/system/{API_UNIT}"),
+            0o644,
+            api_service(state, api),
+        ));
+        files.push(file(
+            &format!("etc/systemd/system/{PRIV_SOCKET_UNIT}"),
+            0o644,
+            priv_socket(),
+        ));
+        files.push(file(
+            "etc/systemd/system/panoptikon-gw-priv@.service",
+            0o644,
+            priv_service(),
         ));
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -429,6 +461,12 @@ fn nft_l4(p: Protocol) -> &'static str {
     }
 }
 
+/// Rate-limited log of what the policy is about to drop from the WAN
+/// (kernel log, `journalctl -k -g pgw-drop`).
+pub const LOG_DROP_PREFIX: &str = "pgw-drop ";
+const LOG_DROP: &str =
+    "limit rate 10/second burst 20 packets log prefix \"pgw-drop \" level info comment \"log WAN drops\"";
+
 fn nftables(s: &DesiredState) -> String {
     let wan = &s.wan.ppp_ifname;
     let ifs = s.interfaces();
@@ -464,6 +502,19 @@ fn nftables(s: &DesiredState) -> String {
         o,
         "\t\tiifname \"{lan}\" ip protocol icmp accept comment \"LAN: ICMP\""
     );
+    if let Some(api) = s.api() {
+        let ips: Vec<String> = api.controller_ips.iter().map(|i| i.to_string()).collect();
+        let _ = writeln!(
+            o,
+            "\t\tiifname \"{lan}\" ip saddr {{ {} }} ip daddr {} tcp dport {} accept comment \"Panoptikon Controller: gateway API\"",
+            ips.join(", "),
+            api.listen_addr(&s.lan),
+            api.port
+        );
+    }
+    if s.firewall.log_drops {
+        let _ = writeln!(o, "\t\tiifname \"{wan}\" {LOG_DROP}");
+    }
     let _ = writeln!(
         o,
         "\t\tiifname \"{wan}\" drop comment \"WAN: nothing is served\""
@@ -514,6 +565,9 @@ fn nftables(s: &DesiredState) -> String {
         o,
         "\t\tiifname \"{wan}\" oifname \"{lan}\" ct status dnat accept comment \"port forwards only\""
     );
+    if s.firewall.log_drops {
+        let _ = writeln!(o, "\t\tiifname \"{wan}\" {LOG_DROP}");
+    }
     o.push_str("\t}\n");
     o.push_str("}\n\n");
 
@@ -745,6 +799,18 @@ fn unbound(s: &DesiredState) -> String {
             for ip in &h.ips {
                 let _ = writeln!(o, "\tlocal-data: \"{an}. {} {ip}\"", rr_type(ip));
             }
+        }
+    }
+    if !d.zones.is_empty() {
+        o.push_str("\n\t# Local zones (redirect, carve-out, single name)\n");
+    }
+    for z in &d.zones {
+        if let Some(desc) = &z.description {
+            let _ = writeln!(o, "\t# {}: {}", z.name, clean(desc));
+        }
+        let _ = writeln!(o, "\tlocal-zone: \"{}.\" {}", z.name, z.kind.unbound_type());
+        for ip in &z.ips {
+            let _ = writeln!(o, "\tlocal-data: \"{}. A {ip}\"", z.name);
         }
     }
     o.push('\n');
@@ -1070,6 +1136,26 @@ exit 0
 // ---------------------------------------------------------------- DDNS
 
 /// pppd ip-up hook: hand the update to systemd so pppd is never blocked.
+/// When the current PPP session came up (epoch seconds), for the API's
+/// `wan.connected_since`. On tmpfs: gone after a reboot.
+pub const WAN_UP_STAMP: &str = "/run/panoptikon-gw/wan-up";
+
+/// ip-up writes the session start, ip-down removes it.
+fn wan_up_hook(s: &DesiredState, up: bool) -> String {
+    let wan = &s.wan.ppp_ifname;
+    let body = if up {
+        format!(
+            "mkdir -p -m 0755 /run/panoptikon-gw\ntmp=$(mktemp /run/panoptikon-gw/.wan-up.XXXXXX) || exit 0\ndate +%s > \"$tmp\" && chmod 0644 \"$tmp\" && mv -f \"$tmp\" {WAN_UP_STAMP}\n"
+        )
+    } else {
+        format!("rm -f {WAN_UP_STAMP}\n")
+    };
+    format!(
+        "#!/bin/sh\n# {HEADER}\n# Run by pppd ({}): session start time of {wan} for Panoptikon.\n[ \"${{PPP_IFACE:-}}\" = \"{wan}\" ] || exit 0\n{body}exit 0\n",
+        if up { "ip-up" } else { "ip-down" }
+    )
+}
+
 fn ddns_hook(s: &DesiredState) -> String {
     format!(
         "#!/bin/sh\n# {HEADER}\n# Run by pppd (ip-up) when a link comes up: queue a DDNS update for {wan}.\n[ \"${{PPP_IFACE:-}}\" = \"{wan}\" ] || exit 0\nsystemctl start --no-block panoptikon-gw-ddns.service || logger -t panoptikon-ddns -- \"could not queue DDNS update\"\nexit 0\n",
@@ -1411,7 +1497,10 @@ mv -f "$tmp" "$STATE_FILE"
 if [ "$old" != "$new" ]; then
 	log "WAN $old -> $new (loss ${loss}% rtt ${rtt}ms; failed: ${failed:-none})"
 	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
-		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" ||
+		# The command may carry a credential (e.g. a webhook token); its output
+		# never reaches this unit's journal, which the gateway API can read.
+		timeout 30 sh -c "$ALERT_CMD" wan-monitor "$old" "$new" "$loss" "$rtt" "$failed" \
+			</dev/null >/dev/null 2>&1 ||
 			log "alert command failed"
 	fi
 fi
@@ -1597,7 +1686,7 @@ if [ "$old" != "$new" ]; then
 	fi
 	log "$msg"
 	if [ -n "$ALERT_CMD" ] && ! { [ "$old" = unknown ] && [ "$new" = up ]; }; then
-		timeout 30 sh -c "$ALERT_CMD" lan-monitor "$old" "$new" "$loss" "$rtt" "$failed" "$msg" ||
+		timeout 30 sh -c "$ALERT_CMD" lan-monitor "$old" "$new" "$loss" "$rtt" "$failed" "$msg" >/dev/null 2>&1 ||
 			log "alert command failed"
 	fi
 fi
@@ -1637,10 +1726,17 @@ fn nftables_dropin() -> String {
 
 /// Directories that must exist before the daemons start (created at boot by
 /// systemd-tmpfiles-setup.service; `apply` runs systemd-tmpfiles too).
-fn tmpfiles() -> String {
-    format!(
+fn tmpfiles(s: &DesiredState) -> String {
+    let mut o = format!(
         "# {HEADER}\n# unbound includes {DHCP_DYNAMIC_DIR}/*.conf and fails to start if the directory\n# is missing. Written by dhcp-event (root), read by unbound.\nd {DHCP_DYNAMIC_DIR} 0755 root root -\n# WAN monitor state, apply generations and state for Panoptikon.\nd /var/lib/panoptikon-gw 0755 root root -\n"
-    )
+    );
+    if s.api().is_some() {
+        let _ = write!(
+            o,
+            "# Desired-state generations: written by the root helper, read by the API.\nd {STORE_DIR} 0750 root {API_USER} -\n"
+        );
+    }
+    o
 }
 
 /// Units the deploy step must enable (also listed in MANIFEST.json).
@@ -1665,8 +1761,67 @@ pub fn units_to_enable(s: &DesiredState) -> Vec<String> {
     if lan_monitor(s).is_some() {
         u.push("panoptikon-gw-lan-monitor.timer".into());
     }
+    if s.api().is_some() {
+        u.push(API_UNIT.into());
+        u.push(PRIV_SOCKET_UNIT.into());
+    }
     u.sort();
     u
+}
+
+// ---------------------------------------------------------------- management API
+
+/// Where the installed binary lives on the gateway.
+pub const GW_BINARY: &str = "/usr/local/sbin/panoptikon-gw";
+/// System user of the unprivileged API server.
+pub const API_USER: &str = "panoptikon-gw-api";
+pub const API_UNIT: &str = "panoptikon-gw-api.service";
+pub const PRIV_SOCKET_UNIT: &str = "panoptikon-gw-priv.socket";
+/// Socket of the root helper (one process per connection).
+pub const PRIV_SOCKET: &str = "/run/panoptikon-gw/priv.sock";
+/// TLS material of the API server on the gateway (no CA key here).
+pub const API_TLS_DIR: &str = "/etc/panoptikon-gw/api";
+/// Desired-state generations, pending transaction, ETag source.
+pub const STORE_DIR: &str = "/var/lib/panoptikon-gw/store";
+pub const AUDIT_LOG: &str = "/var/lib/panoptikon-gw/audit.jsonl";
+
+fn api_sysusers() -> String {
+    format!(
+        "# {HEADER}\n# Unprivileged user of panoptikon-gw serve (mTLS API).\nu {API_USER} - \"Panoptikon gateway API\" /nonexistent /usr/sbin/nologin\n"
+    )
+}
+
+/// The API server: unprivileged, no capabilities, network-facing. Every
+/// privileged action goes to the root helper over a group-restricted socket.
+fn api_service(s: &DesiredState, api: &ManagementApi) -> String {
+    let mut args = format!(
+        "serve --listen {}:{} --tls-dir {API_TLS_DIR} --priv-socket {PRIV_SOCKET}",
+        api.listen_addr(&s.lan),
+        api.port
+    );
+    for cn in &api.allowed_client_cns {
+        let _ = write!(args, " --allow-cn {cn}");
+    }
+    format!(
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway management API (mTLS)\nWants=network-online.target\nAfter=network-online.target {PRIV_SOCKET_UNIT} nftables.service\nRequires={PRIV_SOCKET_UNIT}\nBindsTo=nftables.service\n\n[Service]\nType=simple\nUser={API_USER}\nGroup={API_USER}\nExecStart={GW_BINARY} {args}\nRestart=on-failure\nRestartSec=5\n# Hardening: no privileges at all; writes go through the helper.\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nProtectClock=yes\nProtectHostname=yes\nRestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK\nRestrictNamespaces=yes\nRestrictRealtime=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\nSystemCallArchitectures=native\nSystemCallFilter=@system-service\nSystemCallErrorNumber=EPERM\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n"
+    )
+}
+
+fn priv_socket() -> String {
+    format!(
+        "# {HEADER}\n# Root helper of the gateway API: only the API user's group may connect.\n[Unit]\nDescription=Panoptikon gateway privileged helper socket\n\n[Socket]\nListenStream={PRIV_SOCKET}\nSocketUser=root\nSocketGroup={API_USER}\nSocketMode=0660\nDirectoryMode=0755\nAccept=yes\nMaxConnections=8\n\n[Install]\nWantedBy=sockets.target\n"
+    )
+}
+
+/// One root process per connection: reads one JSON request, re-validates
+/// it (allow-listed operations, protected fields, full state validation)
+/// and answers. Needs root for apply (files in /etc, nft, systemctl,
+/// systemd-run); the sandbox keeps /usr (except the rendered scripts),
+/// /home and /boot read-only.
+fn priv_service() -> String {
+    format!(
+        "# {HEADER}\n[Unit]\nDescription=Panoptikon gateway privileged helper (one request)\n# A failed instance (client gone mid-request) is unloaded, not left failed.\nCollectMode=inactive-or-failed\n\n[Service]\nType=oneshot\nExecStart={GW_BINARY} _priv\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nTimeoutStartSec=15min\nProtectSystem=yes\nReadWritePaths=-/usr/local/lib/panoptikon-gw\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nNoNewPrivileges=yes\nRestrictNamespaces=yes\nRestrictRealtime=yes\nLockPersonality=yes\nSystemCallArchitectures=native\nUMask=0022\n"
+    )
 }
 
 // ---------------------------------------------------------------- resolver

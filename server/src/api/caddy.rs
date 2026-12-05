@@ -40,6 +40,8 @@ pub struct CaddyProxyHost {
     pub upstream_tls_insecure: bool,
     pub upstream_sni: Option<String>,
     pub upstream_host_header: Option<String>,
+    pub upstream_read_timeout_ms: Option<i64>,
+    pub upstream_write_timeout_ms: Option<i64>,
     pub fallback_upstream: Option<String>,
     pub fallback_host_header: Option<String>,
     pub request_headers: BTreeMap<String, String>,
@@ -85,7 +87,7 @@ fn empty_object() -> Value {
 /// Request body for creating / updating a proxy host. Every v2 field has a
 /// default, so a v1 body (domain, forward_*, tls_enabled) is still accepted.
 /// `PUT` replaces the whole definition.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CaddyProxyHostRequest {
     pub domain: String,
     #[serde(default)]
@@ -114,6 +116,10 @@ pub struct CaddyProxyHostRequest {
     pub upstream_sni: Option<String>,
     #[serde(default)]
     pub upstream_host_header: Option<String>,
+    #[serde(default)]
+    pub upstream_read_timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub upstream_write_timeout_ms: Option<i64>,
     #[serde(default)]
     pub fallback_upstream: Option<String>,
     #[serde(default)]
@@ -162,7 +168,7 @@ pub struct ToggleRequest {
 pub(crate) const HOST_COLUMNS: &str =
     "id, domain, forward_host, forward_port, forward_scheme, enabled, \
     tls_enabled, kind, aliases, path_routes, force_https, hsts, hsts_subdomains, \
-    upstream_tls_insecure, upstream_sni, upstream_host_header, fallback_upstream, \
+    upstream_tls_insecure, upstream_sni, upstream_host_header, upstream_read_timeout_ms, upstream_write_timeout_ms, fallback_upstream, \
     fallback_host_header, request_headers, request_headers_delete, extra_headers, \
     response_headers_delete, max_body_bytes, flush_immediately, block_exploits, access_list_id, \
     redirect_to, redirect_code, redirect_preserve_path, custom_routes, tags, notes, source, \
@@ -196,6 +202,8 @@ pub(crate) fn host_from_row(r: &sqlx::sqlite::SqliteRow) -> CaddyProxyHost {
         upstream_tls_insecure: b("upstream_tls_insecure"),
         upstream_sni: opt_str(r.get("upstream_sni")),
         upstream_host_header: opt_str(r.get("upstream_host_header")),
+        upstream_read_timeout_ms: r.get("upstream_read_timeout_ms"),
+        upstream_write_timeout_ms: r.get("upstream_write_timeout_ms"),
         fallback_upstream: opt_str(r.get("fallback_upstream")),
         fallback_host_header: opt_str(r.get("fallback_host_header")),
         request_headers: json_col(r.get("request_headers")),
@@ -246,6 +254,8 @@ pub(crate) fn to_generator_row(
         upstream_tls_insecure: h.upstream_tls_insecure,
         upstream_sni: h.upstream_sni.clone().unwrap_or_default(),
         upstream_host_header: h.upstream_host_header.clone().unwrap_or_default(),
+        upstream_read_timeout_ms: h.upstream_read_timeout_ms,
+        upstream_write_timeout_ms: h.upstream_write_timeout_ms,
         fallback_upstream: h.fallback_upstream.clone().unwrap_or_default(),
         fallback_host_header: h.fallback_host_header.clone().unwrap_or_default(),
         request_headers: h.request_headers.clone(),
@@ -321,7 +331,10 @@ pub(crate) async fn load_generator_rows(state: &AppState) -> Result<Vec<ProxyHos
     Ok(hosts.iter().map(|h| to_generator_row(h, &acls)).collect())
 }
 
-async fn fetch_host_by_id(state: &AppState, id: &str) -> Result<CaddyProxyHost, AppError> {
+pub(crate) async fn fetch_host_by_id(
+    state: &AppState,
+    id: &str,
+) -> Result<CaddyProxyHost, AppError> {
     let row = sqlx::query(&format!(
         "SELECT {HOST_COLUMNS} FROM caddy_proxy_hosts WHERE id = ?"
     ))
@@ -459,6 +472,8 @@ async fn validate(
         upstream_tls_insecure: body.upstream_tls_insecure,
         upstream_sni: trimmed(&body.upstream_sni).unwrap_or_default(),
         upstream_host_header: trimmed(&body.upstream_host_header).unwrap_or_default(),
+        upstream_read_timeout_ms: body.upstream_read_timeout_ms,
+        upstream_write_timeout_ms: body.upstream_write_timeout_ms,
         fallback_upstream: trimmed(&body.fallback_upstream).unwrap_or_default(),
         fallback_host_header: trimmed(&body.fallback_host_header).unwrap_or_default(),
         request_headers: request_headers.clone(),
@@ -601,6 +616,8 @@ fn bind_body<'q>(
         .bind(body.upstream_tls_insecure as i64)
         .bind(trimmed(&body.upstream_sni))
         .bind(trimmed(&body.upstream_host_header))
+        .bind(body.upstream_read_timeout_ms)
+        .bind(body.upstream_write_timeout_ms)
         .bind(trimmed(&body.fallback_upstream))
         .bind(trimmed(&body.fallback_host_header))
         .bind(to_json(&n.request_headers))
@@ -634,6 +651,8 @@ const WRITE_COLUMNS: &[&str] = &[
     "upstream_tls_insecure",
     "upstream_sni",
     "upstream_host_header",
+    "upstream_read_timeout_ms",
+    "upstream_write_timeout_ms",
     "fallback_upstream",
     "fallback_host_header",
     "request_headers",
@@ -652,22 +671,25 @@ const WRITE_COLUMNS: &[&str] = &[
     "notes",
 ];
 
-/// POST /api/v1/caddy/proxy-hosts — create a new proxy host.
-pub async fn create(
-    State(state): State<AppState>,
-    Json(body): Json<CaddyProxyHostRequest>,
-) -> Result<(StatusCode, Json<CaddyProxyHost>), AppError> {
-    let n = validate(&state, &body, None).await?;
+/// Insert a new proxy host. `push` = load the new config into Caddy right
+/// away (direct mode); the change workflow pushes once itself.
+pub(crate) async fn create_host(
+    state: &AppState,
+    body: &CaddyProxyHostRequest,
+    push: bool,
+    actor: &str,
+) -> Result<CaddyProxyHost, AppError> {
+    let n = validate(state, body, None).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let mut candidate = n.row.clone();
     candidate.id = id.clone();
-    super::caddy_admin::check_host_generates(&state, None, Some(candidate)).await?;
+    super::caddy_admin::check_host_generates(state, None, Some(candidate)).await?;
     let placeholders = vec!["?"; WRITE_COLUMNS.len()].join(", ");
     let sql = format!(
         "INSERT INTO caddy_proxy_hosts (id, {}) VALUES (?, {placeholders})",
         WRITE_COLUMNS.join(", ")
     );
-    bind_body(sqlx::query(&sql).bind(&id), &body, &n)
+    bind_body(sqlx::query(&sql).bind(&id), body, &n)
         .execute(&state.db)
         .await
         .map_err(|e| {
@@ -676,25 +698,36 @@ pub async fn create(
         })?;
 
     // New rows are enabled (migration 020 default), so the served set changed.
-    push_after_mutation(&state).await;
-    super::caddy_history::record(&state, &id, "create", None).await;
+    if push {
+        push_after_mutation(state).await;
+    }
+    super::caddy_history::record_as(state, &id, "create", None, actor).await;
+    fetch_host_by_id(state, &id).await
+}
 
-    let host = fetch_host_by_id(&state, &id).await?;
+/// POST /api/v1/caddy/proxy-hosts — create a new proxy host.
+pub async fn create(
+    State(state): State<AppState>,
+    Json(body): Json<CaddyProxyHostRequest>,
+) -> Result<(StatusCode, Json<CaddyProxyHost>), AppError> {
+    let host = create_host(&state, &body, true, "operator").await?;
     Ok((StatusCode::CREATED, Json(host)))
 }
 
-/// PUT /api/v1/caddy/proxy-hosts/{id} — replace a proxy host definition.
-pub async fn update(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<CaddyProxyHostRequest>,
-) -> Result<Json<CaddyProxyHost>, AppError> {
-    let before = fetch_host_by_id(&state, &id).await?;
-    let n = validate(&state, &body, Some(&id)).await?;
+/// Replace a proxy host definition (see `create_host` for `push`).
+pub(crate) async fn update_host(
+    state: &AppState,
+    id: &str,
+    body: &CaddyProxyHostRequest,
+    push: bool,
+    actor: &str,
+) -> Result<CaddyProxyHost, AppError> {
+    let before = fetch_host_by_id(state, id).await?;
+    let n = validate(state, body, Some(id)).await?;
     if before.enabled {
         let mut candidate = n.row.clone();
-        candidate.id = id.clone();
-        super::caddy_admin::check_host_generates(&state, Some(&id), Some(candidate)).await?;
+        candidate.id = id.to_string();
+        super::caddy_admin::check_host_generates(state, Some(id), Some(candidate)).await?;
     }
     let sets = WRITE_COLUMNS
         .iter()
@@ -714,8 +747,8 @@ pub async fn update(
     let sql = format!(
         "UPDATE caddy_proxy_hosts SET {sets}{review}, updated_at = datetime('now') WHERE id = ?"
     );
-    bind_body(sqlx::query(&sql), &body, &n)
-        .bind(&id)
+    bind_body(sqlx::query(&sql), body, &n)
+        .bind(id)
         .execute(&state.db)
         .await
         .map_err(|e| {
@@ -724,22 +757,34 @@ pub async fn update(
         })?;
 
     // Editing a disabled row changes nothing Caddy serves: no push.
-    if before.enabled {
-        push_after_mutation(&state).await;
+    if push && before.enabled {
+        push_after_mutation(state).await;
     }
-    super::caddy_history::record(&state, &id, "update", Some(&before)).await;
-
-    fetch_host_by_id(&state, &id).await.map(Json)
+    super::caddy_history::record_as(state, id, "update", Some(&before), actor).await;
+    fetch_host_by_id(state, id).await
 }
 
-/// DELETE /api/v1/caddy/proxy-hosts/{id} — delete a proxy host.
-pub async fn delete(
+/// PUT /api/v1/caddy/proxy-hosts/{id} — replace a proxy host definition.
+pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, AppError> {
-    let before = fetch_host_by_id(&state, &id).await?;
+    Json(body): Json<CaddyProxyHostRequest>,
+) -> Result<Json<CaddyProxyHost>, AppError> {
+    update_host(&state, &id, &body, true, "operator")
+        .await
+        .map(Json)
+}
+
+/// Delete a proxy host (see `create_host` for `push`).
+pub(crate) async fn delete_host(
+    state: &AppState,
+    id: &str,
+    push: bool,
+    actor: &str,
+) -> Result<(), AppError> {
+    let before = fetch_host_by_id(state, id).await?;
     let affected = sqlx::query("DELETE FROM caddy_proxy_hosts WHERE id = ?")
-        .bind(&id)
+        .bind(id)
         .execute(&state.db)
         .await
         .map_err(|e| {
@@ -750,10 +795,19 @@ pub async fn delete(
     if affected == 0 {
         return Err(AppError::NotFound);
     }
-    if before.enabled {
-        push_after_mutation(&state).await;
+    if push && before.enabled {
+        push_after_mutation(state).await;
     }
-    super::caddy_history::record(&state, &id, "delete", Some(&before)).await;
+    super::caddy_history::record_as(state, id, "delete", Some(&before), actor).await;
+    Ok(())
+}
+
+/// DELETE /api/v1/caddy/proxy-hosts/{id} — delete a proxy host.
+pub async fn delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    delete_host(&state, &id, true, "operator").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -768,22 +822,24 @@ pub(crate) async fn guard_enable(state: &AppState, source: &str) -> Result<(), A
     Ok(())
 }
 
-/// POST /api/v1/caddy/proxy-hosts/{id}/toggle — enable/disable a proxy host.
-pub async fn toggle(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<ToggleRequest>,
-) -> Result<Json<CaddyProxyHost>, AppError> {
-    let (was_enabled, source) = row_enabled(&state, &id).await?.ok_or(AppError::NotFound)?;
-    let before = fetch_host_by_id(&state, &id).await?;
-    if body.enabled && !was_enabled {
-        guard_enable(&state, &source).await?;
-        let acls = load_access_lists(&state)
+/// Enable or disable a proxy host (see `create_host` for `push`).
+pub(crate) async fn toggle_host(
+    state: &AppState,
+    id: &str,
+    enabled: bool,
+    push: bool,
+    actor: &str,
+) -> Result<CaddyProxyHost, AppError> {
+    let (was_enabled, source) = row_enabled(state, id).await?.ok_or(AppError::NotFound)?;
+    let before = fetch_host_by_id(state, id).await?;
+    if enabled && !was_enabled {
+        guard_enable(state, &source).await?;
+        let acls = load_access_lists(state)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         super::caddy_admin::check_host_generates(
-            &state,
-            Some(&id),
+            state,
+            Some(id),
             Some(to_generator_row(&before, &acls)),
         )
         .await?;
@@ -791,25 +847,39 @@ pub async fn toggle(
     sqlx::query(
         "UPDATE caddy_proxy_hosts SET enabled = ?, updated_at = datetime('now') WHERE id = ?",
     )
-    .bind(body.enabled as i64)
-    .bind(&id)
+    .bind(enabled as i64)
+    .bind(id)
     .execute(&state.db)
     .await
     .map_err(|e| {
         error!("Failed to toggle caddy proxy host: {e}");
         AppError::Internal(e.to_string())
     })?;
-    if body.enabled != was_enabled {
-        push_after_mutation(&state).await;
-        super::caddy_history::record(
-            &state,
-            &id,
-            if body.enabled { "enable" } else { "disable" },
+    if enabled != was_enabled {
+        if push {
+            push_after_mutation(state).await;
+        }
+        super::caddy_history::record_as(
+            state,
+            id,
+            if enabled { "enable" } else { "disable" },
             Some(&before),
+            actor,
         )
         .await;
     }
-    fetch_host_by_id(&state, &id).await.map(Json)
+    fetch_host_by_id(state, id).await
+}
+
+/// POST /api/v1/caddy/proxy-hosts/{id}/toggle — enable/disable a proxy host.
+pub async fn toggle(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ToggleRequest>,
+) -> Result<Json<CaddyProxyHost>, AppError> {
+    toggle_host(&state, &id, body.enabled, true, "operator")
+        .await
+        .map(Json)
 }
 
 // ─── Access lists ───────────────────────────────────────────

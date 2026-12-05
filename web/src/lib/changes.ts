@@ -1,0 +1,234 @@
+/**
+ * Change workflow shared by every module (Ingress now; DNS / Gateway next).
+ *
+ * A change is applied immediately and stays `pending` until Confirm. The
+ * server rolls it back when it is not confirmed before `deadline`
+ * (Ingress: 2 min) or when the controller restarts. One pending change at a
+ * time across all modules.
+ *
+ * Server API:
+ *   GET  /api/v1/changes?module=&host_id=&limit=   feed, newest first
+ *   GET  /api/v1/changes/pending                   { change | null, server_time }
+ *   GET  /api/v1/changes/{id}
+ *   POST /api/v1/changes/{id}/confirm
+ *   POST /api/v1/changes/{id}/rollback
+ *   POST /api/v1/ingress/changes                   plan (dry_run) or apply
+ *   GET  /api/v1/ingress/state                     desired / applied / observed
+ */
+import { apiGet, apiPost } from "./api";
+
+export type ChangeStatus = "pending" | "confirmed" | "rolled_back" | "failed";
+export type ChangeStepState = "ok" | "warn" | "failed" | "skipped" | "active";
+export type ChangeResolvedBy = "operator" | "timer" | "restart" | "apply_failed";
+
+export interface ChangeStep {
+  key: string;
+  label: string;
+  state: ChangeStepState;
+  detail?: string;
+}
+
+/** One field of one host (or other object) the change modifies. */
+export interface FieldChange {
+  host: string;
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface Change {
+  id: string;
+  module: string;
+  target: string;
+  op: string;
+  title: string;
+  summary: string;
+  status: ChangeStatus;
+  resolved_by: ChangeResolvedBy | null;
+  result: string;
+  host_ids: string[];
+  steps: ChangeStep[];
+  fields: FieldChange[];
+  /** Unified diff of the target config (Caddy JSON for Ingress). */
+  diff: string;
+  confirm_timeout_secs: number;
+  created_at: string;
+  deadline: string | null;
+  resolved_at: string | null;
+  /** Milliseconds to the deadline when the server answered (pending only). */
+  remaining_ms: number | null;
+  server_time: string;
+}
+
+export interface PendingResponse {
+  change: Change | null;
+  server_time: string;
+}
+
+/** Body of a host create/update: the `/caddy/proxy-hosts` request shape. */
+export type IngressHostInput = Record<string, unknown> & {
+  domain: string;
+  forward_host?: string;
+  forward_port?: number;
+  forward_scheme?: string;
+};
+
+export type IngressOp =
+  | { op: "create"; host: IngressHostInput }
+  | { op: "update"; id: string; host: IngressHostInput }
+  | { op: "delete"; ids: string[] }
+  | { op: "toggle"; ids: string[]; enabled: boolean };
+
+export type IngressChangeRequest = IngressOp & {
+  dry_run?: boolean;
+  /** Automation/tests only (5..600 s); the UI uses the module default. */
+  confirm_timeout_secs?: number;
+};
+
+export interface ChangePlan {
+  title: string;
+  summary: string;
+  host_ids: string[];
+  fields: FieldChange[];
+  diff: string;
+  routes_changed: number;
+  confirm_timeout_secs: number;
+}
+
+export interface IngressChangeResponse {
+  plan: ChangePlan;
+  change: Change | null;
+}
+
+export interface IngressState {
+  status: "in_sync" | "awaiting_confirm" | "drift" | "unmanaged" | "unreachable";
+  desired: { hosts: number; enabled_hosts: number; routes: number; needs_review: number; source: string };
+  applied: {
+    managed: boolean;
+    last_sync_ok: boolean | null;
+    last_sync_at: string | null;
+    last_sync_error: string | null;
+    route_count: number | null;
+  };
+  observed: {
+    reachable: boolean;
+    unchanged: boolean | null;
+    added_hosts: string[];
+    removed_hosts: string[];
+    changed_hosts: string[];
+    error: string | null;
+  };
+  pending: Change | null;
+}
+
+/** Owner decision 2026-12-04: Ingress 2 min, DNS and Gateway 5 min. */
+export const CONFIRM_WINDOW_SECS: Record<string, number> = {
+  ingress: 120,
+  dns: 300,
+  gateway: 300,
+};
+
+export const MODULE_LABELS: Record<string, string> = {
+  ingress: "Ingress",
+  cutover: "LAN cutover",
+  gateway: "Gateway",
+  dns: "DNS",
+};
+
+export function fetchPendingChange(): Promise<PendingResponse> {
+  return apiGet<PendingResponse>("/api/v1/changes/pending", { timeoutMs: 10_000 });
+}
+
+export function fetchChanges(params: { module?: string; hostId?: string; limit?: number } = {}): Promise<Change[]> {
+  const q = new URLSearchParams();
+  if (params.module) q.set("module", params.module);
+  if (params.hostId) q.set("host_id", params.hostId);
+  if (params.limit) q.set("limit", String(params.limit));
+  const qs = q.toString();
+  return apiGet<Change[]>(`/api/v1/changes${qs ? `?${qs}` : ""}`);
+}
+
+export function fetchChange(id: string): Promise<Change> {
+  return apiGet<Change>(`/api/v1/changes/${encodeURIComponent(id)}`);
+}
+
+export function confirmChange(id: string): Promise<Change> {
+  return apiPost<Change>(`/api/v1/changes/${encodeURIComponent(id)}/confirm`);
+}
+
+export function rollbackChange(id: string): Promise<Change> {
+  return apiPost<Change>(`/api/v1/changes/${encodeURIComponent(id)}/rollback`);
+}
+
+/** Dry run: per-field diff and Caddy JSON diff; nothing is written. */
+export function planIngressChange(op: IngressOp): Promise<ChangePlan> {
+  return apiPost<IngressChangeResponse>("/api/v1/ingress/changes", { ...op, dry_run: true }).then(
+    (r) => r.plan,
+  );
+}
+
+/** Apply: the change is live and pending until Confirm. Prefer
+ *  `useChange().apply()`, which also starts tracking it in the banner. */
+export function submitIngressChange(req: IngressChangeRequest): Promise<IngressChangeResponse> {
+  return apiPost<IngressChangeResponse>("/api/v1/ingress/changes", { ...req, dry_run: false });
+}
+
+export function fetchIngressState(): Promise<IngressState> {
+  return apiGet<IngressState>("/api/v1/ingress/state", { timeoutMs: 20_000 });
+}
+
+/** Human label of a field name (`forward_port` → "Upstream port"). */
+export const FIELD_LABELS: Record<string, string> = {
+  domain: "Domain",
+  aliases: "Aliases",
+  forward_scheme: "Upstream scheme",
+  forward_host: "Upstream host",
+  forward_port: "Upstream port",
+  enabled: "Enabled",
+  host: "Host",
+  tls_enabled: "TLS",
+  kind: "Kind",
+  force_https: "HTTP → HTTPS",
+  hsts: "HSTS",
+  hsts_subdomains: "HSTS subdomains",
+  block_exploits: "Block exploits",
+  access_list_id: "Access",
+  upstream_tls_insecure: "Skip upstream TLS verification",
+  upstream_sni: "Upstream SNI",
+  upstream_host_header: "Upstream Host",
+  upstream_read_timeout_ms: "Upstream read timeout, ms",
+  upstream_write_timeout_ms: "Upstream write timeout, ms",
+  max_body_bytes: "Max body, bytes",
+  redirect_to: "Redirect to",
+  redirect_code: "Redirect code",
+  path_routes: "Path routes",
+  request_headers: "Request headers",
+  extra_headers: "Response headers",
+  notes: "Notes",
+  tags: "Tags",
+};
+
+export function fieldLabel(field: string): string {
+  return FIELD_LABELS[field] ?? field.replace(/_/g, " ");
+}
+
+export function formatFieldValue(v: unknown): string {
+  if (v === null || v === undefined) return "—";
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  if (typeof v === "string") return v;
+  if (typeof v === "number") return String(v);
+  return JSON.stringify(v);
+}
+
+export function statusLabel(c: Pick<Change, "status" | "resolved_by">): string {
+  switch (c.status) {
+    case "pending":
+      return "applied, awaiting confirm";
+    case "confirmed":
+      return "confirmed";
+    case "failed":
+      return "failed";
+    case "rolled_back":
+      return c.resolved_by === "operator" ? "rolled back manually" : "rolled back automatically";
+  }
+}

@@ -6,7 +6,7 @@ use axum::http::{header, Method};
 use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post, put},
+    routing::{any, delete, get, patch, post, put},
     Json, Router,
 };
 use sqlx::SqlitePool;
@@ -26,13 +26,16 @@ pub mod assets;
 pub mod audit;
 pub mod auth;
 pub mod caddy;
+pub mod caddy_acl_check;
 pub mod caddy_admin;
 pub mod caddy_certificates;
 pub mod caddy_history;
 pub mod caddy_import;
 pub mod caddy_ops;
+pub mod changes;
 pub mod cloudflare_tunnel;
 pub mod config_backups;
+pub mod cutover;
 pub mod dashboard;
 pub mod ddns;
 pub mod device_resolve;
@@ -43,10 +46,13 @@ pub mod dns_query_log;
 pub mod dns_security;
 pub mod error;
 pub mod export;
+pub mod gateway;
+pub mod ingress;
 pub mod mesh;
 pub mod mesh_manage;
 pub mod metrics;
 pub mod mikrotik;
+mod modules;
 pub mod nat;
 pub mod npm;
 pub mod openvpn;
@@ -94,6 +100,8 @@ pub struct AppState {
     pub caddy_ops: caddy_ops::SharedOps,
     /// Caddy access logs received over UDP.
     pub caddy_logs: crate::caddy_logs::SharedAccessLogs,
+    /// Serialises change-workflow transitions (apply, confirm, rollback).
+    pub change_lock: Arc<tokio::sync::Mutex<()>>,
     /// Long-lived Xiaomi MiWiFi clients, shared with the scanner so that the
     /// router sees one login per token lifetime rather than one per request.
     pub xiaomi_clients: Arc<crate::xiaomi::client::XiaomiClients>,
@@ -104,6 +112,8 @@ pub struct AppState {
     pub xiaomi_mesh_http: reqwest::Client,
     /// TTL cache for pfSense read operations.
     pub pfsense_cache: Arc<crate::pfsense::client::PfsenseCache>,
+    /// mTLS client of the Panoptikon Gateway API, rebuilt when settings change.
+    pub gateway_clients: Arc<crate::gateway_api::GatewayClientCache>,
     /// Xiaomi mesh health (latest poll, alert state).
     pub mesh_manager: Arc<crate::mesh_manage::MeshManager>,
 }
@@ -128,6 +138,7 @@ impl AppState {
             caddy_probe: Default::default(),
             caddy_ops: Default::default(),
             caddy_logs: Default::default(),
+            change_lock: Default::default(),
             xiaomi_clients: scan_ctx.xiaomi_clients.clone(),
             mesh_manager: Arc::new(crate::mesh_manage::MeshManager::new(
                 scan_ctx.xiaomi_clients.clone(),
@@ -138,6 +149,7 @@ impl AppState {
                 .build()
                 .expect("xiaomi mesh HTTP client"),
             pfsense_cache: Arc::new(crate::pfsense::client::PfsenseCache::new()),
+            gateway_clients: Arc::new(crate::gateway_api::GatewayClientCache::new()),
         }
     }
 }
@@ -235,11 +247,15 @@ pub fn router(state: AppState) -> Router {
         // Settings
         .route("/settings", get(settings::get_settings))
         .route("/settings", patch(settings::update_settings))
+        .route("/modules", get(modules::get_modules))
         .route("/settings/test-webhook", post(settings::test_webhook))
         .route("/settings/test-email", post(settings::test_email))
         .route("/settings/netflow-status", get(settings::netflow_status))
         .route("/settings/db-size", get(settings::db_size))
         .route("/settings/vacuum", post(settings::vacuum))
+        // Panoptikon Gateway API (mTLS proxy, allow-listed paths; see api/gateway.rs)
+        .route("/gateway/access", get(gateway::access))
+        .route("/gateway/{*rest}", any(gateway::proxy))
         // Mesh topology (Xiaomi)
         .route("/mesh/topology", get(mesh::topology))
         .route("/mesh/manage/state", get(mesh_manage::get_state))
@@ -328,6 +344,8 @@ pub fn router(state: AppState) -> Router {
             post(caddy_history::restore),
         )
         .route("/caddy/access-lists", get(caddy::list_access_lists))
+        .route("/caddy/access-lists/check", get(caddy_acl_check::check))
+        .route("/caddy/access-logs", get(caddy_ops::access_logs))
         .route("/caddy/access-lists", post(caddy::create_access_list))
         .route("/caddy/access-lists/{id}", put(caddy::update_access_list))
         .route(
@@ -346,6 +364,7 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/overview", get(caddy_ops::overview))
         .route("/caddy/health/refresh", post(caddy_ops::refresh))
         .route("/caddy/test", post(caddy_ops::test))
+        .route("/caddy/precheck", post(caddy_ops::precheck))
         .route(
             "/caddy/upstream-candidates",
             get(caddy_ops::upstream_candidates),
@@ -354,6 +373,16 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/proxy-hosts/{id}/check", post(caddy_ops::check))
         .route("/caddy/proxy-hosts/{id}/route", get(caddy_ops::route))
         .route("/caddy/proxy-hosts/{id}/logs", get(caddy_ops::logs))
+        // Change workflow (shared by modules) and Ingress changes
+        .route("/changes", get(changes::list))
+        .route("/changes/pending", get(changes::pending))
+        .route("/changes/{id}", get(changes::get_one))
+        .route("/changes/{id}/confirm", post(changes::confirm))
+        .route("/changes/{id}/rollback", post(changes::rollback))
+        .route("/ingress/changes", post(ingress::submit))
+        .route("/ingress/state", get(ingress::state))
+        .route("/ingress/cutover", get(cutover::plan))
+        .route("/ingress/cutover/simulate", post(cutover::simulate))
         .route("/caddy/certificates", get(caddy_certificates::list))
         .route(
             "/caddy/certificates/probe",
@@ -759,7 +788,10 @@ pub fn router(state: AppState) -> Router {
         .merge(metrics_route)
         .nest(
             "/api/v1",
-            public_routes.merge(agent_ws).merge(protected_routes),
+            public_routes
+                .merge(agent_ws)
+                .merge(protected_routes)
+                .fallback(|| async { AppError::NotFound }),
         )
         .fallback(serve_static_asset)
         .layer(cors)

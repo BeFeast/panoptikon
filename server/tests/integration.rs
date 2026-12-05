@@ -92,6 +92,34 @@ async fn setup_fresh_with_config(
 // ── Test 1: Login success ───────────────────────────────────────────
 
 #[tokio::test]
+async fn unknown_api_routes_return_json_404() {
+    let (base_url, _) = spawn_test_server().await;
+    let client = http_client();
+
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        let response = client
+            .request(method, format!("{base_url}/api/v1/does-not-exist"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.json::<Value>().await.unwrap()["code"], "not_found");
+    }
+
+    let response = client
+        .get(format!("{base_url}/dashboard"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+}
+
+#[tokio::test]
 async fn test_login_success() {
     let (base_url, _pool) = spawn_test_server().await;
     let client = http_client();

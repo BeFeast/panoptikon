@@ -1,12 +1,13 @@
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tracing::{error, info};
 
+use super::auth::{session_user, SessionUser};
 use super::{AppError, AppState};
 
 /// A user as returned by the API (password hash never exposed).
@@ -39,6 +40,30 @@ pub struct UpdateUserRequest {
 }
 
 const VALID_ROLES: &[&str] = &["admin", "read-only", "operator"];
+
+/// The user of the request's session (401 without one).
+async fn caller(state: &AppState, headers: &HeaderMap) -> Result<SessionUser, AppError> {
+    session_user(&state.db, headers)
+        .await
+        .map_err(|e| {
+            error!("Failed to resolve the session user: {e}");
+            AppError::Internal(e.to_string())
+        })?
+        .ok_or(AppError::Unauthorized)
+}
+
+/// Creating, deleting and re-roling users is for admins only: the role
+/// decides what a session may change (gateway writes, settings).
+async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<SessionUser, AppError> {
+    let u = caller(state, headers).await?;
+    if !u.is_admin() {
+        return Err(AppError::Forbidden(format!(
+            "role {} may not manage users",
+            u.role
+        )));
+    }
+    Ok(u)
+}
 
 fn user_from_row(row: sqlx::sqlite::SqliteRow) -> Result<User, sqlx::Error> {
     Ok(User {
@@ -74,18 +99,10 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<User>>, AppE
 /// POST /api/v1/users — create a new user.
 pub async fn create(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Json(body): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<User>), AppError> {
-    // Role administration is admin-only: otherwise any account could raise
-    // its own role (and reach everything gated by roles).
-    if super::auth::session_role(&state.db, &headers)
-        .await
-        .as_deref()
-        != Some("admin")
-    {
-        return Err(AppError::Forbidden("Only admins may manage users.".into()));
-    }
+    require_admin(&state, &headers).await?;
     let username = body.username.trim();
     if username.is_empty() || username.len() < 2 {
         return Err(AppError::Validation(
@@ -156,18 +173,24 @@ pub async fn create(
 /// PUT /api/v1/users/:id — update a user.
 pub async fn update(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<UpdateUserRequest>,
 ) -> Result<Json<User>, AppError> {
-    // Role administration is admin-only: otherwise any account could raise
-    // its own role (and reach everything gated by roles).
-    if super::auth::session_role(&state.db, &headers)
-        .await
-        .as_deref()
-        != Some("admin")
-    {
-        return Err(AppError::Forbidden("Only admins may manage users.".into()));
+    // Admins change anyone. Everybody else may change only their own
+    // password and email: never a role, never a user name, never another user.
+    let me = caller(&state, &headers).await?;
+    if !me.is_admin() {
+        if me.user_id.as_deref() != Some(id.as_str()) {
+            return Err(AppError::Forbidden(
+                "only an admin may change other users".into(),
+            ));
+        }
+        if body.role.is_some() || body.username.is_some() {
+            return Err(AppError::Forbidden(
+                "only an admin may change roles or user names".into(),
+            ));
+        }
     }
     let exists: bool = sqlx::query_scalar::<_, i32>("SELECT 1 FROM users WHERE id = ?")
         .bind(&id)
@@ -272,18 +295,10 @@ pub async fn update(
 /// DELETE /api/v1/users/:id — delete a user.
 pub async fn delete(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    // Role administration is admin-only: otherwise any account could raise
-    // its own role (and reach everything gated by roles).
-    if super::auth::session_role(&state.db, &headers)
-        .await
-        .as_deref()
-        != Some("admin")
-    {
-        return Err(AppError::Forbidden("Only admins may manage users.".into()));
-    }
+    require_admin(&state, &headers).await?;
     // Prevent deleting the last admin user.
     let admin_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
         .fetch_one(&state.db)
@@ -385,5 +400,145 @@ mod tests {
             .await
             .expect("Query failed");
         assert_eq!(remaining, 0);
+    }
+}
+
+/// Review r1 of #945, finding 1: only an admin may create, delete or
+/// re-role users, so a read-only session cannot escalate to gateway writes.
+#[cfg(test)]
+mod role_escalation_tests {
+    use std::net::SocketAddr;
+
+    use crate::api::AppState;
+
+    async fn spawn() -> (String, sqlx::SqlitePool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let state = AppState::new(pool.clone(), crate::config::AppConfig::default());
+        let app = crate::api::router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{addr}"), pool)
+    }
+
+    async fn user_session(pool: &sqlx::SqlitePool, token: &str, role: &str) -> String {
+        let id = format!("user-{token}");
+        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, 'x', ?)")
+            .bind(&id)
+            .bind(format!("name-{token}"))
+            .bind(role)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (token, expires_at, user_id) VALUES (?, datetime('now', '+3600 seconds'), ?)",
+        )
+        .bind(token)
+        .bind(&id)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    fn cookie(token: &str) -> String {
+        format!("panoptikon_session={token}")
+    }
+
+    async fn role_of(pool: &sqlx::SqlitePool, id: &str) -> String {
+        sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn non_admins_cannot_change_users_or_roles() {
+        let (base, pool) = spawn().await;
+        let ro = user_session(&pool, "ro", "read-only").await;
+        let op = user_session(&pool, "op", "operator").await;
+        let admin = user_session(&pool, "adm", "admin").await;
+        let http = reqwest::Client::new();
+
+        // Self-promotion and promoting others.
+        for (tok, target) in [("ro", &ro), ("op", &op), ("op", &ro)] {
+            let r = http
+                .put(format!("{base}/api/v1/users/{target}"))
+                .header("cookie", cookie(tok))
+                .json(&serde_json::json!({"role": "admin"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} -> {target}");
+        }
+        assert_eq!(role_of(&pool, &ro).await, "read-only");
+        assert_eq!(role_of(&pool, &op).await, "operator");
+
+        // Creating an admin, deleting the admin, renaming someone else.
+        for tok in ["ro", "op"] {
+            let r = http
+                .post(format!("{base}/api/v1/users"))
+                .header("cookie", cookie(tok))
+                .json(&serde_json::json!({"username": format!("x-{tok}"), "password": "longenough1", "role": "admin"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} creates a user");
+            let r = http
+                .delete(format!("{base}/api/v1/users/{admin}"))
+                .header("cookie", cookie(tok))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} deletes a user");
+            let r = http
+                .put(format!("{base}/api/v1/users/{admin}"))
+                .header("cookie", cookie(tok))
+                .json(&serde_json::json!({"password": "hijacked-pass"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{tok} sets another user's password");
+        }
+
+        // Own password stays changeable; the role stays as it was.
+        let r = http
+            .put(format!("{base}/api/v1/users/{ro}"))
+            .header("cookie", cookie("ro"))
+            .json(&serde_json::json!({"password": "new-password-1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(role_of(&pool, &ro).await, "read-only");
+
+        // The read-only session still cannot write to the gateway.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/dns/hosts"))
+            .header("cookie", cookie("ro"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // The admin can.
+        let r = http
+            .put(format!("{base}/api/v1/users/{op}"))
+            .header("cookie", cookie("adm"))
+            .json(&serde_json::json!({"role": "read-only"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(role_of(&pool, &op).await, "read-only");
     }
 }

@@ -3,7 +3,16 @@ resolver = "2"
 members = ["server", "agent", "gateway"]
 
 [workspace.package]
-version = "0.6.118"
+version = "0.6.134"
 edition = "2021"
 license = "MIT"
 repository = "https://git.oklabs.uk/BeFeast/panoptikon"
+
+# Dev/test builds keep line tables only: incremental test builds are about
+# twice as fast and binaries ~60% smaller (#935). For a debugger session:
+# CARGO_PROFILE_DEV_DEBUG=full CARGO_PROFILE_TEST_DEBUG=full cargo test ...
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
