@@ -904,35 +904,42 @@ async fn update_gateway_settings(
             "only the admin role may change the gateway API connection".into(),
         ));
     }
-    for (key, value) in &fields {
+    let mut updates = Vec::new();
+    for (key, value) in fields {
         let Some(v) = value.as_deref().map(str::trim) else {
             continue;
         };
-        if v.is_empty() {
-            continue;
-        }
-        let check = match *key {
-            gw::SETTING_URL => gw::validate_url(v),
-            gw::SETTING_SERVER_PINS => gw::parse_server_pins(v).map(|_| ()),
-            _ => gw::validate_path(v),
+        let stored = match key {
+            _ if v.is_empty() => String::new(),
+            gw::SETTING_SERVER_PINS => {
+                gw::parse_server_pins(v).map_err(AppError::Validation)?;
+                let mut seen = std::collections::HashSet::new();
+                v.split_whitespace()
+                    .filter(|pin| seen.insert(*pin))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => {
+                if key == gw::SETTING_URL {
+                    gw::validate_url(v)
+                } else {
+                    gw::validate_path(v)
+                }
+                .map_err(AppError::Validation)?;
+                v.trim_end_matches('/').to_string()
+            }
         };
-        check.map_err(AppError::Validation)?;
+        updates.push((key, stored));
     }
     let mut tx = state.db.begin().await?;
-    for (key, value) in fields {
-        if let Some(v) = value.as_deref().map(str::trim) {
-            sqlx::query(
-                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(key)
-            .bind(if key == gw::SETTING_SERVER_PINS {
-                v
-            } else {
-                v.trim_end_matches('/')
-            })
-            .execute(&mut *tx)
-            .await?;
-        }
+    for (key, value) in updates {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     info!("Gateway API settings updated");
@@ -1026,11 +1033,15 @@ mod tests {
             );
             h
         };
-        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES ('op', 'op', 'x', 'operator')")
+        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES ('op', 'op', 'x', 'operator'), ('ro', 'ro', 'x', 'read-only')")
             .execute(&state.db)
             .await
             .unwrap();
-        for (tok, uid) in [("admin-tok", None), ("op-tok", Some("op"))] {
+        for (tok, uid) in [
+            ("admin-tok", None),
+            ("op-tok", Some("op")),
+            ("ro-tok", Some("ro")),
+        ] {
             sqlx::query("INSERT INTO sessions (token, expires_at, user_id) VALUES (?, datetime('now', '+3600 seconds'), ?)")
                 .bind(tok)
                 .bind(uid)
@@ -1075,6 +1086,25 @@ mod tests {
         assert_eq!(
             shown.gateway_api_client_key_path.as_deref(),
             Some("/etc/panoptikon/gateway/client.key")
+        );
+
+        let first = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let second = "sha256/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let pins = serde_json::json!({
+            "gateway_api_server_pins": format!("  {first} \t {second}\n{first}  "),
+        });
+        for token in ["op-tok", "ro-tok"] {
+            let result = patch(with_session(token), pins.clone()).await;
+            assert!(matches!(result, Err(AppError::Forbidden(_))));
+        }
+        let shown = ok(get_settings(State(state.clone())).await).0;
+        assert_eq!(shown.gateway_api_server_pins, None);
+
+        let normalized = format!("{first}\n{second}");
+        let shown = ok(patch(with_session("admin-tok"), pins).await).0;
+        assert_eq!(
+            shown.gateway_api_server_pins.as_deref(),
+            Some(normalized.as_str())
         );
 
         // Other settings stay open to every session, as before.

@@ -95,8 +95,8 @@ impl ServerCertVerifier for PinnedServerVerifier {
             .map_err(|_| CertificateError::BadEncoding)?;
         let pin: ServerPin = Sha256::digest(leaf.public_key().raw).into();
         if !self.pins.contains(&pin) {
-            return Err(rustls::Error::General(
-                "Gateway server SPKI pin mismatch".into(),
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
             ));
         }
         Ok(verified)
@@ -246,7 +246,10 @@ mod tests {
         let params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
         let old_key = KeyPair::generate().unwrap();
         let new_key = KeyPair::generate().unwrap();
-        let old_leaf = params.signed_by(&old_key, &tls.ca, &tls.ca_key).unwrap();
+        let old_leaf = params
+            .clone()
+            .signed_by(&old_key, &tls.ca, &tls.ca_key)
+            .unwrap();
         let new_leaf = params.signed_by(&new_key, &tls.ca, &tls.ca_key).unwrap();
         let old_pin = pin(&old_key);
 
@@ -260,7 +263,10 @@ mod tests {
             .request(&new_leaf, &new_key, Some(old_pin.clone()))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("SPKI pin mismatch"), "{err}");
+        assert!(
+            err.to_string().contains("ApplicationVerificationFailure"),
+            "{err}"
+        );
 
         let overlap = format!("{old_pin}\n{}", pin(&new_key));
         for (leaf, key) in [(&old_leaf, &old_key), (&new_leaf, &new_key)] {
