@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { GatewayEdit } from "@/lib/gateway/changes";
 
 const { calls } = vi.hoisted(() => ({ calls: [] as { path: string; ifMatch?: string | null }[] }));
 
@@ -22,7 +23,7 @@ vi.mock("@/lib/gateway-ops", async (importOriginal) => {
 
 const { basedOn, planGatewayChange, submitPlan } = await import("@/lib/gateway/changes");
 
-const edit = { title: "t", target: "x", fields: [], mutate: () => {} };
+const edit: GatewayEdit = { title: "t", target: "x", fields: [], mutate: () => {} };
 
 describe("If-Match of a planned change", () => {
   beforeEach(() => {
