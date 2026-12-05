@@ -302,40 +302,47 @@ impl HelperSlots {
                 }
             }
             Lane::Decision => {
+                // A free slot is granted at once, whatever the deadline:
+                // the engine checks the deadline authoritatively under its
+                // own lock (`apply::confirm`).
+                if let Ok(p) = self.reserved.clone().try_acquire_owned() {
+                    return Ok(HelperPermit(p));
+                }
+                if let Ok(p) = self.shared.clone().try_acquire_owned() {
+                    return Ok(HelperPermit(p));
+                }
+                // Waiting is bounded by the cutoff: a decision never waits
+                // for a slot into the last DECISION_MARGIN before its
+                // deadline.
                 let late = || {
                     StoreError::new(
                         503,
                         "unavailable",
-                        "The gateway could not take the decision before its deadline.",
+                        "The gateway is busy and cannot take the decision before its deadline.",
                     )
                 };
                 let passed = |d: &tokio::time::Instant| tokio::time::Instant::now() >= *d;
                 if deadline.as_ref().is_some_and(passed) {
                     return Err(late());
                 }
-                let permit = if let Ok(p) = self.reserved.clone().try_acquire_owned() {
-                    p
-                } else if let Ok(p) = self.shared.clone().try_acquire_owned() {
-                    p
-                } else {
-                    let mut until = tokio::time::Instant::now() + self.wait;
-                    if let Some(d) = deadline {
-                        until = until.min(d);
-                    }
-                    let _leave = join(&self.decisions_queued, self.max_queued)?;
-                    let first = async {
-                        tokio::select! {
-                            p = self.reserved.clone().acquire_owned() => p,
-                            p = self.shared.clone().acquire_owned() => p,
-                        }
-                    };
-                    match tokio::time::timeout_at(until, first).await {
-                        Ok(Ok(p)) => p,
-                        _ => return Err(busy()),
+                let mut until = tokio::time::Instant::now() + self.wait;
+                if let Some(d) = deadline {
+                    until = until.min(d);
+                }
+                let _leave = join(&self.decisions_queued, self.max_queued)?;
+                let first = async {
+                    tokio::select! {
+                        p = self.reserved.clone().acquire_owned() => p,
+                        p = self.shared.clone().acquire_owned() => p,
                     }
                 };
-                // `timeout_at` polls the permit first, and a task can resume
-                // late: check the cutoff again with the slot in hand.
+                let permit = match tokio::time::timeout_at(until, first).await {
+                    Ok(Ok(p)) => p,
+                    _ => return Err(busy()),
+                };
+                // `timeout_at` polls the permit first and a task can resume
+                // late: a slot obtained by waiting past the cutoff is given
+                // back.
                 if deadline.as_ref().is_some_and(passed) {
                     return Err(late());
                 }
@@ -785,6 +792,24 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 async fn status(State(st): S) -> ApiResult {
     st.synced().await?;
+    // The pending id, the applied generation and the observation must
+    // describe one engine state. If the engine changed while they were
+    // collected (e.g. a rollback finished meanwhile), collect once more.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let before = crate::apply::read_state(&st.root)?;
+        let applied_before = crate::apply::active_gen(&st.root);
+        let response = status_snapshot(&st).await?;
+        let after = crate::apply::read_state(&st.root)?;
+        if (after == before && crate::apply::active_gen(&st.root) == applied_before) || attempt == 2
+        {
+            return Ok(response);
+        }
+    }
+}
+
+async fn status_snapshot(st: &Arc<AppState>) -> ApiResult {
     let store = st.store();
     let cur = store.current()?;
     let pending_id = changes::visible_pending(&store).map(|p| changes::pending_id(&store, &p));
@@ -824,7 +849,13 @@ async fn status(State(st): S) -> ApiResult {
     body["observed"] = observed;
     body["pending_change_id"] = json!(pending_id);
     body["stale_since"] = Value::Null;
-    Ok(pending_response(Json(body).into_response(), &store))
+    // The header names the same pending change as the body.
+    let mut response = Json(body).into_response();
+    if let Some(id) = pending_id {
+        let (name, value) = header(PENDING_HEADER, &id);
+        response.headers_mut().insert(name, value);
+    }
+    Ok(response)
 }
 
 async fn get_state(State(st): S) -> ApiResult {
@@ -1004,17 +1035,23 @@ async fn decide_change(
                 caller: caller(&peer, &headers, op, Some(id)),
             },
             Lane::Decision,
-            decision_deadline(&st.root),
+            decision_deadline(&st.store(), &id),
         )
         .await?;
     change_reply(&st, reply)
 }
 
-/// The latest moment a decision may still enter the helper: the
-/// commit-confirm deadline of the pending generation (boot-scoped monotonic
-/// seconds, immune to wall-clock jumps) minus [`DECISION_MARGIN`].
-fn decision_deadline(root: &std::path::Path) -> Option<tokio::time::Instant> {
-    let engine = crate::apply::read_state(root).ok()?;
+/// How long a decision about change `id` may wait for a helper slot: until
+/// [`DECISION_MARGIN`] before the commit-confirm deadline (boot-scoped
+/// monotonic seconds, immune to wall-clock jumps), and only when `id` is
+/// the change that is pending now. A decision about any other change (a
+/// replay of an earlier decision, a decided change) is never cut off.
+fn decision_deadline(store: &Store, id: &str) -> Option<tokio::time::Instant> {
+    let pending = changes::visible_pending(store)?;
+    if changes::pending_id(store, &pending) != id {
+        return None;
+    }
+    let engine = crate::apply::read_state(store.root()).ok()?;
     let left = decision_cutoff(&engine, (crate::apply::boot_id(), crate::apply::uptime()))?;
     Some(tokio::time::Instant::now() + left)
 }
@@ -1677,25 +1714,63 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    /// Review #963 (round 2): a decision that gets a free slot only after
-    /// its cutoff (here: the cutoff passed while it waited to run) is
-    /// refused instead of reaching the helper late.
+    /// A pending generation 5 (no change record: `local-5`) whose
+    /// monotonic deadline is `left` seconds away.
+    fn pending_root(left: f64) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let state = root.join(crate::apply::STATE);
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let engine = crate::apply::State {
+            pending: Some(5),
+            applied: true,
+            deadline: Some(crate::apply::uptime() + left),
+            boot_id: crate::apply::boot_id(),
+            ..Default::default()
+        };
+        std::fs::write(&state, serde_json::to_vec(&engine).unwrap()).unwrap();
+        let store = Store::new(&root);
+        (dir, store)
+    }
+
+    /// Review #963 (round 3): a timely confirm 1.5 s before its deadline
+    /// (inside the margin) gets a free slot at once; the engine decides.
+    /// Only waiting is cut off.
     #[tokio::test]
-    async fn a_decision_past_its_cutoff_is_refused_even_with_a_free_slot() {
-        let slots = HelperSlots::new(privileged::API_CONCURRENCY, 4, Duration::from_secs(30));
-        let cutoff = tokio::time::Instant::now() + Duration::from_millis(20);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(slots.running(), 0, "every slot is free");
+    async fn a_free_slot_is_granted_inside_the_margin() {
+        let (_dir, store) = pending_root(1.5);
+        let pending = changes::visible_pending(&store).unwrap();
+        let id = changes::pending_id(&store, &pending);
+        assert_eq!(id, "local-5");
+        let cutoff = decision_deadline(&store, &id).unwrap();
+        assert!(cutoff <= tokio::time::Instant::now(), "inside the margin");
+        let slots = HelperSlots::new(DECISION_SLOTS + 1, 4, Duration::from_secs(30));
+        let _permit = slots
+            .admit_lane(Lane::Decision, Some(cutoff))
+            .await
+            .unwrap();
+        // With every slot busy, the same decision is not queued.
+        let _more: Vec<_> = futures_admit(&slots, DECISION_SLOTS).await;
         let e = slots
             .admit_lane(Lane::Decision, Some(cutoff))
             .await
             .err()
             .unwrap();
-        assert_eq!((e.status, e.error.as_str()), (503, "unavailable"));
-        assert_eq!(slots.running(), 0, "the slot was given back");
-        // Before the cutoff it runs at once.
-        let later = tokio::time::Instant::now() + Duration::from_secs(5);
-        slots.admit_lane(Lane::Decision, Some(later)).await.unwrap();
+        assert_eq!(e.status, 503);
+        assert_eq!(slots.queued(), 0);
+    }
+
+    /// Review #963 (round 3): a decision about another change (a replay of
+    /// an earlier, decided change id) is never cut off by the deadline of
+    /// the generation that is pending now.
+    #[test]
+    fn only_the_pending_change_has_a_cutoff() {
+        let (_dir, store) = pending_root(1.0);
+        let earlier = format!("chg-{}", "ab".repeat(32));
+        assert!(decision_deadline(&store, &earlier).is_none());
+        assert!(decision_deadline(&store, "local-5").is_some());
+        let idle = tempfile::tempdir().unwrap();
+        assert!(decision_deadline(&Store::new(idle.path()), "local-5").is_none());
     }
 
     /// Review #963 (round 2): reads judge expiry on the monotonic deadline
@@ -1805,5 +1880,40 @@ mod tests {
         );
         let idle = crate::apply::State::default();
         assert_eq!(decision_cutoff(&idle, (boot.clone(), 90.0)), None);
+    }
+
+    /// Review #963 (round 3): a rollback that finishes while `/status`
+    /// observes must not pair the old pending id with the restored state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_reports_one_engine_snapshot() {
+        let (dir, _store) = pending_root(600.0);
+        let root = dir.path().to_path_buf();
+        let state = root.join(crate::apply::STATE);
+        let path = dir.path().join("priv.sock");
+        let observes = Arc::new(AtomicUsize::new(0));
+        let handler: Handler = {
+            let (state, observes) = (state.clone(), observes.clone());
+            Arc::new(move |req| {
+                if String::from_utf8_lossy(req).contains(r#""op":"observe""#)
+                    && observes.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    // The rollback completes during the first observation.
+                    std::fs::write(&state, r#"{"confirmed":4}"#).unwrap();
+                }
+                let answer = json!({"ok": true, "result": {"generation": null}});
+                (Duration::from_millis(1), answer.to_string().into_bytes())
+            })
+        };
+        fake_helper_with(&path, privileged::MAX_CONNECTIONS, handler);
+        let st = AppState::new(root, Priv::socket(path), BTreeSet::new());
+        let response = status(State(st)).await.unwrap();
+        assert!(!response.headers().contains_key(PENDING_HEADER));
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["pending_change_id"].is_null(), "{body}");
+        assert_eq!(body["desired"]["generation"], 4);
+        assert_eq!(observes.load(Ordering::SeqCst), 2, "collected again");
     }
 }
