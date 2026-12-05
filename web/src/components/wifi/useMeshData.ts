@@ -33,9 +33,12 @@ export function useMeshData() {
   }, []);
 
   useEffect(() => {
-    refresh();
+    const first = setTimeout(refresh, 0);
     const id = setInterval(refresh, REFRESH_MS);
-    return () => clearInterval(id);
+    return () => {
+      clearTimeout(first);
+      clearInterval(id);
+    };
   }, [refresh, revision]);
 
   return { state, labels, setLabels, error, refresh };

@@ -86,7 +86,7 @@ class MeshMock {
 
   state(): Json {
     this.settle();
-    const pending = this.pending() ? { ...this.change, remaining_ms: this.deadline - Date.now() } : null;
+    const pending: Json | null = this.pending() ? { ...(this.change as Json), remaining_ms: this.deadline - Date.now() } : null;
     const budget = { used: 60 - this.budgetLeft, limit: 60, remaining: this.budgetLeft, refused: 0, hourly_used: 1, hourly_limit: 2 };
     const refusal = pending ? { allowed: false, code: "change_pending", reason: `A change is waiting for Confirm (${pending.title}).`, cooldown_until: null } : ALLOWED;
     return {
@@ -196,7 +196,7 @@ class MeshMock {
       const path = url.pathname;
       const now = new Date().toISOString();
       if (path.endsWith("/changes/pending")) {
-        const pending = this.pending() ? { ...this.change, remaining_ms: this.deadline - Date.now(), server_time: now } : null;
+        const pending = this.pending() ? { ...(this.change as Json), remaining_ms: this.deadline - Date.now(), server_time: now } : null;
         return r.fulfill(json({ change: pending, server_time: now }));
       }
       if (path.endsWith("/confirm") && this.change) {
@@ -269,6 +269,7 @@ test.describe("Wi-Fi mesh pages", () => {
     await dialog.getByTestId("mesh-confirm-input").fill(DRIFTED);
     await shot(page, info, "wifi-mesh-fix-dialog-dark");
     await submit.click();
+    await expect(dialog).toBeHidden();
     expect(mock.fixPosts).toBe(1);
 
     const banner = page.getByTestId("change-banner");
@@ -296,6 +297,7 @@ test.describe("Wi-Fi mesh pages", () => {
     const dialog = await openFixDialog(page);
     await dialog.getByTestId("mesh-confirm-input").fill(DRIFTED);
     await dialog.getByTestId("mesh-action-submit").click();
+    await expect(dialog).toBeHidden();
 
     const banner = page.getByTestId("change-banner");
     await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 15_000 });

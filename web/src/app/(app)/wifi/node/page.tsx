@@ -175,7 +175,6 @@ function PlaceEditor({ node, labels, onSaved }: { node: MeshManagedNode; labels:
   const current = labels[node.ip] ?? "";
   const [value, setValue] = useState(current);
   const [saving, setSaving] = useState(false);
-  useEffect(() => setValue(current), [current]);
   const save = async () => {
     setSaving(true);
     try {
@@ -235,7 +234,7 @@ function OverviewTab({
           <Dl
             rows={[
               ["Address", <span key="a" className="font-mono">{node.ip}</span>],
-              ["Physical place", <PlaceEditor key="p" node={node} labels={labels} onSaved={onSaved} />],
+              ["Physical place", <PlaceEditor key={`p-${labels[node.ip] ?? ""}`} node={node} labels={labels} onSaved={onSaved} />],
               ["Role", node.is_primary ? "Primary · runs the mesh controller and the topology graph" : "Satellite"],
               ["Name in Xiaomi UI", <span key="n" className="font-mono">{node.name ?? "—"}</span>],
               ["Backhaul", <BackhaulBadge key="b" node={node} />],

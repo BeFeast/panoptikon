@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Info, Loader2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -57,13 +57,6 @@ export function MeshActionDialog({
   const [sending, setSending] = useState(false);
   const change = useOptionalChange();
 
-  useEffect(() => {
-    if (open) {
-      setTyped("");
-      setError(null);
-    }
-  }, [open, kind, node?.ip]);
-
   if (!node || !state) return null;
   const title = nodeTitle(node, labels);
   const word = confirmWord(node, labels);
@@ -74,6 +67,14 @@ export function MeshActionDialog({
   const minutes = Math.round((state.fix_confirm_secs ?? 300) / 60);
   const clients = state.nodes.length;
 
+  const close = (o: boolean) => {
+    if (!o) {
+      setTyped("");
+      setError(null);
+    }
+    onOpenChange(o);
+  };
+
   const run = async () => {
     if (!matches || blocked || !state.polled_at) return;
     setSending(true);
@@ -82,7 +83,7 @@ export function MeshActionDialog({
       const res = kind === "fix" ? await fixMeshDrift(node.ip, state.polled_at) : await rebootMeshNode(node.ip, state.polled_at);
       toast.success(res.message);
       onStarted?.(res.message);
-      onOpenChange(false);
+      close(false);
       // The confirm window opens when the job has written and verified.
       if (kind === "fix") change?.refresh();
     } catch (e) {
@@ -93,7 +94,7 @@ export function MeshActionDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={close}>
       <DialogContent data-testid={`mesh-${kind}-dialog`} className="max-h-[90vh] max-w-2xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
@@ -181,7 +182,7 @@ export function MeshActionDialog({
         )}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" onClick={() => close(false)}>
             Cancel
           </Button>
           <Button

@@ -66,9 +66,9 @@ export const modules: readonly ModuleEntry[] = [
   { id: "npm", title: "NPM", route: "/npm", icon: Server, group: "ingress", backend: "npm", status: "current" },
   { id: "wifi", title: "Mesh", route: "/wifi", icon: Wifi, group: "wifi", backend: "xiaomi", status: "current", exact: true },
   { id: "wifi-node", title: "Mesh node", route: "/wifi/node", icon: Wifi, group: "wifi", backend: "xiaomi", status: "current", menu: false },
-  { id: "wifi-topology", title: "Topology", route: "/wifi/topology", icon: Share2, group: "wifi", backend: "xiaomi", status: "current" },
+  { id: "wifi-topology", title: "Mesh topology", route: "/wifi/topology", icon: Share2, group: "wifi", backend: "xiaomi", status: "current" },
   { id: "mesh-health", title: "Mesh health", route: "/mesh/health", icon: Activity, group: "wifi", backend: "xiaomi", status: "current" },
-  { id: "mesh", title: "Mesh topology", route: "/mesh", icon: Network, group: "wifi", backend: "xiaomi", status: "current", exact: true, menu: false },
+  { id: "mesh", title: "Mesh client map", route: "/mesh", icon: Network, group: "wifi", backend: "xiaomi", status: "current", exact: true, menu: false },
   { id: "xiaomi", title: "Xiaomi", route: "/router/xiaomi", icon: Router, group: "wifi", backend: "xiaomi", status: "current", menu: false },
 
   { id: "devices", title: "Devices", route: "/devices", icon: MonitorSmartphone, group: "network", backend: "controller", status: "current", dashboardTile: "devices" },
