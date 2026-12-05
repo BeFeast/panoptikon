@@ -111,7 +111,7 @@ export default function IngressCutoverPage() {
             <Play className="h-4 w-4" />
             Simulate
           </Button>
-          <Button disabled data-testid="run-cutover" title="The DNS switch is a manual, owner-approved step">
+          <Button variant="outline" disabled data-testid="run-cutover" title="The DNS switch is a manual, owner-approved step">
             <Lock className="h-4 w-4" />
             Run (manual)
           </Button>

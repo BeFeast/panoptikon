@@ -75,6 +75,13 @@ test.describe("Ingress gaps", () => {
     await page.goto("/caddy/new/");
     await expect(crumbs).toHaveText(["Ingress", "Add host"], { timeout: 15_000 });
     await expect(page.getByTestId("breadcrumbs")).not.toContainText("core.lan");
+    // One trail only: the top bar (no second, path-derived trail under it).
+    await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toHaveCount(1);
+    await page.goto("/caddy/access-lists/");
+    await expect(crumbs).toHaveText(["Ingress", "Access lists"], { timeout: 15_000 });
+    await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toHaveCount(1);
+    await page.goto("/caddy/new/");
+    await expect(crumbs).toHaveText(["Ingress", "Add host"], { timeout: 15_000 });
     await page.getByTestId("breadcrumbs").screenshot({ path: "tests/screenshots/ingress-breadcrumbs-dark.png" });
     await page.screenshot({ path: "tests/screenshots/ingress-breadcrumbs-page-dark.png" });
     await toLight(page);
