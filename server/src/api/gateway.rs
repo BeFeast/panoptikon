@@ -184,6 +184,31 @@ pub fn filter_query(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A gateway `next_cursor` in its canonical form: `<created_at>.<sequence>.<id
+/// digits>`, decimal numbers without leading zeros, 1..32 lowercase hex
+/// digits, at most 64 bytes. Anything else is refused instead of dropped,
+/// so a client never silently restarts from the first page.
+pub fn valid_cursor(v: &str) -> bool {
+    let number = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && (p == "0" || !p.starts_with('0'))
+            && p.parse::<u64>().is_ok()
+    };
+    let mut parts = v.splitn(3, '.');
+    let (Some(created), Some(sequence), Some(id)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    v.len() <= 64
+        && number(created)
+        && number(sequence)
+        && (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Methods that change something on the gateway (or run commands there).
 pub fn needs_write_role(method: &Method) -> bool {
     method != Method::GET
@@ -417,9 +442,20 @@ pub async fn proxy(
         }
     }
 
-    let query = Query::<Vec<(String, String)>>::try_from_uri(&uri)
-        .map(|q| filter_query(q.0))
+    let raw_query = Query::<Vec<(String, String)>>::try_from_uri(&uri)
+        .map(|q| q.0)
         .unwrap_or_default();
+    if raw_query
+        .iter()
+        .any(|(k, v)| k == "cursor" && !valid_cursor(v))
+    {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "cursor must be a next_cursor returned by the gateway",
+        );
+    }
+    let query = filter_query(raw_query);
     let if_match = headers
         .get(header::IF_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -609,6 +645,33 @@ mod tests {
             r(Method::PATCH, "/desired-state"),
             Err(RouteError::MethodNotAllowed)
         );
+    }
+
+    #[test]
+    fn cursors_are_checked_not_dropped() {
+        assert!(valid_cursor(
+            "1733400000.12.0123456789abcdef0123456789abcdef"
+        ));
+        assert!(valid_cursor("0.0.a"));
+        for bad in [
+            "",
+            "12",
+            "12.1",
+            "012.1.ab",
+            "12.01.ab",
+            "12.1.AB",
+            "12.1.xyz",
+            "-1.1.ab",
+            "12.1.",
+            "99999999999999999999.1.ab",
+        ] {
+            assert!(!valid_cursor(bad), "{bad}");
+        }
+        let long = format!(
+            "18446744073709551615.18446744073709551615.{}",
+            "a".repeat(32)
+        );
+        assert!(long.len() > 64 && !valid_cursor(&long));
     }
 
     #[test]
@@ -810,6 +873,32 @@ mod tests {
         assert_eq!(v["query"], "unit=dnsmasq&lines=50");
         assert_eq!(v["actor"], "name-ro-tok");
         assert!(v["cookie"].is_null());
+
+        // A gateway cursor is forwarded; a malformed one is refused rather
+        // than dropped (which would silently restart at the first page).
+        let r = http
+            .get(format!(
+                "{base}/api/v1/gateway/changes?limit=2&cursor=12.3.ab"
+            ))
+            .header("cookie", cookie("ro-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["query"], "limit=2&cursor=12.3.ab");
+        let long = format!("12.3.{}", "a".repeat(80));
+        for bad in ["012.3.ab", "12.3.AB", long.as_str()] {
+            let r = http
+                .get(format!("{base}/api/v1/gateway/changes?cursor={bad}"))
+                .header("cookie", cookie("ro-tok"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400, "{bad}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["error"], "bad_request");
+        }
 
         // Write by the read-only role: refused before the gateway is called.
         let r = http

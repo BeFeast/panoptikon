@@ -123,6 +123,7 @@ async fn audit_refusals(State(st): State<Arc<AppState>>, req: HttpRequest, next:
         actor,
         op: format!("{method} {path}"),
         target: None,
+        receipt: None,
     };
     let message = v["message"].as_str().unwrap_or_default().to_string();
     if let Err(e) = st
@@ -185,17 +186,19 @@ pub const HELPER_ANSWER_WAIT: Duration = Duration::from_secs(180);
 /// Which helper slots a call may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
-    /// Reads, submits, dry-runs, audit records: the shared slots only.
+    /// Everything a read can cause (including the `Sync` a read sends
+    /// after a deadline), submits, dry-runs, audit records: shared slots.
     Shared,
-    /// Confirm, rollback and the automatic rollback (`Sync` after the
-    /// deadline): the reserved slots first, then any free shared slot.
+    /// Confirm and rollback requests: the reserved slots first, then any
+    /// free shared slot. The automatic rollback itself runs in systemd
+    /// (watcher and backstop), not through the API.
     Decision,
 }
 
 impl Lane {
     pub fn of(req: &Request) -> Lane {
         match req {
-            Request::DecideChange { .. } | Request::Sync => Lane::Decision,
+            Request::DecideChange { .. } => Lane::Decision,
             _ => Lane::Shared,
         }
     }
@@ -299,34 +302,44 @@ impl HelperSlots {
                 }
             }
             Lane::Decision => {
-                if let Ok(p) = self.reserved.clone().try_acquire_owned() {
-                    return Ok(HelperPermit(p));
-                }
-                if let Ok(p) = self.shared.clone().try_acquire_owned() {
-                    return Ok(HelperPermit(p));
-                }
-                let mut until = tokio::time::Instant::now() + self.wait;
-                if let Some(d) = deadline {
-                    until = until.min(d);
-                }
-                if until <= tokio::time::Instant::now() {
-                    return Err(StoreError::new(
+                let late = || {
+                    StoreError::new(
                         503,
                         "unavailable",
-                        "The gateway is busy and cannot reach the decision before its deadline.",
-                    ));
+                        "The gateway could not take the decision before its deadline.",
+                    )
+                };
+                let passed = |d: &tokio::time::Instant| tokio::time::Instant::now() >= *d;
+                if deadline.as_ref().is_some_and(passed) {
+                    return Err(late());
                 }
-                let _leave = join(&self.decisions_queued, self.max_queued)?;
-                let first = async {
-                    tokio::select! {
-                        p = self.reserved.clone().acquire_owned() => p,
-                        p = self.shared.clone().acquire_owned() => p,
+                let permit = if let Ok(p) = self.reserved.clone().try_acquire_owned() {
+                    p
+                } else if let Ok(p) = self.shared.clone().try_acquire_owned() {
+                    p
+                } else {
+                    let mut until = tokio::time::Instant::now() + self.wait;
+                    if let Some(d) = deadline {
+                        until = until.min(d);
+                    }
+                    let _leave = join(&self.decisions_queued, self.max_queued)?;
+                    let first = async {
+                        tokio::select! {
+                            p = self.reserved.clone().acquire_owned() => p,
+                            p = self.shared.clone().acquire_owned() => p,
+                        }
+                    };
+                    match tokio::time::timeout_at(until, first).await {
+                        Ok(Ok(p)) => p,
+                        _ => return Err(busy()),
                     }
                 };
-                match tokio::time::timeout_at(until, first).await {
-                    Ok(Ok(p)) => Ok(HelperPermit(p)),
-                    _ => Err(busy()),
+                // `timeout_at` polls the permit first, and a task can resume
+                // late: check the cutoff again with the slot in hand.
+                if deadline.as_ref().is_some_and(passed) {
+                    return Err(late());
                 }
+                Ok(HelperPermit(permit))
             }
         }
     }
@@ -541,16 +554,33 @@ impl AppState {
         Store::new(&self.root)
     }
 
-    /// Let the helper resolve a decided transaction before reading.
+    /// Let the helper resolve a decided transaction before reading. The
+    /// `Sync` runs in the shared lane: reads never take a decision slot.
     async fn synced(&self) -> Result<(), StoreError> {
         if let Some(pending) = self.store().pending() {
             let engine = crate::apply::read_state(&self.root)?;
-            if engine.pending != Some(pending.generation) || store::now() >= pending.deadline {
+            let now = (crate::apply::boot_id(), crate::apply::uptime());
+            if needs_sync(&engine, pending.generation, now) {
                 self.helper.call(Request::Sync).await?;
             }
         }
         Ok(())
     }
+}
+
+/// Whether the transaction the store calls pending is decided or expired.
+/// Expiry is judged on the engine's boot-scoped monotonic deadline only
+/// (`now` = boot id and uptime), never on the wall clock, so a wall-clock
+/// jump cannot make reads send `Sync`.
+fn needs_sync(
+    engine: &crate::apply::State,
+    pending: u64,
+    (boot_id, uptime): (Option<String>, f64),
+) -> bool {
+    let other_boot = engine.boot_id.is_some() && engine.boot_id != boot_id;
+    engine.pending != Some(pending)
+        || other_boot
+        || engine.deadline.is_some_and(|deadline| uptime >= deadline)
 }
 
 /// Client certificate subject CN of the connection.
@@ -613,6 +643,7 @@ fn caller(peer: &Peer, h: &HeaderMap, op: &str, target: Option<String>) -> Calle
         actor: actor(h),
         op: op.into(),
         target,
+        receipt: None,
     }
 }
 
@@ -981,14 +1012,29 @@ async fn decide_change(
 
 /// The latest moment a decision may still enter the helper: the
 /// commit-confirm deadline of the pending generation (boot-scoped monotonic
-/// seconds, immune to wall-clock jumps) minus [`DECISION_MARGIN`]. `None`
-/// when nothing is pending: the decision then only waits the usual time.
+/// seconds, immune to wall-clock jumps) minus [`DECISION_MARGIN`].
 fn decision_deadline(root: &std::path::Path) -> Option<tokio::time::Instant> {
     let engine = crate::apply::read_state(root).ok()?;
-    engine.pending?;
-    let left = engine.deadline? - crate::apply::uptime();
-    let left = Duration::from_secs_f64(left.max(0.0)).saturating_sub(DECISION_MARGIN);
+    let left = decision_cutoff(&engine, (crate::apply::boot_id(), crate::apply::uptime()))?;
     Some(tokio::time::Instant::now() + left)
+}
+
+/// Time left until a decision must have entered the helper. `None` when
+/// nothing is pending or the deadline itself has passed (or belongs to
+/// another boot): such a decision can no longer commit, so it goes to the
+/// helper without a cutoff and gets the definitive answer there (409
+/// `transaction_decided`, and the rollback runs) instead of a retryable
+/// 503. Between the cutoff and the deadline the cutoff is already zero.
+fn decision_cutoff(
+    engine: &crate::apply::State,
+    (boot_id, uptime): (Option<String>, f64),
+) -> Option<Duration> {
+    engine.pending?;
+    if engine.boot_id.is_some() && engine.boot_id != boot_id {
+        return None;
+    }
+    let left = engine.deadline? - uptime;
+    (left > 0.0).then(|| Duration::from_secs_f64(left).saturating_sub(DECISION_MARGIN))
 }
 
 fn change_reply(st: &AppState, value: Value) -> ApiResult {
@@ -1500,8 +1546,6 @@ mod tests {
             .unwrap();
         assert_eq!(answer, json!("served"));
         assert!(started.elapsed() < Duration::from_secs(1));
-        // So does the automatic rollback (`Sync`), next to the confirm.
-        helper.call(Request::Sync).await.unwrap();
         for read in reads {
             read.await.unwrap().unwrap();
         }
@@ -1631,5 +1675,135 @@ mod tests {
         let third = st.observation().await.unwrap();
         assert_eq!(third["call"], 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Review #963 (round 2): a decision that gets a free slot only after
+    /// its cutoff (here: the cutoff passed while it waited to run) is
+    /// refused instead of reaching the helper late.
+    #[tokio::test]
+    async fn a_decision_past_its_cutoff_is_refused_even_with_a_free_slot() {
+        let slots = HelperSlots::new(privileged::API_CONCURRENCY, 4, Duration::from_secs(30));
+        let cutoff = tokio::time::Instant::now() + Duration::from_millis(20);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(slots.running(), 0, "every slot is free");
+        let e = slots
+            .admit_lane(Lane::Decision, Some(cutoff))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!((e.status, e.error.as_str()), (503, "unavailable"));
+        assert_eq!(slots.running(), 0, "the slot was given back");
+        // Before the cutoff it runs at once.
+        let later = tokio::time::Instant::now() + Duration::from_secs(5);
+        slots.admit_lane(Lane::Decision, Some(later)).await.unwrap();
+    }
+
+    /// Review #963 (round 2): reads judge expiry on the monotonic deadline
+    /// only and never use the decision lane.
+    #[test]
+    fn reads_sync_only_on_the_monotonic_deadline_and_in_the_shared_lane() {
+        let boot = Some("boot-a".to_string());
+        let engine = crate::apply::State {
+            pending: Some(5),
+            deadline: Some(1_000.0),
+            boot_id: boot.clone(),
+            ..Default::default()
+        };
+        // Wall clock far past the epoch deadline, uptime before the
+        // deadline: no sync.
+        assert!(!needs_sync(&engine, 5, (boot.clone(), 900.0)));
+        assert!(needs_sync(&engine, 5, (boot.clone(), 1_000.0)));
+        assert!(needs_sync(&engine, 4, (boot.clone(), 900.0)));
+        assert!(needs_sync(&engine, 5, (Some("boot-b".into()), 900.0)));
+        assert_eq!(Lane::of(&Request::Sync), Lane::Shared);
+        assert_eq!(Lane::of(&Request::Observe), Lane::Shared);
+        assert_eq!(Lane::of(&decide_request()), Lane::Decision);
+    }
+
+    /// Review #963 (round 2): with the wall clock jumped past the epoch
+    /// deadline of a pending transaction, reads send no `Sync`, so they
+    /// cannot take a helper slot meant for decisions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_during_a_wall_clock_jump_sends_no_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let state = root.join(crate::apply::STATE);
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let engine = crate::apply::State {
+            pending: Some(5),
+            applied: true,
+            deadline: Some(crate::apply::uptime() + 600.0),
+            boot_id: crate::apply::boot_id(),
+            ..Default::default()
+        };
+        std::fs::write(&state, serde_json::to_vec(&engine).unwrap()).unwrap();
+        let store = Store::new(&root);
+        let pending = store::Pending {
+            id: "5".into(),
+            generation: 5,
+            created: 1,
+            // The epoch deadline lies far in the past: the wall clock
+            // jumped forward.
+            deadline: 2,
+            by: "test".into(),
+            actor: None,
+            source: store::ChangeSource::Api,
+            state_diff: String::new(),
+            rendered_diff: String::new(),
+        };
+        std::fs::create_dir_all(store.dir()).unwrap();
+        std::fs::write(
+            store.dir().join("pending.json"),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let path = dir.path().join("priv.sock");
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let handler: Handler = {
+            let syncs = syncs.clone();
+            Arc::new(move |req| {
+                if String::from_utf8_lossy(req).contains(r#""op":"sync""#) {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                }
+                (
+                    Duration::from_millis(1),
+                    br#"{"ok":true,"result":null}"#.to_vec(),
+                )
+            })
+        };
+        fake_helper_with(&path, privileged::MAX_CONNECTIONS, handler);
+        let st = AppState::new(root.clone(), Priv::socket(path), BTreeSet::new());
+        st.synced().await.unwrap();
+        assert_eq!(syncs.load(Ordering::SeqCst), 0, "a read sent Sync");
+        // Once the monotonic deadline passes, the read syncs (shared lane).
+        let mut expired = engine.clone();
+        expired.deadline = Some(crate::apply::uptime() - 1.0);
+        std::fs::write(&state, serde_json::to_vec(&expired).unwrap()).unwrap();
+        st.synced().await.unwrap();
+        assert_eq!(syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(st.helper.slots().running(), 0);
+    }
+
+    #[test]
+    fn the_decision_cutoff_applies_only_while_the_deadline_is_ahead() {
+        let boot = Some("boot-a".to_string());
+        let engine = crate::apply::State {
+            pending: Some(5),
+            deadline: Some(100.0),
+            boot_id: boot.clone(),
+            ..Default::default()
+        };
+        let cutoff = |uptime| decision_cutoff(&engine, (boot.clone(), uptime));
+        assert_eq!(cutoff(90.0), Some(Duration::from_secs(8)));
+        // Inside the margin: no time left, the decision is refused (503).
+        assert_eq!(cutoff(99.0), Some(Duration::ZERO));
+        // Past the deadline: no cutoff, the helper answers definitively.
+        assert_eq!(cutoff(100.0), None);
+        assert_eq!(
+            decision_cutoff(&engine, (Some("boot-b".into()), 90.0)),
+            None
+        );
+        let idle = crate::apply::State::default();
+        assert_eq!(decision_cutoff(&idle, (boot.clone(), 90.0)), None);
     }
 }

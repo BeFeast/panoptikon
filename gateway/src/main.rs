@@ -26,6 +26,7 @@ fn cli_caller(op: &str) -> store::Caller {
         actor: None,
         op: op.into(),
         target: None,
+        receipt: None,
     }
 }
 

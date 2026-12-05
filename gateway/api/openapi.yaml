@@ -135,7 +135,7 @@ paths:
         - $ref: '#/components/parameters/Limit'
         - name: cursor
           in: query
-          description: '`next_cursor` of the previous page.'
+          description: '`next_cursor` of the previous page, unchanged. Any other value is refused with 400.'
           schema: { type: string, maxLength: 64, pattern: '^[0-9]+\.[0-9]+\.[0-9a-f]{1,32}$' }
       responses:
         '200':
@@ -979,7 +979,7 @@ components:
                   idempotency_retention_seconds:
                     type: integer
                     minimum: 1
-                    description: Minimum time after the original response during which its result can be replayed with the same key. Receipts are pruned only after this window and never while their change is still open. The window counts Gateway uptime, so wall-clock changes cannot shorten it.
+                    description: Minimum time after the original response during which its result can be replayed with the same key. Receipts are pruned only after this window and never while their change is still open. The Gateway keeps the newest 2000 receipts whatever their age and prunes an older one only when the boot clock proves it older than this window (wall-clock changes cannot shorten it), or when more than 8000 receipts are stored.
                   confirm_timeout_min_seconds: { type: integer, minimum: 1 }
                   confirm_timeout_max_seconds: { type: integer, minimum: 1 }
                   confirm_timeout_default_seconds: { type: integer, minimum: 1 }

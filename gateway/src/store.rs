@@ -148,6 +148,10 @@ pub struct Caller {
     pub op: String,
     #[serde(default)]
     pub target: Option<String>,
+    /// Receipt of the API submit this change belongs to. Set inside the
+    /// helper only; never serialized (not over the socket, not audited).
+    #[serde(skip)]
+    pub receipt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

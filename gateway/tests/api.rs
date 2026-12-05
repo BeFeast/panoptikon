@@ -1098,10 +1098,7 @@ async fn expired_receipts_are_pruned_without_losing_exports() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(expired.len(), 2, "submit and confirm receipts");
-    advance_store_clock(
-        &root,
-        panoptikon_gw::changes::IDEMPOTENCY_RETENTION_SECS as f64 + 60.0,
-    );
+    expire_receipts(&root, &expired);
 
     let second = submit_configuration(&c, &s, "prune-test-change-0002").await;
     for path in &expired {
@@ -1143,12 +1140,30 @@ async fn expired_receipts_are_pruned_without_losing_exports() {
     );
 }
 
-/// Let `secs` of gateway uptime pass on the store clock that ages receipts.
-fn advance_store_clock(root: &Path, secs: f64) {
-    let path = root.join(store::STORE_REL).join("clock.json");
-    let mut clock: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    clock["elapsed"] = json!(clock["elapsed"].as_f64().unwrap() + secs);
-    std::fs::write(&path, serde_json::to_vec(&clock).unwrap()).unwrap();
+/// Make `receipts` prunable: two days old on the boot clock (same boot),
+/// and outside the newest `RETAINED_RECEIPTS` (filler receipts created
+/// after them).
+fn expire_receipts(root: &Path, receipts: &[PathBuf]) {
+    for path in receipts {
+        let mut receipt: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let uptime = receipt["written"]["uptime"].as_f64().unwrap();
+        receipt["written"]["uptime"] = json!(uptime - 2.0 * 86_400.0);
+        std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    }
+    let dir = root.join(store::STORE_REL);
+    let counter = dir.join("sequence.json");
+    let counted: Value = serde_json::from_slice(&std::fs::read(&counter).unwrap()).unwrap();
+    let mut next = counted["next"].as_u64().unwrap();
+    for n in 0..panoptikon_gw::changes::RETAINED_RECEIPTS {
+        let filler = json!({"fingerprint": "filler", "reply": null, "seq": next});
+        std::fs::write(
+            dir.join("receipts").join(format!("chg-{n:064x}.json")),
+            filler.to_string(),
+        )
+        .unwrap();
+        next += 1;
+    }
+    std::fs::write(&counter, json!({ "next": next }).to_string()).unwrap();
 }
 
 fn receipt_file(root: &Path, key: &str) -> PathBuf {
@@ -1178,14 +1193,11 @@ async fn a_reused_key_never_reuses_a_change_id() {
     let (http, _) = decision(&c, &s, &first_id, "confirm", "reused-confirm-key-01").await;
     assert_eq!(http, 200);
 
-    // A day of uptime later the next write prunes the submit receipt.
-    advance_store_clock(
-        &root,
-        panoptikon_gw::changes::IDEMPOTENCY_RETENTION_SECS as f64 + 60.0,
-    );
+    // The retention window has passed and the submit receipt was pruned
+    // (pruning itself is covered by `expired_receipts_are_pruned_...`).
+    std::fs::remove_file(receipt_file(&root, key)).unwrap();
     let (http, refused) = decision(&c, &s, &first_id, "confirm", "reused-confirm-key-02").await;
     assert_eq!(http, 409, "{refused}");
-    assert!(!receipt_file(&root, key).exists(), "receipt not pruned");
 
     let second = submit_description(&c, &s, key, "second attempt").await;
     let second_id = second["id"].as_str().unwrap().to_string();
