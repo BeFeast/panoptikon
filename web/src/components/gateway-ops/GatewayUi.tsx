@@ -7,7 +7,8 @@
  * Apply dialog that hands a change to the shared banner.
  */
 import { useEffect, useState, type ReactNode } from "react";
-import { Info } from "lucide-react";
+import Link from "next/link";
+import { ArrowLeft, Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -96,19 +97,31 @@ export function GatewayHeader({
   actions,
   status,
   eyebrow = "Gateway",
+  back,
+  mono,
 }: {
-  title: string;
+  title: ReactNode;
   sub?: ReactNode;
   actions?: ReactNode;
   status: GatewayStatus | null;
   eyebrow?: string;
+  /** Add and detail pages: a back link instead of the eyebrow. */
+  back?: { href: string; label: string };
+  /** Monospace title (names, addresses). */
+  mono?: boolean;
 }) {
   return (
     <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
       <div className="min-w-0">
-        <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.2em] text-mesh-text-mute">{eyebrow}</div>
-        <h1 className="t-h1 mt-1 text-mesh-text">{title}</h1>
-        {sub && <p className="mt-1 max-w-3xl text-sm text-mesh-text-dim">{sub}</p>}
+        {back ? (
+          <Link href={back.href} className="inline-flex items-center gap-1 text-xs text-mesh-text-dim hover:text-mesh-text">
+            <ArrowLeft aria-hidden className="h-3.5 w-3.5" /> {back.label}
+          </Link>
+        ) : (
+          <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.2em] text-mesh-text-mute">{eyebrow}</div>
+        )}
+        <h1 className={cn("t-h1 mt-1 break-all text-mesh-text", mono && "font-mono")}>{title}</h1>
+        {sub && <div className="mt-1 max-w-3xl text-sm text-mesh-text-dim">{sub}</div>}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <GenerationPill status={status} />

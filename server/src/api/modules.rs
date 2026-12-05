@@ -37,6 +37,25 @@ const GATEWAY_MODULES: &[(&str, &[&str])] = &[
     ("gateway:logs", &["getLogs"]),
     ("gateway:history", &["listGenerations", "getGeneration"]),
     ("gateway:changes", &["listChanges", "getChange"]),
+    // Every tab of a page reads its own operation: list them all, so a
+    // Gateway that lacks one never shows a page with a broken tab.
+    (
+        "gateway:dns",
+        &[
+            "listDnsHosts",
+            "listDnsZones",
+            "listDomainOverrides",
+            "getDnsSettings",
+        ],
+    ),
+    (
+        "gateway:dhcp",
+        &["getDhcpScope", "listDhcpReservations", "listDhcpLeases"],
+    ),
+    (
+        "gateway:port-forwards",
+        &["listPortForwards", "getOutboundNat"],
+    ),
     (
         "gateway:write",
         &[
@@ -150,8 +169,48 @@ mod tests {
         ] {
             assert!(c.contains(&id), "{id} missing from {c:?}");
         }
-        // Pages of another lane are not advertised until they ship.
-        assert!(!c.contains(&"gateway:dns"));
+        // DNS, DHCP and port forwards need their list operations.
+        for id in ["gateway:dns", "gateway:dhcp", "gateway:port-forwards"] {
+            assert!(!c.contains(&id), "{id} listed without its operations");
+        }
+        let mut ops = ALL.to_vec();
+        ops.extend(PAGE_OPS);
+        let c = module_capabilities(Some(&caps("1.1.0", &ops)));
+        for id in ["gateway:dns", "gateway:dhcp", "gateway:port-forwards"] {
+            assert!(c.contains(&id), "{id} missing from {c:?}");
+        }
+    }
+
+    const PAGE_OPS: [&str; 9] = [
+        "listDnsHosts",
+        "listDnsZones",
+        "listDomainOverrides",
+        "getDnsSettings",
+        "getDhcpScope",
+        "listDhcpReservations",
+        "listDhcpLeases",
+        "listPortForwards",
+        "getOutboundNat",
+    ];
+
+    /// Review of #961, finding 4: a page appears only when every tab's
+    /// operation is advertised.
+    #[test]
+    fn page_needs_the_operation_of_every_tab() {
+        for (missing, hidden) in [
+            ("listDomainOverrides", "gateway:dns"),
+            ("getDnsSettings", "gateway:dns"),
+            ("getOutboundNat", "gateway:port-forwards"),
+        ] {
+            let mut ops = ALL.to_vec();
+            ops.extend(PAGE_OPS.iter().filter(|op| **op != missing));
+            let c = module_capabilities(Some(&caps("1.1.0", &ops)));
+            assert!(
+                !c.contains(&hidden),
+                "{hidden} listed without {missing}: {c:?}"
+            );
+            assert!(c.contains(&"gateway:dhcp"), "{c:?}");
+        }
     }
 
     #[test]

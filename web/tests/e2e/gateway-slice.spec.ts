@@ -1,0 +1,738 @@
+/**
+ * Gateway DNS / DHCP / Port forwards against a real Controller and a real
+ * Gateway API fixture (loopback mTLS, isolated apply engine). Run with
+ * scripts/test-gateway-ui.sh; skipped otherwise.
+ *
+ * Every write is one change through the shared change workflow: Check
+ * (dry run) → Apply… → Apply → the global banner → Confirm, Roll back, or
+ * the Gateway rolls back by itself after the deadline.
+ */
+import { randomUUID } from "node:crypto";
+import { expect, test, type Page, type Route, type TestInfo } from "@playwright/test";
+import { login } from "../../e2e/fixtures";
+
+const gatewayUrl = process.env.GATEWAY_E2E_URL;
+const gatewayDir = process.env.GATEWAY_E2E_DIR;
+const WINDOW_KEY = "panoptikon-e2e-confirm-window-secs";
+
+test.skip(!gatewayUrl || !gatewayDir, "Run with scripts/test-gateway-ui.sh and the Gateway API fixture.");
+
+test.beforeEach(async ({ page }) => {
+  await login(page);
+  const settings = await page.request.patch("/api/v1/settings", {
+    data: {
+      gateway_api_url: gatewayUrl,
+      gateway_api_client_cert_path: `${gatewayDir}/client/client.crt`,
+      gateway_api_client_key_path: `${gatewayDir}/client/client.key`,
+      gateway_api_ca_cert_path: `${gatewayDir}/client/ca.crt`,
+    },
+  });
+  expect(settings.ok(), await settings.text()).toBeTruthy();
+  await page.evaluate((k) => localStorage.removeItem(k), WINDOW_KEY);
+  await page.reload();
+});
+
+test.afterEach(async ({ page }, info) => {
+  if (info.status === info.expectedStatus) return;
+  // Release the shared fixture's apply lock if an assertion failed mid-change.
+  const changes = await page.request.get("/api/v1/gateway/changes?limit=1");
+  const pending = changes.headers()["x-panoptikon-pending"];
+  if (pending) {
+    await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(pending)}/rollback`, {
+      headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
+    });
+  }
+});
+
+const banner = (page: Page) => page.getByTestId("change-banner");
+const STALE_VIEW = "The list changed on the Gateway since this page loaded. Reload and try again.";
+
+/** Dark and light screenshots of the current page (same switch as the theme toggle). */
+async function shoot(page: Page, info: TestInfo, name: string) {
+  for (const scheme of ["dark", "light"] as const) {
+    await page.evaluate((s) => {
+      document.documentElement.classList.toggle("dark", s === "dark");
+      document.documentElement.classList.toggle("light", s === "light");
+      try {
+        localStorage.setItem("panoptikon-theme", s);
+      } catch {}
+    }, scheme);
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: info.outputPath(`${name}-${scheme}.png`), fullPage: true, animations: "disabled" });
+  }
+  await page.evaluate(() => {
+    document.documentElement.classList.replace("light", "dark");
+    try {
+      localStorage.setItem("panoptikon-theme", "dark");
+    } catch {}
+  });
+}
+
+/** Check (dry run) and open the Apply dialog; returns once the change is pending in the banner. */
+async function checkAndApply(page: Page, expectDiff?: string) {
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("ready-callout")).toBeVisible({ timeout: 30_000 });
+  if (expectDiff) await expect(page.getByTestId("gateway-diff")).toContainText(expectDiff);
+  await page.getByTestId("apply-gateway-change").click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await expect(dialog).toContainText("5-minute confirm window");
+  await dialog.getByTestId("gateway-apply-submit").click();
+  await expect(dialog).toBeHidden({ timeout: 30_000 });
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+}
+
+type RawState = Record<string, any>;
+
+/**
+ * Another operator's change, straight through the Controller API: read the
+ * desired state, edit it, submit with If-Match, wait for the confirm window
+ * and confirm. Used to move the Gateway under an open form.
+ */
+async function concurrentChange(page: Page, edit: (state: RawState) => void) {
+  await decide(page, await submitChange(page, edit), "confirm");
+}
+
+/** Submit another operator's change; returns its id once it awaits a decision. */
+async function submitChange(page: Page, edit: (state: RawState) => void): Promise<string> {
+  const read = await page.request.get("/api/v1/gateway/desired-state");
+  expect(read.ok(), await read.text()).toBeTruthy();
+  const state = (await read.json()) as RawState;
+  edit(state);
+  const submit = await page.request.post("/api/v1/gateway/changes", {
+    headers: { "Idempotency-Key": randomUUID(), "If-Match": read.headers()["etag"], "Content-Type": "application/json" },
+    data: { operation: "apply_desired_state", state, confirm_timeout_seconds: 300 },
+  });
+  expect(submit.ok(), await submit.text()).toBeTruthy();
+  const id = ((await submit.json()) as { id: string }).id;
+  await expect.poll(async () => changeStatus(page, id), { timeout: 30_000 }).toBe("pending");
+  return id;
+}
+
+async function changeStatus(page: Page, id: string): Promise<string> {
+  return ((await (await page.request.get(`/api/v1/gateway/changes/${encodeURIComponent(id)}`)).json()) as { status: string }).status;
+}
+
+/** Confirm or roll back a pending change and wait until it is decided. */
+async function decide(page: Page, id: string, verb: "confirm" | "rollback") {
+  const done = verb === "confirm" ? "confirmed" : "rolled_back";
+  await expect
+    .poll(
+      async () => {
+        const status = await changeStatus(page, id);
+        if (status === "pending") {
+          await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(id)}/${verb}`, {
+            headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
+          });
+        }
+        return status;
+      },
+      { timeout: 30_000, intervals: [500, 1000] },
+    )
+    .toBe(done);
+}
+
+/** Dry run of an edited desired state on the Gateway (nothing is applied). */
+async function dryRun(
+  page: Page,
+  edit: (state: RawState) => void,
+): Promise<{ valid: boolean; errors: string[]; confirm_warnings: { code: string; message: string }[] }> {
+  const read = await page.request.get("/api/v1/gateway/desired-state");
+  const state = (await read.json()) as RawState;
+  edit(state);
+  const r = await page.request.post("/api/v1/gateway/dry-run", { data: state, headers: { "Content-Type": "application/json" } });
+  expect(r.ok(), await r.text()).toBeTruthy();
+  return r.json();
+}
+
+/** SWR refetches on window focus; the change banner refetches on its own poll. */
+async function refocus(page: Page) {
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+/** The form shows the stale state: Check and Apply are blocked, nothing is planned. */
+async function expectStale(page: Page) {
+  await expect(async () => {
+    await refocus(page);
+    await expect(page.getByTestId("stale-note")).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(page.getByTestId("apply-hint")).toContainText("Changed on the Gateway");
+  await expect(page.getByRole("button", { name: "Check", exact: true }).last()).toBeDisabled();
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+}
+
+/**
+ * Check, open the Apply dialog and expect dry-run warnings that need an
+ * acknowledgement: Apply stays disabled until "Apply anyway" is ticked.
+ * Closes the dialog without applying.
+ */
+async function expectAckRequired(page: Page, info: TestInfo, text: string, shot: string) {
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("check-dry-run")).toHaveAttribute("data-state", "warn", { timeout: 30_000 });
+  await expect(page.getByTestId("check-dry-run")).toContainText(text);
+  await page.getByTestId("apply-gateway-change").click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await expect(dialog.getByTestId("confirm-warnings")).toContainText(text);
+  const submit = dialog.getByTestId("gateway-apply-submit");
+  await expect(submit).toBeDisabled();
+  await dialog.getByTestId("apply-anyway").check();
+  await expect(submit).toBeEnabled();
+  await shoot(page, info, shot);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+}
+
+async function confirm(page: Page) {
+  const button = banner(page).getByRole("button", { name: "Confirm", exact: true });
+  await expect(button).toBeEnabled({ timeout: 30_000 });
+  await button.click();
+  await expect(banner(page)).toHaveAttribute("data-state", "confirmed", { timeout: 30_000 });
+}
+
+/** Delete… on a detail page → Apply → Confirm → back on the list. */
+async function deleteEntry(page: Page, listUrl: RegExp) {
+  await page.getByRole("button", { name: "Delete…" }).click();
+  await page.getByTestId("gateway-apply-submit").click();
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  await confirm(page);
+  await expect(page).toHaveURL(listUrl);
+}
+
+test("Gateway DNS: add, edit and delete a host override; split horizon carve-out from the redirect warning", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/dashboard/");
+  // The Gateway group of the menu appears once /api/v1/modules reports the capabilities.
+  await page.getByLabel("Main navigation").getByRole("link", { name: "DNS", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "DNS", level: 1 })).toBeVisible();
+  await expect(page.getByTestId("host-row-alpha.example.test")).toBeVisible();
+  await shoot(page, info, "dns-list");
+
+  // Add
+  const fqdn = "slice-ui.example.test";
+  await page.getByTestId("add-dns-record").click();
+  await expect(page.getByRole("heading", { name: "Add DNS record" })).toBeVisible();
+  await page.locator("#dns-name").fill(fqdn);
+  await page.locator("#dns-address").fill("10.99.0.60");
+  await page.locator("#dns-description").fill("Slice UI");
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("check-duplicate")).toHaveAttribute("data-state", "ok");
+  await expect(page.getByTestId("check-dry-run")).toHaveAttribute("data-state", /ok|warn/, { timeout: 30_000 });
+  await shoot(page, info, "dns-add-checked");
+  await checkAndApply(page, "10.99.0.60");
+  await expect(banner(page)).toContainText(`Host override added: ${fqdn}`);
+  await expect(banner(page).getByTestId("change-countdown")).toHaveText(/^[45]:\d\d$/);
+  await shoot(page, info, "gateway-banner-pending");
+  await confirm(page);
+  // Confirmed: the record page opens; the value survives a reload.
+  await expect(page).toHaveURL(/\/gateway\/dns\/record\/\?kind=host&name=slice-ui\.example\.test/);
+  await page.reload();
+  await expect(page.getByTestId("record-settings")).toContainText("10.99.0.60");
+  await shoot(page, info, "dns-record-overview");
+
+  // Edit
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#dns-address").fill("10.99.0.61");
+  await checkAndApply(page, "10.99.0.61");
+  await confirm(page);
+  await page.reload();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByTestId("record-settings")).toContainText("10.99.0.61");
+  await page.getByRole("tab", { name: "History" }).click();
+  await expect(page.getByTestId("entry-history")).toContainText("10.99.0.61");
+
+  // Redirect zone, then a name inside it → warning → one-click carve-out.
+  const zone = "split-slice.example.test";
+  await page.goto("/gateway/dns/new/?kind=redirect");
+  await page.locator("#dns-name").fill(zone);
+  await page.locator("#dns-address").fill("10.99.0.62");
+  await checkAndApply(page, "10.99.0.62");
+  await confirm(page);
+  await page.goto("/gateway/dns/new/");
+  await page.locator("#dns-name").fill(`app.${zone}`);
+  await page.locator("#dns-address").fill("10.99.0.63");
+  const warning = page.getByTestId("redirect-warning");
+  await expect(warning).toContainText(`inside redirect zone ${zone}`);
+  await shoot(page, info, "dns-redirect-warning");
+  await warning.getByRole("button", { name: "Make it a carve-out with this address" }).click();
+  await expect(page.getByRole("radio", { name: "Carve-out" })).toHaveAttribute("aria-checked", "true");
+  await expect(warning).toHaveCount(0);
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("check-parent")).toContainText(zone);
+  await checkAndApply(page, "10.99.0.63");
+  await expect(banner(page)).toContainText(`Carve-out added: app.${zone}`);
+  await confirm(page);
+  await page.goto("/gateway/dns/?tab=zones");
+  await expect(page.getByTestId(`zone-row-${zone}`)).toContainText("Redirect zone");
+  await expect(page.getByTestId(`zone-row-app.${zone}`)).toContainText("Carve-out");
+  await expect(page.getByTestId(`zone-row-app.${zone}`)).toContainText("10.99.0.63");
+  await page.getByLabel("Name to resolve").fill(`app.${zone}`);
+  await expect(page.getByTestId("resolver-answer")).toContainText("10.99.0.63");
+  await shoot(page, info, "dns-zones");
+
+  // Delete the carve-out, the zone and the host override.
+  for (const href of [`/gateway/dns/record/?kind=zone&name=app.${zone}`, `/gateway/dns/record/?kind=zone&name=${zone}`]) {
+    await page.goto(href);
+    await deleteEntry(page, /\/gateway\/dns\/\?tab=zones/);
+  }
+  await page.goto(`/gateway/dns/record/?kind=host&name=${fqdn}`);
+  await deleteEntry(page, /\/gateway\/dns\/$/);
+  await page.reload();
+  await expect(page.getByTestId("host-row-alpha.example.test")).toBeVisible();
+  await expect(page.getByTestId(`host-row-${fqdn}`)).toHaveCount(0);
+  await page.goto("/gateway/dns/?tab=zones");
+  await expect(page.getByTestId(`zone-row-${zone}`)).toHaveCount(0);
+});
+
+test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback after the deadline", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/dhcp/");
+  await expect(page.getByRole("heading", { name: "DHCP", level: 1 })).toBeVisible();
+  const lease = page.getByTestId("lease-row-02:00:00:00:00:55");
+  await expect(lease).toContainText("e2e-phone");
+  await shoot(page, info, "dhcp-leases");
+
+  // Another client's active lease on the address: a warning in the form and
+  // the dry run; Apply asks to acknowledge it and never blocks.
+  await page.goto("/gateway/dhcp/new/");
+  await page.locator("#res-mac").fill("02:00:00:00:00:77");
+  await page.locator("#res-ip").fill("10.99.0.155");
+  await expect(page.getByTestId("res-ip-warning")).toContainText("10.99.0.155 is leased to e2e-phone");
+  await expect(page.getByTestId("check-conflict")).toHaveCount(0); // local checks show after Check
+  await expectAckRequired(page, info, "10.99.0.155 is leased to another client (02:00:00:00:00:55)", "dhcp-lease-conflict");
+  await expect(page.getByTestId("check-conflict")).toHaveAttribute("data-state", "warn");
+  const leased = await dryRun(page, (s) =>
+    s.dhcp.reservations.push({ mac: "02:00:00:00:00:77", ip: "10.99.0.155", hostname: null, description: null, default_lease_secs: null, max_lease_secs: null }),
+  );
+  expect(leased.valid).toBe(true);
+  expect(leased.confirm_warnings.map((w) => w.code)).toEqual(["lease_conflict"]);
+  await page.goto("/gateway/dhcp/");
+
+  await lease.getByRole("link", { name: "Reserve 10.99.0.155" }).click();
+  await expect(page.getByRole("heading", { name: "Add reservation" })).toBeVisible();
+  await expect(page.locator("#res-mac")).toHaveValue("02:00:00:00:00:55");
+  await expect(page.getByTestId("res-ip-warning")).toContainText("Inside the dynamic pool");
+  await page.locator("#res-ip").fill("10.99.0.10");
+  await expect(page.getByTestId("res-ip-error")).toContainText("Already reserved");
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+  await shoot(page, info, "dhcp-duplicate-ip");
+  await page.locator("#res-ip").fill("10.99.0.44");
+  await expect(page.getByTestId("res-ip-warning")).toHaveCount(0);
+  await page.locator("#res-description").fill("Slice reservation");
+  await checkAndApply(page, "10.99.0.44");
+  await confirm(page);
+  await expect(page).toHaveURL(/\/gateway\/dhcp\/reservation\/\?mac=02%3A00%3A00%3A00%3A00%3A55/);
+  await page.reload();
+  await expect(page.getByTestId("reservation-settings")).toContainText("Slice reservation");
+  await shoot(page, info, "dhcp-reservation");
+
+  // A 10-second window (automation hook) and no Confirm: the Gateway restores the previous generation.
+  await page.evaluate((k) => localStorage.setItem(k, "10"), WINDOW_KEY);
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#res-hostname").fill("slice-expiring");
+  await checkAndApply(page, "slice-expiring");
+  await page.getByRole("tab", { name: "Overview" }).click();
+  // Overview shows the confirmed entry (one snapshot with Edit and Delete), not the pending value.
+  await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
+  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 40_000 });
+  await expect(banner(page)).toContainText("rolled back automatically");
+  await expect(banner(page).getByTestId("change-result")).toContainText("restored generation");
+  await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
+  await shoot(page, info, "dhcp-after-auto-rollback");
+  await page.reload();
+  await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
+  await page.evaluate((k) => localStorage.removeItem(k), WINDOW_KEY);
+
+  await deleteEntry(page, /\/gateway\/dhcp\/\?tab=reservations/);
+  await page.reload();
+  await expect(page.getByTestId("reservation-row-aa:bb:cc:00:00:01")).toBeVisible();
+  await expect(page.getByTestId("reservation-row-02:00:00:00:00:55")).toHaveCount(0);
+});
+
+test("Gateway port forwards: add, edit with manual rollback, delete; outbound static-port mapping", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/port-forwards/");
+  await expect(page.getByRole("heading", { name: "Port forwards", level: 1 })).toBeVisible();
+  await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible();
+  await shoot(page, info, "port-forwards");
+
+  await page.getByTestId("add-port-forward").click();
+  await page.getByRole("radio", { name: "UDP", exact: true }).click();
+  await page.locator("#pf-wan-port").fill("55123");
+  await page.locator("#pf-target").fill("10.99.0.44");
+  await page.locator("#pf-target-port").fill("55000");
+  await page.locator("#pf-description").fill("Slice forward");
+  await checkAndApply(page, "55123");
+  await shoot(page, info, "port-forward-pending");
+  await confirm(page);
+  await expect(page).toHaveURL(/\/gateway\/port-forwards\/rule\/\?id=udp-55123/);
+  await page.reload();
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.44:55000");
+
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#pf-target-port").fill("55001");
+  await checkAndApply(page, "55001");
+  await banner(page).getByRole("button", { name: "Roll back", exact: true }).click();
+  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
+  await expect(banner(page)).toContainText("rolled back manually");
+  await page.reload();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.44:55000");
+
+  await deleteEntry(page, /\/gateway\/port-forwards\/$/);
+  await page.reload();
+  await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible();
+  await expect(page.getByTestId("forward-row-udp-55123")).toHaveCount(0);
+
+  // Outbound shadowing is a warning: covered only by static-port mappings
+  // keeps the static port (no warning); earlier mappings without static
+  // port take it away (warning, Apply asks to acknowledge it).
+  await page.goto("/gateway/port-forwards/new/?type=outbound");
+  await page.locator("#ob-source").fill("10.99.0.150");
+  await page.locator("#ob-port").fill("3074");
+  await expect(page.getByTestId("ob-source-warning")).toHaveCount(0);
+  const shadowed = await dryRun(page, (s) => {
+    s.nat.outbound_mappings.push({ source: "10.99.0.32/27", protocol: null, static_port: false, description: "broad" });
+    s.nat.outbound_mappings.push({ source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "shadowed" });
+  });
+  expect(shadowed.valid).toBe(true);
+  expect(shadowed.confirm_warnings.map((w) => w.message).join(" ")).toContain(
+    "outbound mapping 10.99.0.44/32 udp:51820: earlier mappings without static port (10.99.0.32/27)",
+  );
+
+  // Separate TCP and UDP rules together cover a TCP+UDP mapping.
+  const split = (m: RawState) => m.description === "split e2e";
+  await concurrentChange(page, (s) => {
+    s.nat.outbound_mode = "hybrid";
+    s.nat.outbound_mappings.push({ source: "10.99.0.32/27", protocol: "tcp", static_port: false, description: "split e2e" });
+    s.nat.outbound_mappings.push({ source: "10.99.0.32/27", protocol: "udp", static_port: false, description: "split e2e" });
+  });
+  await page.goto("/gateway/port-forwards/new/?type=outbound");
+  await page.locator("#ob-source").fill("10.99.0.44");
+  await page.getByRole("radio", { name: "TCP + UDP" }).click();
+  await expect(page.getByTestId("ob-source-warning")).toContainText("Earlier mappings without static port (10.99.0.32/27/tcp, 10.99.0.32/27/udp)");
+  await expectAckRequired(page, info, "outbound mapping 10.99.0.44/32 tcp/udp: earlier mappings without static port (10.99.0.32/27 tcp, 10.99.0.32/27 udp)", "outbound-split-shadowed");
+  await concurrentChange(page, (s) => (s.nat.outbound_mappings = s.nat.outbound_mappings.filter((m: RawState) => !split(m))));
+
+  // Outbound NAT: a static-port mapping.
+  await page.goto("/gateway/port-forwards/new/?type=outbound");
+  await page.locator("#ob-source").fill("10.99.0.44");
+  await page.locator("#ob-port").fill("51820");
+  await page.locator("#ob-description").fill("Slice static port");
+  await checkAndApply(page, "51820");
+  await confirm(page);
+  await expect(page).toHaveURL(/tab=outbound/);
+  await page.reload();
+  const mapping = page.locator('[data-mapping="10.99.0.44/32/udp:51820"]');
+  await expect(mapping).toContainText("static");
+  await shoot(page, info, "outbound-nat");
+  await mapping.getByRole("button", { name: /^Delete / }).click();
+  await page.getByTestId("gateway-apply-submit").click();
+  await confirm(page);
+  await page.reload();
+  await expect(mapping).toHaveCount(0);
+});
+
+test("Gateway resolver settings: a concurrent change is never reverted; Apply, Confirm, reload", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/dns/?tab=resolver");
+  const upstream = page.locator("#upstream-servers");
+  const dnssec = page.locator("#dns-dnssec");
+  await expect(upstream).toHaveValue("1.1.1.1, 1.0.0.1");
+  await expect(dnssec).toHaveAttribute("aria-checked", "true");
+
+  // Operator A turns DNSSEC off; meanwhile operator B changes the upstream servers.
+  await dnssec.click();
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+  await concurrentChange(page, (s) => (s.dns.upstream_servers = ["8.8.8.8", "8.8.4.4"]));
+  await expectStale(page);
+  await shoot(page, info, "dns-resolver-stale");
+
+  // Reload: B's servers, A's draft dropped; A redoes the edit on top of them.
+  await page.getByTestId("stale-note").getByRole("button", { name: "Reload current values" }).click();
+  await expect(page.getByTestId("stale-note")).toHaveCount(0);
+  await expect(upstream).toHaveValue("8.8.8.8, 8.8.4.4");
+  await expect(dnssec).toHaveAttribute("aria-checked", "true");
+  await dnssec.click();
+  await expect(page.getByTestId("what-changes")).not.toContainText(/upstream servers/i);
+  await checkAndApply(page);
+  await confirm(page);
+  await expect(page.getByTestId("stale-note")).toHaveCount(0);
+
+  // Save → reload roundtrip: both changes are there.
+  await page.reload();
+  await expect(upstream).toHaveValue("8.8.8.8, 8.8.4.4");
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+
+  await concurrentChange(page, (s) => {
+    s.dns.upstream_servers = ["1.1.1.1", "1.0.0.1"];
+    s.dns.dnssec = true;
+  });
+});
+
+test("Gateway DHCP scope: a concurrent change is never reverted; Apply, Confirm, reload", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/dhcp/?tab=scope");
+  const lease = page.locator("#scope-lease");
+  const maxLease = page.locator("#scope-max-lease");
+  await expect(lease).toHaveValue("7200");
+  await expect(maxLease).toHaveValue("86400");
+
+  await lease.fill("3600");
+  await concurrentChange(page, (s) => (s.dhcp.max_lease_secs = 43200));
+  await expectStale(page);
+  await shoot(page, info, "dhcp-scope-stale");
+
+  await page.getByTestId("stale-note").getByRole("button", { name: "Reload current values" }).click();
+  await expect(maxLease).toHaveValue("43200");
+  await expect(lease).toHaveValue("7200");
+  await lease.fill("3600");
+  await expect(page.getByTestId("what-changes")).not.toContainText(/max lease/i);
+  await checkAndApply(page);
+  await confirm(page);
+
+  await page.reload();
+  await expect(lease).toHaveValue("3600");
+  await expect(maxLease).toHaveValue("43200");
+
+  await concurrentChange(page, (s) => {
+    s.dhcp.default_lease_secs = 7200;
+    s.dhcp.max_lease_secs = 86400;
+  });
+});
+
+test("Gateway resolver settings: a foreign pending value fetched before the banner knows of it, then rolled back, keeps the draft", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  await page.goto("/gateway/dns/?tab=resolver");
+  const dnssec = page.locator("#dns-dnssec");
+  await expect(dnssec).toHaveAttribute("aria-checked", "true");
+  await dnssec.click();
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+
+  // The change banner does not learn about the pending change yet.
+  const hidePending = (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changes: [], pending_change_id: null }) })
+      : route.continue();
+  await page.route("**/api/v1/gateway/changes?*", hidePending);
+
+  // Another operator applies the same value and does not confirm it; a
+  // focus refetch serves that pending value to the page.
+  const id = await submitChange(page, (s) => (s.dns.dnssec = false));
+  await expect(async () => {
+    const fetched = page.waitForResponse((r) => r.url().includes("/api/v1/gateway/dns/settings"), { timeout: 3_000 });
+    await refocus(page);
+    expect(((await (await fetched).json()) as { dnssec: boolean }).dnssec).toBe(false);
+  }).toPass({ timeout: 30_000 });
+  await refocus(page);
+  await page.waitForTimeout(1_000);
+
+  await decide(page, id, "rollback");
+  await page.unroute("**/api/v1/gateway/changes?*", hidePending);
+  await expect(async () => {
+    const fetched = page.waitForResponse((r) => r.url().includes("/api/v1/gateway/dns/settings"), { timeout: 3_000 });
+    await refocus(page);
+    expect(((await (await fetched).json()) as { dnssec: boolean }).dnssec).toBe(true);
+  }).toPass({ timeout: 30_000 });
+  await page.waitForTimeout(1_000);
+
+  // The draft is still a change against the confirmed value.
+  await expect(page.getByTestId("stale-note")).toHaveCount(0);
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByTestId("what-changes")).toContainText(/dnssec/i);
+  await expect(page.getByRole("button", { name: "Check", exact: true }).last()).toBeEnabled();
+  await shoot(page, info, "dns-resolver-after-foreign-rollback");
+});
+
+const outboundOf = async (page: Page) =>
+  ((await (await page.request.get("/api/v1/gateway/desired-state")).json()) as RawState).nat.outbound_mappings as RawState[];
+
+test("Gateway outbound NAT: rows are positions; deleting a duplicate removes that row", async ({ page }, info) => {
+  test.setTimeout(150_000);
+  const A = { source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "dup e2e" };
+  const B = { source: "10.99.0.32/27", protocol: null, static_port: false, description: "dup e2e broad" };
+  const base = (await outboundOf(page)).length;
+  await concurrentChange(page, (s) => {
+    s.nat.outbound_mode = "hybrid";
+    s.nat.outbound_mappings.push({ ...A }, { ...B }, { ...A });
+  });
+  await page.goto("/gateway/port-forwards/?tab=outbound");
+  const row = (n: number) => page.getByTestId(`outbound-row-${n}`);
+  await expect(row(base + 3)).toHaveAttribute("data-mapping", "10.99.0.44/32/udp:51820");
+  await shoot(page, info, "outbound-duplicates");
+
+  // Row 3 of [static A, random B, copy of A]: that row goes, A and B stay in order.
+  await row(base + 3).getByRole("button", { name: /^Delete row / }).click();
+  await page.getByTestId("gateway-apply-submit").click();
+  await confirm(page);
+  let left = (await outboundOf(page)).slice(base);
+  expect(left.map((m) => m.description)).toEqual(["dup e2e", "dup e2e broad"]);
+
+  // After a reload, row 2 (B) goes.
+  await page.reload();
+  await row(base + 2).getByRole("button", { name: /^Delete row / }).click();
+  await page.getByTestId("gateway-apply-submit").click();
+  await confirm(page);
+  left = (await outboundOf(page)).slice(base);
+  expect(left.map((m) => m.description)).toEqual(["dup e2e"]);
+  await concurrentChange(page, (s) => (s.nat.outbound_mappings = s.nat.outbound_mappings.slice(0, base)));
+});
+
+test("Gateway Apply: a retry of the same plan sends the same Idempotency-Key", async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.goto("/gateway/port-forwards/new/");
+  await page.getByRole("radio", { name: "UDP", exact: true }).click();
+  await page.locator("#pf-wan-port").fill("55124");
+  await page.locator("#pf-target").fill("10.99.0.44");
+  await page.locator("#pf-target-port").fill("55000");
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("ready-callout")).toBeVisible({ timeout: 30_000 });
+
+  // The first POST /changes fails before it reaches the Gateway; the retry goes through.
+  const keys: string[] = [];
+  await page.route("**/api/v1/gateway/changes", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    keys.push(route.request().headers()["idempotency-key"] ?? "");
+    if (keys.length === 1) {
+      return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: "Gateway briefly unavailable" }) });
+    }
+    return route.continue();
+  });
+  await page.getByTestId("apply-gateway-change").click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await dialog.getByTestId("gateway-apply-submit").click();
+  await expect(dialog).toContainText("Gateway briefly unavailable");
+  await dialog.getByTestId("gateway-apply-submit").click();
+  await expect(dialog).toBeHidden({ timeout: 30_000 });
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  expect(keys).toHaveLength(2);
+  expect(keys[0]).toMatch(/^ui-/);
+  expect(keys[1]).toBe(keys[0]);
+  await page.unroute("**/api/v1/gateway/changes");
+  await banner(page).getByRole("button", { name: "Roll back", exact: true }).click();
+  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
+});
+
+test("Gateway reservation: a foreign pending change of the entry does not reset the Edit draft", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  await page.goto("/gateway/dhcp/reservation/?mac=aa:bb:cc:00:00:01");
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#res-description").fill("draft e2e");
+
+  // The banner does not learn of the pending change; a focus refetch serves it.
+  const hidePending = (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changes: [], pending_change_id: null }) })
+      : route.continue();
+  await page.route("**/api/v1/gateway/changes?*", hidePending);
+  const id = await submitChange(page, (s) => (s.dhcp.reservations.find((r: RawState) => r.mac === "aa:bb:cc:00:00:01").description = "foreign pending"));
+  await expect(async () => {
+    const fetched = page.waitForResponse((r) => r.url().includes("/api/v1/gateway/dhcp/reservations"), { timeout: 3_000 });
+    await refocus(page);
+    expect(JSON.stringify(await (await fetched).json())).toContain("foreign pending");
+  }).toPass({ timeout: 30_000 });
+  await page.waitForTimeout(1_000);
+  await expect(page.locator("#res-description")).toHaveValue("draft e2e");
+  await shoot(page, info, "dhcp-reservation-draft-kept");
+
+  await decide(page, id, "rollback");
+  await page.unroute("**/api/v1/gateway/changes?*", hidePending);
+  await refocus(page);
+  await page.waitForTimeout(1_000);
+  await expect(page.locator("#res-description")).toHaveValue("draft e2e");
+});
+
+test("Gateway outbound NAT: a Delete from a stale list is refused and never removes the last copy", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  const A = { source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "stale e2e" };
+  const B = { source: "10.99.0.32/27", protocol: null, static_port: false, description: "stale e2e broad" };
+  const base = (await outboundOf(page)).length;
+  await concurrentChange(page, (s) => {
+    s.nat.outbound_mode = "hybrid";
+    s.nat.outbound_mappings.push({ ...A }, { ...A }, { ...B });
+  });
+
+  // Operator 2 opens the list [A, A, B]; the banner does not refresh it.
+  const hidePending = (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changes: [], pending_change_id: null }) })
+      : route.continue();
+  await page.route("**/api/v1/gateway/changes?*", hidePending);
+  await page.goto("/gateway/port-forwards/?tab=outbound");
+  const row = (n: number) => page.getByTestId(`outbound-row-${n}`);
+  await expect(row(base + 3)).toHaveAttribute("data-mapping", "10.99.0.32/27");
+
+  // Operator 1 deletes row 1 of the three: the Gateway now has [A, B].
+  await concurrentChange(page, (s) => s.nat.outbound_mappings.splice(base, 1));
+
+  // Operator 2 deletes row 1 in the stale view: refused at Check, nothing is submitted.
+  await row(base + 1).getByRole("button", { name: /^Delete row / }).click();
+  await expect(page.getByRole("alert").filter({ hasText: STALE_VIEW })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
+  await shoot(page, info, "outbound-stale-delete");
+  const left = (await outboundOf(page)).slice(base);
+  expect(left.map((m) => m.description)).toEqual(["stale e2e", "stale e2e broad"]);
+
+  await page.unroute("**/api/v1/gateway/changes?*", hidePending);
+  await concurrentChange(page, (s) => (s.nat.outbound_mappings = s.nat.outbound_mappings.slice(0, base)));
+});
+
+test("Gateway entry page: no Delete, Edit or Restore until its snapshot loads, none after it fails", async ({ page }) => {
+  test.setTimeout(60_000);
+  // Loading: the snapshot does not answer yet.
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  const hold = async (route: Route) => {
+    await held;
+    await route.continue();
+  };
+  await page.route("**/api/v1/gateway/desired-state", hold);
+  await page.goto("/gateway/port-forwards/rule/?id=tcp-443");
+  await page.waitForTimeout(1_500);
+  await expect(page.getByRole("button", { name: "Delete…" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "History" })).toHaveCount(0);
+  release();
+  await expect(page.getByRole("button", { name: "Delete…" })).toBeEnabled({ timeout: 15_000 });
+  await page.unroute("**/api/v1/gateway/desired-state", hold);
+
+  // Failed: the error, and still no actions.
+  const fail = (route: Route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: "Snapshot unavailable" }) });
+  await page.route("**/api/v1/gateway/desired-state", fail);
+  await page.reload();
+  await expect(page.getByText("Snapshot unavailable")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("button", { name: "Delete…" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "History" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "Edit" })).toHaveCount(0);
+  await page.unroute("**/api/v1/gateway/desired-state", fail);
+});
+
+test("Gateway entry page: Overview and Delete read the same snapshot; a changed rule is refused", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const hidePending = (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changes: [], pending_change_id: null }) })
+      : route.continue();
+  await page.route("**/api/v1/gateway/changes?*", hidePending);
+  await page.goto("/gateway/port-forwards/rule/?id=tcp-443");
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.30:443");
+
+  // Another operator points the rule elsewhere after the page loaded.
+  await concurrentChange(page, (s) => (s.nat.port_forwards.find((f: RawState) => f.protocol === "tcp" && f.external_port === 443).target = "10.99.0.31"));
+  // The page still shows what it would delete; Delete refuses instead of removing the moved rule.
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.30:443");
+  await page.getByRole("button", { name: "Delete…" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: STALE_VIEW })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
+  await shoot(page, info, "forward-stale-delete");
+  const kept = ((await (await page.request.get("/api/v1/gateway/desired-state")).json()) as RawState).nat.port_forwards.find(
+    (f: RawState) => f.protocol === "tcp" && f.external_port === 443,
+  );
+  expect(kept.target).toBe("10.99.0.31");
+
+  // A reload shows the new snapshot, consistently.
+  await page.unroute("**/api/v1/gateway/changes?*", hidePending);
+  await page.reload();
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.31:443");
+  await concurrentChange(page, (s) => (s.nat.port_forwards.find((f: RawState) => f.protocol === "tcp" && f.external_port === 443).target = "10.99.0.30"));
+});

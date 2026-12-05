@@ -51,6 +51,17 @@ async fn spawn_test_server_with_config(
     (base_url, pool)
 }
 
+// Serve the real Controller API and embedded UI without launching discovery
+// tasks. The Playwright runner supplies a fresh Gateway fixture separately.
+#[tokio::test]
+#[ignore = "loopback Controller fixture for Playwright"]
+async fn playwright_controller() {
+    let directory = std::path::PathBuf::from(std::env::var_os("GATEWAY_E2E_DIR").unwrap());
+    let (base_url, _pool) = spawn_test_server().await;
+    std::fs::write(directory.join("controller-ready"), base_url).unwrap();
+    std::future::pending::<()>().await;
+}
+
 /// Build a reqwest client with cookie store enabled (for session tracking).
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()

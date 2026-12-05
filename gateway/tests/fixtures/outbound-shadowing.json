@@ -1,0 +1,31 @@
+{
+  "comment": "Shared by gateway/src/check.rs (new_shadowed_static) and web/tests/unit/gateway-outbound.test.ts (outboundShadowWarnings). `warn`: indices in `after` reported as newly losing their static port, each with the indices of its non-static first matches.",
+  "mappings": {
+    "A": { "source": "10.99.0.44/32", "protocol": "udp", "source_port": 51820, "static_port": true, "description": "A" },
+    "A_any": { "source": "10.99.0.44/32", "protocol": null, "static_port": true, "description": "A any" },
+    "A_copy": { "source": "10.99.0.44/32", "protocol": "udp", "source_port": 51820, "static_port": true, "description": "A copy" },
+    "B": { "source": "10.99.0.32/27", "protocol": null, "static_port": false, "description": "B broad random" },
+    "X": { "source": "10.99.0.10/32", "protocol": "udp", "source_port": 41641, "static_port": true, "description": "X unrelated" },
+    "T": { "source": "10.99.0.0/24", "protocol": "tcp", "static_port": false, "description": "T tcp random" },
+    "U": { "source": "10.99.0.0/24", "protocol": "udp", "static_port": false, "description": "U udp random" },
+    "S": { "source": "10.99.0.44/32", "protocol": "tcp/udp", "static_port": true, "description": "S tcp+udp" },
+    "LO": { "source": "10.99.0.0/25", "protocol": null, "static_port": false, "description": "lower half" },
+    "HI": { "source": "10.99.0.128/25", "protocol": null, "static_port": true, "description": "upper half static" },
+    "N": { "source": "10.99.0.0/24", "protocol": "udp", "source_port": 500, "static_port": true, "description": "whole LAN udp 500" }
+  },
+  "cases": [
+    { "name": "new mapping after a broader random one", "before": [], "after": ["B", "A"], "warn": [[1, [0]]] },
+    { "name": "more specific first", "before": [], "after": ["A", "B"], "warn": [] },
+    { "name": "an earlier static rule already covers it", "before": [], "after": ["A_any", "B", "A"], "warn": [] },
+    { "name": "deleting an unrelated rule shifts indexes", "before": ["X", "B", "A"], "after": ["B", "A"], "warn": [] },
+    { "name": "reordering unrelated rules", "before": ["B", "A", "X"], "after": ["X", "B", "A"], "warn": [] },
+    { "name": "duplicates unchanged", "before": ["A", "B", "A_copy"], "after": ["A", "B", "A_copy"], "warn": [] },
+    { "name": "deleting the duplicate", "before": ["A", "B", "A_copy"], "after": ["A", "B"], "warn": [] },
+    { "name": "deleting the static rule in front of a duplicate", "before": ["A", "B", "A_copy"], "after": ["B", "A_copy"], "warn": [[1, [0]]] },
+    { "name": "random rule inserted in front of an installed mapping", "before": ["A"], "after": ["B", "A"], "warn": [[1, [0]]] },
+    { "name": "separate TCP and UDP rules cover TCP+UDP", "before": [], "after": ["T", "U", "S"], "warn": [[2, [0, 1]]] },
+    { "name": "only TCP is covered", "before": [], "after": ["T", "S"], "warn": [] },
+    { "name": "halves of a network, one random", "before": [], "after": ["LO", "HI", "N"], "warn": [[2, [0]]] },
+    { "name": "half a network does not cover it", "before": [], "after": ["LO", "N"], "warn": [] }
+  ]
+}

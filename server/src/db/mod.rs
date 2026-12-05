@@ -134,15 +134,19 @@ const MESH_ACTIONS_MIGRATION: &str = include_str!("migrations/036_mesh_actions.s
 
 /// Initialize the SQLite database pool and run migrations.
 pub async fn init(database_url: &str) -> Result<SqlitePool> {
+    init_with_pool_options(database_url, SqlitePoolOptions::new().max_connections(5)).await
+}
+
+pub(crate) async fn init_with_pool_options(
+    database_url: &str,
+    pool_options: SqlitePoolOptions,
+) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .busy_timeout(std::time::Duration::from_secs(5));
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect_with(options)
-        .await?;
+    let pool = pool_options.connect_with(options).await?;
 
     // Run migrations manually (avoids compile-time DATABASE_URL requirement).
     run_migrations(&pool).await?;

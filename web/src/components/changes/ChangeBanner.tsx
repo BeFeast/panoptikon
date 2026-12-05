@@ -273,7 +273,7 @@ export function ChangeBanner() {
                 Diff
               </Button>
               <Button size="sm" variant="ghost" asChild>
-                <Link href="/changes/">History</Link>
+                <Link href={change.module === "gateway" ? "/gateway/history/" : "/changes/"}>History</Link>
               </Button>
               <Button size="icon" variant="ghost" aria-label="Dismiss" onClick={dismissOutcome} className="h-9 w-9">
                 <X className="h-4 w-4" />

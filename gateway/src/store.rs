@@ -192,6 +192,17 @@ pub struct DryRun {
     pub state_diff: String,
     pub files_changed: Vec<String>,
     pub rendered_diff: String,
+    /// Warnings a client shows before Apply and asks the operator to
+    /// acknowledge (also in `warnings`). They never block an apply.
+    #[serde(default)]
+    pub confirm_warnings: Vec<ConfirmWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmWarning {
+    /// `outbound_shadowed`, `lease_conflict` or `leases_unreadable`.
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1119,6 +1130,50 @@ impl Store {
         lan_verdict(self.host_addrs(), s)
     }
 
+    /// Warnings to acknowledge before Apply: static-port mappings this change
+    /// makes lose their static port, and new or moved DHCP reservations on an
+    /// address with an active lease of another client. Best effort, dry run
+    /// only: apply, restore and rollback never run it, and never read the
+    /// lease file (the confirm window and automatic rollback are the net).
+    pub fn confirm_warnings(
+        &self,
+        current: Option<&DesiredState>,
+        next: &DesiredState,
+    ) -> Vec<ConfirmWarning> {
+        let warn = |code: &str, message: String| ConfirmWarning {
+            code: code.into(),
+            message,
+        };
+        let mut out: Vec<ConfirmWarning> = check::outbound_shadowing(current, next)
+            .into_iter()
+            .map(|m| warn("outbound_shadowed", m))
+            .collect();
+        if check::new_or_moved_reservations(current, next).is_empty() {
+            return out;
+        }
+        let path = self
+            .root
+            .join(render::DNSMASQ_LEASES.trim_start_matches('/'));
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => out.push(warn(
+                "leases_unreadable",
+                format!("DHCP leases could not be read ({e}); new reservations were not checked against active leases"),
+            )),
+            Ok(text) => out.extend(
+                check::reservation_lease_conflicts(
+                    current,
+                    next,
+                    &check::parse_lease_file(&text),
+                    now(),
+                )
+                .into_iter()
+                .map(|m| warn("lease_conflict", m)),
+            ),
+        }
+        out
+    }
+
     /// Validate and render `state` and compare with the current state and
     /// the installed files. Nothing is written.
     pub fn dry_run(&self, mut state: DesiredState, enforce_protected: bool) -> Result<DryRun> {
@@ -1130,6 +1185,10 @@ impl Store {
         let mut issues = check::validate_state(&state);
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
+        }
+        let confirm_warnings = self.confirm_warnings(current.as_ref().map(|(_, c)| c), &state);
+        for w in &confirm_warnings {
+            issues.warn(w.message.clone());
         }
         let protected_fields = match (&current, enforce_protected) {
             (Some((_, c)), true) => protected_changes(c, &state),
@@ -1147,6 +1206,7 @@ impl Store {
             state_diff,
             files_changed: Vec::new(),
             rendered_diff: String::new(),
+            confirm_warnings,
         };
         if !out.valid {
             return Ok(out);

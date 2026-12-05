@@ -182,6 +182,11 @@ const SEGMENT_LABELS: Record<string, string> = {
   advanced: "Advanced",
   caddy: "Caddy",
   npm: "NPM",
+  // Gateway add and detail pages
+  new: "Add",
+  record: "Record",
+  reservation: "Reservation",
+  rule: "Forward",
 };
 
 function segmentLabel(seg: string): string {

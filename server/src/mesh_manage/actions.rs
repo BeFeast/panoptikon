@@ -2207,11 +2207,23 @@ mod tests {
         mesh_timed(manage_enabled, Duration::ZERO).await
     }
 
-    /// Mesh whose jobs pause `before_write` right before each router write.
-    async fn mesh_timed(manage_enabled: bool, before_write: Duration) -> Mesh {
+    async fn test_db() -> (SqlitePool, std::path::PathBuf) {
         let db_path =
             std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
-        let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
+        // Each fixture owns its database. Reuse one SQLite worker and allow
+        // extra time for opening and checking the connection on busy CI hosts.
+        let pool_options = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(120));
+        let db = crate::db::init_with_pool_options(db_path.to_str().unwrap(), pool_options)
+            .await
+            .expect("initialize mesh test database");
+        (db, db_path)
+    }
+
+    /// Mesh whose jobs pause `before_write` right before each router write.
+    async fn mesh_timed(manage_enabled: bool, before_write: Duration) -> Mesh {
+        let (db, db_path) = test_db().await;
         let primary = MockMiwifi::start().await;
         let sat_a = MockMiwifi::start().await;
         let sat_b = MockMiwifi::start().await;
@@ -2683,9 +2695,7 @@ mod tests {
     /// r1 #2: the configured limit applies before any caller logs in.
     #[tokio::test]
     async fn init_applies_configured_limit_before_any_login() {
-        let db_path =
-            std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
-        let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
+        let (db, db_path) = test_db().await;
         set(&db, KEY_LOGIN_BUDGET, "12").await;
         let manager = MeshManager::new(Arc::new(XiaomiClients::new()));
         crate::mesh_manage::init(&db, &manager).await;
