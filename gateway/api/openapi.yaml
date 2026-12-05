@@ -1112,6 +1112,23 @@ components:
         state_diff: { type: string }
         files_changed: { type: array, items: { type: string } }
         rendered_diff: { type: string }
+        confirm_warnings:
+          type: array
+          description: |
+            Warnings a client shows before Apply and asks the operator to
+            acknowledge (also listed in `warnings`). They never block an apply;
+            the confirm window and automatic rollback are the safety net.
+            Known codes: outbound_shadowed (a new or moved static-port
+            mapping whose traffic earlier mappings without static port match
+            first), lease_conflict (a new or moved DHCP reservation takes an
+            address another client leases), leases_unreadable (the lease check
+            was skipped).
+          items:
+            type: object
+            required: [code, message]
+            properties:
+              code: { type: string }
+              message: { type: string }
     Generation:
       type: object
       required: [generation, status, change_id, etag, has_desired_state]
@@ -1660,13 +1677,14 @@ components:
     PortForward:
       type: object
       additionalProperties: false
-      required: [protocol, external_port, target, target_port]
+      required: [protocol, external_port, target, target_port, filter]
       properties:
         protocol: { type: string, enum: [tcp, udp, tcp/udp] }
         external_port: { type: integer, minimum: 1, maximum: 65535 }
         target: { type: string, format: ipv4 }
         target_port: { type: integer, minimum: 1, maximum: 65535 }
         description: { type: [string, 'null'] }
+        filter: { type: string, enum: [pass, associated_rule] }
     Ddns:
       type: object
       additionalProperties: false

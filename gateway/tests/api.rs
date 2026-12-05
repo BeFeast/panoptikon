@@ -22,17 +22,20 @@ fn manifest() -> PathBuf {
 }
 
 fn merged_fixture() -> DesiredState {
-    let fx = manifest().join("tests/fixtures/pfsense");
+    merged_fixture_from(&manifest().join("tests/fixtures"))
+}
+
+fn merged_fixture_from(fixtures: &Path) -> DesiredState {
+    let fx = fixtures.join("pfsense");
     let (s, _) = import_pfsense(
         &std::fs::read(fx.join("config.xml")).unwrap(),
         Some(&fx.join("api")),
         &ImportOptions::default(),
     )
     .unwrap_or_else(|i| panic!("{}", i.report()));
-    let o: Overlay = serde_json::from_str(
-        &std::fs::read_to_string(manifest().join("tests/fixtures/overlay.json")).unwrap(),
-    )
-    .unwrap();
+    let o: Overlay =
+        serde_json::from_str(&std::fs::read_to_string(fixtures.join("overlay.json")).unwrap())
+            .unwrap();
     overlay::apply(&s, &o).unwrap().0
 }
 
@@ -122,7 +125,10 @@ async fn start(root: &Path, tls_dir: &Path) -> Server {
 
 /// Bootstrap generation 1 with the CLI path and confirm it.
 fn bootstrap(root: &Path) -> DesiredState {
-    let state = merged_fixture();
+    bootstrap_state(root, merged_fixture())
+}
+
+fn bootstrap_state(root: &Path, state: DesiredState) -> DesiredState {
     let st = Store::new(root);
     let caller = Caller {
         by: "cli:test".into(),
@@ -146,6 +152,36 @@ fn bootstrap(root: &Path) -> DesiredState {
     st.confirm(&caller).unwrap();
     assert_eq!(st.current_generation(), Some(out.generation));
     state
+}
+
+// Started explicitly by scripts/test-gateway-ui.sh. Use the same router,
+// mTLS and isolated apply engine as the API integration tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "loopback Gateway fixture for Playwright"]
+async fn playwright_gateway() {
+    let directory = PathBuf::from(std::env::var_os("GATEWAY_E2E_DIR").unwrap());
+    let fixtures = PathBuf::from(std::env::var_os("GATEWAY_E2E_FIXTURES").unwrap());
+    let root = directory.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let pki = make_pki(&directory);
+    bootstrap_state(&root, merged_fixture_from(&fixtures));
+
+    std::fs::create_dir_all(root.join("var/lib/misc")).unwrap();
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        format!(
+            "{} 02:00:00:00:00:55 10.99.0.155 e2e-phone *\n",
+            store::now() + 3600
+        ),
+    )
+    .unwrap();
+    let server = start(&root, &pki.server).await;
+    std::fs::write(
+        directory.join("gateway-ready"),
+        server.base.strip_suffix("/api/v1").unwrap(),
+    )
+    .unwrap();
+    std::future::pending::<()>().await;
 }
 
 async fn json_of(r: reqwest::Response) -> (u16, Value) {
@@ -1352,4 +1388,138 @@ async fn exports_created_before_the_api_group_are_reshared() {
     let c = client(&pki.server, Some(&pki.client));
     assert_eq!(export_ids(&c, &s, 0, 10).await, vec![generation]);
     assert_eq!(std::fs::metadata(&export).unwrap().mode() & 0o777, 0o640);
+}
+
+fn write_lease(root: &Path, mac: &str, ip: std::net::Ipv4Addr) {
+    std::fs::create_dir_all(root.join("var/lib/misc")).unwrap();
+    std::fs::write(
+        root.join("var/lib/misc/dnsmasq.leases"),
+        format!("{} {mac} {ip} other *\n", store::now() + 3600),
+    )
+    .unwrap();
+}
+
+/// Re-review of #961, finding 2: rollback switches stored generations and
+/// never runs the lease check, even when a lease now conflicts with the
+/// generation it goes back to.
+#[test]
+fn rollback_ignores_lease_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let kept = base.dhcp.as_ref().unwrap().reservations[0].clone();
+    let mut next = base.clone();
+    next.dhcp.as_mut().unwrap().reservations.remove(0);
+    cli_apply(&root, next).unwrap();
+    write_lease(&root, "02:00:00:00:00:99", kept.ip);
+    Store::new(&root).rollback(&cli()).unwrap();
+    let (_, current) = Store::new(&root).current().unwrap().unwrap();
+    assert!(current.dhcp.unwrap().reservations.contains(&kept));
+}
+
+/// Re-review #3 of #961: restoring a confirmed generation never runs the
+/// shadowing or lease checks; pre-existing shadowing and a lease conflict
+/// do not block it.
+#[test]
+fn restore_with_existing_shadowing_and_leases_succeeds() {
+    use panoptikon_gw::model::{OutboundMapping, Protocol};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut shadowed = merged_fixture();
+    shadowed.nat.outbound_mappings.push(OutboundMapping {
+        source: "10.99.0.32/27".into(),
+        protocol: None,
+        source_port: None,
+        static_port: false,
+        description: Some("broad".into()),
+    });
+    shadowed.nat.outbound_mappings.push(OutboundMapping {
+        source: "10.99.0.44/32".into(),
+        protocol: Some(Protocol::Udp),
+        source_port: Some(51820),
+        static_port: true,
+        description: Some("shadowed".into()),
+    });
+    let base = bootstrap_state(&root, shadowed);
+    let first = Store::new(&root).current_generation().unwrap();
+    let kept = base.dhcp.as_ref().unwrap().reservations[0].clone();
+    let mut next = base.clone();
+    next.nat.outbound_mappings.pop();
+    next.dhcp.as_mut().unwrap().reservations.remove(0);
+    cli_apply(&root, next).unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+    write_lease(&root, "02:00:00:00:00:99", kept.ip);
+    let st = Store::new(&root);
+    let (_, current) = st.current().unwrap().unwrap();
+    // The dry run of the same state reports both, as warnings.
+    let dry = st.dry_run(base.clone(), false).unwrap();
+    assert!(dry.valid, "{dry:?}");
+    let codes: Vec<&str> = dry
+        .confirm_warnings
+        .iter()
+        .map(|w| w.code.as_str())
+        .collect();
+    assert!(
+        codes.contains(&"outbound_shadowed") && codes.contains(&"lease_conflict"),
+        "{dry:?}"
+    );
+    // Restore installs the generation as a new pending one.
+    let out = st
+        .restore(first, Some(store::etag(&current)), 60, &cli())
+        .unwrap();
+    let restored = Store::new(&root).load_generation(out.generation).unwrap();
+    assert_eq!(restored.nat.outbound_mappings, base.nat.outbound_mappings);
+    assert!(restored.dhcp.unwrap().reservations.contains(&kept));
+}
+
+/// Re-review #3 of #961: an unreadable lease file is a dry-run warning; the
+/// apply goes through without reading it.
+#[test]
+fn unreadable_leases_only_warn_in_dry_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    // A directory in place of the file: every read fails.
+    std::fs::create_dir_all(root.join("var/lib/misc/dnsmasq.leases")).unwrap();
+    let mut add = base.clone();
+    add.dhcp
+        .as_mut()
+        .unwrap()
+        .reservations
+        .push(panoptikon_gw::model::Reservation {
+            mac: "02:00:00:00:00:98".into(),
+            ip: "10.99.0.44".parse().unwrap(),
+            hostname: None,
+            description: None,
+            default_lease_secs: None,
+            max_lease_secs: None,
+            from_overlay: false,
+        });
+    let dry = Store::new(&root).dry_run(add.clone(), false).unwrap();
+    assert!(dry.valid, "{dry:?}");
+    assert_eq!(dry.confirm_warnings.len(), 1, "{dry:?}");
+    assert_eq!(dry.confirm_warnings[0].code, "leases_unreadable");
+    assert!(dry
+        .warnings
+        .iter()
+        .any(|w| w.contains("DHCP leases could not be read")));
+    cli_apply(&root, add).unwrap();
+}
+
+/// An empty lease file: nothing to report.
+#[test]
+fn empty_lease_file_reports_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    std::fs::create_dir_all(root.join("var/lib/misc")).unwrap();
+    std::fs::write(root.join("var/lib/misc/dnsmasq.leases"), "").unwrap();
+    let mut add = base.clone();
+    add.dhcp.as_mut().unwrap().reservations[0].ip = "10.99.0.44".parse().unwrap();
+    let dry = Store::new(&root).dry_run(add, false).unwrap();
+    assert!(dry.valid && dry.confirm_warnings.is_empty(), "{dry:?}");
 }
