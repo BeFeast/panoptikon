@@ -660,6 +660,41 @@ fn cli_apply(root: &Path, state: DesiredState) -> Result<store::ApplyOutcome, st
     )
 }
 
+/// #959 runbook: `panoptikon-gw pending` tells the console whether a change
+/// waits for confirm (exit 3) or not (exit 0), without the API.
+#[test]
+fn pending_cli_reports_an_unconfirmed_change() {
+    let run = |root: &Path| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_panoptikon-gw"))
+            .args(["pending", "--root"])
+            .arg(root)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), v)
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let state = bootstrap(&root);
+    let (code, v) = run(&root);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["pending"], false);
+    assert_eq!(v["pending_change_id"], Value::Null);
+
+    let mut next = state.clone();
+    next.dns.host_overrides[0].description = Some("pending-cli".into());
+    let out = cli_apply(&root, next).unwrap();
+    let (code, v) = run(&root);
+    assert_eq!(code, Some(3), "{v}");
+    assert_eq!(v["pending"], true);
+    assert_eq!(v["pending_generation"], out.generation);
+    assert!(v["pending_change_id"].is_string(), "{v}");
+
+    Store::new(&root).confirm(&cli()).unwrap();
+    assert_eq!(run(&root).0, Some(0));
+}
+
 /// Review r1, finding 4: reader reconciliation runs under the store lock.
 #[test]
 fn r1_sync_waits_for_the_store_lock() {

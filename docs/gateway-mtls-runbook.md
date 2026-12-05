@@ -290,7 +290,10 @@ either CA.
 
    `issue-server` writes the key as `0600` for the CA host. `install-server`
    reads each source file once and checks that certificate and key match on
-   exactly those bytes. It writes them into one file, `server.pem`
+   exactly those bytes. It rebuilds the PEM from the parsed chain and the
+   checked key only (an old key block left in `server.crt` is dropped), loads
+   the result back with the API's own loader, and writes it into one file,
+   `server.pem`
    (`root:panoptikon-gw-api 0640`, because the unprivileged API service must
    read it), and switches it in with a single rename. A crash leaves the old
    or the new identity, never a mixed pair. The API prefers `server.pem` over
@@ -320,33 +323,48 @@ trusts the new CA alone. The Gateway UI and API proxy on the Controller are
 unavailable for the whole procedure.
 
 1. **Suspend Controller → Gateway calls**, from a shell with an admin session
-   cookie for the Controller. Every command must succeed. Stop at the first
-   error: an expired session answers `401` and changes nothing.
+   cookie for the Controller. Run it as one block. Every response is saved
+   to a file before `jq` reads it, so with `set -e` an HTTP error (an expired
+   session gives `401`) or a failed check stops the block.
 
    ```sh
-   set -e
-   C=https://<controller>; J='<admin session cookie jar>'
-   # a. No change may be waiting for confirmation (confirm or roll it back in the UI first).
-   curl --fail-with-body -sS -b "$J" "$C/api/v1/gateway/status" | jq -e '.pending_change_id == null'
+   set -eu
+   C=https://<controller>; J='<admin session cookie jar>'; T=$(mktemp -d)
+   # a. Live status, not the Controller's cached copy, and no change waiting
+   #    for confirm (confirm or roll it back in the UI first).
+   curl --fail-with-body -sS -b "$J" "$C/api/v1/gateway/status" -o "$T/status.json"
+   jq -e '.stale_since == null and .pending_change_id == null' "$T/status.json"
    # b. Note the URL to restore in step 8.
-   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" | jq -r .gateway_api_url
+   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" -o "$T/before.json"
+   jq -r .gateway_api_url "$T/before.json"
    # c. Clear it.
    curl --fail-with-body -sS -b "$J" -X PATCH "$C/api/v1/settings" \
-     -H 'Content-Type: application/json' -d '{"gateway_api_url": ""}' > /dev/null
+     -H 'Content-Type: application/json' -d '{"gateway_api_url": ""}' -o "$T/patch.json"
    # d. Check that it is really empty.
-   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" | jq -e '.gateway_api_url == null'
+   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" -o "$T/after.json"
+   jq -e '.gateway_api_url == null' "$T/after.json"
    ```
 
-   With no URL the Controller opens no new Gateway connection: every Gateway
-   route answers "not configured". Requests already in flight finish. Wait
-   for them on the gateway until no Controller connection to the API port is
-   left (default 8443). This must print nothing for at least a minute:
+   With no URL the Controller opens no new Gateway connection, and every
+   Gateway route answers "not configured". When the Controller cannot reach
+   the Gateway, it serves its last status with `stale_since` set and
+   `pending_change_id` forced to `null`. Check a only trusts a live answer.
+
+   Then, **on the gateway** (console or SSH from a trusted host):
 
    ```sh
-   sudo ss -Htn state established '( sport = :8443 )'
+   # e. Drain: no Controller connection to the API port (default 8443) for a
+   #    minute. Requests in flight when the URL was cleared finish here.
+   sudo ss -Htn state established '( sport = :8443 )'     # must print nothing
+   # f. Nothing pending, read directly from the gateway's own state. This
+   #    also catches a change submitted between check a and the drain.
+   sudo panoptikon-gw pending     # exit 0 and "pending": false
    ```
 
-   The certificate path settings stay as they are.
+   If f exits with `3`, a change is waiting for confirm. Confirm or roll it
+   back on the console (`sudo panoptikon-gw confirm --gen <pending_generation>` or `sudo panoptikon-gw rollback`), or let its
+   deadline roll it back. Run f again before you continue. The certificate
+   path settings stay as they are.
 2. **Confirm that pinning is enabled** on the gateway (`clients.pins.required`
    exists and the journal shows pinned keys). If it is not, enable it first
    ([Migration](#migration-from-v11-ca--cn-only)). Pins refuse client
@@ -410,6 +428,8 @@ tracked in [#967](https://git.oklabs.uk/BeFeast/panoptikon/issues/967).
 | Deny-all: the last key is refused on its open connection and after a restart, startup succeeds, the replacement pin restores access without a restart | `revoke_all_cuts_off_the_last_key_until_a_replacement_is_pinned`, `revoke_all_is_a_valid_deny_all_state` | automated |
 | `install-server`: one `server.pem` (`0640`, API group), mismatched pair refused, legacy `server.crt` + `server.key` still load | `install_server_switches_one_file_readable_by_the_api_user` | automated |
 | Interrupted install leaves the previous pair; `server.pem` beats stale legacy files; a mixed legacy pair is refused at startup | `interrupted_install_leaves_a_consistent_pair` | automated |
-| Refusal journal lines are rate-limited per CN + key and globally; inactive pairs are evicted first | `refusal_log_is_rate_limited`, `refusal_log_has_a_global_limit_and_evicts_inactive_pairs` | automated |
+| Refusal journal lines are rate-limited per CN + key and globally; inactive pairs are evicted first; a dropped line is retried and new pairs have priority | `refusal_log_is_rate_limited`, `refusal_log_has_a_global_limit_and_evicts_inactive_pairs`, `refusal_dropped_by_the_budget_is_retried_and_firsts_have_priority` | automated |
+| `install-server` rebuilds `server.pem` from the parsed chain and the checked key (a stale key block in `server.crt` is dropped) | `install_server_ignores_a_stale_key_in_the_certificate_file` | automated |
+| `panoptikon-gw pending` reports an unconfirmed change (exit 3) and nothing pending (exit 0) | `pending_cli_reports_an_unconfirmed_change` | automated |
 | Same steps against `panoptikon-gw-api` on the isolated Gateway VM, Controller UI connected during the planned rotation | isolated Gateway VM | **pending** (not run by #959) |
 | CA-compromise cutover on the isolated Gateway VM | isolated Gateway VM | **pending** |

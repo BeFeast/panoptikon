@@ -147,6 +147,13 @@ enum Cmd {
         #[arg(long, default_value = "/")]
         root: PathBuf,
     },
+    /// Is a change waiting for confirm? Prints the pending generation and
+    /// change (JSON); exit 0 when nothing is pending, 3 when something is.
+    /// Read-only (for runbooks on the gateway console).
+    Pending {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
     /// Privileged helper: one request on stdin, answer on stdout (systemd socket unit).
     #[command(name = "_priv", hide = true)]
     Priv {
@@ -654,6 +661,24 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 api::tls::serve(listener, cfg, api::router(st), shutdown).await
             })?;
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Pending { root } => {
+            let apply_pending = apply::read_state(&root)?.pending;
+            let change = store::Store::new(&root).pending();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "pending": apply_pending.is_some() || change.is_some(),
+                    "pending_generation": apply_pending,
+                    "pending_change_id": change.as_ref().map(|p| p.id.clone()),
+                    "deadline": change.as_ref().map(|p| p.deadline),
+                })
+            );
+            Ok(if apply_pending.is_some() || change.is_some() {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Cmd::Priv { root } => {
             privileged::serve_stdio(root)?;

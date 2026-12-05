@@ -449,12 +449,16 @@ pub fn install_server(tls_dir: &Path, from: &Path, key_gid: Option<u32>) -> Resu
         std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
     let key_pem =
         std::fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
-    identity_from_pem(&cert_pem, &key_pem, &from.display().to_string())?;
-    let mut combined = cert_pem;
-    if !combined.ends_with(b"\n") {
-        combined.push(b'\n');
+    let (chain, key) = identity_from_pem(&cert_pem, &key_pem, &from.display().to_string())?;
+    // Rebuild the file from the parsed chain and the verified key only: any
+    // other block in the inputs (an old key left in server.crt) is dropped,
+    // so the loader cannot pick a different key than the one checked.
+    let combined = assemble_identity(&chain, &key)?;
+    let (loaded_chain, loaded_key) =
+        identity_from_pem(&combined, &combined, "assembled server.pem")?;
+    if loaded_chain != chain || loaded_key.secret_der() != key.secret_der() {
+        bail!("assembled server.pem does not load back as the checked pair");
     }
-    combined.extend_from_slice(&key_pem);
     stage_and_switch(tls_dir, &combined, key_gid, |_| Ok(()))?;
     for legacy in [pki::SERVER_CERT, pki::SERVER_KEY] {
         match std::fs::remove_file(tls_dir.join(legacy)) {
@@ -464,6 +468,34 @@ pub fn install_server(tls_dir: &Path, from: &Path, key_gid: Option<u32>) -> Resu
         }
     }
     sync_dir(tls_dir)
+}
+
+fn pem_block(out: &mut String, label: &str, der: &[u8]) {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    out.push_str(&format!("-----BEGIN {label}-----\n"));
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+}
+
+/// `server.pem` content: the certificate chain, then the key, re-encoded
+/// from their parsed DER.
+fn assemble_identity(chain: &[CertificateDer<'_>], key: &PrivateKeyDer<'_>) -> Result<Vec<u8>> {
+    let label = match key {
+        PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
+        PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
+        PrivateKeyDer::Pkcs8(_) => "PRIVATE KEY",
+        _ => bail!("unsupported private key encoding"),
+    };
+    let mut out = String::new();
+    for c in chain {
+        pem_block(&mut out, "CERTIFICATE", c.as_ref());
+    }
+    pem_block(&mut out, label, key.secret_der());
+    Ok(out.into_bytes())
 }
 
 /// Write `bytes` to a temporary file in `tls_dir` and rename it to
@@ -513,8 +545,12 @@ pub fn disable_pins(dir: &Path) -> Result<()> {
 /// - Per CN + key: the first refusal is logged at once, later ones at most
 ///   once per [`RefusalLog::INTERVAL`] with the number suppressed in between.
 /// - Global: at most [`RefusalLog::GLOBAL_MAX`] lines per interval across
-///   all pairs. The next line after a full window reports how many lines
-///   were dropped.
+///   all pairs. Repeats may use only [`RefusalLog::REPEAT_MAX`] of them, so
+///   a pair never logged before always finds room unless other new pairs
+///   used the whole budget. The next line after a full window reports how
+///   many lines were dropped.
+/// - A pair's cooldown starts only when a line for it is actually written:
+///   a refusal dropped by the global budget is retried on the next one.
 /// - The table holds [`RefusalLog::MAX_ENTRIES`] pairs. When it is full, the
 ///   pair refused least recently is evicted, so active pairs keep their
 ///   state under high-cardinality refusals.
@@ -533,7 +569,8 @@ struct RefusalState {
 }
 
 struct RefusalEntry {
-    last_line: std::time::Instant,
+    /// When a line for this pair was last written; `None` = never.
+    last_line: Option<std::time::Instant>,
     last_seen: std::time::Instant,
     suppressed: u64,
 }
@@ -541,11 +578,14 @@ struct RefusalEntry {
 impl RefusalLog {
     pub const INTERVAL: Duration = Duration::from_secs(60);
     pub const GLOBAL_MAX: usize = 20;
+    /// Lines per window that repeats (pairs logged before) may use.
+    pub const REPEAT_MAX: usize = 15;
     const MAX_ENTRIES: usize = 1024;
 
     /// The journal line for this refusal, or `None` when it is suppressed.
     pub fn note(&self, cn: &str, pin: &str, now: std::time::Instant) -> Option<String> {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *guard;
         let key = (cn.to_string(), pin.to_string());
         if !st.pairs.contains_key(&key) && st.pairs.len() >= Self::MAX_ENTRIES {
             let oldest = st
@@ -557,34 +597,20 @@ impl RefusalLog {
                 st.pairs.remove(&k);
             }
         }
-        let line = match st.pairs.get_mut(&key) {
-            None => {
-                st.pairs.insert(
-                    key,
-                    RefusalEntry {
-                        last_line: now,
-                        last_seen: now,
-                        suppressed: 0,
-                    },
-                );
-                format!("refused CN {cn:?} key {pin}: not pinned")
-            }
-            Some(e) => {
-                e.last_seen = now;
-                if now.duration_since(e.last_line) < Self::INTERVAL {
-                    e.suppressed += 1;
-                    return None;
-                }
-                e.last_line = now;
-                match std::mem::take(&mut e.suppressed) {
-                    0 => format!("refused CN {cn:?} key {pin}: not pinned"),
-                    n => format!(
-                        "refused CN {cn:?} key {pin}: not pinned ({n} more refusal(s) since the last line)"
-                    ),
-                }
-            }
-        };
-        // Global budget per window.
+        let entry = st.pairs.entry(key).or_insert(RefusalEntry {
+            last_line: None,
+            last_seen: now,
+            suppressed: 0,
+        });
+        entry.last_seen = now;
+        let first = entry.last_line.is_none();
+        if entry
+            .last_line
+            .is_some_and(|t| now.duration_since(t) < Self::INTERVAL)
+        {
+            entry.suppressed += 1;
+            return None;
+        }
         if st
             .window_start
             .is_none_or(|w| now.duration_since(w) >= Self::INTERVAL)
@@ -592,15 +618,31 @@ impl RefusalLog {
             st.window_start = Some(now);
             st.window_lines = 0;
         }
-        if st.window_lines >= Self::GLOBAL_MAX {
+        let budget = if first {
+            Self::GLOBAL_MAX
+        } else {
+            Self::REPEAT_MAX
+        };
+        if st.window_lines >= budget {
+            // No line: the cooldown does not start, the next refusal retries.
+            entry.suppressed += 1;
             st.dropped += 1;
             return None;
         }
         st.window_lines += 1;
-        Some(match std::mem::take(&mut st.dropped) {
-            0 => line,
-            n => format!("{line} [{n} refusal line(s) dropped by the global journal limit]"),
-        })
+        entry.last_line = Some(now);
+        let mut line = match std::mem::take(&mut entry.suppressed) {
+            0 => format!("refused CN {cn:?} key {pin}: not pinned"),
+            n => format!(
+                "refused CN {cn:?} key {pin}: not pinned ({n} more refusal(s) since the last line)"
+            ),
+        };
+        if let n @ 1.. = std::mem::take(&mut st.dropped) {
+            line.push_str(&format!(
+                " [{n} refusal line(s) dropped by the global journal limit]"
+            ));
+        }
+        Some(line)
     }
 }
 
@@ -902,6 +944,43 @@ mod tests {
     }
 
     #[test]
+    fn refusal_dropped_by_the_budget_is_retried_and_firsts_have_priority() {
+        let log = RefusalLog::default();
+        let t0 = std::time::Instant::now();
+        // Window 1: new pairs use the whole budget.
+        for i in 0..RefusalLog::GLOBAL_MAX {
+            assert!(log.note(&format!("r{i}"), PIN_A, t0).is_some());
+        }
+        // A first refusal that finds the budget exhausted gets no line, and
+        // no cooldown: it is logged in the next window.
+        assert!(log.note("late", PIN_A, t0).is_none());
+        assert!(log
+            .note("late", PIN_A, t0 + Duration::from_secs(1))
+            .is_none());
+        let w2 = t0 + RefusalLog::INTERVAL + Duration::from_secs(1);
+        let late = log.note("late", PIN_A, w2).unwrap();
+        assert!(late.contains("\"late\""), "{late}");
+        assert!(late.contains("2 more refusal(s)"), "{late}");
+        // Window 2: repeats are due again but may use only REPEAT_MAX lines;
+        // a new pair still gets a line after them.
+        let mut repeats = 1; // "late" counted as a first above
+        for i in 0..RefusalLog::GLOBAL_MAX {
+            if log.note(&format!("r{i}"), PIN_A, w2).is_some() {
+                repeats += 1;
+            }
+        }
+        assert_eq!(repeats, RefusalLog::REPEAT_MAX);
+        assert!(
+            log.note("fresh", PIN_A, w2).is_some(),
+            "new pairs keep priority"
+        );
+        // A repeat dropped in window 2 is retried in window 3.
+        let w3 = w2 + RefusalLog::INTERVAL;
+        let r19 = log.note(&format!("r{}", RefusalLog::GLOBAL_MAX - 1), PIN_A, w3);
+        assert!(r19.is_some());
+    }
+
+    #[test]
     fn refusal_log_has_a_global_limit_and_evicts_inactive_pairs() {
         let log = RefusalLog::default();
         let t0 = std::time::Instant::now();
@@ -1008,6 +1087,32 @@ mod tests {
             std::fs::copy(any_issued.join(pki::CA_CERT), tls.join(pki::CA_CERT)).unwrap();
         }
         rustls_config(tls).unwrap();
+    }
+
+    #[test]
+    fn install_server_ignores_a_stale_key_in_the_certificate_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = server_pair(tmp.path(), "a");
+        let b = server_pair(tmp.path(), "b");
+        let tls = tmp.path().join("api");
+        std::fs::create_dir(&tls).unwrap();
+        // server.crt of b with a's private key in front of the certificate.
+        let mixed = tmp.path().join("stale");
+        std::fs::create_dir(&mixed).unwrap();
+        let mut crt = std::fs::read(a.join(pki::SERVER_KEY)).unwrap();
+        crt.extend(std::fs::read(b.join(pki::SERVER_CERT)).unwrap());
+        std::fs::write(mixed.join(pki::SERVER_CERT), crt).unwrap();
+        std::fs::copy(b.join(pki::SERVER_KEY), mixed.join(pki::SERVER_KEY)).unwrap();
+        install_server(&tls, &mixed, None).unwrap();
+        // The installed file holds b's chain and b's key, nothing else, and
+        // the API loader accepts it.
+        let (chain, key) = server_identity(&tls).unwrap();
+        assert_eq!(chain[0].as_ref(), leaf_file(&b.join(pki::SERVER_CERT)));
+        let b_key = PrivateKeyDer::from_pem_file(b.join(pki::SERVER_KEY)).unwrap();
+        assert_eq!(key.secret_der(), b_key.secret_der());
+        let pem = std::fs::read_to_string(tls.join(pki::SERVER_PEM)).unwrap();
+        assert_eq!(pem.matches("PRIVATE KEY-----").count(), 2, "one key block");
+        rustls_config_for_test(&tls, &b);
     }
 
     #[test]
