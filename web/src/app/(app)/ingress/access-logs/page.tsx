@@ -30,7 +30,7 @@ const POLL_MS = 5_000;
 function statusTone(status: number): string {
   if (status >= 500) return "border-status-offline/40 bg-status-offline/15 text-status-offline";
   if (status >= 400) return "border-status-warning/40 bg-status-warning/15 text-status-warning";
-  if (status >= 300) return "border-sky-400/40 bg-sky-400/15 text-sky-500 dark:text-sky-300";
+  if (status >= 300) return "border-mesh-accent/40 bg-mesh-accent/15 text-mesh-accent";
   return "border-status-online/40 bg-status-online/15 text-status-online";
 }
 
