@@ -99,8 +99,9 @@ pub struct ClientPins {
     cache: Mutex<Option<CachedPins>>,
 }
 
-/// File bytes (`None` = no file) and the mode parsed from them.
-type CachedPins = (Option<Vec<u8>>, Arc<PinMode>);
+/// What the last read returned (file bytes, `None` = no file, or the read
+/// error) and the mode derived from it.
+type CachedPins = (std::result::Result<Option<Vec<u8>>, String>, Arc<PinMode>);
 
 impl ClientPins {
     pub fn new(path: PathBuf) -> Self {
@@ -111,22 +112,24 @@ impl ClientPins {
     }
 
     fn mode(&self) -> Arc<PinMode> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Arc::new(PinMode::Broken(format!("{}: {e}", self.path.display())));
-            }
+        // A read error other than "no file" (permissions, I/O) fails closed
+        // like a parse error, and goes through the same cache so the
+        // operator gets one journal line per state change.
+        let read = match std::fs::read(&self.path) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", self.path.display())),
         };
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((b, m)) = cache.as_ref() {
-            if *b == bytes {
+        if let Some((r, m)) = cache.as_ref() {
+            if *r == read {
                 return m.clone();
             }
         }
-        let m = Arc::new(match &bytes {
-            None => PinMode::Unpinned,
-            Some(b) => match std::str::from_utf8(b)
+        let m = Arc::new(match &read {
+            Err(e) => PinMode::Broken(e.clone()),
+            Ok(None) => PinMode::Unpinned,
+            Ok(Some(b)) => match std::str::from_utf8(b)
                 .map_err(anyhow::Error::from)
                 .and_then(parse_pins)
             {
@@ -148,7 +151,7 @@ impl ClientPins {
                 eprintln!("panoptikon-gw serve: refusing every client: {e}")
             }
         }
-        *cache = Some((bytes, m.clone()));
+        *cache = Some((read, m.clone()));
         m
     }
 
