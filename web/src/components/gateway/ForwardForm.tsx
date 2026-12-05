@@ -2,7 +2,7 @@
 
 /** Add / edit a port forward, and add an outbound static-port mapping. */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -10,7 +10,7 @@ import { useChange } from "@/components/changes";
 import { useGateway } from "./GatewayUi";
 import { Field, GatewayChangeForm, Segmented, type LocalCheck } from "./GatewayChangeForm";
 import { forwardEdit, outboundEdit, outboundId } from "@/lib/gateway/edits";
-import { forwardHref, gwPaths } from "@/lib/gateway/labels";
+import { gwPaths } from "@/lib/gateway/labels";
 import type { DesiredState, ForwardProtocol, OutboundMapping, PortForward, Reservation } from "@/lib/gateway/types";
 import { forwardId, inSubnet, ipToInt, isIPv4, validatePortForward } from "@/lib/gateway/validate";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
@@ -80,17 +80,15 @@ export function ForwardForm({ original, prefill }: { original: PortForward | nul
   const bad = checks.find((c) => c.state === "bad");
   const incomplete = !d.external_port ? "Enter a WAN port." : !d.target ? "Enter the target address." : bad ? `${bad.title}: ${bad.detail}` : null;
   const unchanged = !!original && JSON.stringify(d) === JSON.stringify(draftOf(original));
-  const edit = useMemo(
-    () => (incomplete || unchanged ? null : forwardEdit(original ? "replace" : "create", original ?? undefined, value)),
-    [incomplete, unchanged, JSON.stringify(value), original], // eslint-disable-line react-hooks/exhaustive-deps
-  );
+  const edit = incomplete || unchanged ? null : forwardEdit(original ? "replace" : "create", original ?? undefined, value);
 
+  const valueId = forwardId(value);
   const { outcome } = useChange();
   const [own, setOwn] = useState<string | null>(null);
   useEffect(() => {
     if (!own || outcome?.id !== own || outcome.status !== "confirmed") return;
-    if (!original || forwardId(original) !== forwardId(value)) router.push(forwardHref(value));
-  }, [own, outcome, original, value, router]);
+    if (!original || forwardId(original) !== valueId) router.push(`/gateway/port-forwards/rule/?id=${encodeURIComponent(valueId)}`);
+  }, [own, outcome, original, valueId, router]);
 
   const picks = [...reservations].sort((a, b) => ipToInt(a.ip) - ipToInt(b.ip)).slice(0, 10);
 
@@ -170,7 +168,7 @@ export function OutboundForm() {
   ];
   const bad = checks.find((c) => c.state === "bad");
   const incomplete = !d.source ? "Enter the source address." : bad ? `${bad.title}: ${bad.detail}` : null;
-  const edit = useMemo(() => (incomplete ? null : outboundEdit("create", undefined, value)), [incomplete, JSON.stringify(value)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const edit = incomplete ? null : outboundEdit("create", undefined, value);
   const { outcome } = useChange();
   const [own, setOwn] = useState<string | null>(null);
   useEffect(() => {

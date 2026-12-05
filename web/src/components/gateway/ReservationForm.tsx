@@ -2,7 +2,7 @@
 
 /** Add / edit a DHCP reservation (MAC → fixed IP). */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Input } from "@/components/ui/input";
 import { useChange } from "@/components/changes";
@@ -67,10 +67,7 @@ export function ReservationForm({ original, prefill }: { original: Reservation |
   const bad = checks.find((c) => c.state === "bad");
   const incomplete = !value.mac ? "Enter a MAC address." : !value.ip ? "Enter an IP address." : bad ? `${bad.title}: ${bad.detail}` : null;
   const unchanged = !!original && JSON.stringify(d) === JSON.stringify(draftOf(original));
-  const edit = useMemo(
-    () => (incomplete || unchanged ? null : reservationEdit(original ? "replace" : "create", original ?? undefined, value)),
-    [incomplete, unchanged, JSON.stringify(value), original], // eslint-disable-line react-hooks/exhaustive-deps
-  );
+  const edit = incomplete || unchanged ? null : reservationEdit(original ? "replace" : "create", original ?? undefined, value);
 
   const { outcome } = useChange();
   const [own, setOwn] = useState<string | null>(null);

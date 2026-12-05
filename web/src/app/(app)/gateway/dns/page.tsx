@@ -346,7 +346,7 @@ function ResolverTab({ settings }: { settings: DnsSettings }) {
   const value: DnsSettings = { ...draft, upstream_servers: upstream };
   const changed = DNS_SETTING_KEYS.some((k) => JSON.stringify(value[k]) !== JSON.stringify(settings[k]));
   const incomplete = !upstream.length ? "Enter at least one upstream server." : bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : !changed ? "No changes." : null;
-  const edit = useMemo(() => (incomplete ? null : dnsSettingsEdit(settings, value)), [incomplete, settings, JSON.stringify(value)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const edit = incomplete ? null : dnsSettingsEdit(settings, value);
   const checks: LocalCheck[] = [
     { key: "upstream", title: "Upstream servers", state: bad.length || !upstream.length ? "bad" : "ok", detail: bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : `${upstream.length} servers` },
     ...(!value.forward_tls_upstream ? [{ key: "plain", title: "Plain DNS upstream", state: "warn" as const, detail: "Queries to the upstream servers are not encrypted." }] : []),

@@ -8,7 +8,7 @@
  * same address in one click.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -199,7 +199,7 @@ export function DnsRecordForm({
   const unchanged = mode === "edit" && JSON.stringify(d) === JSON.stringify(draftOf(original, initialKind));
 
   // ─── Edit ───
-  const edit = useMemo(() => {
+  const edit = (() => {
     if (incomplete || unchanged) return null;
     const description = d.description.trim() || null;
     if (kind === "host") {
@@ -221,7 +221,7 @@ export function DnsRecordForm({
       return { ip, port: port ? Number(port) : null };
     });
     return domainOverrideEdit(keep ? "replace" : "create", keep, { domain: name, servers, description });
-  }, [incomplete, unchanged, JSON.stringify(d), original]); // eslint-disable-line react-hooks/exhaustive-deps
+  })();
 
   // After Confirm, open the record (new) or follow a rename (edit).
   const { outcome } = useChange();

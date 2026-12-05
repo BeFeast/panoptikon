@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { useChange } from "@/components/changes";
-import { GatewayHeader, GwCard, Kpi, Pill } from "@/components/gateway-ops/GatewayUi";
+import { GatewayHeader, Kpi, Pill } from "@/components/gateway-ops/GatewayUi";
 import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
 import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
 import { SCOPE_KEYS, scopeEdit } from "@/lib/gateway/edits";
@@ -278,7 +278,7 @@ function ScopeTab({ scope, reservations }: { scope: DhcpScope; reservations: Res
   const inLan = (ip: string) => isIPv4(ip) && (!lan || inSubnet(ip, lan.address, lan.prefix));
   const rangeOk = inLan(value.range_start) && inLan(value.range_end) && ipToInt(value.range_start) <= ipToInt(value.range_end);
   const pinned = rangeOk ? reservations.filter((r) => inRange(r.ip, value.range_start, value.range_end)) : [];
-  const leaseOk = Number.isInteger(value.default_lease_secs) && value.default_lease_secs >= 60 && (value.max_lease_secs === null || (Number.isInteger(value.max_lease_secs) && value.max_lease_secs >= value.default_lease_secs));
+  const leaseOk = Number.isInteger(value.default_lease_secs) && value.default_lease_secs >= 60 && (value.max_lease_secs == null || (Number.isInteger(value.max_lease_secs) && value.max_lease_secs >= value.default_lease_secs));
   const checks: LocalCheck[] = [
     { key: "range", title: "Pool", state: rangeOk ? "ok" : "bad", detail: rangeOk ? `${ipToInt(value.range_end) - ipToInt(value.range_start) + 1} addresses${lan ? ` in ${lan.address}/${lan.prefix}` : ""}` : "Start and end must be LAN addresses, start ≤ end." },
     ...(pinned.length ? [{ key: "pinned", title: "Reservations inside the pool", state: "warn" as const, detail: `${pinned.length}: ${pinned.slice(0, 4).map((r) => r.hostname || r.ip).join(", ")}. dnsmasq never hands these out dynamically.` }] : []),
@@ -290,7 +290,7 @@ function ScopeTab({ scope, reservations }: { scope: DhcpScope; reservations: Res
   const bad = checks.find((c) => c.state === "bad");
   const changed = SCOPE_KEYS.some((k) => JSON.stringify(value[k] ?? null) !== JSON.stringify(scope[k] ?? null));
   const incomplete = bad ? `${bad.title}: ${bad.detail}` : !changed ? "No changes." : null;
-  const edit = useMemo(() => (incomplete ? null : scopeEdit(scope, value)), [incomplete, scope, JSON.stringify(value)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const edit = incomplete ? null : scopeEdit(scope, value);
 
   return (
     <GatewayChangeForm formTitle="Scope" formHint="pool and options for the LAN" checks={checks} edit={edit} incomplete={incomplete} diffHint="dnsmasq" emptyDiff="Change a field to see the diff.">

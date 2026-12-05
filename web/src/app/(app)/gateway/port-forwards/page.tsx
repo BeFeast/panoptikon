@@ -8,7 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { useChange } from "@/components/changes";
 import { GatewayHeader, GwCard, Pill, useCanWrite } from "@/components/gateway-ops/GatewayUi";
-import { DesiredAppliedObserved, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
+import { DesiredAppliedObserved, EmptyRow, ErrorNote, LinkRow, QueryTabs, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
 import { useGatewayAction } from "@/components/gateway/GatewayChangeForm";
 import { outboundEdit, outboundId } from "@/lib/gateway/edits";
 import { forwardHref, gwPaths, protocolLabel } from "@/lib/gateway/labels";
