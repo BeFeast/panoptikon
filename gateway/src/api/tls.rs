@@ -256,6 +256,13 @@ pub async fn serve(
                 let cn = cn.clone();
                 move |req: Request, next: Next| {
                     let ok = pins.allows(cn.as_deref(), pin.as_deref());
+                    if !ok {
+                        eprintln!(
+                            "panoptikon-gw serve: refused CN {:?} key {}: not pinned",
+                            cn.as_deref().unwrap_or_default(),
+                            pin.as_deref().unwrap_or("(unreadable)")
+                        );
+                    }
                     async move {
                         if ok {
                             next.run(req).await

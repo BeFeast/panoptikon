@@ -132,7 +132,8 @@ This keeps the Controller connected throughout.
    rather than overwriting the old files one by one: a certificate and key that
    do not match fail.
 4. Confirm that the client works with the new key, for example a Gateway page
-   loads and `journalctl -u panoptikon-gw-api` shows no refusals.
+   loads and `journalctl -u panoptikon-gw-api` shows no `refused CN … not
+   pinned` lines.
 5. Remove the old pin (atomically). From the next request on, the old key is
    refused, including on connections that are already open.
 6. Destroy the old `client.key`.
@@ -147,7 +148,8 @@ key and not a working API session.
    file does not exist yet, create it with the pins of every **other** key that
    must keep working. An empty file locks everyone out.
 2. Check that the next request from the revoked key gets
-   `403 client_key_not_pinned` and that other clients still get `200`.
+   `403 client_key_not_pinned` (the journal logs `refused CN "<cn>" key
+   sha256/…: not pinned`) and that other clients still get `200`.
 3. If the revoked key belonged to the Controller, the Controller now gets
    `403` until it has a new key. Enroll a replacement (new key, same CN) and
    add its pin. If a replacement can be issued at once, add its pin *before* you
