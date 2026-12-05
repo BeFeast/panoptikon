@@ -207,6 +207,13 @@ requires a trusted client certificate and an allowed CN. It binds to the LAN
 address and depends on nftables. Its unprivileged process sends privileged work
 to a group-restricted systemd socket.
 
+Client keys can be pinned per CN in `clients.pins` next to the server
+certificate (`panoptikon-gw pki pin --cert client.crt` prints a line). With
+that file present, only pinned keys are accepted, and removing a line revokes
+that key on its next request without a restart. Enrollment, renewal, emergency
+revocation, local recovery and CA rotation are in the
+[mTLS runbook](../docs/gateway-mtls-runbook.md).
+
 - Discover supported version and operations with `GET /capabilities`.
   Configuration and commands enter through `POST /changes`. All writes carry
   `Idempotency-Key`. Configuration also carries the strong `If-Match` from
