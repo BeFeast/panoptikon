@@ -1,6 +1,8 @@
 //! Durable Gateway change receipts. The apply engine owns generation numbering
 //! and decisions. The protocol owns request identity and replay.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +18,9 @@ use crate::store::{
     self, ApplyRequest, ChangeSource, Decision, GenStatus, SResult, Store, StoreError,
 };
 
-const CONTRACT_VERSION: &str = "1.2.0";
+const CONTRACT_VERSION: &str = "1.3.0";
+pub const HISTORY_DEFAULT_LIMIT: usize = 50;
+pub const HISTORY_MAX_LIMIT: usize = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -212,7 +216,7 @@ pub fn visible_pending(store: &Store) -> Option<store::Pending> {
     Some(store::Pending {
         id: n.to_string(),
         generation: n,
-        created: now,
+        created: store.load_meta(n).map_or(0, |meta| meta.created),
         deadline,
         by: "cli:local".into(),
         actor: None,
@@ -333,43 +337,114 @@ pub fn get(store: &Store, id: &str) -> SResult<Value> {
         return Ok(change);
     }
     if let Some(p) = visible_pending(store).filter(|p| pending_id(store, p) == id) {
-        return Ok(json!({
-            "id": id, "operation": "local_recovery", "status": "pending", "source": "local_recovery",
-            "generation": p.generation, "base_generation": store.current_generation(), "decision_scope": "local",
-            "server_time": store::now(), "created_at": p.created, "deadline": p.deadline, "steps": [],
-            "failure": null, "state_diff": p.state_diff, "rendered_diff": p.rendered_diff,
-        }));
+        return Ok(local_change(store, id, &p));
     }
     Err(StoreError::not_found("Unknown change"))
 }
 
-pub fn list(store: &Store, limit: usize) -> SResult<Value> {
-    let mut changes = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(store.dir().join("changes")) {
-        for entry in entries {
-            let entry = entry.map_err(|e| StoreError::internal(e.into()))?;
-            let name = entry.file_name();
-            if let Some(id) = name
-                .to_str()
-                .and_then(|s| s.strip_suffix(".json"))
-                .filter(|s| valid_id(s))
-            {
-                changes.push(get(store, id)?);
+fn local_change(store: &Store, id: &str, pending: &store::Pending) -> Value {
+    json!({
+        "id": id, "operation": "local_recovery", "status": "pending", "source": "local_recovery",
+        "generation": pending.generation, "base_generation": store.current_generation(), "decision_scope": "local",
+        "server_time": store::now(), "created_at": pending.created, "deadline": pending.deadline, "steps": [],
+        "failure": null, "state_diff": pending.state_diff, "rendered_diff": pending.rendered_diff,
+    })
+}
+
+/// Newest creation time first, preserving the existing ascending ID tie break.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HistoryCursor(Reverse<u64>, String);
+
+impl HistoryCursor {
+    pub fn parse(cursor: &str) -> SResult<Self> {
+        let invalid = || StoreError::bad_request("invalid before cursor");
+        let (created, id) = cursor.split_once('.').ok_or_else(invalid)?;
+        let timestamp = created.parse::<u64>().map_err(|_| invalid())?;
+        if cursor.len() > 89 || created != timestamp.to_string() || !valid_id(id) {
+            return Err(invalid());
+        }
+        Ok(Self(Reverse(timestamp), id.to_owned()))
+    }
+
+    fn encode(&self) -> String {
+        let Self(Reverse(created), id) = self;
+        format!("{created}.{id}")
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryRecord {
+    #[serde(default)]
+    created_at: u64,
+}
+
+/// Store writes replace whole files atomically. The scan observes complete
+/// records without taking the protocol or apply lock. Only the page's IDs
+/// are resolved against live generation state.
+pub fn list(store: &Store, limit: usize, before: Option<&HistoryCursor>) -> SResult<Value> {
+    let mut keys = BinaryHeap::with_capacity(limit + 1);
+    let mut keep = |key| {
+        if before.is_none_or(|before| &key > before) {
+            keys.push(key);
+            if keys.len() > limit + 1 {
+                keys.pop();
+            }
+        }
+    };
+
+    match std::fs::read_dir(store.dir().join("changes")) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| StoreError::internal(e.into()))?;
+                let name = entry.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|s| s.strip_suffix(".json"))
+                    .filter(|s| valid_id(s))
+                else {
+                    continue;
+                };
+                let bytes = match std::fs::read(entry.path()) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(StoreError::internal(e.into())),
+                };
+                let record: HistoryRecord =
+                    serde_json::from_slice(&bytes).map_err(|e| StoreError::internal(e.into()))?;
+                keep(HistoryCursor(Reverse(record.created_at), id.to_owned()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StoreError::internal(e.into())),
+    }
+
+    let pending = visible_pending(store);
+    let pending_id = pending.as_ref().map(|p| pending_id(store, p));
+    let local = pending
+        .as_ref()
+        .zip(pending_id.as_deref().filter(|id| id.starts_with("local-")));
+    if let Some((pending, id)) = local {
+        keep(HistoryCursor(Reverse(pending.created), id.to_owned()));
+    }
+
+    let keys = keys.into_sorted_vec();
+    let mut changes = Vec::with_capacity(keys.len().min(limit));
+    for HistoryCursor(_, id) in keys.iter().take(limit) {
+        if let Some((pending, _)) = local.filter(|(_, local_id)| id == local_id) {
+            changes.push(local_change(store, id, pending));
+        } else {
+            match get(store, id) {
+                Ok(change) => changes.push(change),
+                Err(e) if e.status == 404 => continue,
+                Err(e) => return Err(e),
             }
         }
     }
-    let pending = visible_pending(store).map(|p| pending_id(store, &p));
-    if let Some(id) = pending.as_deref().filter(|s| s.starts_with("local-")) {
-        changes.push(get(store, id)?);
+    let mut page = json!({"changes": changes, "pending_change_id": pending_id});
+    if keys.len() > limit {
+        page["next"] = json!(keys[limit - 1].encode());
     }
-    changes.sort_by_key(|entry| {
-        (
-            std::cmp::Reverse(entry["created_at"].as_u64().unwrap_or(0)),
-            entry["id"].as_str().unwrap_or("").to_string(),
-        )
-    });
-    changes.truncate(limit);
-    Ok(json!({"changes": changes, "pending_change_id": pending}))
+    Ok(page)
 }
 
 pub fn step(store: &Store, caller: &store::Caller, name: &str, started: Instant) -> SResult<()> {

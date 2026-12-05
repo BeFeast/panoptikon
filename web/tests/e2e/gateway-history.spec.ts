@@ -24,6 +24,56 @@ test.describe("Gateway history", () => {
     await expect(page.getByTestId("restore-blocked")).toContainText("never confirmed");
   });
 
+  test("loads older change records via the cursor and keeps the first page visible", async ({ authenticatedPage: page }, testInfo) => {
+    await mockGateway(page);
+    const newest = { id: "chg-new", created_at: 12, operation: "update_ddns", generation: null, status: "confirmed" };
+    const older = { id: "chg-old", created_at: 11, operation: "restart_service", generation: null, status: "failed" };
+    const cursor = `12.chg-${"a".repeat(64)}`;
+    const pages: (string | null)[] = [];
+    await page.route(
+      (url) => url.pathname === "/api/v1/gateway/changes" && !url.searchParams.has("limit"),
+      async (route) => {
+        const before = new URL(route.request().url()).searchParams.get("before");
+        pages.push(before);
+        await route.fulfill({
+          json: before === cursor
+            ? { changes: [older], pending_change_id: null }
+            : { changes: [newest], pending_change_id: null, next: cursor },
+        });
+      },
+    );
+
+    await page.goto("/gateway/history/");
+    const history = page.getByTestId("gateway-change-history");
+    await expect(history.getByText("update ddns")).toBeVisible();
+    await expect(history.getByText("restart service")).toHaveCount(0);
+    await history.getByRole("button", { name: "Load older" }).click();
+    await expect(history.getByText("restart service")).toBeVisible();
+    await expect(history.getByText("update ddns")).toBeVisible();
+    await expect(history.getByRole("button", { name: "Load older" })).toHaveCount(0);
+    expect(pages).toContain(cursor);
+    await history.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath("gateway-history-older.png") });
+  });
+
+  test("an older Gateway returns a single change page", async ({ authenticatedPage: page }) => {
+    await mockGateway(page);
+    await page.route(
+      (url) => url.pathname === "/api/v1/gateway/changes" && !url.searchParams.has("limit"),
+      (route) => route.fulfill({
+        json: {
+          changes: [{ id: "chg-legacy", created_at: 12, operation: "update_ddns", generation: null, status: "confirmed" }],
+          pending_change_id: null,
+        },
+      }),
+    );
+
+    await page.goto("/gateway/history/");
+    const history = page.getByTestId("gateway-change-history");
+    await expect(history.getByText("update ddns")).toBeVisible();
+    await expect(history.getByRole("button", { name: "Load older" })).toHaveCount(0);
+  });
+
   test("restore creates a new generation through the banner; confirm keeps it, rollback restores", async ({ authenticatedPage: page }) => {
     test.setTimeout(90_000);
     const gw = await mockGateway(page);

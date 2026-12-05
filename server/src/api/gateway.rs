@@ -408,9 +408,39 @@ pub async fn proxy(
         }
     }
 
-    let query = Query::<Vec<(String, String)>>::try_from_uri(&uri)
-        .map(|q| filter_query(q.0))
-        .unwrap_or_default();
+    let raw_query = Query::<Vec<(String, String)>>::try_from_uri(&uri);
+    let query = if method == Method::GET && path == "/changes" {
+        // Keep even malformed values long enough to reject them. Dropping a
+        // bad cursor would silently return the first page again.
+        let Ok(Query(pairs)) = raw_query else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid history query.",
+            );
+        };
+        let mut forwarded = Vec::new();
+        for (key, value) in pairs {
+            let valid = match key.as_str() {
+                "limit" => value.parse::<usize>().is_ok_and(|n| (1..=200).contains(&n)),
+                "before" => {
+                    !value.is_empty() && value.len() <= 89 && !value.chars().any(char::is_control)
+                }
+                _ => continue,
+            };
+            if !valid || forwarded.iter().any(|(seen, _)| seen == &key) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("Invalid {key} parameter."),
+                );
+            }
+            forwarded.push((key, value));
+        }
+        forwarded
+    } else {
+        raw_query.map(|q| filter_query(q.0)).unwrap_or_default()
+    };
     let if_match = headers
         .get(header::IF_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -793,6 +823,32 @@ mod tests {
         assert_eq!(v["query"], "unit=dnsmasq&lines=50");
         assert_eq!(v["actor"], "name-ro-tok");
         assert!(v["cookie"].is_null());
+
+        let cursor = format!("100.chg-{}", "0".repeat(64));
+        let history = format!("{base}/api/v1/gateway/changes");
+        let response = http
+            .get(&history)
+            .query(&[("limit", "2"), ("before", cursor.as_str()), ("evil", "1")])
+            .header("cookie", cookie("ro-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let v: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(v["query"], format!("limit=2&before={cursor}"));
+        for invalid in [
+            "limit=201".into(),
+            "before=".into(),
+            format!("before={}", "x".repeat(90)),
+        ] {
+            let response = http
+                .get(format!("{history}?{invalid}"))
+                .header("cookie", cookie("ro-tok"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400, "{invalid}");
+        }
 
         // Write by the read-only role: refused before the gateway is called.
         let r = http

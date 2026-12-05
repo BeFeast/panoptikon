@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Panoptikon Gateway API
-  version: 1.2.0
+  version: 1.3.0
   summary: Management contract for the Panoptikon Gateway.
   description: |
     This contract specifies planned Gateway behavior. The Gateway is authoritative
@@ -121,9 +121,21 @@ paths:
     get:
       tags: [changes]
       operationId: listChanges
-      summary: List recent changes and identify the change awaiting a decision.
+      summary: List a page of changes and identify the change awaiting a decision.
+      description: |
+        The default page has up to 50 changes. To continue, send the previous
+        page's opaque next cursor as before. The boundary is exclusive and
+        uses creation time (descending) and ID (ascending). Newly inserted
+        changes ordered ahead of that boundary appear when starting a new list.
+        The pending change ID is independent of the page contents.
       parameters:
-        - $ref: '#/components/parameters/Limit'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: before
+          in: query
+          description: The next cursor from the previous page.
+          schema: { type: string, minLength: 1, maxLength: 89 }
       responses:
         '200':
           description: Changes, newest first.
@@ -132,6 +144,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ChangeList' }
+        '400': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
     post:
       tags: [changes]
@@ -961,7 +974,7 @@ components:
         contract_version:
           type: string
           pattern: '^[0-9]+[.][0-9]+[.][0-9]+$'
-          examples: [1.2.0]
+          examples: [1.3.0]
         modules:
           type: array
           items:
@@ -1117,6 +1130,10 @@ components:
           oneOf:
             - $ref: '#/components/schemas/ChangeId'
             - type: 'null'
+        next:
+          type: string
+          maxLength: 89
+          description: Opaque cursor for the next page, omitted on the last page and by older Gateway versions.
 
     DryRunResult:
       type: object
