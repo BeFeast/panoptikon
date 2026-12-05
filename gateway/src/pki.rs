@@ -214,7 +214,7 @@ pub fn issue(
 /// A DER certificate with nothing after it (trailing bytes are refused).
 fn parse_exact(der: &[u8]) -> Option<x509_parser::certificate::X509Certificate<'_>> {
     match x509_parser::parse_x509_certificate(der) {
-        Ok((rest, cert)) if rest.is_empty() => Some(cert),
+        Ok(([], cert)) => Some(cert),
         _ => None,
     }
 }
