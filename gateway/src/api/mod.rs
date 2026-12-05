@@ -1146,6 +1146,8 @@ mod tests {
     struct Counters {
         active: AtomicUsize,
         peak: AtomicUsize,
+        in_call: AtomicUsize,
+        peak_in_call: AtomicUsize,
         refused: AtomicUsize,
         served: AtomicUsize,
     }
@@ -1168,12 +1170,15 @@ mod tests {
                     continue;
                 }
                 c.peak.fetch_max(n, Ordering::SeqCst);
+                let calls = c.in_call.fetch_add(1, Ordering::SeqCst) + 1;
+                c.peak_in_call.fetch_max(calls, Ordering::SeqCst);
                 let c = c.clone();
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let _ = s.read_to_end(&mut req).await;
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     let _ = s.write_all(br#"{"ok":true,"result":"served"}"#).await;
+                    c.in_call.fetch_sub(1, Ordering::SeqCst);
                     drop(s);
                     c.served.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1202,10 +1207,18 @@ mod tests {
         }
         assert_eq!(counters.refused.load(Ordering::SeqCst), 0);
         assert_eq!(counters.served.load(Ordering::SeqCst), tls::MAX_CONNECTIONS);
+        // systemd's count includes instances still exiting; it stays
+        // within MaxConnections, and the API itself never runs more than
+        // API_CONCURRENCY calls at once.
         let peak = counters.peak.load(Ordering::SeqCst);
         assert!(
-            peak <= privileged::API_CONCURRENCY,
+            peak <= privileged::MAX_CONNECTIONS,
             "{peak} helper connections at once"
+        );
+        let calls = counters.peak_in_call.load(Ordering::SeqCst);
+        assert!(
+            calls <= privileged::API_CONCURRENCY,
+            "{calls} helper calls at once"
         );
         assert_eq!(helper.slots().queued(), 0);
     }
