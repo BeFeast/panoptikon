@@ -2631,9 +2631,11 @@ fn dhcp_names_settle_is_bounded_and_retries_reloads() {
     )
     .unwrap();
     std::fs::write(&mode, "stall").unwrap();
+    let started = std::time::Instant::now();
     assert!(
         settle(),
-        "stalled reload did not settle within {settle_limit:?}"
+        "stalled reload failed to settle after {:?} (watchdog {settle_limit:?})",
+        started.elapsed()
     );
     assert!(root.join(panoptikon_gw::dhcpnames::RELOAD_PENDING).exists());
     // Busy DHCP lock: a follow-up is scheduled, settle succeeds at once.
@@ -2647,7 +2649,12 @@ fn dhcp_names_settle_is_bounded_and_retries_reloads() {
         .open(&lockp)
         .unwrap();
     held.lock().unwrap();
-    assert!(settle(), "busy lock did not settle within {settle_limit:?}");
+    let started = std::time::Instant::now();
+    assert!(
+        settle(),
+        "busy lock failed to settle after {:?} (watchdog {settle_limit:?})",
+        started.elapsed()
+    );
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(
         !log.contains("unbound-control") && log.contains("--unit=panoptikon-gw-dhcp-settle"),

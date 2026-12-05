@@ -42,9 +42,14 @@ test.afterEach(async ({ page }, info) => {
     const response = await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(pending)}/rollback`, {
       headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
     });
-    if (response.ok()) {
-      await expect.poll(() => changeStatus(page, pending), { timeout: GATEWAY_APPLY_TIMEOUT }).toBe("rolled_back");
-    }
+    // A conflict can mean the deadline already took ownership of the rollback.
+    await expect.poll(async () => {
+      const changes = await page.request.get("/api/v1/gateway/changes?limit=1");
+      return changes.ok() ? changes.headers()["x-panoptikon-pending"] : `HTTP ${changes.status()}`;
+    }, {
+      message: `Gateway fixture still has a pending change after cleanup of ${pending} (rollback HTTP ${response.status()})`,
+      timeout: GATEWAY_APPLY_TIMEOUT,
+    }).toBeUndefined();
   }
 });
 
@@ -73,18 +78,18 @@ async function shoot(page: Page, info: TestInfo, name: string) {
   });
 }
 
-/** Check (dry run) and open the Apply dialog; returns once the change is pending in the banner. */
-async function checkAndApply(page: Page, expectDiff?: string): Promise<string> {
+/** Check (dry run), apply, and return the accepted Gateway change ID. */
+async function checkAndApply(page: Page, expectDiff?: string, { waitForPending = true } = {}): Promise<string> {
   await page.getByRole("button", { name: "Check", exact: true }).last().click();
   await expect(page.getByTestId("ready-callout")).toBeVisible({ timeout: 30_000 });
   if (expectDiff) await expect(page.getByTestId("gateway-diff")).toContainText(expectDiff);
   await page.getByTestId("apply-gateway-change").click();
   const dialog = page.getByTestId("gateway-apply-dialog");
   await expect(dialog).toContainText("5-minute confirm window");
-  return applyGatewayDialog(page);
+  return applyGatewayDialog(page, waitForPending);
 }
 
-async function applyGatewayDialog(page: Page): Promise<string> {
+async function applyGatewayDialog(page: Page, waitForPending = true): Promise<string> {
   const [response] = await Promise.all([
     page.waitForResponse((r) => r.url().endsWith("/api/v1/gateway/changes") && r.request().method() === "POST",
       { timeout: GATEWAY_APPLY_TIMEOUT }),
@@ -93,7 +98,9 @@ async function applyGatewayDialog(page: Page): Promise<string> {
   expect(response.ok(), await response.text()).toBeTruthy();
   const { id } = await response.json() as { id: string };
   await expect(page.getByTestId("gateway-apply-dialog")).toBeHidden();
-  await expect(changeBanner(page, id)).toHaveAttribute("data-state", "pending", { timeout: GATEWAY_APPLY_TIMEOUT });
+  if (waitForPending) {
+    await expect(changeBanner(page, id)).toHaveAttribute("data-state", "pending", { timeout: GATEWAY_APPLY_TIMEOUT });
+  }
   return id;
 }
 
@@ -348,7 +355,7 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await page.evaluate(([key, seconds]) => localStorage.setItem(key, String(seconds)), [WINDOW_KEY, confirmSeconds] as const);
   await page.getByRole("tab", { name: "Edit" }).click();
   await page.locator("#res-hostname").fill("slice-expiring");
-  const expiringId = await checkAndApply(page, "slice-expiring");
+  const expiringId = await checkAndApply(page, "slice-expiring", { waitForPending: false });
   await page.getByRole("tab", { name: "Overview" }).click();
   // Overview shows the confirmed entry (one snapshot with Edit and Delete), not the pending value.
   await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");

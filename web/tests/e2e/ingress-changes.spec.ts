@@ -41,15 +41,17 @@ async function selectAndDisable(page: Page, domains: string[]) {
 
 async function applyWithDeadline(page: Page, seconds: number): Promise<Change> {
   const endpoint = "**/api/v1/ingress/changes";
+  const dialog = page.getByTestId("apply-change-dialog");
+  await expect(dialog).toBeVisible();
   await page.route(endpoint, async (route) => {
     const body = route.request().postDataJSON();
-    if (body && body.dry_run === false) body.confirm_timeout_secs = seconds;
+    body.confirm_timeout_secs = seconds;
     await route.continue({ postData: JSON.stringify(body) });
-  });
+  }, { times: 1 });
   const [response] = await Promise.all([
     page.waitForResponse((r) => r.url().endsWith("/api/v1/ingress/changes")
       && r.request().method() === "POST" && r.request().postDataJSON()?.dry_run === false),
-    page.getByTestId("apply-change-dialog").getByRole("button", { name: "Apply", exact: true }).click(),
+    dialog.getByRole("button", { name: "Apply", exact: true }).click(),
   ]);
   expect(response.ok(), await response.text()).toBeTruthy();
   const { change } = await response.json() as { change: Change };
