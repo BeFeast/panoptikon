@@ -174,6 +174,14 @@ test.describe("Settings pages — visual sections, inline validation, save anima
   });
 
   test("webhook page shows URL validation inline", async ({ page }) => {
+    // Hold the initial settings load so the operator types before it lands:
+    // the late response must not overwrite what was typed.
+    let releaseSettings: () => void = () => {};
+    const settingsHeld = new Promise<void>((resolve) => (releaseSettings = resolve));
+    await page.route("**/api/v1/settings", async (route) => {
+      if (route.request().method() === "GET") await settingsHeld;
+      await route.continue();
+    });
     await page.goto("/settings/webhook");
     await expect(
       page.getByRole("heading", { name: "Webhook Notifications", level: 1 }),
@@ -181,6 +189,12 @@ test.describe("Settings pages — visual sections, inline validation, save anima
 
     // Type invalid URL
     await page.locator("#webhook-url").fill("not-a-url");
+    const settingsLoaded = page.waitForResponse(
+      (r) => r.url().endsWith("/api/v1/settings") && r.request().method() === "GET",
+    );
+    releaseSettings();
+    await settingsLoaded;
+    await expect(page.locator("#webhook-url")).toHaveValue("not-a-url");
     await expect(page.getByText("Enter a valid URL (http:// or https://).")).toBeVisible();
 
     // Type valid URL
