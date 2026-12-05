@@ -210,3 +210,85 @@ export function validatePortForward(
   }
   return { errors: e, warnings: w };
 }
+
+// ─── Split horizon ─────────────────────────────────────
+
+const lower = (s: string) => s.trim().toLowerCase().replace(/\.$/, "");
+
+/** Is `name` the zone itself or a name below it? */
+export function inZone(name: string, zone: string): boolean {
+  const n = lower(name);
+  const z = lower(zone);
+  return n === z || n.endsWith(`.${z}`);
+}
+
+/**
+ * The innermost redirect zone that answers for `name`, unless a carve-out
+ * between them gives the name its own answer. `strict` skips a zone named
+ * exactly `name` (the parent of a carve-out or of a zone being edited).
+ */
+export function redirectParent(name: string, zones: DnsZone[], strict = false): DnsZone | null {
+  const n = lower(name);
+  const parents = zones
+    .filter((z) => z.kind === "redirect" && inZone(n, z.name) && !(strict && lower(z.name) === n))
+    .sort((a, b) => b.name.length - a.name.length);
+  return parents[0] ?? null;
+}
+
+/** The carve-out that covers `name` below its redirect parent, if any. */
+export function coveringCarveOut(name: string, zones: DnsZone[]): DnsZone | null {
+  return (
+    zones
+      .filter((z) => z.kind === "carve_out" && inZone(name, z.name))
+      .sort((a, b) => b.name.length - a.name.length)[0] ?? null
+  );
+}
+
+export interface ResolverAnswer {
+  answer: string[] | null;
+  by: string;
+  tone: "ok" | "warn" | "mute";
+}
+
+/**
+ * What the Gateway's Unbound answers in the LAN for an A query, from the
+ * desired host overrides and zones (no live query).
+ */
+export function resolveName(name: string, hosts: HostOverride[], zones: DnsZone[]): ResolverAnswer {
+  const n = lower(name);
+  const own = hosts.find((h) => lower(hostFqdn(h)) === n || (h.aliases ?? []).some((a) => lower(hostFqdn(a)) === n));
+  const single = zones.find((z) => z.kind === "single_name" && lower(z.name) === n);
+  const redirect = redirectParent(n, zones);
+  const carve = coveringCarveOut(n, zones);
+  const carveWins = carve && redirect && carve.name.length > redirect.name.length;
+  if (redirect && !carveWins) {
+    return { answer: redirect.ips, by: `redirect zone ${redirect.name}${own ? ` (host override ${hostFqdn(own)} is shadowed)` : ""}`, tone: own ? "warn" : "ok" };
+  }
+  if (carveWins && lower(carve.name) === n && carve.ips.length) return { answer: carve.ips, by: `carve-out ${carve.name}`, tone: "ok" };
+  if (own) return { answer: own.ips, by: `host override ${hostFqdn(own)}`, tone: "ok" };
+  if (single) return { answer: single.ips, by: `single name ${single.name}`, tone: "ok" };
+  if (carveWins) return { answer: null, by: `carve-out ${carve.name}: the public record answers`, tone: "mute" };
+  return { answer: null, by: "no local data: forwarded upstream", tone: "mute" };
+}
+
+export function validateDomainOverride(
+  domain: string,
+  servers: string[],
+  existing: { domain: string }[],
+  originalKey: string | null,
+): FieldErrors {
+  const e: FieldErrors = {};
+  if (!domain) e.domain = "Domain is required.";
+  else if (!isDomainName(domain)) e.domain = "Not a valid domain name.";
+  else if (existing.some((d) => lower(d.domain) === lower(domain) && lower(d.domain) !== lower(originalKey ?? "")))
+    e.domain = `An override for ${domain} already exists.`;
+  if (!servers.length) e.servers = "At least one DNS server is required.";
+  else {
+    const bad = servers.filter((s) => {
+      const [ip, port] = s.split(":");
+      return !isIPv4(ip) || (port !== undefined && !(Number(port) >= 1 && Number(port) <= 65535));
+    });
+    if (bad.length) e.servers = `Use ip or ip:port: ${bad.join(", ")}`;
+  }
+  return e;
+}

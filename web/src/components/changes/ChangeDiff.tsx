@@ -52,16 +52,18 @@ export function ChangeJsonDiff({
   maxHeight = "22rem",
   className,
   testId = "change-json-diff",
+  emptyText = "Caddy routes do not change.",
 }: {
   diff: string;
   maxHeight?: string;
   className?: string;
   testId?: string;
+  emptyText?: string;
 }) {
   if (!diff.trim()) {
     return (
       <p data-testid={testId} className="text-sm text-mesh-text-mute">
-        Caddy routes do not change.
+        {emptyText}
       </p>
     );
   }

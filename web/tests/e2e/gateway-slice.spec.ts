@@ -1,9 +1,19 @@
+/**
+ * Gateway DNS / DHCP / Port forwards against a real Controller and a real
+ * Gateway API fixture (loopback mTLS, isolated apply engine). Run with
+ * scripts/test-gateway-ui.sh; skipped otherwise.
+ *
+ * Every write is one change through the shared change workflow: Check
+ * (dry run) → Apply… → Apply → the global banner → Confirm, Roll back, or
+ * the Gateway rolls back by itself after the deadline.
+ */
 import { randomUUID } from "node:crypto";
-import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
+import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { login } from "../../e2e/fixtures";
 
 const gatewayUrl = process.env.GATEWAY_E2E_URL;
 const gatewayDir = process.env.GATEWAY_E2E_DIR;
+const WINDOW_KEY = "panoptikon-e2e-confirm-window-secs";
 
 test.skip(!gatewayUrl || !gatewayDir, "Run with scripts/test-gateway-ui.sh and the Gateway API fixture.");
 
@@ -18,6 +28,7 @@ test.beforeEach(async ({ page }) => {
     },
   });
   expect(settings.ok(), await settings.text()).toBeTruthy();
+  await page.evaluate((k) => localStorage.removeItem(k), WINDOW_KEY);
   await page.reload();
 });
 
@@ -33,195 +44,242 @@ test.afterEach(async ({ page }, info) => {
   }
 });
 
-const pendingBanner = (page: Page) => page.getByTestId("gw-pending-banner");
-const outcome = (page: Page) => page.getByTestId("gw-change-outcome");
-const save = (page: Page) => page.getByRole("button", { name: "Save to draft" }).click();
+const banner = (page: Page) => page.getByTestId("change-banner");
 
-async function screenshot(page: Page, info: TestInfo, name: string) {
-  await page.screenshot({ path: info.outputPath(`${name}.png`), animations: "disabled" });
-}
-
-async function reviewAndApply(page: Page, expectedDiff: string, beforeApply?: () => Promise<void>) {
-  await page.getByRole("button", { name: "Review changes" }).click();
-  const dialog = page.getByRole("dialog", { name: "Review Gateway changes" });
-  await expect(dialog.getByRole("region", { name: "Desired state diff" })).toContainText(expectedDiff);
-  await beforeApply?.();
-  await dialog.getByRole("button", { name: "Apply changes" }).click();
-  await expect(pendingBanner(page).getByRole("timer")).toBeVisible();
-}
-
-async function confirmAndReload(page: Page) {
-  await pendingBanner(page).getByRole("button", { name: "Confirm", exact: true }).click();
-  await expect(outcome(page)).toContainText("Gateway change confirmed");
-  await page.reload();
-}
-
-async function stageDeletion(page: Page, row: Locator) {
-  await row.getByRole("button", { name: /^Delete / }).click();
-  await page.getByRole("alertdialog").getByRole("button", { name: "Stage deletion" }).click();
-}
-
-async function openModule(page: Page, name: string) {
-  await page.getByRole("link", { name, exact: true }).click();
-  await expect(page.getByRole("heading", { name, exact: true, level: 1 })).toBeVisible();
-}
-
-test("Gateway DNS stages and persists host overrides and all split horizon zone types", async ({ page }, info) => {
-  test.setTimeout(90_000);
-  await openModule(page, "DNS");
-  const fqdn = "slice-ui.example.test";
-  const host = page.getByTestId(`host-row-${fqdn}`);
-  await page.getByTestId("add-host-override").click();
-  await page.getByLabel("Host", { exact: true }).fill("slice-ui");
-  await page.getByLabel("Domain", { exact: true }).fill("example.test");
-  await page.getByLabel("IP addresses").fill("192.0.2.60");
-  await save(page);
-  await expect(host).toHaveCount(0);
-  await reviewAndApply(page, "192.0.2.60", () => screenshot(page, info, "dns-review"));
-  await page.goto("/dashboard/");
-  await expect(page.getByRole("link", { name: "Gateway Available" })).toHaveAttribute("href", /\/gateway\/dns\/?$/);
-  await expect(pendingBanner(page).getByRole("timer")).toBeVisible();
-  await pendingBanner(page).getByText("Apply steps").click();
-  await expect(pendingBanner(page).getByRole("list", { name: "Apply steps" })).toContainText("render · succeeded");
-  await screenshot(page, info, "gateway-global-confirm");
-  await confirmAndReload(page);
-  await openModule(page, "DNS");
-  await expect(host).toContainText("192.0.2.60");
-
-  await host.getByRole("button", { name: /^Edit / }).click();
-  await page.getByLabel("IP addresses").fill("192.0.2.61");
-  await save(page);
-  await page.getByRole("tab", { name: "Zones" }).click();
-  const zone = "split-slice.example.test";
-  for (const [name, type, ips] of [
-    [zone, "Redirect zone", "192.0.2.62"],
-    [`public.${zone}`, "Carve out", ""],
-    ["single-slice.example.test", "Single name", "192.0.2.63"],
-  ]) {
-    await page.getByTestId("add-zone").click();
-    await page.getByLabel("Zone name").fill(name);
-    await page.getByRole("combobox", { name: "Zone type" }).click();
-    await page.getByRole("option", { name: type, exact: true }).click();
-    await page.getByLabel(/IPv4 addresses/).fill(ips);
-    await save(page);
+/** Dark and light screenshots of the current page (same switch as the theme toggle). */
+async function shoot(page: Page, info: TestInfo, name: string) {
+  for (const scheme of ["dark", "light"] as const) {
+    await page.evaluate((s) => {
+      document.documentElement.classList.toggle("dark", s === "dark");
+      document.documentElement.classList.toggle("light", s === "light");
+      try {
+        localStorage.setItem("panoptikon-theme", s);
+      } catch {}
+    }, scheme);
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: info.outputPath(`${name}-${scheme}.png`), fullPage: true, animations: "disabled" });
   }
-  await reviewAndApply(page, "192.0.2.61");
-  await confirmAndReload(page);
-  const zoneRow = page.getByTestId(`zone-row-${zone}`);
-  const carveOut = page.getByTestId(`zone-row-public.${zone}`);
-  const singleName = page.getByTestId("zone-row-single-slice.example.test");
-  await expect(zoneRow).toContainText("192.0.2.62");
-  await expect(carveOut).toContainText("upstream");
-  await expect(singleName).toContainText("192.0.2.63");
-  await screenshot(page, info, "dns-zones-reloaded");
-  await zoneRow.getByRole("button", { name: /^Edit / }).click();
-  await page.getByLabel("IPv4 addresses").fill("192.0.2.64");
-  await save(page);
-  await reviewAndApply(page, "192.0.2.64");
-  await confirmAndReload(page);
-  await expect(zoneRow).toContainText("192.0.2.64");
+  await page.evaluate(() => {
+    document.documentElement.classList.replace("light", "dark");
+    try {
+      localStorage.setItem("panoptikon-theme", "dark");
+    } catch {}
+  });
+}
 
-  await stageDeletion(page, carveOut);
-  await stageDeletion(page, singleName);
-  await stageDeletion(page, zoneRow);
-  await page.getByRole("tab", { name: "Host overrides" }).click();
-  await expect(host).toContainText("192.0.2.61");
-  await stageDeletion(page, host);
-  await reviewAndApply(page, "192.0.2.64");
-  await confirmAndReload(page);
+/** Check (dry run) and open the Apply dialog; returns once the change is pending in the banner. */
+async function checkAndApply(page: Page, expectDiff?: string) {
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("ready-callout")).toBeVisible({ timeout: 30_000 });
+  if (expectDiff) await expect(page.getByTestId("gateway-diff")).toContainText(expectDiff);
+  await page.getByTestId("apply-gateway-change").click();
+  const dialog = page.getByTestId("apply-change-dialog");
+  await expect(dialog).toContainText("5 min");
+  await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(dialog).toBeHidden({ timeout: 30_000 });
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+}
+
+async function confirm(page: Page) {
+  const button = banner(page).getByRole("button", { name: "Confirm", exact: true });
+  await expect(button).toBeEnabled({ timeout: 30_000 });
+  await button.click();
+  await expect(banner(page)).toHaveAttribute("data-state", "confirmed", { timeout: 30_000 });
+}
+
+/** Delete… on a detail page → Apply → Confirm → back on the list. */
+async function deleteEntry(page: Page, listUrl: RegExp) {
+  await page.getByRole("button", { name: "Delete…" }).click();
+  const dialog = page.getByTestId("apply-change-dialog");
+  await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  await confirm(page);
+  await expect(page).toHaveURL(listUrl);
+}
+
+test("Gateway DNS: add, edit and delete a host override; split horizon carve-out from the redirect warning", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/dashboard/");
+  // The Gateway group of the menu appears once /api/v1/modules reports the capabilities.
+  await page.getByRole("link", { name: "DNS", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "DNS", level: 1 })).toBeVisible();
   await expect(page.getByTestId("host-row-alpha.example.test")).toBeVisible();
-  await expect(host).toHaveCount(0);
-  await page.getByRole("tab", { name: "Zones" }).click();
-  await expect(page.getByText("No zones", { exact: true })).toBeVisible();
-  await expect(zoneRow.or(carveOut).or(singleName)).toHaveCount(0);
+  await shoot(page, info, "dns-list");
+
+  // Add
+  const fqdn = "slice-ui.example.test";
+  await page.getByTestId("add-dns-record").click();
+  await expect(page.getByRole("heading", { name: "Add DNS record" })).toBeVisible();
+  await page.locator("#dns-name").fill(fqdn);
+  await page.locator("#dns-address").fill("10.99.0.60");
+  await page.locator("#dns-description").fill("Slice UI");
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("check-duplicate")).toHaveAttribute("data-state", "ok");
+  await expect(page.getByTestId("check-dry-run")).toHaveAttribute("data-state", /ok|warn/, { timeout: 30_000 });
+  await shoot(page, info, "dns-add-checked");
+  await checkAndApply(page, "10.99.0.60");
+  await expect(banner(page)).toContainText(`Host override added: ${fqdn}`);
+  await expect(banner(page).getByTestId("change-countdown")).toHaveText(/^[45]:\d\d$/);
+  await shoot(page, info, "gateway-banner-pending");
+  await confirm(page);
+  // Confirmed: the record page opens; the value survives a reload.
+  await expect(page).toHaveURL(/\/gateway\/dns\/record\/\?kind=host&name=slice-ui\.example\.test/);
+  await page.reload();
+  await expect(page.getByTestId("record-settings")).toContainText("10.99.0.60");
+  await shoot(page, info, "dns-record-overview");
+
+  // Edit
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#dns-address").fill("10.99.0.61");
+  await checkAndApply(page, "10.99.0.61");
+  await confirm(page);
+  await page.reload();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByTestId("record-settings")).toContainText("10.99.0.61");
+  await page.getByRole("tab", { name: "History" }).click();
+  await expect(page.getByTestId("entry-history")).toContainText("10.99.0.61");
+
+  // Redirect zone, then a name inside it → warning → one-click carve-out.
+  const zone = "split-slice.example.test";
+  await page.goto("/gateway/dns/new/?kind=redirect");
+  await page.locator("#dns-name").fill(zone);
+  await page.locator("#dns-address").fill("10.99.0.62");
+  await checkAndApply(page, "10.99.0.62");
+  await confirm(page);
+  await page.goto("/gateway/dns/new/");
+  await page.locator("#dns-name").fill(`app.${zone}`);
+  await page.locator("#dns-address").fill("10.99.0.63");
+  const warning = page.getByTestId("redirect-warning");
+  await expect(warning).toContainText(`inside redirect zone ${zone}`);
+  await shoot(page, info, "dns-redirect-warning");
+  await warning.getByRole("button", { name: "Make it a carve-out with this address" }).click();
+  await expect(page.getByRole("radio", { name: "Carve-out" })).toHaveAttribute("aria-checked", "true");
+  await expect(warning).toHaveCount(0);
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("check-parent")).toContainText(zone);
+  await checkAndApply(page, "10.99.0.63");
+  await expect(banner(page)).toContainText(`Carve-out added: app.${zone}`);
+  await confirm(page);
+  await page.goto("/gateway/dns/?tab=zones");
+  await expect(page.getByTestId(`zone-row-${zone}`)).toContainText("Redirect zone");
+  await expect(page.getByTestId(`zone-row-app.${zone}`)).toContainText("Carve-out");
+  await expect(page.getByTestId(`zone-row-app.${zone}`)).toContainText("10.99.0.63");
+  await page.getByLabel("Name to resolve").fill(`app.${zone}`);
+  await expect(page.getByTestId("resolver-answer")).toContainText("10.99.0.63");
+  await shoot(page, info, "dns-zones");
+
+  // Delete the carve-out, the zone and the host override.
+  for (const href of [`/gateway/dns/record/?kind=zone&name=app.${zone}`, `/gateway/dns/record/?kind=zone&name=${zone}`]) {
+    await page.goto(href);
+    await deleteEntry(page, /\/gateway\/dns\/\?tab=zones/);
+  }
+  await page.goto(`/gateway/dns/record/?kind=host&name=${fqdn}`);
+  await deleteEntry(page, /\/gateway\/dns\/$/);
+  await page.reload();
+  await expect(page.getByTestId("host-row-alpha.example.test")).toBeVisible();
+  await expect(page.getByTestId(`host-row-${fqdn}`)).toHaveCount(0);
+  await page.goto("/gateway/dns/?tab=zones");
+  await expect(page.getByTestId(`zone-row-${zone}`)).toHaveCount(0);
 });
 
-test("Gateway DHCP reads leases, validates reservations, confirms edits and rolls back an expired edit", async ({ page }, info) => {
-  test.setTimeout(90_000);
-  await openModule(page, "DHCP");
-  const reservation = page.getByTestId("reservation-row-02:00:00:00:00:55");
-  await expect(page.getByTestId("reservation-row-aa:bb:cc:00:00:01")).toBeVisible();
-  await page.getByRole("tab", { name: /^Leases/ }).click();
+test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback after the deadline", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/dhcp/");
+  await expect(page.getByRole("heading", { name: "DHCP", level: 1 })).toBeVisible();
   const lease = page.getByTestId("lease-row-02:00:00:00:00:55");
   await expect(lease).toContainText("e2e-phone");
-  await lease.getByRole("button", { name: "Reserve 10.99.0.155" }).click();
+  await shoot(page, info, "dhcp-leases");
+
+  await lease.getByRole("link", { name: "Reserve 10.99.0.155" }).click();
+  await expect(page.getByRole("heading", { name: "Add reservation" })).toBeVisible();
+  await expect(page.locator("#res-mac")).toHaveValue("02:00:00:00:00:55");
   await expect(page.getByTestId("res-ip-warning")).toContainText("Inside the dynamic pool");
-  await page.getByLabel("IP address").fill("10.99.0.10");
-  await save(page);
+  await page.locator("#res-ip").fill("10.99.0.10");
   await expect(page.getByTestId("res-ip-error")).toContainText("Already reserved");
-  await screenshot(page, info, "dhcp-duplicate-ip");
-  await page.getByLabel("IP address").fill("10.99.0.44");
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+  await shoot(page, info, "dhcp-duplicate-ip");
+  await page.locator("#res-ip").fill("10.99.0.44");
   await expect(page.getByTestId("res-ip-warning")).toHaveCount(0);
-  await page.getByLabel("Description").fill("Slice reservation");
-  await save(page);
-  await reviewAndApply(page, "10.99.0.44");
-  await confirmAndReload(page);
-  await page.getByRole("tab", { name: /^Reservations/ }).click();
-  await expect(reservation).toContainText("Slice reservation");
-
-  await reservation.getByRole("button", { name: /^Edit / }).click();
-  await page.getByLabel("Hostname").fill("slice-confirmed");
-  await save(page);
-  await reviewAndApply(page, "slice-confirmed");
-  await confirmAndReload(page);
-  await expect(reservation).toContainText("slice-confirmed");
-  await screenshot(page, info, "dhcp-reservation-reloaded");
-
-  await page.getByLabel("Confirm within").click();
-  await page.getByRole("option", { name: "10 seconds" }).click();
-  await reservation.getByRole("button", { name: /^Edit / }).click();
-  await page.getByLabel("Hostname").fill("slice-expiring");
-  await save(page);
-  await reviewAndApply(page, "slice-expiring");
-  await expect(reservation).toContainText("slice-expiring");
-  await screenshot(page, info, "dhcp-before-auto-rollback");
-  await expect(outcome(page)).toContainText("Gateway change rolled back", { timeout: 18_000 });
-  await expect(reservation).toContainText("slice-confirmed");
-  await screenshot(page, info, "dhcp-after-auto-rollback");
+  await page.locator("#res-description").fill("Slice reservation");
+  await checkAndApply(page, "10.99.0.44");
+  await confirm(page);
+  await expect(page).toHaveURL(/\/gateway\/dhcp\/reservation\/\?mac=02%3A00%3A00%3A00%3A00%3A55/);
   await page.reload();
-  await expect(reservation).toContainText("slice-confirmed");
+  await expect(page.getByTestId("reservation-settings")).toContainText("Slice reservation");
+  await shoot(page, info, "dhcp-reservation");
 
-  await stageDeletion(page, reservation);
-  await reviewAndApply(page, "slice-confirmed");
-  await confirmAndReload(page);
+  // A 10-second window (automation hook) and no Confirm: the Gateway restores the previous generation.
+  await page.evaluate((k) => localStorage.setItem(k, "10"), WINDOW_KEY);
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#res-hostname").fill("slice-expiring");
+  await checkAndApply(page, "slice-expiring");
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByTestId("reservation-settings")).toContainText("slice-expiring");
+  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 40_000 });
+  await expect(banner(page)).toContainText("rolled back automatically");
+  await expect(banner(page).getByTestId("change-result")).toContainText("Not confirmed in time");
+  await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
+  await shoot(page, info, "dhcp-after-auto-rollback");
+  await page.reload();
+  await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
+  await page.evaluate((k) => localStorage.removeItem(k), WINDOW_KEY);
+
+  await deleteEntry(page, /\/gateway\/dhcp\/\?tab=reservations/);
+  await page.reload();
   await expect(page.getByTestId("reservation-row-aa:bb:cc:00:00:01")).toBeVisible();
-  await expect(reservation).toHaveCount(0);
+  await expect(page.getByTestId("reservation-row-02:00:00:00:00:55")).toHaveCount(0);
 });
 
-test("Gateway port forwards save the protocol and mapping and support manual rollback", async ({ page }, info) => {
-  test.setTimeout(90_000);
-  await openModule(page, "Port forwards");
-  const forward = page.getByTestId("forward-row-udp-55123");
-  await page.getByTestId("add-port-forward").click();
-  await page.getByRole("combobox", { name: "Protocol" }).click();
-  await page.getByRole("option", { name: "UDP", exact: true }).click();
-  await page.getByLabel("External port").fill("55123");
-  await page.getByLabel("Target IP").fill("10.99.0.44");
-  await page.getByLabel("Target port").fill("55000");
-  await page.getByLabel("Description").fill("Slice forward");
-  await save(page);
-  await reviewAndApply(page, "55123");
-  await confirmAndReload(page);
-  await expect(forward).toContainText("Slice forward");
-  await expect(forward).toContainText("55000");
-
-  await forward.getByRole("button", { name: /^Edit / }).click();
-  await page.getByLabel("Target port").fill("55001");
-  await save(page);
-  await reviewAndApply(page, "55001");
-  await confirmAndReload(page);
-  await expect(forward).toContainText("55001");
-  await screenshot(page, info, "port-forward-reloaded");
-
-  await stageDeletion(page, forward);
-  await reviewAndApply(page, "55123");
-  await pendingBanner(page).getByRole("button", { name: "Rollback", exact: true }).click();
-  await expect(outcome(page)).toContainText("Gateway change rolled back");
-  await page.reload();
-  await expect(forward).toContainText("55001");
-  await stageDeletion(page, forward);
-  await reviewAndApply(page, "55123");
-  await confirmAndReload(page);
+test("Gateway port forwards: add, edit with manual rollback, delete; outbound static-port mapping", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/port-forwards/");
+  await expect(page.getByRole("heading", { name: "Port forwards", level: 1 })).toBeVisible();
   await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible();
-  await expect(forward).toHaveCount(0);
+  await shoot(page, info, "port-forwards");
+
+  await page.getByTestId("add-port-forward").click();
+  await page.getByRole("radio", { name: "UDP" }).click();
+  await page.locator("#pf-wan-port").fill("55123");
+  await page.locator("#pf-target").fill("10.99.0.44");
+  await page.locator("#pf-target-port").fill("55000");
+  await page.locator("#pf-description").fill("Slice forward");
+  await checkAndApply(page, "55123");
+  await shoot(page, info, "port-forward-pending");
+  await confirm(page);
+  await expect(page).toHaveURL(/\/gateway\/port-forwards\/rule\/\?id=udp-55123/);
+  await page.reload();
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.44:55000");
+
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#pf-target-port").fill("55001");
+  await checkAndApply(page, "55001");
+  await banner(page).getByRole("button", { name: "Roll back", exact: true }).click();
+  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
+  await expect(banner(page)).toContainText("rolled back manually");
+  await page.reload();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.44:55000");
+
+  await deleteEntry(page, /\/gateway\/port-forwards\/$/);
+  await page.reload();
+  await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible();
+  await expect(page.getByTestId("forward-row-udp-55123")).toHaveCount(0);
+
+  // Outbound NAT: a static-port mapping.
+  await page.goto("/gateway/port-forwards/new/?type=outbound");
+  await page.locator("#ob-source").fill("10.99.0.44");
+  await page.locator("#ob-port").fill("51820");
+  await page.locator("#ob-description").fill("Slice static port");
+  await checkAndApply(page, "51820");
+  await confirm(page);
+  await expect(page).toHaveURL(/tab=outbound/);
+  await page.reload();
+  const mapping = page.getByTestId("outbound-row-10.99.0.44/32/udp:51820");
+  await expect(mapping).toContainText("static");
+  await shoot(page, info, "outbound-nat");
+  await mapping.getByRole("button", { name: /^Delete / }).click();
+  await page.getByTestId("apply-change-dialog").getByRole("button", { name: "Apply", exact: true }).click();
+  await confirm(page);
+  await page.reload();
+  await expect(mapping).toHaveCount(0);
 });

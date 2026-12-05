@@ -10,6 +10,8 @@ export const LAB_SETTINGS_ROUTE = "/settings/advanced";
 export const navGroups = [
   { key: "overview", label: "Overview" },
   { key: "gateway", label: "Gateway" },
+  // Services on the Gateway (DNS filtering, VPN, Multi-WAN, ...): shown once one ships.
+  { key: "gateway-services", label: "Gateway services" },
   { key: "ingress", label: "Ingress" },
   { key: "wifi", label: "Wi-Fi" },
   { key: "network", label: "Network" },
@@ -160,6 +162,11 @@ const SEGMENT_LABELS: Record<string, string> = {
   advanced: "Advanced",
   caddy: "Caddy",
   npm: "NPM",
+  // Gateway add and detail pages
+  new: "Add",
+  record: "Record",
+  reservation: "Reservation",
+  rule: "Forward",
 };
 
 function segmentLabel(seg: string): string {

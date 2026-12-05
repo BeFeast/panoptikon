@@ -92,8 +92,10 @@ export function ChangeDiffDialog({
           <ChangeFieldsTable fields={change.fields} />
         </section>
         <section className="grid gap-2">
-          <h3 className="text-sm font-semibold text-mesh-text">{change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : "Config"}</h3>
-          <ChangeJsonDiff diff={change.diff} />
+          <h3 className="text-sm font-semibold text-mesh-text">
+            {change.diff_label ?? (change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : "Config")}
+          </h3>
+          <ChangeJsonDiff diff={change.diff} emptyText={change.module === "ingress" ? undefined : "No configuration diff."} />
         </section>
         {change.result && <p className="text-sm text-mesh-text-dim">{change.result}</p>}
       </DialogContent>
@@ -104,7 +106,7 @@ export function ChangeDiffDialog({
 /**
  * Full-width bar under the top bar: the pending change with steps,
  * countdown, Diff / Roll back / Confirm; then its outcome until dismissed.
- * One component for every module (Ingress now, DNS / Gateway next).
+ * One component for every module (Ingress, Gateway).
  */
 export function ChangeBanner() {
   const { pending, outcome, clockOffsetMs, busy, confirm, rollback, dismissOutcome } = useChange();
@@ -124,6 +126,9 @@ export function ChangeBanner() {
   const total = change.confirm_timeout_secs * 1000;
   const fraction = remaining === null || total <= 0 ? 0 : Math.min(1, remaining / total);
   const moduleLabel = MODULE_LABELS[change.module] ?? change.module;
+  // Sources that know more than `status` (Gateway) say what is allowed.
+  const canConfirm = change.can_confirm ?? true;
+  const canRollback = change.can_rollback ?? true;
 
   return (
     <div
@@ -176,9 +181,13 @@ export function ChangeBanner() {
                 />
               </div>
               <p data-testid="change-note" className="mt-1 text-xs text-mesh-text-mute">
-                {change.module === "cutover"
-                  ? `${change.summary} Confirm or Roll back only closes the simulation.`
-                  : "Rolls back automatically unless confirmed. Check the service in another tab."}
+                {change.result
+                  ? change.result
+                  : change.module === "cutover"
+                    ? `${change.summary} Confirm or Roll back only closes the simulation.`
+                    : change.source === "gateway"
+                      ? "Check the change from a LAN client. Unless confirmed, the Gateway restores the previous generation by itself."
+                      : "Rolls back automatically unless confirmed. Check the service in another tab."}
               </p>
             </>
           ) : (
@@ -199,7 +208,7 @@ export function ChangeBanner() {
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy}
+                disabled={busy || !canRollback}
                 onClick={rollback}
                 className="border-status-offline/60 text-status-offline hover:border-status-offline hover:bg-status-offline/10"
               >
@@ -207,7 +216,7 @@ export function ChangeBanner() {
               </Button>
               <Button
                 size="sm"
-                disabled={busy || remaining === 0}
+                disabled={busy || remaining === 0 || !canConfirm}
                 onClick={confirm}
                 className="bg-status-online text-[#04210f] shadow-none hover:bg-status-online/90"
               >
@@ -219,9 +228,11 @@ export function ChangeBanner() {
               <Button size="sm" variant="ghost" onClick={() => setDiffOpen(true)}>
                 Diff
               </Button>
-              <Button size="sm" variant="ghost" asChild>
-                <Link href="/changes/">History</Link>
-              </Button>
+              {change.source !== "gateway" && (
+                <Button size="sm" variant="ghost" asChild>
+                  <Link href="/changes/">History</Link>
+                </Button>
+              )}
               <Button size="icon" variant="ghost" aria-label="Dismiss" onClick={dismissOutcome} className="h-9 w-9">
                 <X className="h-4 w-4" />
               </Button>

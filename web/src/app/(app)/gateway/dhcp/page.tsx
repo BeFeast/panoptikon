@@ -1,416 +1,336 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { BookmarkPlus, Network } from "lucide-react";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Suspense, useMemo, useState } from "react";
+import Link from "next/link";
+import { Plus } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableEmptyRow, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageTransition } from "@/components/PageTransition";
-import { useHashTab } from "@/hooks/useHashTab";
+import { useChange } from "@/components/changes";
 import {
-  AddButton,
-  DeleteDialog,
-  EditSheet,
-  Field,
-  GatewayLoadError,
-  GatewayPageHeader,
-  GuardedButton,
-  RowActions,
-  SaveFooter,
+  Chip,
+  EmptyRow,
+  GatewayError,
+  GatewayHeader,
+  LinkRow,
+  PageTabs,
+  Panel,
   SearchBox,
-  SortHead,
-  StagedChangesPanel,
-  TableSkeletonRows,
-  useGw,
-  useLan,
-  useResourceEditor,
-  useTableView,
+  SkeletonRows,
+  StatCard,
+  StatGrid,
+  TableShell,
+  Tag,
+  Th,
+  useGateway,
+  useTab,
 } from "@/components/gateway/GatewayUi";
+import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
 import { gwPaths } from "@/lib/gateway/api";
-import type { DhcpScope, Lease, Reservation } from "@/lib/gateway/types";
-import { normalizeMac, validateReservation, type FieldErrors, type LanInfo } from "@/lib/gateway/validate";
+import { SCOPE_KEYS, scopeEdit } from "@/lib/gateway/edits";
+import { leaseLeft, reservationHref } from "@/lib/gateway/labels";
+import type { DesiredState, DhcpScope, Lease, Reservation } from "@/lib/gateway/types";
+import { inRange, inSubnet, ipToInt, isDomainName, isIPv4, normalizeMac, splitList } from "@/lib/gateway/validate";
 import { cn } from "@/lib/utils";
 
-type DhcpTab = "reservations" | "leases";
-const TAB_CLASS = "rounded-lg px-4 data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-mesh-text";
-
-function formatSecs(s: number | null | undefined): string {
-  if (!s) return "—";
-  if (s % 86400 === 0) return `${s / 86400} d`;
-  if (s % 3600 === 0) return `${s / 3600} h`;
-  if (s % 60 === 0) return `${s / 60} min`;
-  return `${s} s`;
-}
+const TABS = ["leases", "reservations", "scope"] as const;
 
 export default function GatewayDhcpPage() {
-  const [tab, setTab] = useHashTab<DhcpTab>("reservations", ["reservations", "leases"]);
-  const scope = useGw<DhcpScope>(gwPaths.dhcpScope);
-  const reservations = useGw<Reservation[]>(gwPaths.dhcpReservations);
-  const leases = useGw<{ leases: Lease[] }>(gwPaths.dhcpLeases, 15_000);
-  const lan = useLan();
-  const editor = useResourceEditor<Reservation>("reservation", (r) => normalizeMac(r.mac));
+  return (
+    <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+      <DhcpPage />
+    </Suspense>
+  );
+}
 
-  const reserveLease = (l: Lease) => {
-    editor.openCreate({ mac: l.mac, ip: l.ip, hostname: l.hostname ?? "" });
-  };
+function DhcpPage() {
+  const tab = useTab(TABS);
+  const scope = useGateway<DhcpScope>(gwPaths.dhcpScope);
+  const reservations = useGateway<Reservation[]>(gwPaths.dhcpReservations);
+  const leases = useGateway<{ leases: Lease[] }>(gwPaths.dhcpLeases);
+  const s = scope.data;
+  const leaseList = leases.data?.leases ?? null;
+  const poolSize = s ? ipToInt(s.range_end) - ipToInt(s.range_start) + 1 : 0;
+  const inPool = (ip: string) => !!s && inRange(ip, s.range_start, s.range_end);
+  const dynamic = leaseList?.filter((l) => !l.reserved && inPool(l.ip)).length ?? 0;
+  const pinned = reservations.data?.filter((r) => inPool(r.ip)).length ?? 0;
+  const used = dynamic + pinned;
 
   return (
     <PageTransition>
-      <div className="space-y-6">
-        <GatewayPageHeader
-          icon={Network}
+      <div className="space-y-4" data-testid="gateway-dhcp">
+        <GatewayHeader
           title="DHCP"
-          subtitle="Static reservations and live leases of the gateway's LAN DHCP server."
-          help="Save stages edits. Review the diff before applying and confirm the Gateway change to keep it."
-          onRefresh={() => {
-            void scope.mutate();
-            void reservations.mutate();
-            void leases.mutate();
-          }}
+          subtitle={
+            s ? (
+              <>
+                dnsmasq on the Gateway · pool {s.range_start}–{s.range_end} · {reservations.data?.length ?? "…"} reservations{s.domain ? ` · domain ${s.domain}` : ""}
+              </>
+            ) : scope.error ? (
+              "DHCP is not enabled on the Gateway."
+            ) : (
+              <Skeleton className="h-4 w-96" />
+            )
+          }
+          actions={
+            <Button asChild>
+              <Link href="/gateway/dhcp/new/" data-testid="add-reservation">
+                <Plus className="h-4 w-4" /> Add reservation
+              </Link>
+            </Button>
+          }
         />
-        <ScopeCard scope={scope.data} error={scope.error} lan={lan} />
-        <StagedChangesPanel />
-        <Tabs value={tab} onValueChange={setTab}>
-          <TabsList className="mesh-card h-auto p-1">
-            <TabsTrigger value="reservations" className={TAB_CLASS}>
-              Reservations{reservations.data ? ` (${reservations.data.length})` : ""}
-            </TabsTrigger>
-            <TabsTrigger value="leases" className={TAB_CLASS}>
-              Leases{leases.data ? ` (${leases.data.leases.length})` : ""}
-            </TabsTrigger>
-          </TabsList>
-          <TabsContent value="reservations" className="mt-4">
-            <ReservationsSection
-              data={reservations.data}
-              error={reservations.error}
-              retry={() => void reservations.mutate()}
-              editor={editor}
-              leases={leases.data?.leases}
-            />
-          </TabsContent>
-          <TabsContent value="leases" className="mt-4">
-            <LeasesSection data={leases.data?.leases} error={leases.error} retry={() => void leases.mutate()} onReserve={reserveLease} />
-          </TabsContent>
-        </Tabs>
-        <ReservationSheet editor={editor} existing={reservations.data ?? []} lan={lan} scope={scope.data ?? null} />
+        <StatGrid>
+          <StatCard
+            label="Online now"
+            testId="stat-online"
+            value={leaseList ? <>{leaseList.filter((l) => l.online).length}<span className="text-base text-mesh-text-mute"> / {leaseList.length}</span></> : "—"}
+            sub="leases with a live ARP entry"
+          />
+          <StatCard label="Reservations" testId="stat-reservations" value={reservations.data?.length ?? "—"} sub={reservations.data ? `${pinned} inside the dynamic pool` : undefined} />
+          <div data-testid="stat-pool" className="mesh-card min-w-0 rounded-lg p-4">
+            <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-mesh-text-mute">Pool used</div>
+            <div className="mt-1 text-2xl font-semibold tabular-nums text-mesh-text">
+              {s ? used : "—"}
+              {s && <span className="text-base text-mesh-text-mute"> / {poolSize}</span>}
+            </div>
+            <div className="mt-0.5 truncate text-xs text-mesh-text-dim">{s ? `${dynamic} dynamic + ${pinned} reserved in pool` : ""}</div>
+            <div className="mt-2 h-1 overflow-hidden rounded bg-mesh-border">
+              <div className="h-full bg-status-online" style={{ width: `${poolSize ? Math.min(100, (used / poolSize) * 100) : 0}%` }} />
+            </div>
+          </div>
+          <StatCard
+            label="Lease time"
+            testId="stat-lease"
+            value={s ? (s.default_lease_secs % 3600 === 0 ? `${s.default_lease_secs / 3600} h` : `${s.default_lease_secs} s`) : "—"}
+            sub={s ? `${s.default_lease_secs} s${s.max_lease_secs ? `, max ${s.max_lease_secs} s` : ""}` : undefined}
+          />
+        </StatGrid>
+        <PageTabs
+          active={tab}
+          tabs={[
+            { id: "leases", label: "Leases", count: leaseList?.length },
+            { id: "reservations", label: "Reservations", count: reservations.data?.length },
+            { id: "scope", label: "Scope" },
+          ]}
+        />
+        {tab === "leases" && <LeasesTab leases={leaseList} error={leases.error} reservations={reservations.data ?? []} inPool={inPool} />}
+        {tab === "reservations" && <ReservationsTab reservations={reservations.data ?? null} error={reservations.error} leases={leaseList ?? []} inPool={inPool} />}
+        {tab === "scope" && (s ? <ScopeTab scope={s} reservations={reservations.data ?? []} /> : scope.error ? <GatewayError error={scope.error} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );
 }
 
-function ScopeCard({ scope, error, lan }: { scope?: DhcpScope; error?: unknown; lan: LanInfo | null }) {
-  if (error) {
-    return (
-      <Card className="p-4">
-        <p className="t-small text-mesh-text-dim">Scope unavailable: {error instanceof Error ? error.message : String(error)}</p>
-      </Card>
-    );
-  }
-  const items: [string, React.ReactNode][] = scope
-    ? [
-        ["Subnet", lan ? `${lan.address}/${lan.prefix}` : "—"],
-        ["Dynamic range", `${scope.range_start} – ${scope.range_end}`],
-        ["Gateway", scope.gateway],
-        ["DNS servers", scope.dns_servers.join(", ") || "—"],
-        ["Domain", scope.domain],
-        ["Lease time", `${formatSecs(scope.default_lease_secs)}${scope.max_lease_secs ? ` (max ${formatSecs(scope.max_lease_secs)})` : ""}`],
-      ]
-    : [];
-  return (
-    <Card data-testid="dhcp-scope">
-      <CardHeader className="pb-2">
-        <CardTitle className="t-h3">Scope</CardTitle>
-        <CardDescription className="t-small">Read-only here; change it with the gateway CLI for now.</CardDescription>
-      </CardHeader>
-      <CardContent>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-          {scope
-            ? items.map(([k, v]) => (
-                <div key={k}>
-                  <div className="t-micro">{k}</div>
-                  <div className="mono mt-1 text-sm text-mesh-text">{v}</div>
-                </div>
-              ))
-            : Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-10 bg-mesh-surface-1" />)}
-        </div>
-      </CardContent>
-    </Card>
+type LeaseFilter = "all" | "online" | "offline" | "dynamic" | "reserved";
+
+function LeasesTab({ leases, error, reservations, inPool }: { leases: Lease[] | null; error: unknown; reservations: Reservation[]; inPool: (ip: string) => boolean }) {
+  const [q, setQ] = useState("");
+  const [filter, setFilter] = useState<LeaseFilter>("all");
+  const needle = q.trim().toLowerCase();
+  const list = useMemo(
+    () => (leases ?? []).filter((l) => !needle || [l.hostname ?? "", l.ip, l.mac].join(" ").toLowerCase().includes(needle)).sort((a, b) => ipToInt(a.ip) - ipToInt(b.ip)),
+    [leases, needle],
   );
-}
-
-type ResSort = "ip" | "mac" | "hostname" | "description";
-
-function ReservationsSection({
-  data,
-  error,
-  retry,
-  editor,
-  leases,
-}: {
-  data?: Reservation[];
-  error?: unknown;
-  retry: () => void;
-  editor: ReturnType<typeof useResourceEditor<Reservation>>;
-  leases?: Lease[];
-}) {
-  const [deleting, setDeleting] = useState<Reservation | null>(null);
-  const online = useMemo(() => new Set((leases ?? []).filter((l) => l.online).map((l) => normalizeMac(l.mac))), [leases]);
-  const view = useTableView<Reservation, ResSort>(
-    data,
-    (r) => [r.ip, r.mac, r.hostname ?? "", r.description ?? ""].join(" "),
-    (r, k) => r[k],
-    { key: "ip", dir: "asc" },
-  );
-
-  if (error) return <GatewayLoadError error={error} onRetry={retry} />;
+  const match = (l: Lease, f: LeaseFilter) => f === "all" || (f === "online" ? l.online : f === "offline" ? !l.online : f === "reserved" ? l.reserved : !l.reserved);
+  const shown = list.filter((l) => match(l, filter));
+  const n = (f: LeaseFilter) => list.filter((l) => match(l, f)).length;
+  const reservedMacs = new Set(reservations.map((r) => normalizeMac(r.mac)));
 
   return (
-    <Card className="overflow-hidden">
-      <CardHeader className="flex flex-col gap-3 pb-3 md:flex-row md:items-center md:justify-between md:space-y-0">
-        <div>
-          <CardTitle className="t-h3">Static reservations</CardTitle>
-          <CardDescription className="t-small">Fixed addresses by MAC (pfSense static mappings).</CardDescription>
+    <Panel>
+      <div className="flex flex-wrap items-center gap-2 border-b border-mesh-border p-3">
+        <div className="w-full md:w-72">
+          <SearchBox value={q} onChange={setQ} placeholder="Hostname, IP, MAC" label="Search leases" />
         </div>
-        <div className="flex items-center gap-2">
-          <SearchBox value={view.query} onChange={view.setQuery} placeholder="Filter reservations…" />
-          <AddButton label="Add reservation" testId="add-reservation" onClick={() => editor.openCreate()} />
-        </div>
-      </CardHeader>
-      <CardContent className="p-0">
-        <Table wrapperClassName="rounded-none border-x-0 border-b-0" data-testid="reservations-table">
-          <TableHeader>
-            <TableRow className="border-mesh-border-strong hover:bg-transparent">
-              <SortHead label="IP address" sortKey="ip" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="MAC address" sortKey="mac" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="Hostname" sortKey="hostname" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="Description" sortKey="description" sort={view.sort} onToggle={view.toggle} />
-              <TableHead className="t-micro text-right">Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {!view.rows ? (
-              <TableSkeletonRows cols={5} />
-            ) : view.rows.length === 0 ? (
-              <TableEmptyRow colSpan={5} title={view.query ? "No matching reservations" : "No reservations"} description="Reserve an address from the Leases tab or add one." />
-            ) : (
-              view.rows.map((r) => {
-                const mac = normalizeMac(r.mac);
-                return (
-                  <TableRow key={mac} data-testid={`reservation-row-${mac}`} className="border-mesh-border hover:bg-mesh-surface-2/55">
-                    <TableCell className="mono text-mesh-text">
-                      <span className="inline-flex items-center gap-2">
-                        <span
-                          className={cn("h-1.5 w-1.5 rounded-full", online.has(mac) ? "bg-status-online" : "bg-mesh-text-faint")}
-                          title={online.has(mac) ? "Online" : "Not seen"}
-                        />
-                        {r.ip}
-                      </span>
-                    </TableCell>
-                    <TableCell className="mono text-mesh-text-dim">{mac}</TableCell>
-                    <TableCell className="text-mesh-text">{r.hostname || "—"}</TableCell>
-                    <TableCell className="text-mesh-text-dim">
-                      {r.description || "—"}
-                      {r.from_overlay && (
-                        <Badge variant="outline" className="ml-2 border-mesh-border text-[10px] text-mesh-text-mute">
-                          overlay
-                        </Badge>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <RowActions label={r.hostname || mac} onEdit={() => editor.openEdit(r)} onDelete={() => setDeleting(r)} />
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            )}
-          </TableBody>
-        </Table>
-      </CardContent>
-      <DeleteDialog
-        target={deleting ? normalizeMac(deleting.mac) : null}
-        title="Delete reservation?"
-        description={
-          <>
-            <span className="mono">{deleting?.ip}</span> is no longer reserved for <span className="mono">{deleting?.mac}</span>; the device gets a pool
-            address at its next renewal.
-          </>
-        }
-        onCancel={() => setDeleting(null)}
-        onDelete={() => {
-          const d = deleting;
-          setDeleting(null);
-          if (d) editor.remove(d);
-        }}
-      />
-    </Card>
+        {(["all", "online", "offline", "dynamic", "reserved"] as LeaseFilter[]).map((f) => (
+          <Chip key={f} active={filter === f} onClick={() => setFilter(f)} count={n(f)}>
+            {f[0].toUpperCase() + f.slice(1)}
+          </Chip>
+        ))}
+        <span className="ml-auto text-xs text-mesh-text-mute">{shown.length} shown</span>
+      </div>
+      <GatewayError error={error} className="m-3" />
+      <TableShell testId="dhcp-leases">
+        <thead>
+          <tr>
+            <Th>Client</Th>
+            <Th>IP</Th>
+            <Th>MAC</Th>
+            <Th>Expires in</Th>
+            <Th>Type</Th>
+            <Th className="text-right"> </Th>
+          </tr>
+        </thead>
+        <tbody>
+          {leases === null && !error && <SkeletonRows cols={6} />}
+          {leases && shown.length === 0 && <EmptyRow cols={6}>No leases.</EmptyRow>}
+          {shown.map((l) => {
+            const reserved = l.reserved || reservedMacs.has(normalizeMac(l.mac));
+            return (
+              <tr key={`${l.mac}-${l.ip}`} data-testid={`lease-row-${normalizeMac(l.mac)}`} className="border-t border-mesh-border">
+                <td className="px-3 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span aria-hidden className={cn("h-2 w-2 rounded-full", l.online ? "bg-status-online" : "bg-mesh-text-mute")} />
+                    <span className="font-semibold text-mesh-text">{l.hostname || "(no hostname)"}</span>
+                  </div>
+                  <div className="ml-4 text-[11px] text-mesh-text-mute">{l.online ? "online" : "offline"}</div>
+                </td>
+                <td className="px-3 py-2.5 font-mono">{l.ip}</td>
+                <td className="px-3 py-2.5 font-mono text-mesh-text-dim">{l.mac}</td>
+                <td className="px-3 py-2.5 font-mono text-mesh-text-dim">{l.online || l.expires === 0 ? leaseLeft(l.expires) : "—"}</td>
+                <td className="px-3 py-2.5">
+                  <div className="flex flex-wrap gap-1">
+                    {reserved ? <Tag tone="info">reserved</Tag> : <Tag>dynamic</Tag>}
+                    {reserved && inPool(l.ip) && <Tag tone="warn">pinned in pool</Tag>}
+                  </div>
+                </td>
+                <td className="px-3 py-2.5 text-right">
+                  {reserved ? (
+                    <Button size="sm" variant="outline" asChild>
+                      <Link href={reservationHref(l.mac)}>Open</Link>
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="outline" asChild>
+                      <Link
+                        aria-label={`Reserve ${l.ip}`}
+                        href={`/gateway/dhcp/new/?${new URLSearchParams({ mac: l.mac, ip: l.ip, hostname: l.hostname ?? "" }).toString()}`}
+                      >
+                        Reserve
+                      </Link>
+                    </Button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </TableShell>
+    </Panel>
   );
 }
 
-type LeaseSort = "ip" | "mac" | "hostname" | "expires" | "online";
-
-function formatExpires(epoch: number): string {
-  if (epoch === 0) return "never";
-  const d = new Date(epoch * 1000);
-  const mins = Math.round((epoch * 1000 - Date.now()) / 60000);
-  const rel = mins <= 0 ? "expired" : mins < 60 ? `in ${mins} min` : `in ${Math.round(mins / 60)} h`;
-  return `${d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} (${rel})`;
-}
-
-function LeasesSection({ data, error, retry, onReserve }: { data?: Lease[]; error?: unknown; retry: () => void; onReserve: (l: Lease) => void }) {
-  const [onlineOnly, setOnlineOnly] = useState(false);
-  const items = useMemo(() => (data && onlineOnly ? data.filter((l) => l.online) : data), [data, onlineOnly]);
-  const view = useTableView<Lease, LeaseSort>(
-    items,
-    (l) => [l.ip, l.mac, l.hostname ?? "", l.client_id ?? ""].join(" "),
-    (l, k) => (k === "online" ? (l.online ? 0 : 1) : k === "expires" ? (l.expires === 0 ? Number.MAX_SAFE_INTEGER : l.expires) : l[k]),
-    { key: "ip", dir: "asc" },
-  );
-
-  if (error) return <GatewayLoadError error={error} onRetry={retry} />;
-
+function ReservationsTab({ reservations, error, leases, inPool }: { reservations: Reservation[] | null; error: unknown; leases: Lease[]; inPool: (ip: string) => boolean }) {
+  const [q, setQ] = useState("");
+  const { pending } = useChange();
+  const touched = new Set(pending?.source === "gateway" ? pending.fields.map((f) => f.host.toLowerCase()) : []);
+  const needle = q.trim().toLowerCase();
+  const byMac = new Map(leases.map((l) => [normalizeMac(l.mac), l]));
+  const shown = (reservations ?? [])
+    .filter((r) => !needle || [r.hostname ?? "", r.ip, r.mac, r.description ?? ""].join(" ").toLowerCase().includes(needle))
+    .sort((a, b) => ipToInt(a.ip) - ipToInt(b.ip));
   return (
-    <Card className="overflow-hidden">
-      <CardHeader className="flex flex-col gap-3 pb-3 md:flex-row md:items-center md:justify-between md:space-y-0">
-        <div>
-          <CardTitle className="t-h3">Leases</CardTitle>
-          <CardDescription className="t-small">Current dnsmasq leases; online = seen in the gateway ARP table. Refreshes every 15 s.</CardDescription>
-        </div>
-        <div className="flex items-center gap-2">
-          <label className="t-small flex items-center gap-1.5 whitespace-nowrap text-mesh-text-dim">
-            <input type="checkbox" checked={onlineOnly} onChange={(e) => setOnlineOnly(e.target.checked)} className="accent-mesh-accent" />
-            Online only
-          </label>
-          <SearchBox value={view.query} onChange={view.setQuery} placeholder="Filter leases…" />
-        </div>
-      </CardHeader>
-      <CardContent className="p-0">
-        <Table wrapperClassName="rounded-none border-x-0 border-b-0" data-testid="leases-table">
-          <TableHeader>
-            <TableRow className="border-mesh-border-strong hover:bg-transparent">
-              <SortHead label="IP address" sortKey="ip" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="MAC address" sortKey="mac" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="Hostname" sortKey="hostname" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="Expires" sortKey="expires" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="Status" sortKey="online" sort={view.sort} onToggle={view.toggle} />
-              <TableHead className="t-micro text-right">Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {!view.rows ? (
-              <TableSkeletonRows cols={6} />
-            ) : view.rows.length === 0 ? (
-              <TableEmptyRow colSpan={6} title={view.query || onlineOnly ? "No matching leases" : "No active leases"} />
-            ) : (
-              view.rows.map((l) => {
-                const mac = normalizeMac(l.mac);
-                return (
-                  <TableRow key={`${mac}-${l.ip}`} data-testid={`lease-row-${mac}`} className="border-mesh-border hover:bg-mesh-surface-2/55">
-                    <TableCell className="mono text-mesh-text">{l.ip}</TableCell>
-                    <TableCell className="mono text-mesh-text-dim">{mac}</TableCell>
-                    <TableCell className="text-mesh-text">{l.hostname || "—"}</TableCell>
-                    <TableCell className="text-mesh-text-dim">{formatExpires(l.expires)}</TableCell>
-                    <TableCell>
-                      <span className={cn("inline-flex items-center gap-1.5 text-xs", l.online ? "text-status-online" : "text-mesh-text-mute")}>
-                        <span className={cn("h-1.5 w-1.5 rounded-full", l.online ? "bg-status-online" : "bg-mesh-text-faint")} />
-                        {l.online ? "Online" : "Offline"}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-right">
-                      {l.reserved ? (
-                        <Badge variant="outline" className="border-mesh-border text-[11px] text-mesh-accent">
-                          Reserved
-                        </Badge>
-                      ) : (
-                        <GuardedButton className="btn-sm" ariaLabel={`Reserve ${l.ip}`} onClick={() => onReserve(l)}>
-                          <BookmarkPlus className="h-3 w-3" />
-                          Reserve this
-                        </GuardedButton>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            )}
-          </TableBody>
-        </Table>
-      </CardContent>
-    </Card>
+    <Panel>
+      <div className="border-b border-mesh-border p-3">
+        <SearchBox value={q} onChange={setQ} placeholder="Hostname, IP, MAC, description" label="Search reservations" />
+      </div>
+      <GatewayError error={error} className="m-3" />
+      <TableShell testId="dhcp-reservations">
+        <thead>
+          <tr>
+            <Th>Hostname</Th>
+            <Th>IP</Th>
+            <Th>MAC</Th>
+            <Th>Lease</Th>
+            <Th>Description</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {reservations === null && !error && <SkeletonRows cols={5} />}
+          {reservations && shown.length === 0 && <EmptyRow cols={5}>No reservations.</EmptyRow>}
+          {shown.map((r) => {
+            const mac = normalizeMac(r.mac);
+            const lease = byMac.get(mac);
+            return (
+              <LinkRow key={mac} href={reservationHref(mac)} testId={`reservation-row-${mac}`} pending={touched.has(mac)}>
+                <td className="px-3 py-2.5">
+                  <Link href={reservationHref(mac)} className="font-semibold text-mesh-text hover:text-mesh-accent">
+                    {r.hostname || "(no hostname)"}
+                  </Link>
+                  {touched.has(mac) && <div className="mt-1"><Tag tone="warn">awaiting confirm</Tag></div>}
+                </td>
+                <td className="px-3 py-2.5 font-mono">
+                  {r.ip} {inPool(r.ip) && <Tag tone="warn">in pool</Tag>}
+                </td>
+                <td className="px-3 py-2.5 font-mono text-mesh-text-dim">{mac}</td>
+                <td className="px-3 py-2.5 text-xs">
+                  {lease ? <span className={lease.online ? "text-status-online" : "text-mesh-text-mute"}>{lease.online ? "online" : "offline"}{lease.ip !== r.ip ? ` · leased ${lease.ip}` : ""}</span> : <span className="text-mesh-text-mute">no lease</span>}
+                </td>
+                <td className="px-3 py-2.5 text-mesh-text-dim">{r.description || "—"}</td>
+              </LinkRow>
+            );
+          })}
+        </tbody>
+      </TableShell>
+    </Panel>
   );
 }
 
-function ReservationSheet({
-  editor,
-  existing,
-  lan,
-  scope,
-}: {
-  editor: ReturnType<typeof useResourceEditor<Reservation>>;
-  existing: Reservation[];
-  lan: LanInfo | null;
-  scope: DhcpScope | null;
-}) {
-  const [mac, setMac] = useState("");
-  const [ip, setIp] = useState("");
-  const [hostname, setHostname] = useState("");
-  const [description, setDescription] = useState("");
-  const [touched, setTouched] = useState(false);
-
-  useEffect(() => {
-    if (!editor.open) return;
-    const src = editor.original ?? editor.prefill ?? {};
-    setMac(src.mac ? normalizeMac(src.mac) : "");
-    setIp(src.ip ?? "");
-    setHostname(src.hostname ?? "");
-    setDescription(src.description ?? "");
-    setTouched(false);
-  }, [editor.open, editor.original, editor.prefill]);
-
-  const value: Reservation = {
-    ...(editor.original ?? {}),
-    mac: normalizeMac(mac),
-    ip: ip.trim(),
-    hostname: hostname.trim() || null,
-    description: description.trim() || null,
+function ScopeTab({ scope, reservations }: { scope: DhcpScope; reservations: Reservation[] }) {
+  const lan = useGateway<DesiredState>(gwPaths.desiredState).data?.lan ?? null;
+  const [d, setD] = useState({
+    range_start: scope.range_start,
+    range_end: scope.range_end,
+    default_lease_secs: String(scope.default_lease_secs),
+    max_lease_secs: scope.max_lease_secs ? String(scope.max_lease_secs) : "",
+    gateway: scope.gateway,
+    dns_servers: scope.dns_servers.join(", "),
+    domain: scope.domain,
+  });
+  const set = (k: keyof typeof d, v: string) => setD((x) => ({ ...x, [k]: v }));
+  const dns = splitList(d.dns_servers);
+  const value: DhcpScope = {
+    range_start: d.range_start.trim(),
+    range_end: d.range_end.trim(),
+    default_lease_secs: Number(d.default_lease_secs),
+    max_lease_secs: d.max_lease_secs.trim() ? Number(d.max_lease_secs) : null,
+    gateway: d.gateway.trim(),
+    dns_servers: dns,
+    domain: d.domain.trim(),
   };
-  const { errors, warnings } = validateReservation(value, existing, editor.original ? editor.original.mac : null, lan, scope);
-  const shown: FieldErrors = touched ? errors : {};
-  // Warnings (inside the dynamic range) are shown while typing.
-  const save = () => {
-    setTouched(true);
-    if (Object.keys(errors).length) return;
-    editor.submit(value);
-  };
+  const inLan = (ip: string) => isIPv4(ip) && (!lan || inSubnet(ip, lan.address, lan.prefix));
+  const rangeOk = inLan(value.range_start) && inLan(value.range_end) && ipToInt(value.range_start) <= ipToInt(value.range_end);
+  const pinned = rangeOk ? reservations.filter((r) => inRange(r.ip, value.range_start, value.range_end)) : [];
+  const leaseOk = Number.isInteger(value.default_lease_secs) && value.default_lease_secs >= 60 && (value.max_lease_secs === null || (Number.isInteger(value.max_lease_secs) && value.max_lease_secs >= value.default_lease_secs));
+  const checks: LocalCheck[] = [
+    { key: "range", title: "Pool", state: rangeOk ? "ok" : "bad", detail: rangeOk ? `${ipToInt(value.range_end) - ipToInt(value.range_start) + 1} addresses${lan ? ` in ${lan.address}/${lan.prefix}` : ""}` : "Start and end must be LAN addresses, start ≤ end." },
+    ...(pinned.length ? [{ key: "pinned", title: "Reservations inside the pool", state: "warn" as const, detail: `${pinned.length}: ${pinned.slice(0, 4).map((r) => r.hostname || r.ip).join(", ")}. dnsmasq never hands these out dynamically.` }] : []),
+    { key: "lease", title: "Lease time", state: leaseOk ? "ok" : "bad", detail: leaseOk ? `${value.default_lease_secs} s` : "At least 60 s; the maximum is not below the default." },
+    { key: "router", title: "Router", state: inLan(value.gateway) ? "ok" : "bad", detail: inLan(value.gateway) ? value.gateway : "Must be a LAN address." },
+    { key: "dns", title: "DNS servers", state: dns.length && dns.every(isIPv4) ? "ok" : "bad", detail: dns.length && dns.every(isIPv4) ? dns.join(", ") : "Comma separated IPv4 addresses." },
+    { key: "domain", title: "Domain", state: !value.domain || isDomainName(value.domain) ? "ok" : "bad", detail: value.domain || "none" },
+  ];
+  const bad = checks.find((c) => c.state === "bad");
+  const changed = SCOPE_KEYS.some((k) => JSON.stringify(value[k] ?? null) !== JSON.stringify(scope[k] ?? null));
+  const incomplete = bad ? `${bad.title}: ${bad.detail}` : !changed ? "No changes." : null;
+  const edit = useMemo(() => (incomplete ? null : scopeEdit(scope, value)), [incomplete, scope, JSON.stringify(value)]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <EditSheet
-      open={editor.open}
-      onOpenChange={(o) => !o && editor.close()}
-      title={editor.mode === "create" ? (editor.prefill ? "Reserve this address" : "Add reservation") : "Edit reservation"}
-      description={editor.prefill ? "Pre-filled from the lease; adjust the IP or hostname if needed." : undefined}
-      testId="reservation-sheet"
-    >
-      <Field id="res-mac" label="MAC address" error={shown.mac}>
-        <Input id="res-mac" value={mac} onChange={(e) => setMac(e.target.value)} placeholder="02:00:00:aa:bb:cc" aria-invalid={!!shown.mac} />
+    <GatewayChangeForm formTitle="Scope" formHint="pool and options for the LAN" checks={checks} edit={edit} incomplete={incomplete} diffHint="dnsmasq" emptyDiff="Change a field to see the diff.">
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field id="scope-start" label="Pool start">
+          <Input id="scope-start" className="font-mono" value={d.range_start} onChange={(e) => set("range_start", e.target.value)} />
+        </Field>
+        <Field id="scope-end" label="Pool end">
+          <Input id="scope-end" className="font-mono" value={d.range_end} onChange={(e) => set("range_end", e.target.value)} />
+        </Field>
+        <Field id="scope-lease" label="Lease time, s" help="One value for every lease without its own.">
+          <Input id="scope-lease" inputMode="numeric" className="font-mono" value={d.default_lease_secs} onChange={(e) => set("default_lease_secs", e.target.value)} />
+        </Field>
+        <Field id="scope-max-lease" label="Max lease time, s">
+          <Input id="scope-max-lease" inputMode="numeric" className="font-mono" placeholder="same as lease time" value={d.max_lease_secs} onChange={(e) => set("max_lease_secs", e.target.value)} />
+        </Field>
+        <Field id="scope-router" label="Router">
+          <Input id="scope-router" className="font-mono" value={d.gateway} onChange={(e) => set("gateway", e.target.value)} />
+        </Field>
+        <Field id="scope-domain" label="Domain">
+          <Input id="scope-domain" className="font-mono" value={d.domain} onChange={(e) => set("domain", e.target.value)} />
+        </Field>
+      </div>
+      <Field id="scope-dns" label="DNS servers" help="Comma separated; usually the Gateway itself.">
+        <Input id="scope-dns" className="font-mono" value={d.dns_servers} onChange={(e) => set("dns_servers", e.target.value)} />
       </Field>
-      <Field
-        id="res-ip"
-        label="IP address"
-        error={shown.ip}
-        warning={warnings.ip}
-        hint={lan ? `Inside ${lan.address}/${lan.prefix}${scope ? `, outside ${scope.range_start}–${scope.range_end} preferred` : ""}.` : undefined}
-      >
-        <Input id="res-ip" value={ip} onChange={(e) => setIp(e.target.value)} placeholder="192.0.2.50" aria-invalid={!!shown.ip} />
-      </Field>
-      <Field id="res-hostname" label="Hostname" error={shown.hostname} hint="Registered in DNS when static-mapping registration is on.">
-        <Input id="res-hostname" value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="printer" aria-invalid={!!shown.hostname} />
-      </Field>
-      <Field id="res-description" label="Description">
-        <Input id="res-description" value={description} onChange={(e) => setDescription(e.target.value)} />
-      </Field>
-      <SaveFooter onCancel={editor.close} onSave={save} />
-    </EditSheet>
+    </GatewayChangeForm>
   );
 }

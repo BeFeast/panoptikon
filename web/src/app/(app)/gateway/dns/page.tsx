@@ -1,429 +1,387 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Globe } from "lucide-react";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Suspense, useMemo, useState } from "react";
+import Link from "next/link";
+import { Plus } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
-import { Table, TableBody, TableCell, TableEmptyRow, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { PageTransition } from "@/components/PageTransition";
-import { useHashTab } from "@/hooks/useHashTab";
+import { useChange } from "@/components/changes";
 import {
-  AddButton,
-  DeleteDialog,
-  EditSheet,
-  Field,
-  GatewayLoadError,
-  GatewayPageHeader,
-  RowActions,
-  SaveFooter,
+  Chip,
+  EmptyRow,
+  GatewayError,
+  GatewayHeader,
+  LinkRow,
+  PageTabs,
+  Panel,
   SearchBox,
-  SortHead,
-  StagedChangesPanel,
-  TableSkeletonRows,
-  useGw,
-  useResourceEditor,
-  useTableView,
+  SkeletonRows,
+  StatCard,
+  StatGrid,
+  TableShell,
+  Tag,
+  Th,
+  useGateway,
+  useTab,
 } from "@/components/gateway/GatewayUi";
+import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
+import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 import { gwPaths } from "@/lib/gateway/api";
-import type { DnsZone, DnsZoneKind, DnsZonesResponse, HostOverride } from "@/lib/gateway/types";
-import {
-  hostFqdn,
-  splitList,
-  validateHostOverride,
-  validateZone,
-  type FieldErrors,
-} from "@/lib/gateway/validate";
+import { DNS_SETTING_KEYS, dnsSettingsEdit } from "@/lib/gateway/edits";
+import type { DnsSettings, DnsZone, DomainOverride, HostOverride, Reservation } from "@/lib/gateway/types";
+import { hostFqdn, isIPv4, redirectParent, resolveName, splitList } from "@/lib/gateway/validate";
+import { KIND_HELP, KIND_LABEL, KIND_TONE, recordHref } from "@/lib/gateway/labels";
+import { cn } from "@/lib/utils";
 
-type DnsTab = "hosts" | "zones";
-
-const TAB_CLASS = "rounded-lg px-4 data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-mesh-text";
+const TABS = ["hosts", "zones", "domains", "resolver"] as const;
 
 export default function GatewayDnsPage() {
-  const [tab, setTab] = useHashTab<DnsTab>("hosts", ["hosts", "zones"]);
-  const hosts = useGw<HostOverride[]>(gwPaths.dnsHosts);
-  const zones = useGw<DnsZonesResponse>(gwPaths.dnsZones);
+  return (
+    <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+      <DnsPage />
+    </Suspense>
+  );
+}
 
-  const refreshAll = () => {
-    void hosts.mutate();
-    void zones.mutate();
-  };
+function DnsPage() {
+  const tab = useTab(TABS);
+  const hosts = useGateway<HostOverride[]>(gwPaths.dnsHosts);
+  const zones = useGateway<{ zones: DnsZone[] }>(gwPaths.dnsZones);
+  const domains = useGateway<DomainOverride[]>(gwPaths.dnsDomainOverrides);
+  const settings = useGateway<DnsSettings>(gwPaths.dnsSettings);
+  const { data: modules } = useModuleConfiguration();
+  const reservations = useGateway<Reservation[]>(modules?.capabilities.includes("gateway:dhcp") ? gwPaths.dhcpReservations : null);
+  const zoneList = zones.data?.zones ?? null;
+  const count = (k: DnsZone["kind"]) => zoneList?.filter((z) => z.kind === k).length ?? 0;
+  const s = settings.data;
 
   return (
     <PageTransition>
-      <div className="space-y-6">
-        <GatewayPageHeader
-          icon={Globe}
+      <div className="space-y-4" data-testid="gateway-dns">
+        <GatewayHeader
           title="DNS"
-          subtitle="Host overrides and split horizon DNS zones served by the Gateway."
-          help="Save stages edits. Review the diff before applying and confirm the Gateway change to keep it."
-          onRefresh={refreshAll}
+          subtitle={
+            hosts.data && zoneList ? (
+              <>
+                Unbound on the Gateway answers the LAN: {hosts.data.length} host overrides, {zoneList.length} split-horizon zones
+                {s ? `, upstream ${s.forward_tls_upstream ? "over DNS over TLS" : "in plain DNS"}${s.dnssec ? " with DNSSEC" : ""}` : ""}.
+              </>
+            ) : (
+              <Skeleton className="h-4 w-96" />
+            )
+          }
+          actions={
+            <Button asChild>
+              <Link href={`/gateway/dns/new/${tab === "zones" ? "?kind=redirect" : tab === "domains" ? "?kind=domain" : ""}`} data-testid="add-dns-record">
+                <Plus className="h-4 w-4" /> Add
+              </Link>
+            </Button>
+          }
         />
-        <StagedChangesPanel />
-        <Tabs value={tab} onValueChange={setTab}>
-          <TabsList className="mesh-card h-auto flex-wrap p-1">
-            <TabsTrigger value="hosts" className={TAB_CLASS}>
-              Host overrides
-            </TabsTrigger>
-            <TabsTrigger value="zones" className={TAB_CLASS}>
-              Zones
-            </TabsTrigger>
-          </TabsList>
-          <TabsContent value="hosts" className="mt-4">
-            <HostOverridesSection data={hosts.data} error={hosts.error} retry={() => void hosts.mutate()} />
-          </TabsContent>
-          <TabsContent value="zones" className="mt-4">
-            <ZonesSection data={zones.data} error={zones.error} retry={() => void zones.mutate()} />
-          </TabsContent>
-        </Tabs>
+        <StatGrid>
+          <StatCard
+            label="Host overrides"
+            testId="stat-hosts"
+            value={hosts.data?.length ?? "—"}
+            sub={hosts.data ? `${new Set(hosts.data.map((h) => h.domain)).size} domains · ${hosts.data.filter((h) => h.aliases?.length).length} with aliases` : undefined}
+          />
+          <StatCard
+            label="Split horizon"
+            testId="stat-zones"
+            value={zoneList?.length ?? "—"}
+            sub={zoneList ? `${count("redirect")} redirect · ${count("carve_out")} carve-out · ${count("single_name")} single` : undefined}
+          />
+          <StatCard label="Domain overrides" testId="stat-domains" value={domains.data?.length ?? "—"} sub="forwarded to other servers" />
+          <StatCard
+            label="Upstream"
+            testId="stat-upstream"
+            value={s ? (s.forward_tls_upstream ? "DoT" : "plain") : "—"}
+            sub={s ? `${s.upstream_servers.length} servers · DNSSEC ${s.dnssec ? "on" : "off"}` : undefined}
+          />
+        </StatGrid>
+        <PageTabs
+          active={tab}
+          tabs={[
+            { id: "hosts", label: "Host overrides", count: hosts.data?.length },
+            { id: "zones", label: "Split horizon", count: zoneList?.length },
+            { id: "domains", label: "Domain overrides", count: domains.data?.length },
+            { id: "resolver", label: "Resolver" },
+          ]}
+        />
+        {tab === "hosts" && <HostsTab hosts={hosts.data ?? null} error={hosts.error} zones={zoneList ?? []} reservations={reservations.data ?? []} />}
+        {tab === "zones" && <ZonesTab zones={zoneList} error={zones.error} hosts={hosts.data ?? []} />}
+        {tab === "domains" && <DomainsTab domains={domains.data ?? null} error={domains.error} />}
+        {tab === "resolver" && (settings.data ? <ResolverTab settings={settings.data} /> : settings.error ? <GatewayError error={settings.error} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );
 }
 
-// ─── Host overrides ────────────────────────────────────
-
-type HostSort = "host" | "domain" | "ips" | "description";
-
-function HostOverridesSection({ data, error, retry }: { data?: HostOverride[]; error?: unknown; retry: () => void }) {
-  const editor = useResourceEditor<HostOverride>("dns_host", hostFqdn);
-  const [deleting, setDeleting] = useState<HostOverride | null>(null);
-  const view = useTableView<HostOverride, HostSort>(
-    data,
-    (h) => [hostFqdn(h), ...h.ips, h.description ?? "", ...(h.aliases ?? []).map(hostFqdn)].join(" "),
-    (h, k) => (k === "ips" ? h.ips[0] : k === "description" ? h.description : h[k]),
-    { key: "host", dir: "asc" },
-  );
-
-  if (error) return <GatewayLoadError error={error} onRetry={retry} />;
-
-  return (
-    <Card className="overflow-hidden">
-      <CardHeader className="flex flex-col gap-3 pb-3 md:flex-row md:items-center md:justify-between md:space-y-0">
-        <div>
-          <CardTitle className="t-h3">Host overrides</CardTitle>
-          <CardDescription className="t-small">Names the resolver answers itself (A/AAAA and PTR).</CardDescription>
-        </div>
-        <div className="flex items-center gap-2">
-          <SearchBox value={view.query} onChange={view.setQuery} placeholder="Filter host overrides…" />
-          <AddButton label="Add override" testId="add-host-override" onClick={() => editor.openCreate()} />
-        </div>
-      </CardHeader>
-      <CardContent className="p-0">
-        <Table wrapperClassName="rounded-none border-x-0 border-b-0" data-testid="host-overrides-table">
-          <TableHeader>
-            <TableRow className="border-mesh-border-strong hover:bg-transparent">
-              <SortHead label="Host" sortKey="host" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="Domain" sortKey="domain" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="IP addresses" sortKey="ips" sort={view.sort} onToggle={view.toggle} />
-              <SortHead label="Description" sortKey="description" sort={view.sort} onToggle={view.toggle} />
-              <TableHead className="t-micro text-right">Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {!view.rows ? (
-              <TableSkeletonRows cols={5} />
-            ) : view.rows.length === 0 ? (
-              <TableEmptyRow
-                colSpan={5}
-                title={view.query ? "No matching overrides" : "No host overrides"}
-                description={view.query ? "Change the filter." : "Add one to answer a name locally."}
-              />
-            ) : (
-              view.rows.map((h) => {
-                const fqdn = hostFqdn(h);
-                return (
-                  <TableRow key={fqdn} data-testid={`host-row-${fqdn}`} className="border-mesh-border hover:bg-mesh-surface-2/55">
-                    <TableCell className="mono text-mesh-text">{h.host || <span className="text-mesh-text-mute">(apex)</span>}</TableCell>
-                    <TableCell className="mono text-mesh-text-dim">{h.domain}</TableCell>
-                    <TableCell className="mono text-mesh-text">
-                      {h.ips.join(", ")}
-                      {(h.aliases?.length ?? 0) > 0 && (
-                        <Badge variant="outline" className="ml-2 border-mesh-border text-[10px] text-mesh-text-dim">
-                          +{h.aliases!.length} alias{h.aliases!.length > 1 ? "es" : ""}
-                        </Badge>
-                      )}
-                    </TableCell>
-                    <TableCell className="text-mesh-text-dim">{h.description || "—"}</TableCell>
-                    <TableCell>
-                      <RowActions label={fqdn} onEdit={() => editor.openEdit(h)} onDelete={() => setDeleting(h)} />
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            )}
-          </TableBody>
-        </Table>
-      </CardContent>
-      <HostOverrideSheet editor={editor} existing={data ?? []} />
-      <DeleteDialog
-        target={deleting ? hostFqdn(deleting) : null}
-        title="Delete host override?"
-        description={<>The resolver stops answering <span className="mono">{deleting ? hostFqdn(deleting) : ""}</span> locally.</>}
-        onCancel={() => setDeleting(null)}
-        onDelete={() => {
-          const d = deleting;
-          setDeleting(null);
-          if (d) editor.remove(d);
-        }}
-      />
-    </Card>
+/** Highlight rows touched by the pending Gateway change. */
+function usePendingKeys(): Set<string> {
+  const { pending } = useChange();
+  return useMemo(
+    () => new Set(pending?.source === "gateway" ? [pending.fields.map((f) => f.host.toLowerCase()), pending.target.toLowerCase()].flat() : []),
+    [pending],
   );
 }
 
-function HostOverrideSheet({ editor, existing }: { editor: ReturnType<typeof useResourceEditor<HostOverride>>; existing: HostOverride[] }) {
-  const [host, setHost] = useState("");
-  const [domain, setDomain] = useState("");
-  const [ips, setIps] = useState("");
-  const [description, setDescription] = useState("");
-  const [errors, setErrors] = useState<FieldErrors>({});
+type HostFilter = "all" | "reserved" | "shadowed" | "other";
 
-  useEffect(() => {
-    if (!editor.open) return;
-    const src = editor.original ?? editor.prefill ?? {};
-    setHost(src.host ?? "");
-    setDomain(src.domain ?? existing[0]?.domain ?? "");
-    setIps((src.ips ?? []).join(", "));
-    setDescription(src.description ?? "");
-    setErrors({});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor.open, editor.original, editor.prefill]);
+function HostsTab({ hosts, error, zones, reservations }: { hosts: HostOverride[] | null; error: unknown; zones: DnsZone[]; reservations: Reservation[] }) {
+  const [q, setQ] = useState("");
+  const [domain, setDomain] = useState("all");
+  const [filter, setFilter] = useState<HostFilter>("all");
+  const pendingKeys = usePendingKeys();
+  const byIp = useMemo(() => new Map(reservations.map((r) => [r.ip, r])), [reservations]);
+  const rows = useMemo(
+    () =>
+      (hosts ?? []).map((h) => {
+        const fqdn = hostFqdn(h);
+        const shadow = redirectParent(fqdn, zones);
+        const reserved = h.ips.map((ip) => byIp.get(ip)).find(Boolean) ?? null;
+        return { h, fqdn, shadow, reserved };
+      }).sort((a, b) => a.fqdn.localeCompare(b.fqdn)),
+    [hosts, zones, byIp],
+  );
+  const domains = useMemo(() => [...new Set(rows.map((r) => r.h.domain))].sort(), [rows]);
+  const kindOf = (r: (typeof rows)[number]): HostFilter => (r.shadow ? "shadowed" : r.reserved ? "reserved" : "other");
+  const needle = q.trim().toLowerCase();
+  const scoped = rows.filter((r) => (domain === "all" || r.h.domain === domain) && (!needle || [r.fqdn, ...r.h.ips, r.h.description ?? "", ...(r.h.aliases ?? []).map(hostFqdn)].join(" ").toLowerCase().includes(needle)));
+  const shown = scoped.filter((r) => filter === "all" || kindOf(r) === filter);
+  const n = (f: HostFilter) => scoped.filter((r) => kindOf(r) === f).length;
 
-  // Default the domain of a new override once the list has loaded.
-  const defaultDomain = existing[0]?.domain;
-  useEffect(() => {
-    if (editor.open && editor.mode === "create" && !editor.prefill?.domain && defaultDomain) {
-      setDomain((d) => d || defaultDomain);
+  return (
+    <Panel>
+      <div className="flex flex-col gap-2 border-b border-mesh-border p-3 md:flex-row">
+        <SearchBox value={q} onChange={setQ} placeholder="Name, address, description" label="Search host overrides" />
+        <Select value={domain} onValueChange={setDomain}>
+          <SelectTrigger className="h-9 md:w-56" aria-label="Domain">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All domains</SelectItem>
+            {domains.map((d) => (
+              <SelectItem key={d} value={d}>
+                {d}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-b border-mesh-border px-3 py-2.5">
+        <Chip active={filter === "all"} onClick={() => setFilter("all")} count={scoped.length}>All</Chip>
+        <Chip active={filter === "reserved"} onClick={() => setFilter("reserved")} count={n("reserved")}>DHCP reservation</Chip>
+        <Chip active={filter === "shadowed"} onClick={() => setFilter("shadowed")} count={n("shadowed")}>Shadowed by a zone</Chip>
+        <Chip active={filter === "other"} onClick={() => setFilter("other")} count={n("other")}>Other</Chip>
+        <span className="ml-auto text-xs text-mesh-text-mute">{shown.length} of {rows.length} shown</span>
+      </div>
+      <GatewayError error={error} className="m-3" />
+      <TableShell testId="host-overrides">
+        <thead>
+          <tr>
+            <Th>Name</Th>
+            <Th>Answer</Th>
+            <Th>Target</Th>
+            <Th>Description</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {hosts === null && !error && <SkeletonRows cols={4} />}
+          {hosts && shown.length === 0 && <EmptyRow cols={4}>{rows.length ? "No host overrides match." : "No host overrides."}</EmptyRow>}
+          {shown.map((r) => (
+            <LinkRow key={r.fqdn} href={recordHref("host", r.fqdn)} testId={`host-row-${r.fqdn}`} pending={pendingKeys.has(r.fqdn.toLowerCase())}>
+              <td className="px-3 py-3">
+                <Link href={recordHref("host", r.fqdn)} className="font-mono font-semibold text-mesh-text hover:text-mesh-accent">
+                  {r.fqdn}
+                </Link>
+                {!!r.h.aliases?.length && <div className="mt-0.5 font-mono text-[11px] text-mesh-text-mute">+ {r.h.aliases.map(hostFqdn).join(", ")}</div>}
+                {pendingKeys.has(r.fqdn.toLowerCase()) && <div className="mt-1"><Tag tone="warn">awaiting confirm</Tag></div>}
+              </td>
+              <td className="px-3 py-3 font-mono text-mesh-text">{r.h.ips.join(", ")}</td>
+              <td className="px-3 py-3">
+                {r.shadow ? (
+                  <Tag tone="warn">shadowed by {r.shadow.name}</Tag>
+                ) : r.reserved ? (
+                  <div>
+                    <Tag tone="info">{r.reserved.hostname || r.reserved.mac}</Tag>
+                    <div className="mt-0.5 font-mono text-[11px] text-mesh-text-mute">DHCP reservation</div>
+                  </div>
+                ) : (
+                  <span className="text-xs text-mesh-text-mute">—</span>
+                )}
+              </td>
+              <td className="px-3 py-3 text-mesh-text-dim">{r.h.description || "—"}</td>
+            </LinkRow>
+          ))}
+        </tbody>
+      </TableShell>
+    </Panel>
+  );
+}
+
+function ZonesTab({ zones, error, hosts }: { zones: DnsZone[] | null; error: unknown; hosts: HostOverride[] }) {
+  const pendingKeys = usePendingKeys();
+  const [probe, setProbe] = useState("");
+  const ordered = useMemo(() => {
+    const list = zones ?? [];
+    const redirects = list.filter((z) => z.kind === "redirect").sort((a, b) => a.name.localeCompare(b.name));
+    const out: { z: DnsZone; nested: boolean }[] = [];
+    const placed = new Set<string>();
+    for (const r of redirects) {
+      out.push({ z: r, nested: false });
+      placed.add(r.name);
+      for (const c of list.filter((c) => c.kind === "carve_out" && redirectParent(c.name, list, true)?.name === r.name).sort((a, b) => a.name.localeCompare(b.name))) {
+        out.push({ z: c, nested: true });
+        placed.add(c.name);
+      }
     }
-  }, [editor.open, editor.mode, editor.prefill, defaultDomain]);
-
-  const build = (): HostOverride => ({
-    host: host.trim(),
-    domain: domain.trim().replace(/\.$/, ""),
-    ips: splitList(ips),
-    description: description.trim() || null,
-    aliases: editor.original?.aliases ?? [],
-  });
-
-  const save = () => {
-    const v = build();
-    const errs = validateHostOverride(v, existing, editor.original ? hostFqdn(editor.original) : null);
-    setErrors(errs);
-    if (Object.keys(errs).length) return;
-    editor.submit(v);
-  };
+    for (const z of list.filter((z) => !placed.has(z.name)).sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name))) {
+      out.push({ z, nested: false });
+    }
+    return out;
+  }, [zones]);
+  const answer = probe.trim() ? resolveName(probe, hosts, zones ?? []) : null;
 
   return (
-    <EditSheet
-      open={editor.open}
-      onOpenChange={(o) => !o && editor.close()}
-      title={editor.mode === "create" ? "Add host override" : "Edit host override"}
-      description="The gateway answers this name with the given addresses."
-      testId="host-override-sheet"
-    >
-      <Field id="ho-host" label="Host" error={errors.host} hint="Leave empty for the domain itself.">
-        <Input id="ho-host" value={host} onChange={(e) => setHost(e.target.value)} placeholder="nas" aria-invalid={!!errors.host} />
-      </Field>
-      <Field id="ho-domain" label="Domain" error={errors.domain}>
-        <Input id="ho-domain" value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="home.example" aria-invalid={!!errors.domain} />
-      </Field>
-      <Field id="ho-ips" label="IP addresses" error={errors.ips} hint="One or more, separated by commas or spaces.">
-        <Input id="ho-ips" value={ips} onChange={(e) => setIps(e.target.value)} placeholder="192.0.2.10" aria-invalid={!!errors.ips} />
-      </Field>
-      <Field id="ho-description" label="Description">
-        <Input id="ho-description" value={description} onChange={(e) => setDescription(e.target.value)} />
-      </Field>
-      {(editor.original?.aliases?.length ?? 0) > 0 && (
-        <p className="t-small text-mesh-text-mute">
-          Aliases kept as they are: {editor.original!.aliases!.map(hostFqdn).join(", ")}
-        </p>
-      )}
-      <SaveFooter onCancel={editor.close} onSave={save} />
-    </EditSheet>
-  );
-}
-
-// ─── Zones ─────────────────────────────────────────────
-
-const ZONE_KIND_LABEL: Record<DnsZoneKind, string> = {
-  redirect: "Redirect zone",
-  carve_out: "Carve out",
-  single_name: "Single name",
-};
-
-const ZONE_KIND_HELP: Record<DnsZoneKind, string> = {
-  redirect: "The name and every name below it answer with these addresses (e.g. a whole lab domain to an ingress proxy).",
-  carve_out: "A name below a redirect zone that resolves on its own: with its addresses when given, upstream otherwise.",
-  single_name: "Only this exact name answers with these addresses; other names and record types resolve normally.",
-};
-
-type ZoneSort = "name" | "kind" | "ips" | "description";
-
-function ZonesSection({ data, error, retry }: { data?: DnsZonesResponse; error?: unknown; retry: () => void }) {
-  const editor = useResourceEditor<DnsZone>("dns_zone", (z) => z.name);
-  const [deleting, setDeleting] = useState<DnsZone | null>(null);
-  const view = useTableView<DnsZone, ZoneSort>(
-    data?.zones,
-    (z) => [z.name, ZONE_KIND_LABEL[z.kind], ...z.ips, z.description ?? ""].join(" "),
-    (z, k) => (k === "ips" ? z.ips[0] : k === "description" ? z.description : z[k]),
-    { key: "name", dir: "asc" },
-  );
-
-  if (error) return <GatewayLoadError error={error} onRetry={retry} />;
-
-  return (
-    <div className="space-y-4">
-      <Card className="overflow-hidden">
-        <CardHeader className="flex flex-col gap-3 pb-3 md:flex-row md:items-center md:justify-between md:space-y-0">
-          <div>
-            <CardTitle className="t-h3">Split-horizon zones</CardTitle>
-            <CardDescription className="t-small">Redirect zones, transparent carve-outs and single-name redirects.</CardDescription>
+    <div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+      <Panel>
+        <GatewayError error={error} className="m-3" />
+        <TableShell testId="dns-zones" minWidth={640}>
+          <thead>
+            <tr>
+              <Th>Zone</Th>
+              <Th>Kind</Th>
+              <Th>Answer</Th>
+              <Th>Description</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {zones === null && !error && <SkeletonRows cols={4} />}
+            {zones && zones.length === 0 && <EmptyRow cols={4}>No zones</EmptyRow>}
+            {ordered.map(({ z, nested }) => (
+              <LinkRow key={z.name} href={recordHref("zone", z.name)} testId={`zone-row-${z.name}`} pending={pendingKeys.has(z.name.toLowerCase())}>
+                <td className={cn("px-3 py-3", nested && "pl-8")}>
+                  <Link href={recordHref("zone", z.name)} className="font-mono font-semibold text-mesh-text hover:text-mesh-accent">
+                    {nested && <span aria-hidden className="mr-1 text-mesh-text-mute">└</span>}
+                    {z.name}
+                  </Link>
+                  {pendingKeys.has(z.name.toLowerCase()) && <div className="mt-1"><Tag tone="warn">awaiting confirm</Tag></div>}
+                </td>
+                <td className="px-3 py-3">
+                  <Tag tone={KIND_TONE[z.kind]}>{KIND_LABEL[z.kind]}</Tag>
+                </td>
+                <td className="px-3 py-3 font-mono">{z.ips.length ? z.ips.join(", ") : <span className="text-mesh-text-mute">public answer (upstream)</span>}</td>
+                <td className="px-3 py-3 text-mesh-text-dim">{z.description || "—"}</td>
+              </LinkRow>
+            ))}
+          </tbody>
+        </TableShell>
+      </Panel>
+      <div className="space-y-4">
+        <Panel title="What does the resolver answer?" aside="from the desired state">
+          <div className="space-y-3 p-4">
+            <Input value={probe} onChange={(e) => setProbe(e.target.value)} placeholder="name, e.g. app.example.com" aria-label="Name to resolve" className="font-mono" />
+            {answer && (
+              <div data-testid="resolver-answer" className="rounded-md border border-mesh-border p-3 text-sm">
+                <div className={cn("font-mono", answer.tone === "warn" ? "text-status-warning" : answer.answer ? "text-mesh-text" : "text-mesh-text-mute")}>
+                  {answer.answer ? `A ${answer.answer.join(", ")}` : "no local answer"}
+                </div>
+                <div className="mt-0.5 text-xs text-mesh-text-dim">{answer.by}</div>
+              </div>
+            )}
           </div>
-          <div className="flex items-center gap-2">
-            <SearchBox value={view.query} onChange={view.setQuery} placeholder="Filter zones…" />
-            <AddButton label="Add zone" testId="add-zone" onClick={() => editor.openCreate()} />
+        </Panel>
+        <Panel title="Kinds">
+          <div className="grid gap-3 p-4 text-sm">
+            {(Object.keys(KIND_HELP) as DnsZone["kind"][]).map((k) => (
+              <div key={k}>
+                <Tag tone={KIND_TONE[k]}>{KIND_LABEL[k]}</Tag>
+                <p className="mt-1 text-mesh-text-dim">{KIND_HELP[k]}</p>
+              </div>
+            ))}
           </div>
-        </CardHeader>
-        <CardContent className="p-0">
-          <Table wrapperClassName="rounded-none border-x-0 border-b-0" data-testid="zones-table">
-            <TableHeader>
-              <TableRow className="border-mesh-border-strong hover:bg-transparent">
-                <SortHead label="Zone" sortKey="name" sort={view.sort} onToggle={view.toggle} />
-                <SortHead label="Type" sortKey="kind" sort={view.sort} onToggle={view.toggle} />
-                <SortHead label="Answers with" sortKey="ips" sort={view.sort} onToggle={view.toggle} />
-                <SortHead label="Description" sortKey="description" sort={view.sort} onToggle={view.toggle} />
-                <TableHead className="t-micro text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {!view.rows ? (
-                <TableSkeletonRows cols={5} />
-              ) : view.rows.length === 0 ? (
-                <TableEmptyRow colSpan={5} title={view.query ? "No matching zones" : "No zones"} description="Add a redirect zone to send a whole domain to one address." />
-              ) : (
-                view.rows.map((z) => (
-                  <TableRow key={z.name} data-testid={`zone-row-${z.name}`} className="border-mesh-border hover:bg-mesh-surface-2/55">
-                    <TableCell className="mono text-mesh-text">{z.name}</TableCell>
-                    <TableCell>
-                      <Badge variant="outline" className="rounded-md border-mesh-border text-[11px] text-mesh-accent">
-                        {ZONE_KIND_LABEL[z.kind]}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="mono text-mesh-text">{z.ips.length ? z.ips.join(", ") : <span className="text-mesh-text-mute">upstream</span>}</TableCell>
-                    <TableCell className="text-mesh-text-dim">{z.description || "—"}</TableCell>
-                    <TableCell>
-                      <RowActions label={z.name} onEdit={() => editor.openEdit(z)} onDelete={() => setDeleting(z)} />
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-        </CardContent>
-      </Card>
-      {(data?.custom_options.length ?? 0) > 0 && (
-        <Card className="overflow-hidden">
-          <CardHeader className="pb-3">
-            <CardTitle className="t-h3">Zones from custom options (read-only)</CardTitle>
-            <CardDescription className="t-small">Written in the unbound custom options; managed through Gateway configuration.</CardDescription>
-          </CardHeader>
-          <CardContent className="p-0">
-            <Table wrapperClassName="rounded-none border-x-0 border-b-0">
-              <TableHeader>
-                <TableRow className="border-mesh-border-strong hover:bg-transparent">
-                  <TableHead className="t-micro">Zone</TableHead>
-                  <TableHead className="t-micro">local-zone type</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {data!.custom_options.map((z) => (
-                  <TableRow key={`${z.name}-${z.type}`} className="border-mesh-border">
-                    <TableCell className="mono text-mesh-text">{z.name}</TableCell>
-                    <TableCell className="mono text-mesh-text-dim">{z.type}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
-      )}
-      <ZoneSheet editor={editor} existing={data?.zones ?? []} />
-      <DeleteDialog
-        target={deleting?.name ?? null}
-        title="Delete zone?"
-        description={<>Names in <span className="mono">{deleting?.name}</span> resolve upstream again.</>}
-        onCancel={() => setDeleting(null)}
-        onDelete={() => {
-          const d = deleting;
-          setDeleting(null);
-          if (d) editor.remove(d);
-        }}
-      />
+        </Panel>
+      </div>
     </div>
   );
 }
 
-function ZoneSheet({ editor, existing }: { editor: ReturnType<typeof useResourceEditor<DnsZone>>; existing: DnsZone[] }) {
-  const [name, setName] = useState("");
-  const [kind, setKind] = useState<DnsZoneKind>("redirect");
-  const [ips, setIps] = useState("");
-  const [description, setDescription] = useState("");
-  const [errors, setErrors] = useState<FieldErrors>({});
-
-  useEffect(() => {
-    if (!editor.open) return;
-    const src = editor.original ?? editor.prefill ?? {};
-    setName(src.name ?? "");
-    setKind(src.kind ?? "redirect");
-    setIps((src.ips ?? []).join(", "));
-    setDescription(src.description ?? "");
-    setErrors({});
-  }, [editor.open, editor.original, editor.prefill]);
-
-  const save = () => {
-    const v: DnsZone = { name: name.trim().replace(/\.$/, ""), kind, ips: splitList(ips), description: description.trim() || null };
-    const errs = validateZone(v, existing, editor.original?.name ?? null);
-    setErrors(errs);
-    if (Object.keys(errs).length) return;
-    editor.submit(v);
-  };
-
+function DomainsTab({ domains, error }: { domains: DomainOverride[] | null; error: unknown }) {
   return (
-    <EditSheet
-      open={editor.open}
-      onOpenChange={(o) => !o && editor.close()}
-      title={editor.mode === "create" ? "Add zone" : "Edit zone"}
-      testId="zone-sheet"
-    >
-      <Field id="zone-name" label="Zone name" error={errors.name}>
-        <Input id="zone-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="lab.example" aria-invalid={!!errors.name} />
+    <Panel>
+      <GatewayError error={error} className="m-3" />
+      <TableShell testId="domain-overrides" minWidth={560}>
+        <thead>
+          <tr>
+            <Th>Domain</Th>
+            <Th>DNS servers</Th>
+            <Th>Description</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {domains === null && !error && <SkeletonRows cols={3} />}
+          {domains && domains.length === 0 && <EmptyRow cols={3}>No domain overrides: every name goes to the upstream servers.</EmptyRow>}
+          {(domains ?? []).map((d) => (
+            <LinkRow key={d.domain} href={recordHref("domain", d.domain)} testId={`domain-row-${d.domain}`}>
+              <td className="px-3 py-3">
+                <Link href={recordHref("domain", d.domain)} className="font-mono font-semibold text-mesh-text hover:text-mesh-accent">
+                  {d.domain}
+                </Link>
+              </td>
+              <td className="px-3 py-3 font-mono">{d.servers.map((s) => (s.port ? `${s.ip}:${s.port}` : s.ip)).join(", ")}</td>
+              <td className="px-3 py-3 text-mesh-text-dim">{d.description || "—"}</td>
+            </LinkRow>
+          ))}
+        </tbody>
+      </TableShell>
+    </Panel>
+  );
+}
+
+const TOGGLES: [keyof DnsSettings, string, string][] = [
+  ["forward_tls_upstream", "DNS over TLS", "Upstream queries leave on port 853, encrypted."],
+  ["dnssec", "DNSSEC", "Validate signatures of upstream answers."],
+  ["harden_dnssec_stripped", "Harden DNSSEC stripped", "Refuse answers that lost their signatures on the way."],
+  ["rebind_protection", "Rebind protection", "Drop public answers that point into private address space."],
+  ["hide_identity", "Hide identity", "Refuse id.server and hostname.bind queries."],
+  ["hide_version", "Hide version", "Refuse version.server and version.bind queries."],
+];
+
+function ResolverTab({ settings }: { settings: DnsSettings }) {
+  const [draft, setDraft] = useState<DnsSettings>(settings);
+  const [servers, setServers] = useState(settings.upstream_servers.join(", "));
+  const upstream = splitList(servers);
+  const bad = upstream.filter((s) => !isIPv4(s));
+  const value: DnsSettings = { ...draft, upstream_servers: upstream };
+  const changed = DNS_SETTING_KEYS.some((k) => JSON.stringify(value[k]) !== JSON.stringify(settings[k]));
+  const incomplete = !upstream.length ? "Enter at least one upstream server." : bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : !changed ? "No changes." : null;
+  const edit = useMemo(() => (incomplete ? null : dnsSettingsEdit(settings, value)), [incomplete, settings, JSON.stringify(value)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const checks: LocalCheck[] = [
+    { key: "upstream", title: "Upstream servers", state: bad.length || !upstream.length ? "bad" : "ok", detail: bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : `${upstream.length} servers` },
+    ...(!value.forward_tls_upstream ? [{ key: "plain", title: "Plain DNS upstream", state: "warn" as const, detail: "Queries to the upstream servers are not encrypted." }] : []),
+    ...(!value.dnssec ? [{ key: "dnssec", title: "DNSSEC off", state: "warn" as const, detail: "Forged upstream answers are not detected." }] : []),
+  ];
+  return (
+    <GatewayChangeForm formTitle="Resolver settings" formHint="Unbound on the Gateway" checks={checks} edit={edit} incomplete={incomplete} diffHint="Unbound" emptyDiff="Change a setting to see the diff.">
+      <Field id="upstream-servers" label="Upstream servers" help="Comma separated IPv4 addresses, tried in order." error={bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : null}>
+        <Input id="upstream-servers" className="font-mono" value={servers} onChange={(e) => setServers(e.target.value)} />
       </Field>
-      <Field id="zone-kind" label="Type" hint={ZONE_KIND_HELP[kind]}>
-        <Select value={kind} onValueChange={(v) => setKind(v as DnsZoneKind)}>
-          <SelectTrigger id="zone-kind" aria-label="Zone type">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent className="border-mesh-border bg-mesh-surface-1 text-mesh-text">
-            <SelectItem value="redirect">{ZONE_KIND_LABEL.redirect}</SelectItem>
-            <SelectItem value="carve_out">{ZONE_KIND_LABEL.carve_out}</SelectItem>
-            <SelectItem value="single_name">{ZONE_KIND_LABEL.single_name}</SelectItem>
-          </SelectContent>
-        </Select>
-      </Field>
-      <Field
-        id="zone-ips"
-        label={kind === "carve_out" ? "IPv4 addresses (optional)" : "IPv4 addresses"}
-        error={errors.ips}
-        hint={kind === "carve_out" ? "Empty: the name resolves upstream." : "One or more, separated by commas."}
-      >
-        <Input id="zone-ips" value={ips} onChange={(e) => setIps(e.target.value)} placeholder="192.0.2.20" aria-invalid={!!errors.ips} />
-      </Field>
-      <Field id="zone-description" label="Description">
-        <Input id="zone-description" value={description} onChange={(e) => setDescription(e.target.value)} />
-      </Field>
-      <SaveFooter onCancel={editor.close} onSave={save} />
-    </EditSheet>
+      <div className="divide-y divide-mesh-border">
+        {TOGGLES.map(([k, label, help]) => (
+          <div key={k} className="flex items-center justify-between gap-3 py-2.5">
+            <div>
+              <label htmlFor={`dns-${k}`} className="text-sm text-mesh-text">{label}</label>
+              <p className="text-[11px] text-mesh-text-mute">{help}</p>
+            </div>
+            <Switch id={`dns-${k}`} checked={!!draft[k]} onCheckedChange={(v) => setDraft((d) => ({ ...d, [k]: v }))} />
+          </div>
+        ))}
+      </div>
+    </GatewayChangeForm>
   );
 }

@@ -1,247 +1,228 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { ArrowRightLeft } from "lucide-react";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
-import { Table, TableBody, TableCell, TableEmptyRow, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Suspense } from "react";
+import Link from "next/link";
+import { Plus, Trash2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
+import { useChange } from "@/components/changes";
 import {
-  AddButton,
-  DeleteDialog,
-  EditSheet,
-  Field,
-  GatewayLoadError,
-  GatewayPageHeader,
-  RowActions,
-  SaveFooter,
-  SearchBox,
-  SortHead,
-  StagedChangesPanel,
-  TableSkeletonRows,
-  useGw,
-  useLan,
-  useResourceEditor,
-  useTableView,
+  DesiredAppliedObserved,
+  EmptyRow,
+  GatewayError,
+  GatewayHeader,
+  LinkRow,
+  PageTabs,
+  Panel,
+  SkeletonRows,
+  TableShell,
+  Tag,
+  Th,
+  useGateway,
+  useGatewayAccess,
+  useGatewaySync,
+  useTab,
 } from "@/components/gateway/GatewayUi";
+import { useGatewayAction } from "@/components/gateway/GatewayChangeForm";
 import { gwPaths } from "@/lib/gateway/api";
-import type { ForwardProtocol, PortForward } from "@/lib/gateway/types";
-import { forwardId, validatePortForward, type LanInfo } from "@/lib/gateway/validate";
+import { outboundEdit, outboundId } from "@/lib/gateway/edits";
+import { forwardHref, protocolLabel } from "@/lib/gateway/labels";
+import type { OutboundMapping, PortForward, Reservation } from "@/lib/gateway/types";
+import { forwardId } from "@/lib/gateway/validate";
+import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
-const PROTO_LABEL: Record<ForwardProtocol, string> = { tcp: "TCP", udp: "UDP", "tcp/udp": "TCP+UDP" };
-
-type FwdSort = "protocol" | "external_port" | "target" | "target_port" | "description";
+const TABS = ["forwards", "outbound"] as const;
 
 export default function GatewayPortForwardsPage() {
-  const forwards = useGw<PortForward[]>(gwPaths.natForwards);
-  const lan = useLan();
-  const editor = useResourceEditor<PortForward>("port_forward", forwardId);
-  const [deleting, setDeleting] = useState<PortForward | null>(null);
-  const view = useTableView<PortForward, FwdSort>(
-    forwards.data,
-    (f) => [PROTO_LABEL[f.protocol], f.external_port, f.target, f.target_port, f.description ?? ""].join(" "),
-    (f, k) => f[k],
-    { key: "external_port", dir: "asc" },
+  return (
+    <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+      <PortForwardsPage />
+    </Suspense>
   );
+}
+
+interface Outbound {
+  outbound_mode: "automatic" | "hybrid";
+  mappings: OutboundMapping[];
+}
+
+function PortForwardsPage() {
+  const tab = useTab(TABS);
+  const forwards = useGateway<PortForward[]>(gwPaths.natForwards);
+  const outbound = useGateway<Outbound>(gwPaths.natOutbound);
+  const { data: modules } = useModuleConfiguration();
+  const reservations = useGateway<Reservation[]>(modules?.capabilities.includes("gateway:dhcp") ? gwPaths.dhcpReservations : null).data ?? [];
+  const { confirmed, pending } = useGatewaySync();
+  const { pending: change } = useChange();
+  const touched = new Set(change?.source === "gateway" ? change.fields.map((f) => f.host) : []);
+  const list = [...(forwards.data ?? [])].sort((a, b) => a.external_port - b.external_port || a.protocol.localeCompare(b.protocol));
+  const nameOf = (ip: string) => reservations.find((r) => r.ip === ip)?.hostname;
 
   return (
     <PageTransition>
-      <div className="space-y-6">
-        <GatewayPageHeader
-          icon={ArrowRightLeft}
+      <div className="space-y-4" data-testid="gateway-port-forwards">
+        <GatewayHeader
           title="Port forwards"
-          subtitle="Forward WAN traffic to LAN hosts."
-          help="Save stages edits. Review the diff before applying and confirm the Gateway change to keep it."
-          onRefresh={() => {
-            void forwards.mutate();
-          }}
-        />
-        <StagedChangesPanel />
-        {forwards.error ? (
-          <GatewayLoadError error={forwards.error} onRetry={() => void forwards.mutate()} />
-        ) : (
-          <Card className="overflow-hidden">
-            <CardHeader className="flex flex-col gap-3 pb-3 md:flex-row md:items-center md:justify-between md:space-y-0">
-              <div>
-                <CardTitle className="t-h3">Port forwards</CardTitle>
-                <CardDescription className="t-small">Map an external port to an internal address and port.</CardDescription>
-              </div>
-              <div className="flex items-center gap-2">
-                <SearchBox value={view.query} onChange={view.setQuery} placeholder="Filter port forwards…" />
-                <AddButton label="Add forward" testId="add-port-forward" onClick={() => editor.openCreate()} />
-              </div>
-            </CardHeader>
-            <CardContent className="p-0">
-              <Table wrapperClassName="rounded-none border-x-0 border-b-0" data-testid="port-forwards-table">
-                <TableHeader>
-                  <TableRow className="border-mesh-border-strong hover:bg-transparent">
-                    <SortHead label="Protocol" sortKey="protocol" sort={view.sort} onToggle={view.toggle} />
-                    <SortHead label="External port" sortKey="external_port" sort={view.sort} onToggle={view.toggle} />
-                    <SortHead label="Target IP" sortKey="target" sort={view.sort} onToggle={view.toggle} />
-                    <SortHead label="Target port" sortKey="target_port" sort={view.sort} onToggle={view.toggle} />
-                    <SortHead label="Description" sortKey="description" sort={view.sort} onToggle={view.toggle} />
-                    <TableHead className="t-micro text-right">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {!view.rows ? (
-                    <TableSkeletonRows cols={6} />
-                  ) : view.rows.length === 0 ? (
-                    <TableEmptyRow colSpan={6} title={view.query ? "No matching forwards" : "No port forwards"} description="Nothing on the WAN side reaches the LAN." />
-                  ) : (
-                    view.rows.map((f) => {
-                      const id = forwardId(f);
-                      return (
-                        <TableRow key={id} data-testid={`forward-row-${id}`} className="border-mesh-border hover:bg-mesh-surface-2/55">
-                          <TableCell>
-                            <Badge variant="outline" className="rounded-md border-mesh-border text-[11px] text-mesh-accent">
-                              {PROTO_LABEL[f.protocol]}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="mono text-mesh-text">{f.external_port}</TableCell>
-                          <TableCell className="mono text-mesh-text">{f.target}</TableCell>
-                          <TableCell className="mono text-mesh-text">{f.target_port}</TableCell>
-                          <TableCell className="text-mesh-text-dim">{f.description || "—"}</TableCell>
-                          <TableCell>
-                            <RowActions label={`${PROTO_LABEL[f.protocol]} ${f.external_port}`} onEdit={() => editor.openEdit(f)} onDelete={() => setDeleting(f)} />
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })
-                  )}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
-        )}
-        <PortForwardSheet editor={editor} existing={forwards.data ?? []} lan={lan} />
-        <DeleteDialog
-          target={deleting ? forwardId(deleting) : null}
-          title="Delete port forward?"
-          description={
-            <>
-              {deleting ? `${PROTO_LABEL[deleting.protocol]} ${deleting.external_port}` : ""} stops reaching{" "}
-              <span className="mono">{deleting ? `${deleting.target}:${deleting.target_port}` : ""}</span>.
-            </>
+          subtitle="What the internet can reach behind the Gateway. Every change is one generation with a 5-minute confirm."
+          actions={
+            <Button asChild>
+              <Link href={`/gateway/port-forwards/new/${tab === "outbound" ? "?type=outbound" : ""}`} data-testid="add-port-forward">
+                <Plus className="h-4 w-4" /> {tab === "outbound" ? "Add mapping" : "Add forward"}
+              </Link>
+            </Button>
           }
-          onCancel={() => setDeleting(null)}
-          onDelete={() => {
-            const d = deleting;
-            setDeleting(null);
-            if (d) editor.remove(d);
-          }}
         />
+        <PageTabs
+          active={tab}
+          tabs={[
+            { id: "forwards", label: "Port forwards", count: forwards.data?.length },
+            { id: "outbound", label: "Outbound NAT", count: outbound.data?.mappings.length },
+          ]}
+        />
+        {tab === "forwards" ? (
+          <>
+            <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
+              <Panel title="What the internet can reach" testId="exposure">
+                <ul className="space-y-2 p-4 text-sm">
+                  {!forwards.data && !forwards.error && <Skeleton className="h-16 w-full" />}
+                  {list.map((f) => (
+                    <li key={forwardId(f)} className="flex flex-wrap items-center gap-2">
+                      <Tag tone="info">
+                        {protocolLabel(f.protocol)} {f.external_port}
+                      </Tag>
+                      <span className="text-mesh-text">{f.description || nameOf(f.target) || "—"}</span>
+                      <span className="font-mono text-xs text-mesh-text-mute">{f.target}</span>
+                      <span className="ml-auto">
+                        <Tag tone="warn">any source</Tag>
+                      </span>
+                    </li>
+                  ))}
+                  {forwards.data && list.length === 0 && <li className="text-mesh-text-mute">Nothing: no port forwards.</li>}
+                </ul>
+              </Panel>
+              <Panel title="Module state" testId="module-state">
+                <DesiredAppliedObserved
+                  desired={
+                    <>
+                      generation {confirmed ?? "…"} confirmed
+                      <div className="text-xs text-mesh-text-mute">store on the Gateway</div>
+                    </>
+                  }
+                  applied={
+                    <>
+                      {pending ? pending.target : `generation ${confirmed ?? "…"}`} active
+                      <div className="text-xs text-mesh-text-mute">{pending ? "rolls back unless confirmed" : "apply actions finished"}</div>
+                    </>
+                  }
+                  observed={
+                    <>
+                      {list.length} forwards in the ruleset
+                      <div className="text-xs text-mesh-text-mute">applied view of the Gateway API</div>
+                    </>
+                  }
+                />
+              </Panel>
+            </div>
+            <Panel title="Port forwards" aside={`${list.length} rules · prerouting dnat on WAN`}>
+              <GatewayError error={forwards.error} className="m-3" />
+              <TableShell testId="port-forwards">
+                <thead>
+                  <tr>
+                    <Th>Proto</Th>
+                    <Th>WAN port</Th>
+                    <Th>Target</Th>
+                    <Th>Description</Th>
+                    <Th>Filter</Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {!forwards.data && !forwards.error && <SkeletonRows cols={5} />}
+                  {forwards.data && list.length === 0 && <EmptyRow cols={5}>No port forwards: nothing behind the Gateway is reachable from the internet.</EmptyRow>}
+                  {list.map((f) => {
+                    const id = forwardId(f);
+                    return (
+                      <LinkRow key={id} href={forwardHref(f)} testId={`forward-row-${id}`} pending={touched.has(id)}>
+                        <td className="px-3 py-3">
+                          <Tag tone="info">{protocolLabel(f.protocol)}</Tag>
+                        </td>
+                        <td className="px-3 py-3">
+                          <Link href={forwardHref(f)} className="font-mono font-semibold text-mesh-text hover:text-mesh-accent">
+                            {f.external_port}
+                          </Link>
+                          {touched.has(id) && <div className="mt-1"><Tag tone="warn">awaiting confirm</Tag></div>}
+                        </td>
+                        <td className="px-3 py-3">
+                          <div className="font-mono text-mesh-text">→ {f.target}:{f.target_port}</div>
+                          <div className="font-mono text-[11px] text-mesh-text-mute">{nameOf(f.target) ?? "no reservation"}</div>
+                        </td>
+                        <td className="px-3 py-3 text-mesh-text-dim">{f.description || "—"}</td>
+                        <td className="px-3 py-3 text-xs text-mesh-text-mute">{f.filter === "pass" ? "pass" : "associated rule"}</td>
+                      </LinkRow>
+                    );
+                  })}
+                </tbody>
+              </TableShell>
+            </Panel>
+          </>
+        ) : (
+          <OutboundTab outbound={outbound.data ?? null} error={outbound.error} />
+        )}
       </div>
     </PageTransition>
   );
 }
 
-function PortForwardSheet({
-  editor,
-  existing,
-  lan,
-}: {
-  editor: ReturnType<typeof useResourceEditor<PortForward>>;
-  existing: PortForward[];
-  lan: LanInfo | null;
-}) {
-  const [protocol, setProtocol] = useState<ForwardProtocol>("tcp");
-  const [ext, setExt] = useState("");
-  const [target, setTarget] = useState("");
-  const [targetPort, setTargetPort] = useState("");
-  const [targetPortEdited, setTargetPortEdited] = useState(false);
-  const [description, setDescription] = useState("");
-  const [touched, setTouched] = useState(false);
-
-  useEffect(() => {
-    if (!editor.open) return;
-    const src = editor.original ?? editor.prefill ?? {};
-    setProtocol(src.protocol ?? "tcp");
-    setExt(src.external_port ? String(src.external_port) : "");
-    setTarget(src.target ?? "");
-    setTargetPort(src.target_port ? String(src.target_port) : "");
-    setTargetPortEdited(!!editor.original);
-    setDescription(src.description ?? "");
-    setTouched(false);
-  }, [editor.open, editor.original, editor.prefill]);
-
-  const { errors, warnings } = validatePortForward(
-    { protocol, external_port: ext.trim(), target: target.trim(), target_port: targetPort.trim() },
-    existing,
-    editor.original ? forwardId(editor.original) : null,
-    lan,
-  );
-  const shown = touched ? errors : {};
-
-  const save = () => {
-    setTouched(true);
-    if (Object.keys(errors).length) return;
-    editor.submit(
-      {
-        protocol,
-        external_port: Number(ext),
-        target: target.trim(),
-        target_port: Number(targetPort),
-        filter: editor.original?.filter ?? "pass",
-        description: description.trim() || null,
-      },
-    );
-  };
-
+function OutboundTab({ outbound, error }: { outbound: Outbound | null; error: unknown }) {
+  const access = useGatewayAccess();
+  const { pending } = useChange();
+  const action = useGatewayAction();
+  const mappings = outbound?.mappings ?? [];
   return (
-    <EditSheet
-      open={editor.open}
-      onOpenChange={(o) => !o && editor.close()}
-      title={editor.mode === "create" ? "Add port forward" : "Edit port forward"}
-      description="Traffic to this port on the WAN address goes to the LAN target."
-      testId="port-forward-sheet"
+    <Panel
+      title="Outbound NAT"
+      aside={outbound ? `mode ${outbound.outbound_mode}${outbound.outbound_mode === "hybrid" ? ": automatic NAT plus the mappings below" : ""}` : undefined}
+      testId="outbound"
     >
-      <Field id="pf-protocol" label="Protocol">
-        <Select value={protocol} onValueChange={(v) => setProtocol(v as ForwardProtocol)}>
-          <SelectTrigger id="pf-protocol" aria-label="Protocol">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent className="border-mesh-border bg-mesh-surface-1 text-mesh-text">
-            <SelectItem value="tcp">TCP</SelectItem>
-            <SelectItem value="udp">UDP</SelectItem>
-            <SelectItem value="tcp/udp">TCP+UDP</SelectItem>
-          </SelectContent>
-        </Select>
-      </Field>
-      <Field id="pf-ext" label="External port" error={shown.external_port}>
-        <Input
-          id="pf-ext"
-          inputMode="numeric"
-          value={ext}
-          onChange={(e) => {
-            setExt(e.target.value);
-            if (!targetPortEdited) setTargetPort(e.target.value);
-          }}
-          placeholder="443"
-          aria-invalid={!!shown.external_port}
-        />
-      </Field>
-      <Field id="pf-target" label="Target IP" error={shown.target} warning={warnings.target}>
-        <Input id="pf-target" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="192.0.2.30" aria-invalid={!!shown.target} />
-      </Field>
-      <Field id="pf-target-port" label="Target port" error={shown.target_port} hint="Defaults to the external port.">
-        <Input
-          id="pf-target-port"
-          inputMode="numeric"
-          value={targetPort}
-          onChange={(e) => {
-            setTargetPort(e.target.value);
-            setTargetPortEdited(true);
-          }}
-          aria-invalid={!!shown.target_port}
-        />
-      </Field>
-      <Field id="pf-description" label="Description">
-        <Input id="pf-description" value={description} onChange={(e) => setDescription(e.target.value)} />
-      </Field>
-      <SaveFooter onCancel={editor.close} onSave={save} />
-    </EditSheet>
+      <GatewayError error={error} className="m-3" />
+      {action.error && <p role="alert" className="px-4 py-2 text-sm text-status-offline">{action.error}</p>}
+      <TableShell testId="outbound-mappings" minWidth={620}>
+        <thead>
+          <tr>
+            <Th>Source</Th>
+            <Th>Protocol</Th>
+            <Th>Source port</Th>
+            <Th>Static port</Th>
+            <Th>Description</Th>
+            <Th className="text-right"> </Th>
+          </tr>
+        </thead>
+        <tbody>
+          {!outbound && !error && <SkeletonRows cols={6} />}
+          {outbound && mappings.length === 0 && <EmptyRow cols={6}>No static-port mappings: every LAN client is masqueraded with random ports.</EmptyRow>}
+          {mappings.map((m) => (
+            <tr key={outboundId(m)} data-testid={`outbound-row-${outboundId(m)}`} className="border-t border-mesh-border">
+              <td className="px-3 py-3 font-mono">{m.source}</td>
+              <td className="px-3 py-3">{protocolLabel(m.protocol)}</td>
+              <td className="px-3 py-3 font-mono">{m.source_port ?? "any"}</td>
+              <td className="px-3 py-3">{m.static_port ? <Tag tone="ok">static</Tag> : <Tag>random</Tag>}</td>
+              <td className="px-3 py-3 text-mesh-text-dim">{m.description || "—"}</td>
+              <td className="px-3 py-3 text-right">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label={`Delete ${outboundId(m)}`}
+                  disabled={!access.canWrite || !!pending || action.running}
+                  onClick={() => void action.run(outboundEdit("delete", m))}
+                >
+                  <Trash2 className="h-4 w-4" />
+                </Button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </TableShell>
+      {action.dialog}
+    </Panel>
   );
 }

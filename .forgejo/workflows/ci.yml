@@ -62,7 +62,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, t3/gateway-api-v1-1-contract]
+    branches: [main]
   workflow_dispatch:
 
 # One live run per ref. For pull requests a newer push supersedes (cancels)

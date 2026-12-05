@@ -8,17 +8,32 @@
 
 import type { ApiErrorBody } from "@/lib/api";
 
+// ─── Changes ───────────────────────────────────────────
+
+export type GatewayChangeStatus = "validating" | "applying" | "pending" | "confirmed" | "rolled_back" | "failed";
+
+export interface GatewayChangeStep {
+  name: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "skipped";
+  duration_ms?: number | null;
+}
+
 export interface GatewayChange {
   id: string;
-  status: "validating" | "applying" | "pending" | "confirmed" | "rolled_back" | "failed";
+  operation?: string;
+  status: GatewayChangeStatus;
+  source?: "api" | "local_recovery";
+  actor?: string | null;
   decision_scope: "remote" | "local" | "none";
   generation: number | null;
+  base_generation?: number | null;
+  /** Gateway epoch seconds of the confirm deadline. */
   deadline: number | null;
   server_time: number;
-  steps: {
-    name: string;
-    status: "queued" | "running" | "succeeded" | "failed" | "skipped";
-  }[];
+  created_at?: number;
+  steps: GatewayChangeStep[];
+  state_diff?: string;
+  rendered_diff?: string;
   failure: ApiErrorBody | null;
 }
 
@@ -34,6 +49,17 @@ export interface GatewayDryRun {
   state_diff: string;
   files_changed: string[];
   rendered_diff?: string;
+}
+
+export interface Generation {
+  generation: number;
+  status: "pending" | "confirmed" | "rolled_back" | "failed" | "unknown";
+  change_id: string | null;
+  created_at?: number | null;
+  restored_from?: number | null;
+  etag: string | null;
+  has_desired_state: boolean;
+  summary?: string;
 }
 
 // ─── DNS ───────────────────────────────────────────────
@@ -61,14 +87,25 @@ export interface DnsZone {
   description?: string | null;
 }
 
-export interface LocalZone {
-  name: string;
-  type: string;
+export interface DomainOverride {
+  domain: string;
+  servers: { ip: string; port?: number | null }[];
+  description?: string | null;
 }
 
-export interface DnsZonesResponse {
-  zones: DnsZone[];
-  custom_options: LocalZone[];
+export interface DnsSettings {
+  dnssec: boolean;
+  hide_identity: boolean;
+  hide_version: boolean;
+  harden_dnssec_stripped: boolean;
+  forwarding: boolean;
+  forward_tls_upstream: boolean;
+  register_dhcp: boolean;
+  register_dhcp_static: boolean;
+  register_system_host: boolean;
+  rebind_protection: boolean;
+  system_domain_local_zone_type: string;
+  upstream_servers: string[];
 }
 
 // ─── DHCP ──────────────────────────────────────────────
@@ -116,19 +153,29 @@ export interface PortForward {
   description?: string | null;
 }
 
+export interface OutboundMapping {
+  source: string;
+  protocol: ForwardProtocol | null;
+  source_port?: number | null;
+  static_port: boolean;
+  description?: string | null;
+}
+
 // ─── Desired state (only the parts the UI edits are typed) ─────
 
 export interface DesiredState {
   schema_version: number;
   lan: { pfsense_nic: string; address: string; prefix: number };
   dhcp: (DhcpScope & { reservations: Reservation[] }) | null;
-  dns: {
+  dns: DnsSettings & {
     host_overrides: HostOverride[];
+    domain_overrides?: DomainOverride[];
     zones?: DnsZone[];
     custom_options: unknown;
   };
   nat: {
     outbound_mode: "automatic" | "hybrid";
+    outbound_mappings: OutboundMapping[];
     port_forwards: PortForward[];
     reflection: boolean;
   };

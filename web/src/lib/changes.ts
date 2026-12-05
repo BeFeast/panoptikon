@@ -1,10 +1,11 @@
 /**
- * Change workflow shared by every module (Ingress now; DNS / Gateway next).
+ * Change workflow shared by every module (Ingress, Gateway).
  *
  * A change is applied immediately and stays `pending` until Confirm. The
  * server rolls it back when it is not confirmed before `deadline`
- * (Ingress: 2 min) or when the controller restarts. One pending change at a
- * time across all modules.
+ * (Ingress: 2 min, Gateway: 5 min) or when the controller restarts. One
+ * pending change at a time across all modules. Gateway changes live on the
+ * Gateway API; `@/lib/gateway/changes` maps them onto `Change`.
  *
  * Server API:
  *   GET  /api/v1/changes?module=&host_id=&limit=   feed, newest first
@@ -58,6 +59,13 @@ export interface Change {
   /** Milliseconds to the deadline when the server answered (pending only). */
   remaining_ms: number | null;
   server_time: string;
+  /** Where the change lives: the Controller (default) or the Gateway API. */
+  source?: "controller" | "gateway";
+  /** Set by sources that know better than `status` (Gateway: decision scope, rollback in progress). */
+  can_confirm?: boolean;
+  can_rollback?: boolean;
+  /** Heading of `diff` in the Diff dialog (e.g. "Rendered config"). */
+  diff_label?: string;
 }
 
 export interface PendingResponse {
@@ -206,6 +214,34 @@ export const FIELD_LABELS: Record<string, string> = {
   extra_headers: "Response headers",
   notes: "Notes",
   tags: "Tags",
+  // Gateway
+  name: "Name",
+  ips: "Address",
+  description: "Description",
+  servers: "DNS servers",
+  mac: "MAC",
+  ip: "IP",
+  hostname: "Hostname",
+  protocol: "Protocol",
+  external_port: "WAN port",
+  target: "Target",
+  target_port: "Target port",
+  source: "Source",
+  source_port: "Source port",
+  static_port: "Static port",
+  range_start: "Pool start",
+  range_end: "Pool end",
+  default_lease_secs: "Lease time, s",
+  max_lease_secs: "Max lease time, s",
+  dns_servers: "DNS servers",
+  gateway: "Router",
+  upstream_servers: "Upstream servers",
+  forward_tls_upstream: "DNS over TLS",
+  dnssec: "DNSSEC",
+  rebind_protection: "Rebind protection",
+  hide_identity: "Hide identity",
+  hide_version: "Hide version",
+  forwarding: "Forwarding",
 };
 
 export function fieldLabel(field: string): string {
