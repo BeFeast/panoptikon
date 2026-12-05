@@ -1019,7 +1019,7 @@ mod tests {
             "10.99.0.44/32 udp:51820"
         ));
         // Moving a random rule in front of an installed static mapping warns.
-        let reachable = with(golden(), &[a.clone()]);
+        let reachable = with(golden(), std::slice::from_ref(&a));
         let mut next = reachable.clone();
         next.nat
             .outbound_mappings

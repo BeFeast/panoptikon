@@ -1063,10 +1063,13 @@ fn restore_with_existing_shadowing_and_leases_succeeds() {
         codes.contains(&"outbound_shadowed") && codes.contains(&"lease_conflict"),
         "{dry:?}"
     );
-    st.restore(first, Some(store::etag(&current)), 60, &cli())
+    // Restore installs the generation as a new pending one.
+    let out = st
+        .restore(first, Some(store::etag(&current)), 60, &cli())
         .unwrap();
-    let (_, restored) = Store::new(&root).current().unwrap().unwrap();
+    let restored = Store::new(&root).load_generation(out.generation).unwrap();
     assert_eq!(restored.nat.outbound_mappings, base.nat.outbound_mappings);
+    assert!(restored.dhcp.unwrap().reservations.contains(&kept));
 }
 
 /// Re-review #3 of #961: an unreadable lease file is a dry-run warning; the
