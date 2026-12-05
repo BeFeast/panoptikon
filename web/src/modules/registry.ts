@@ -1,7 +1,7 @@
 import {
-  Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive,
-  Gauge, Globe, History, LayoutDashboard, Lock, MonitorSmartphone, Network, Plus, Router,
-  ScrollText, Search, Server, Settings, Share2, Shield, Workflow,
+  Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive, Filter, Flame,
+  Gauge, GitBranch, Globe, History, KeyRound, Layers, LayoutDashboard, Lock, MonitorSmartphone, Network, Plus, Route, Router,
+  ScrollText, Search, Server, Settings, Share2, Shield, Stethoscope, Workflow,
   type LucideIcon,
 } from "lucide-react";
 
@@ -10,6 +10,7 @@ export const LAB_SETTINGS_ROUTE = "/settings/advanced";
 export const navGroups = [
   { key: "overview", label: "Overview" },
   { key: "gateway", label: "Gateway" },
+  { key: "gateway-services", label: "Gateway services" },
   { key: "ingress", label: "Ingress" },
   { key: "wifi", label: "Wi-Fi" },
   { key: "network", label: "Network" },
@@ -54,6 +55,19 @@ export const modules: readonly ModuleEntry[] = [
   { id: "gateway-dns", title: "DNS", route: "/gateway/dns", icon: Globe, group: "gateway", backend: "gateway", status: "current", capability: "gateway:dns" },
   { id: "gateway-dhcp", title: "DHCP", route: "/gateway/dhcp", icon: Network, group: "gateway", backend: "gateway", status: "current", capability: "gateway:dhcp" },
   { id: "gateway-port-forwards", title: "Port forwards", route: "/gateway/port-forwards", icon: ArrowRightLeft, group: "gateway", backend: "gateway", status: "current", capability: "gateway:port-forwards" },
+  { id: "gateway-firewall", title: "Firewall", route: "/gateway/firewall", icon: Flame, group: "gateway", backend: "gateway", status: "current", capability: "gateway:firewall" },
+  { id: "gateway-ddns", title: "DDNS", route: "/gateway/ddns", icon: Cloud, group: "gateway", backend: "gateway", status: "current", capability: "gateway:ddns" },
+  { id: "gateway-diagnostics", title: "Diagnostics", route: "/gateway/diagnostics", icon: Stethoscope, group: "gateway", backend: "gateway", status: "current", capability: "gateway:diagnostics" },
+  { id: "gateway-logs", title: "Logs", route: "/gateway/logs", icon: ScrollText, group: "gateway", backend: "gateway", status: "current", capability: "gateway:logs" },
+  { id: "gateway-history", title: "History", route: "/gateway/history", icon: GitBranch, group: "gateway", backend: "gateway", status: "current", capability: "gateway:history" },
+
+  // Gateway services (owner decision 2026-12-04): each appears once the
+  // Gateway API advertises it and the Controller publishes the capability.
+  { id: "gateway-dns-filtering", title: "DNS filtering", route: "/gateway/dns-filtering", icon: Filter, group: "gateway-services", backend: "gateway", status: "current", capability: "gateway:dns-filtering" },
+  { id: "gateway-vpn", title: "VPN", route: "/gateway/vpn", icon: KeyRound, group: "gateway-services", backend: "gateway", status: "current", capability: "gateway:vpn" },
+  { id: "gateway-multi-wan", title: "Multi-WAN", route: "/gateway/multi-wan", icon: Route, group: "gateway-services", backend: "gateway", status: "current", capability: "gateway:multi-wan" },
+  { id: "gateway-interfaces", title: "VLAN & IPv6", route: "/gateway/interfaces", icon: Layers, group: "gateway-services", backend: "gateway", status: "current", capability: "gateway:interfaces" },
+  { id: "gateway-shaper", title: "Traffic shaper", route: "/gateway/shaper", icon: Gauge, group: "gateway-services", backend: "gateway", status: "current", capability: "gateway:shaper" },
 
   { id: "caddy", title: "Hosts", route: "/caddy", icon: Globe, group: "ingress", backend: "caddy", status: "current" },
   { id: "caddy-add-host", title: "Add host", route: "/caddy/new", icon: Plus, group: "ingress", backend: "caddy", status: "current", menu: false },

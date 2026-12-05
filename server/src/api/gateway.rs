@@ -1005,4 +1005,72 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 405);
     }
+
+    /// `GET /api/v1/modules` lists Gateway modules from the advertised
+    /// operations, and a missing or dead Gateway leaves only the Controller.
+    #[tokio::test]
+    async fn modules_follow_gateway_capabilities() {
+        let (base, pool) = spawn_controller().await;
+        session(&pool, "admin-tok", None).await;
+        let http = reqwest::Client::new();
+        async fn modules_of(http: &reqwest::Client, base: &str) -> serde_json::Value {
+            let r = http
+                .get(format!("{base}/api/v1/modules"))
+                .header("cookie", cookie("admin-tok"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            let v: serde_json::Value = r.json().await.unwrap();
+            v["capabilities"].clone()
+        }
+        let modules = || modules_of(&http, &base);
+        assert_eq!(modules().await, json!(["controller"]));
+
+        // A closed port: discovery fails fast, the shell still loads.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('gateway_api_url', ?)")
+            .bind(format!("http://127.0.0.1:{port}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(modules().await, json!(["controller"]));
+
+        use axum::routing::get;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/v1/capabilities",
+            get(|| async {
+                Json(
+                    json!({"contract_version": "1.1.0", "modules": [{"id": "gateway",
+                    "operations": ["getStatus", "getRuleset", "getDdns", "getLogs", "diagPing",
+                        "listGenerations", "getGeneration", "listChanges", "getChange"],
+                    "limits": {}}]}),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        sqlx::query("UPDATE settings SET value = ? WHERE key = 'gateway_api_url'")
+            .bind(format!("http://{addr}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            modules().await,
+            json!([
+                "controller",
+                "gateway",
+                "gateway:firewall",
+                "gateway:ddns",
+                "gateway:logs",
+                "gateway:history",
+                "gateway:changes",
+                "gateway:diagnostics"
+            ])
+        );
+    }
 }
