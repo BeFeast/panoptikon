@@ -464,11 +464,6 @@ fn validate_dns(s: &DesiredState, i: &mut Issues) {
         if h.ips.is_empty() {
             i.error(format!("dns host override {fq}: no IP address"));
         }
-        for ip in &h.ips {
-            if let Some(why) = non_host_address(*ip, &s.lan) {
-                i.error(format!("dns host override {fq}: {ip} is {why}"));
-            }
-        }
         if seen.insert(fq.clone(), h.ips.clone()).is_some() {
             i.error(format!("dns host override {fq} is defined twice"));
         }
@@ -518,6 +513,45 @@ fn validate_dns(s: &DesiredState, i: &mut Issues) {
 
 /// A client certificate CN as accepted in `management.api.allowed_client_cns`
 /// (it ends up in a systemd ExecStart line).
+/// Warning code for host-override addresses that are not host addresses.
+pub const DNS_OVERRIDE_UNUSUAL_ADDRESS: &str = "dns_override_unusual_address";
+
+/// Host-override addresses against the applied generation (`baseline`).
+///
+/// Imported pfSense states may hold blackhole overrides (`0.0.0.0`,
+/// `127.0.0.1`), so the rule applies to new addresses only: an address that
+/// the same name already had in the baseline passes with a warning, and so
+/// does every address when there is no baseline yet (CLI bootstrap of an
+/// import). New addresses may be the unspecified address (an intentional
+/// blackhole, warned) but not loopback, multicast, 255.255.255.255 or the
+/// LAN network/broadcast address. Runs on dry-run and apply, not inside
+/// [`validate_state`], because it needs the baseline.
+pub fn dns_override_addresses(s: &DesiredState, baseline: Option<&DesiredState>) -> Issues {
+    let mut i = Issues::default();
+    for h in &s.dns.host_overrides {
+        let fq = h.fqdn();
+        for ip in &h.ips {
+            let Some(why) = non_host_address(*ip, &s.lan) else {
+                continue;
+            };
+            let existing = baseline.is_none_or(|b| {
+                b.dns
+                    .host_overrides
+                    .iter()
+                    .any(|o| o.fqdn() == fq && o.ips.contains(ip))
+            });
+            if existing || ip.is_unspecified() {
+                i.warn(format!(
+                    "{DNS_OVERRIDE_UNUSUAL_ADDRESS}: dns host override {fq}: {ip} is {why}"
+                ));
+            } else {
+                i.error(format!("dns host override {fq}: {ip} is {why}"));
+            }
+        }
+    }
+    i
+}
+
 /// Why `ip` cannot be the address of a host a DNS name points at, or None.
 /// The LAN network and broadcast addresses count only for a supported prefix
 /// (`validate_lan` reports the others).
@@ -780,26 +814,25 @@ mod tests {
     }
 
     #[test]
-    fn dns_overrides_point_at_host_addresses() {
+    fn dns_override_addresses_check_new_entries_only() {
         let golden = || -> DesiredState {
             serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
         };
-        assert!(!validate_state(&golden()).has_errors());
-        // The golden LAN is 10.99.0.1/24.
+        let base = golden();
+        assert!(dns_override_addresses(&base, Some(&base)).errors.is_empty());
+        // The golden LAN is 10.99.0.1/24. New addresses of these classes are refused.
         for (ip, why) in [
             ("127.0.0.1", "loopback"),
             ("224.0.0.251", "multicast"),
             ("255.255.255.255", "the broadcast address"),
-            ("0.0.0.0", "unspecified"),
             ("10.99.0.0", "LAN network"),
             ("10.99.0.255", "LAN broadcast"),
             ("::1", "loopback"),
             ("ff02::1", "multicast"),
-            ("::", "unspecified"),
         ] {
             let mut s = golden();
             s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];
-            let issues = validate_state(&s);
+            let issues = dns_override_addresses(&s, Some(&base));
             assert!(
                 issues
                     .errors
@@ -808,13 +841,28 @@ mod tests {
                 "{ip}: {:?}",
                 issues.errors
             );
+            // The same address already in the baseline only warns.
+            let issues = dns_override_addresses(&s, Some(&s));
+            assert!(issues.errors.is_empty(), "{ip}: {:?}", issues.errors);
+            assert!(issues.warnings[0].starts_with(DNS_OVERRIDE_UNUSUAL_ADDRESS));
+            // No baseline (bootstrap of an import): warn only.
+            assert!(dns_override_addresses(&s, None).errors.is_empty());
+        }
+        // An intentional blackhole is allowed even when new, with a warning.
+        for ip in ["0.0.0.0", "::"] {
+            let mut s = golden();
+            s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];
+            let issues = dns_override_addresses(&s, Some(&base));
+            assert!(issues.errors.is_empty(), "{ip}: {:?}", issues.errors);
+            assert!(issues.warnings[0].contains("unspecified"));
         }
         let mut s = golden();
         s.dns.host_overrides[0].ips = vec![
             "10.99.0.254".parse().unwrap(),
             "198.51.100.7".parse().unwrap(),
         ];
-        assert!(!validate_state(&s).has_errors());
+        let issues = dns_override_addresses(&s, Some(&base));
+        assert!(issues.errors.is_empty() && issues.warnings.is_empty());
     }
 
     #[test]

@@ -951,3 +951,96 @@ async fn exports_created_before_the_api_group_are_reshared() {
     assert_eq!(export_ids(&c, &s, 0, 10).await, vec![generation]);
     assert_eq!(std::fs::metadata(&export).unwrap().mode() & 0o777, 0o640);
 }
+
+fn host_override(host: &str, domain: &str, ip: &str) -> panoptikon_gw::model::HostOverride {
+    panoptikon_gw::model::HostOverride {
+        host: host.into(),
+        domain: domain.into(),
+        ips: vec![ip.parse().unwrap()],
+        description: None,
+        aliases: Vec::new(),
+    }
+}
+
+/// Imported blackhole overrides (`127.0.0.1`, `0.0.0.0`) do not block other
+/// changes; new non-host addresses are refused, a new `0.0.0.0` only warns.
+#[test]
+fn existing_blackhole_overrides_do_not_block_other_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut base = merged_fixture();
+    let domain = base.dns.host_overrides[0].domain.clone();
+    base.dns
+        .host_overrides
+        .push(host_override("ads", &domain, "127.0.0.1"));
+    base.dns
+        .host_overrides
+        .push(host_override("tracker", &domain, "0.0.0.0"));
+    // Bootstrap (no baseline yet): warnings only.
+    let boot = cli_apply(&root, base.clone()).unwrap();
+    assert!(boot
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("dns_override_unusual_address")));
+    Store::new(&root).confirm(&cli()).unwrap();
+
+    // An unrelated DHCP change: dry-run and apply pass, with warnings.
+    let mut next = base.clone();
+    next.dhcp
+        .as_mut()
+        .unwrap()
+        .reservations
+        .push(panoptikon_gw::model::Reservation {
+            mac: "aa:bb:cc:00:0c:01".into(),
+            ip: "10.99.0.95".parse().unwrap(),
+            hostname: None,
+            description: None,
+            default_lease_secs: None,
+            max_lease_secs: None,
+            from_overlay: false,
+        });
+    let dry = Store::new(&root).dry_run(next.clone(), false).unwrap();
+    assert!(dry.valid, "{:?}", dry.errors);
+    let unusual: Vec<_> = dry
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("dns_override_unusual_address"))
+        .collect();
+    assert_eq!(unusual.len(), 2, "{:?}", dry.warnings);
+    let out = cli_apply(&root, next.clone()).unwrap();
+    assert!(out
+        .warnings
+        .iter()
+        .any(|w| w.contains("127.0.0.1") && w.contains("loopback")));
+    Store::new(&root).confirm(&cli()).unwrap();
+
+    // A new override on the LAN broadcast address is refused.
+    let broadcast = next.lan.broadcast().to_string();
+    let mut bad = next.clone();
+    bad.dns
+        .host_overrides
+        .push(host_override("bcast", &domain, &broadcast));
+    let dry = Store::new(&root).dry_run(bad.clone(), false).unwrap();
+    assert!(!dry.valid);
+    let e = cli_apply(&root, bad).unwrap_err();
+    assert_eq!(e.status, 422, "{e}");
+    assert!(
+        e.details
+            .iter()
+            .any(|d| d.contains(&broadcast) && d.contains("LAN broadcast")),
+        "{:?}",
+        e.details
+    );
+
+    // A new intentional blackhole passes with a warning.
+    let mut hole = next.clone();
+    hole.dns
+        .host_overrides
+        .push(host_override("blocked", &domain, "0.0.0.0"));
+    let out = cli_apply(&root, hole).unwrap();
+    assert!(out
+        .warnings
+        .iter()
+        .any(|w| w.contains("blocked.") && w.contains("unspecified")));
+}
