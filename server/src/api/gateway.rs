@@ -651,7 +651,7 @@ mod tests {
                     .map(str::to_string)
             };
             if uri.path() == "/api/v1/capabilities" {
-                return Json(json!({"contract_version":"1.1.0","modules":[{"id":"gateway","operations":["apply_desired_state","confirmChange"]}]})).into_response();
+                return Json(json!({"contract_version":"1.2.0","modules":[{"id":"gateway","operations":["apply_desired_state","confirmChange"]}]})).into_response();
             }
             let status = if uri.path() == "/api/v1/changes/chg-test/confirm" {
                 StatusCode::CONFLICT

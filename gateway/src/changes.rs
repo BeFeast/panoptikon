@@ -16,7 +16,7 @@ use crate::store::{
     self, ApplyRequest, ChangeSource, Decision, GenStatus, SResult, Store, StoreError,
 };
 
-const CONTRACT_VERSION: &str = "1.1.0";
+const CONTRACT_VERSION: &str = "1.2.0";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]

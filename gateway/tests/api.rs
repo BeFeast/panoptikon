@@ -641,12 +641,22 @@ async fn change_retry_confirm_and_export_share_the_apply_generation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(capabilities["contract_version"], "1.1.0");
+    assert_eq!(capabilities["contract_version"], "1.2.0");
     let r = c.get(format!("{base}/desired-state")).send().await.unwrap();
     let tag = r.headers()["etag"].clone();
     let mut state: Value = r.json().await.unwrap();
     assert_eq!(state["host"]["wan_monitor"]["alert_command"], "<redacted>");
     state["dns"]["host_overrides"][0]["description"] = json!("Changed with v1.1");
+    let response = c
+        .post(format!("{base}/dry-run"))
+        .json(&state)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["etag"], tag);
+    let (status, legacy_dry) = json_of(response).await;
+    assert_eq!(status, 200, "{legacy_dry}");
+    assert_eq!(legacy_dry["base_etag"], tag.to_str().unwrap());
     let (status, dry) = json_of(
         c.post(format!("{base}/dry-run"))
             .header("If-Match", tag.clone())
@@ -659,6 +669,7 @@ async fn change_retry_confirm_and_export_share_the_apply_generation() {
     assert_eq!(status, 200, "{dry}");
     assert_eq!(dry["valid"], true, "{dry}");
     assert_eq!(dry["plan_digest"].as_str().unwrap().len(), 64);
+    assert_eq!(legacy_dry["plan_digest"], dry["plan_digest"]);
     let body = json!({"operation": "apply_desired_state", "state": state, "plan_digest": dry["plan_digest"]});
     let mut changed = body.clone();
     changed["state"]["dns"]["host_overrides"][0]["description"] = json!("Different payload");
@@ -794,10 +805,20 @@ async fn unsupported_and_stale_writes_are_rejected() {
     let pki = make_pki(dir.path());
     let root = dir.path().join("root");
     std::fs::create_dir(&root).unwrap();
-    let state = bootstrap(&root);
     let s = start(&root, &pki.server).await;
     let c = client(&pki.server, Some(&pki.client));
     let base = &s.base;
+    let (http, error) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .json(&merged_fixture())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 404, "{error}");
+    assert_eq!(error["code"], "not_found");
+    let state = bootstrap(&root);
     assert_eq!(
         c.put(format!("{base}/desired-state"))
             .json(&state)

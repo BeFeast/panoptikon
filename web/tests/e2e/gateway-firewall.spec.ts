@@ -65,3 +65,26 @@ test.describe("Gateway firewall", () => {
     await expect(page.getByTestId("firewall-ruleset")).toContainText('log prefix "pgw-drop "');
   });
 });
+
+test("Gateway v1.1 supports Apply without a dry-run digest", async ({ authenticatedPage: page }, info) => {
+  const gw = await mockGateway(page, { legacyPlan: true });
+  await page.goto("/gateway/firewall/#logging");
+  await page.getByTestId("log-drops-toggle").click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await expect(dialog.getByText("Gateway is older — plan binding off")).toBeVisible();
+  const apply = dialog.getByTestId("gateway-apply-submit");
+  await expect(apply).toBeEnabled();
+  await page.screenshot({ path: info.outputPath("gateway-legacy-plan.png") });
+  await apply.click();
+
+  const banner = page.getByTestId("change-banner");
+  await expect(banner).toHaveAttribute("data-state", "pending");
+  const submit = gw.requests.find((r) => r.method === "POST" && r.path === "/changes");
+  expect(submit?.headers["if-match"]).toBe('"g5"');
+  expect(submit?.headers["idempotency-key"]).toBeTruthy();
+  expect(submit?.body).not.toHaveProperty("plan_digest");
+  await banner.getByRole("button", { name: "Confirm" }).click();
+  await expect(banner).toHaveAttribute("data-state", "confirmed");
+  await page.reload();
+  await expect(page.getByTestId("kpi-log-drops")).toContainText("on");
+});

@@ -741,11 +741,14 @@ test("Gateway Check runs again after the Gateway refuses a changed plan", async 
   test.setTimeout(90_000);
   const digests: string[] = [];
   const keys: string[] = [];
+  let resumeCheck!: () => void;
+  const holdRecheck = new Promise<void>((resolve) => { resumeCheck = resolve; });
   await page.route("**/api/v1/gateway/dry-run", async (route) => {
     const response = await route.fetch();
     expect(route.request().headers()["if-match"]).toBeTruthy();
     expect(response.ok(), await response.text()).toBeTruthy();
     digests.push((await response.json()).plan_digest);
+    if (digests.length === 2) await holdRecheck;
     await route.fulfill({ response });
   });
   await page.route("**/api/v1/gateway/changes", async (route) => {
@@ -772,10 +775,17 @@ test("Gateway Check runs again after the Gateway refuses a changed plan", async 
   const dialog = page.getByTestId("gateway-apply-dialog");
   const apply = dialog.getByTestId("gateway-apply-submit");
   await apply.click();
-  await expect(dialog.getByRole("alert")).toContainText("The configuration changed. Run Check again.");
+  const error = dialog.getByTestId("gateway-apply-error");
+  try {
+    await expect(error).toContainText("The configuration changed. Run Check again.");
+    await expect(apply).toBeDisabled();
+    await page.screenshot({ path: info.outputPath("plan-changed-rechecking.png") });
+  } finally {
+    resumeCheck();
+  }
   await expect.poll(() => digests.length).toBe(2);
   await expect(apply).toBeEnabled();
-  await page.screenshot({ path: info.outputPath("plan-changed-rechecked.png") });
+  await expect(error).toHaveCount(0);
 
   const submitted = page.waitForResponse((response) =>
     response.url().endsWith("/api/v1/gateway/changes") && response.request().method() === "POST" && response.status() === 202,

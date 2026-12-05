@@ -433,7 +433,7 @@ export function GatewayApplyDialog({
   /** A direct command: no generation, no confirm window. */
   direct?: boolean;
   submit: () => Promise<Change>;
-  onPlanChanged?: () => Promise<void>;
+  onPlanChanged?: () => Promise<boolean>;
   applyLabel?: string;
   /** Keep Apply off (e.g. until a typed confirmation matches). */
   disabled?: boolean;
@@ -456,8 +456,10 @@ export function GatewayApplyDialog({
       if (onPlanChanged && isPlanChanged(e)) {
         setInvalidated(true);
         try {
-          await onPlanChanged();
-          setInvalidated(false);
+          if (await onPlanChanged()) {
+            setError(null);
+            setInvalidated(false);
+          }
         } catch (checkError) {
           setError(`${gatewayErrorText(e)} ${gatewayErrorText(checkError)}`);
         }

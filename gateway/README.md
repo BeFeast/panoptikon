@@ -200,7 +200,7 @@ startup).
 
 ## Management API
 
-The [OpenAPI v1.1 contract](api/openapi.yaml) defines the Gateway management
+The [OpenAPI v1.2 contract](api/openapi.yaml) defines the Gateway management
 surface. The Gateway is authoritative for desired state and history. The
 Controller proxies the authenticated UI and automation. The Gateway listener
 requires a trusted client certificate and an allowed CN. It binds to the LAN
@@ -211,6 +211,12 @@ to a group-restricted systemd socket.
   Configuration and commands enter through `POST /changes`. All writes carry
   `Idempotency-Key`. Configuration also carries the strong `If-Match` from
   `GET /desired-state`.
+- API v1.2 binds dry runs to applies. Send the desired state and its
+  `If-Match` to `POST /dry-run`, then include the returned `plan_digest`
+  alongside that state on Apply. The dry run returns its base revision as
+  `base_etag` and in the `ETag` header. Legacy dry runs may omit
+  `If-Match` to use the current confirmed revision. Legacy applies may
+  omit the digest and still use their normal `If-Match` precondition.
 - Once rollback is armed, a configuration submission returns `202` and a
   `Location` while the helper continues applying. Before deciding, read the
   change and its steps at that location. Confirm and rollback name the change

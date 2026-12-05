@@ -116,6 +116,8 @@ export async function mockGateway(page: Page, device: CatalogDeviceRef): Promise
     const req = route.request();
     const path = new URL(req.url()).pathname.replace(/^\/api\/v1\/gateway/, "");
     const method = req.method();
+    if (method === "GET" && path === "/capabilities")
+      return route.fulfill({ json: { contract_version: "1.2.0", modules: [{ id: "gateway", operations: ["apply_desired_state"] }] } });
     if (method === "GET" && path === "/dhcp/leases") return route.fulfill({ json: { leases: data.leases } });
     if (method === "GET" && path === "/dhcp/reservations") return route.fulfill({ json: data.reservations });
     if (method === "GET" && path === "/dns/hosts") return route.fulfill({ json: data.hosts });

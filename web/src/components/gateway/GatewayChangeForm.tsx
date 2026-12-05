@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChangeFieldsTable, ChangeJsonDiff, useChange } from "@/components/changes";
 import { GatewayApplyDialog as ApplyDialog, useCanWrite } from "@/components/gateway-ops/GatewayUi";
-import { gatewayErrorText } from "@/lib/gateway-ops";
+import { gatewayErrorText, LEGACY_PLAN_NOTE } from "@/lib/gateway-ops";
 import { planBlocker, planGatewayChange, submitPlan, type GatewayEdit, type GatewayPlan } from "@/lib/gateway/changes";
 import { cn } from "@/lib/utils";
 
@@ -123,7 +123,7 @@ export function GatewayApplyDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onApplied?: (changeId: string) => void;
-  onRecheck: () => Promise<void>;
+  onRecheck: () => Promise<boolean>;
   checkError?: string | null;
 }) {
   const blocker = plan ? planBlocker(plan) : checkError;
@@ -156,6 +156,7 @@ export function GatewayApplyDialog({
         return change;
       }}
     >
+      {plan && !plan.preview.plan_digest && <p className="text-xs text-mesh-text-dim">{LEGACY_PLAN_NOTE}</p>}
       {plan && plan.edit.fields.length > 0 && (
         <section className="grid gap-2">
           <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
@@ -210,7 +211,7 @@ export function useGatewayAction(onApplied?: (changeId: string) => void) {
       setRunning(false);
     }
   }, []);
-  const dialog = <GatewayApplyDialog plan={plan} open={open} onOpenChange={setOpen} onApplied={onApplied} checkError={error} onRecheck={async () => { if (plan) await run(plan.edit); }} />;
+  const dialog = <GatewayApplyDialog plan={plan} open={open} onOpenChange={setOpen} onApplied={onApplied} checkError={error} onRecheck={async () => !!plan && run(plan.edit)} />;
   return { run, running, error, dialog };
 }
 
@@ -260,7 +261,7 @@ export function GatewayChangeForm({
 
   const runCheck = async () => {
     setChecked(editKey);
-    await check();
+    return (await check()) !== null;
   };
 
   const shown = checked === editKey && (plan || error || running);

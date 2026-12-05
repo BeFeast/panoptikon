@@ -494,14 +494,21 @@ async fn get_state(State(st): S) -> ApiResult {
 
 async fn dry_run(State(st): S, headers: HeaderMap, body: Bytes) -> ApiResult {
     let state: DesiredState = parse(&body)?;
+    let tag = if_match(&headers);
+    if headers.contains_key(axum::http::header::IF_MATCH) {
+        store::require_strong_etag(tag.as_deref())?;
+    }
     let v = st
         .helper
         .call(Request::DryRun {
             state: Box::new(state),
-            if_match: if_match(&headers),
+            if_match: tag,
         })
         .await?;
-    Ok(Json(v).into_response())
+    let tag = v["base_etag"]
+        .as_str()
+        .ok_or_else(|| StoreError::new(502, "helper_failed", "dry run returned no base ETag"))?;
+    Ok(([header("etag", tag)], Json(v)).into_response())
 }
 
 #[derive(Deserialize)]

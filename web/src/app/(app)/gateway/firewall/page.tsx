@@ -27,6 +27,7 @@ import {
 import {
   canonicalJson,
   checkGatewayState,
+  LEGACY_PLAN_NOTE,
   gatewayErrorText,
   gatewayCall,
   gatewayGet,
@@ -348,6 +349,7 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
       dry,
       diff: dry.rendered_diff || dry.state_diff || unifiedDiff(canonicalJson(snapshot.data), canonicalJson(state), "confirmed", "proposed"),
     });
+    return dry.valid;
   };
   const prepare = async () => {
     if (!desired || on === null) return;
@@ -405,7 +407,12 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
         diff={plan ? plan.diff : null}
         diffLabel="Rendered diff (dry run)"
         disabled={!!planError || !plan}
-        notes={planError ? <p className={cn("text-sm text-status-offline")}>{planError}</p> : null}
+        notes={
+          <>
+            {planError && <p className={cn("text-sm text-status-offline")}>{planError}</p>}
+            {plan && !plan.dry.plan_digest && <p className="text-xs text-mesh-text-dim">{LEGACY_PLAN_NOTE}</p>}
+          </>
+        }
         onPlanChanged={async () => {
           const target = plan!.state.firewall!.log_drops!;
           setPlan(null);
@@ -414,7 +421,7 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
           if (Boolean(snapshot.data.firewall?.log_drops) === target) {
             throw new Error("The Gateway already has the requested setting.");
           }
-          await check(snapshot, target);
+          return check(snapshot, target);
         }}
         submit={() => submitGatewayChange(
           { operation: "apply_desired_state", state: plan!.state, plan_digest: plan!.dry.plan_digest },

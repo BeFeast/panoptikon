@@ -14,7 +14,7 @@ import {
 import { CONFIRM_WINDOW_SECS } from "@/lib/changes";
 import { leaseConflictWarnings } from "@/lib/catalog";
 import { fetchGwLeases, type GatewayPlan } from "@/lib/gateway-client";
-import { gatewayErrorText, isPlanChanged, submitGatewayChange, type DesiredState } from "@/lib/gateway-ops";
+import { gatewayErrorText, isPlanChanged, LEGACY_PLAN_NOTE, submitGatewayChange, type DesiredState } from "@/lib/gateway-ops";
 import { useChange } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
 
@@ -81,6 +81,7 @@ export function GatewayApplyDialog({
         if (plan.recheck) {
           try {
             onRechecked(await plan.recheck());
+            setError(null);
           } catch (checkError) {
             setError(`${gatewayErrorText(e)} ${gatewayErrorText(checkError)}`);
           }
@@ -130,6 +131,7 @@ export function GatewayApplyDialog({
               ))}
             </ul>
           )}
+          {dry && !dry.plan_digest && <p className="text-xs text-mesh-text-dim">{LEGACY_PLAN_NOTE}</p>}
           <ChangeJsonDiff diff={[dry?.state_diff, dry?.rendered_diff].filter(Boolean).join("\n")} maxHeight="18rem" />
         </section>
         {warnings.length > 0 && (

@@ -188,6 +188,7 @@ pub struct ApplyOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DryRun {
     pub plan_digest: String,
+    pub base_etag: String,
     pub valid: bool,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
@@ -1204,54 +1205,57 @@ impl Store {
         out
     }
 
-    /// Evaluate the submitted state against the named confirmed revision.
+    /// Evaluate the submitted state against a confirmed snapshot. Legacy
+    /// callers that omit If-Match use the current revision.
     pub fn dry_run(
         &self,
         mut state: DesiredState,
         if_match: Option<&str>,
         enforce_protected: bool,
     ) -> SResult<DryRun> {
-        let tag = require_strong_etag(if_match)?;
-        let _lock = self.lock()?;
-        let current = self.current()?;
-        if !current
-            .as_ref()
-            .is_some_and(|(n, base)| tag == etag(*n, base))
-        {
-            return Err(StoreError::new(
-                412,
-                "etag_mismatch",
-                "The desired state changed since it was read.",
-            ));
-        }
-        let plan_digest = plan_digest(&state, tag);
+        let (base, base_etag) = {
+            let _lock = self.lock()?;
+            let (generation, base) = self
+                .current()?
+                .ok_or_else(|| StoreError::not_found("no desired state on this gateway yet"))?;
+            let base_etag = etag(generation, &base);
+            if let Some(tag) = if_match {
+                if require_strong_etag(Some(tag))? != base_etag {
+                    return Err(StoreError::new(
+                        412,
+                        "etag_mismatch",
+                        "The desired state changed since it was read.",
+                    ));
+                }
+            }
+            (base, base_etag)
+        };
+        let plan_digest = plan_digest(&state, &base_etag);
         normalize(&mut state);
-        if let (Some((_, c)), true) = (&current, enforce_protected) {
-            unredact(&mut state, c);
+        if enforce_protected {
+            unredact(&mut state, &base);
         }
         let mut issues = check::validate_state(&state);
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
         }
-        let confirm_warnings = self.confirm_warnings(current.as_ref().map(|(_, c)| c), &state);
+        let confirm_warnings = self.confirm_warnings(Some(&base), &state);
         for w in &confirm_warnings {
             issues.warn(w.message.clone());
         }
-        let protected_fields = match (&current, enforce_protected) {
-            (Some((_, c)), true) => protected_changes(c, &state),
-            _ => Vec::new(),
-        };
-        let state_diff = match &current {
-            Some((_, c)) => redacted_diff(c, &state),
-            None => String::new(),
+        let protected_fields = if enforce_protected {
+            protected_changes(&base, &state)
+        } else {
+            Vec::new()
         };
         let mut out = DryRun {
             plan_digest,
+            base_etag,
             valid: !issues.has_errors() && protected_fields.is_empty(),
             errors: issues.errors.clone(),
             warnings: issues.warnings.clone(),
             protected_fields,
-            state_diff,
+            state_diff: redacted_diff(&base, &state),
             files_changed: Vec::new(),
             rendered_diff: String::new(),
             confirm_warnings,
