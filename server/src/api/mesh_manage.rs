@@ -472,6 +472,7 @@ pub async fn fix(
         return AppError::Validation("Explicit confirmation is required.".into()).into_response();
     }
     if let Err(refusal) = state.mesh_manager.check_writes_enabled() {
+        actions::record_refusal(&state.db, "fix", &body.node.to_string(), &refusal).await;
         return start_error(StartError::Refused(refusal));
     }
     let (Some(expected), Some(writes)) = (
@@ -528,6 +529,7 @@ pub async fn reboot(
         return AppError::Validation("Explicit confirmation is required.".into()).into_response();
     }
     if let Err(refusal) = state.mesh_manager.check_writes_enabled() {
+        actions::record_refusal(&state.db, "reboot", &ip.to_string(), &refusal).await;
         return start_error(StartError::Refused(refusal));
     }
     let ip = ip.to_string();

@@ -1607,7 +1607,9 @@ async fn test_reboot_of_unknown_node_is_audited() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // This build has AP writes off (no PANOPTIKON_MESH_WRITES_EXPERIMENTAL):
+    // the request is refused before the node lookup, and still audited.
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'mesh_reboot'")
             .fetch_one(&pool)
