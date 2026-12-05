@@ -30,8 +30,11 @@ export interface CatalogDevice {
   key: string;
   /** Controller device id; null until the Controller has a record. */
   deviceId: string | null;
+  deviceIds: string[];
   mac: string | null;
   ips: string[];
+  scannedIps: Record<string, string>;
+  ipConflicts: string[];
   ip: string | null;
   name: string;
   names: {
@@ -53,6 +56,7 @@ export interface CatalogDevice {
   sources: CatalogSource[];
   reservation: GwReservation | null;
   lease: GwLease | null;
+  leases: GwLease[];
   dns: string[];
   mesh: XiaomiWifiDevice | null;
   forwards: GwPortForward[];
@@ -73,8 +77,8 @@ export interface CatalogInput {
 
 export function normMac(mac: string | null | undefined): string | null {
   if (!mac) return null;
-  const hex = mac.toLowerCase().replace(/[^0-9a-f]/g, "");
-  if (hex.length !== 12) return mac.toLowerCase();
+  const hex = mac.trim().toLowerCase().replace(/[:-]/g, "");
+  if (!/^[0-9a-f]{12}$/.test(hex)) return null;
   return hex.match(/../g)!.join(":");
 }
 
@@ -100,8 +104,11 @@ function blank(key: string): CatalogDevice {
   return {
     key,
     deviceId: null,
+    deviceIds: [],
     mac: null,
     ips: [],
+    scannedIps: {},
+    ipConflicts: [],
     ip: null,
     name: "",
     names: { custom: null, scan: null, lease: null, reservation: null, mesh: null },
@@ -117,6 +124,7 @@ function blank(key: string): CatalogDevice {
     sources: [],
     reservation: null,
     lease: null,
+    leases: [],
     dns: [],
     mesh: null,
     forwards: [],
@@ -136,29 +144,79 @@ function addIp(d: CatalogDevice, ip: string | null | undefined) {
 
 const SOURCE_ORDER: CatalogSource[] = ["res", "lease", "dns", "scan", "mesh"];
 
-export function buildCatalog(input: CatalogInput): CatalogDevice[] {
+export function isCurrentLease(lease: GwLease, now = Date.now()): boolean {
+  return lease.expires === 0 || lease.expires * 1000 > now;
+}
+
+export function leaseConflictWarnings(leases: GwLease[], addresses: string[], mac: string | null): string[] {
+  const now = Date.now();
+  return [...new Set(leases
+    .filter((lease) => addresses.includes(lease.ip) && isCurrentLease(lease, now) &&
+      (!mac || normMac(lease.mac) !== mac))
+    .map((lease) => `${lease.ip} is currently leased to MAC ${normMac(lease.mac) ?? lease.mac}.`))].sort();
+}
+
+// A device may have a fresh observation on one IP and stale observations on others.
+const SCANNER_IP_MAX_AGE_MS = 15 * 60_000;
+
+export function networkAddressChoices(d: CatalogDevice, now = Date.now()): string[] {
+  const scanned = Object.keys(d.scannedIps).filter((ip) => {
+    const seen = Date.parse(d.scannedIps[ip]);
+    return seen >= now - SCANNER_IP_MAX_AGE_MS;
+  });
+  return [...new Set([
+    ...(d.reservation ? [d.reservation.ip] : []),
+    ...d.leases.filter((lease) => isCurrentLease(lease, now)).map((lease) => lease.ip),
+    ...scanned,
+    ...(d.mesh?.ip ? [d.mesh.ip] : []),
+  ])].filter(isIpv4).sort((a, b) => ipSortKey(a) - ipSortKey(b));
+}
+
+export function buildCatalog(input: CatalogInput, now = Date.now()): CatalogDevice[] {
   const all: CatalogDevice[] = [];
   const byMac = new Map<string, CatalogDevice>();
-  const byIp = new Map<string, CatalogDevice>();
-  const index = (d: CatalogDevice) => {
-    if (d.mac) byMac.set(d.mac, d);
-    for (const ip of d.ips) if (!byIp.has(ip)) byIp.set(ip, d);
+  const byIp = new Map<string, Set<CatalogDevice>>();
+  const index = (d: CatalogDevice, ip: string | null | undefined) => {
+    if (!ip) return;
+    addIp(d, ip);
+    const matches = byIp.get(ip) ?? new Set<CatalogDevice>();
+    matches.add(d);
+    byIp.set(ip, matches);
+  };
+  const uniqueIp = (ip: string) => {
+    const matches = byIp.get(ip);
+    return matches?.size === 1 ? [...matches][0] : undefined;
   };
   const forMac = (mac: string | null, ip: string | null): CatalogDevice => {
-    const found = (mac && byMac.get(mac)) || (!mac && ip ? byIp.get(ip) : undefined);
+    const found = mac ? byMac.get(mac) : ip ? uniqueIp(ip) : undefined;
     if (found) return found;
     const d = blank(mac ? `mac:${mac}` : `ip:${ip}`);
     d.mac = mac;
     all.push(d);
+    if (mac) byMac.set(mac, d);
     return d;
   };
 
-  for (const dev of input.devices) {
-    const d = blank(dev.id);
+  // The canonical database row is the edit target when legacy aliases coexist.
+  const devices = [...input.devices].sort((a, b) =>
+    Number(b.mac === normMac(b.mac)) - Number(a.mac === normMac(a.mac)) || a.id.localeCompare(b.id),
+  );
+  for (const dev of devices) {
+    const mac = normMac(dev.mac);
+    const d = (mac && byMac.get(mac)) || blank(dev.id);
+    d.deviceIds.push(dev.id);
+    for (const ip of dev.ips) {
+      index(d, ip);
+      const seen = dev.ip_seen_at?.[ip] ?? dev.last_seen_at;
+      if (!d.scannedIps[ip] || Date.parse(seen) > Date.parse(d.scannedIps[ip])) d.scannedIps[ip] = seen;
+    }
+    d.online ||= dev.is_online;
+    if (!dev.is_manual) addSource(d, "scan");
+    if (d.device) continue;
+
     d.deviceId = dev.id;
     d.device = dev;
-    d.mac = normMac(dev.mac);
-    dev.ips.forEach((ip) => addIp(d, ip));
+    d.mac = mac;
     d.names.custom = dev.custom_name || dev.name || null;
     d.names.scan = dev.hostname || null;
     d.vendor = dev.custom_vendor || dev.vendor || dev.device_brand || null;
@@ -167,13 +225,11 @@ export function buildCatalog(input: CatalogInput): CatalogDevice[] {
     d.tags = splitTags(dev.tags);
     d.notes = dev.notes || null;
     d.known = dev.is_known;
-    d.online = dev.is_online;
     d.firstSeen = dev.first_seen_at;
     d.lastSeen = dev.last_seen_at;
     d.mdns = (dev.mdns_services ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-    if (!dev.is_manual) addSource(d, "scan");
     all.push(d);
-    index(d);
+    if (mac) byMac.set(mac, d);
   }
 
   for (const r of input.reservations ?? []) {
@@ -181,47 +237,49 @@ export function buildCatalog(input: CatalogInput): CatalogDevice[] {
     const d = forMac(mac, r.ip);
     d.reservation = r;
     d.names.reservation = r.hostname || null;
-    addIp(d, r.ip);
+    index(d, r.ip);
     addSource(d, "res");
-    index(d);
   }
 
   for (const l of input.leases ?? []) {
+    if (!isCurrentLease(l, now)) continue;
     const mac = normMac(l.mac);
     const d = forMac(mac, l.ip);
-    d.lease = l;
-    d.names.lease = l.hostname || null;
-    addIp(d, l.ip);
+    d.leases.push(l);
+    if (!d.lease || (l.online && !d.lease.online)) {
+      d.lease = l;
+      d.names.lease = l.hostname || null;
+    }
+    index(d, l.ip);
     if (l.online) d.online = true;
     addSource(d, "lease");
-    index(d);
   }
 
   for (const m of input.mesh ?? []) {
     const mac = normMac(m.mac);
     if (!mac && !m.ip) continue;
+    if (!mac && m.ip && (byIp.get(m.ip)?.size ?? 0) > 1) continue;
     const d = forMac(mac, m.ip);
     d.mesh = m;
     d.names.mesh = m.name || null;
-    addIp(d, m.ip);
+    index(d, m.ip);
     d.online = true; // a mesh client list holds associated clients only
     addSource(d, "mesh");
-    index(d);
   }
 
   for (const h of input.hosts ?? []) {
     for (const ip of h.ips) {
-      const d = byIp.get(ip) ?? forMac(null, ip);
-      addIp(d, ip);
+      if ((byIp.get(ip)?.size ?? 0) > 1) continue;
+      const d = uniqueIp(ip) ?? forMac(null, ip);
+      index(d, ip);
       const fqdn = fqdnOf(h);
       if (!d.dns.includes(fqdn)) d.dns.push(fqdn);
       addSource(d, "dns");
-      index(d);
     }
   }
 
   for (const d of all) {
-    d.mac = d.mac ?? null;
+    d.ipConflicts = d.ips.filter((ip) => (byIp.get(ip)?.size ?? 0) > 1);
     d.randomizedMac = d.randomizedMac || isRandomizedMac(d.mac);
     d.ip = d.reservation?.ip ?? d.lease?.ip ?? d.ips[0] ?? null;
     d.name =
@@ -233,8 +291,9 @@ export function buildCatalog(input: CatalogInput): CatalogDevice[] {
       d.names.mesh ||
       (d.ip ? `unnamed ${d.ip}` : "unnamed");
     d.sources.sort((a, b) => SOURCE_ORDER.indexOf(a) - SOURCE_ORDER.indexOf(b));
-    const names = new Set([d.ip, ...d.ips, ...d.dns, d.names.scan, d.names.reservation].filter(Boolean).map((x) => x!.toLowerCase()));
-    d.forwards = (input.forwards ?? []).filter((f) => d.ips.includes(f.target));
+    const uniqueIps = d.ips.filter((ip) => !d.ipConflicts.includes(ip));
+    const names = new Set([...uniqueIps, ...d.dns, d.names.scan, d.names.reservation].filter(Boolean).map((x) => x!.toLowerCase()));
+    d.forwards = (input.forwards ?? []).filter((f) => uniqueIps.includes(f.target));
     d.ingress = (input.ingress ?? []).filter((h) => h.kind !== "redirect" && names.has((h.forward_host ?? "").toLowerCase()));
   }
 
@@ -245,7 +304,7 @@ const base = (x: string | null) => (x ?? "").toLowerCase().split(".")[0];
 
 /** Where the sources disagree about a device (shown on its Overview tab). */
 export function catalogConflicts(d: CatalogDevice): string[] {
-  const out: string[] = [];
+  const out = d.ipConflicts.map((ip) => `IP address ${ip} is reported for multiple devices.`);
   const { reservation, lease, scan } = d.names;
   if (reservation && lease && base(reservation) !== base(lease))
     out.push(`The DHCP reservation says ${reservation}, the client sends ${lease}.`);
@@ -272,7 +331,7 @@ export const FILTER_LABELS: Record<CatalogFilter, string> = {
   new: "New / unknown",
   noowner: "No owner",
   stale: `Offline > ${STALE_DAYS} d`,
-  conflict: "Names disagree",
+  conflict: "Conflicts",
 };
 
 export function matchesFilter(d: CatalogDevice, f: CatalogFilter, now = Date.now()): boolean {
@@ -395,7 +454,7 @@ export function mdnsServiceName(type: string): string {
 
 export function buildServices(catalog: CatalogDevice[], forwards: GwPortForward[], ingress: CaddyProxyHost[]): CatalogService[] {
   const byIp = new Map<string, CatalogDevice>();
-  for (const d of catalog) for (const ip of d.ips) if (!byIp.has(ip)) byIp.set(ip, d);
+  for (const d of catalog) for (const ip of d.ips) if (!d.ipConflicts.includes(ip)) byIp.set(ip, d);
   const byIngress = new Map<string, CatalogDevice>();
   for (const d of catalog) for (const h of d.ingress) byIngress.set(h.id, d);
   const out: CatalogService[] = [];
