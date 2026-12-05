@@ -676,6 +676,30 @@ fn validate_nat(s: &DesiredState, i: &mut Issues) {
             None => i.error(format!("outbound mapping {:?}: not a CIDR", m.source)),
         }
     }
+    // First match wins in the srcnat chain (rendered in list order, as pf
+    // evaluates outbound rules): a mapping whose traffic an earlier one
+    // fully covers never applies.
+    for (b_idx, b) in n.outbound_mappings.iter().enumerate() {
+        let Some(a) = n.outbound_mappings[..b_idx]
+            .iter()
+            .find(|a| outbound_covers(a, b))
+        else {
+            continue;
+        };
+        if a.static_port != b.static_port {
+            i.error(format!(
+                "outbound mapping {}: the earlier mapping {} matches all of its traffic first, so its static-port setting never applies; remove it or narrow the earlier mapping",
+                outbound_label(b),
+                outbound_label(a)
+            ));
+        } else {
+            i.warn(format!(
+                "outbound mapping {}: the earlier mapping {} matches all of its traffic first; it has no effect",
+                outbound_label(b),
+                outbound_label(a)
+            ));
+        }
+    }
     for (a_idx, a) in n.port_forwards.iter().enumerate() {
         let who = format!("port forward {} {}", a.protocol.as_str(), a.external_port);
         if a.external_port == 0 || a.target_port == 0 {
@@ -698,6 +722,97 @@ fn validate_nat(s: &DesiredState, i: &mut Issues) {
             }
         }
     }
+}
+
+fn outbound_label(m: &OutboundMapping) -> String {
+    let mut out = m.source.clone();
+    if let Some(p) = m.protocol {
+        out.push(' ');
+        out.push_str(p.as_str());
+    }
+    if let Some(port) = m.source_port {
+        out.push_str(&format!(":{port}"));
+    }
+    out
+}
+
+/// Every packet `b` matches is matched by `a` (source network, protocol,
+/// source port). Unparseable sources are reported elsewhere.
+pub fn outbound_covers(a: &OutboundMapping, b: &OutboundMapping) -> bool {
+    let (Some((a_ip, a_prefix)), Some((b_ip, b_prefix))) =
+        (parse_cidr(&a.source), parse_cidr(&b.source))
+    else {
+        return false;
+    };
+    let mask = u32::from(prefix_mask(a_prefix));
+    let source = a_prefix <= b_prefix && u32::from(b_ip) & mask == u32::from(a_ip) & mask;
+    let protocol = match (a.protocol, b.protocol) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(pa), Some(pb)) => pa == pb || pa == Protocol::TcpUdp,
+    };
+    let port = a.source_port.is_none() || a.source_port == b.source_port;
+    source && protocol && port
+}
+
+/// One line of the dnsmasq lease file (`expiry mac ip hostname client-id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseLine {
+    pub ip: Ipv4Addr,
+    pub mac: String,
+    /// Unix time the lease ends; 0 = never.
+    pub expires: u64,
+}
+
+pub fn parse_lease_file(text: &str) -> Vec<LeaseLine> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 || f[0] == "duid" {
+                return None;
+            }
+            Some(LeaseLine {
+                expires: f[0].parse().ok()?,
+                mac: normalize_mac(f[1])?,
+                ip: f[2].parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Reservations that are new or move to another address in `next` and take
+/// an address with an active lease of another client: dnsmasq would hand the
+/// same address to two clients until that lease ends.
+pub fn reservation_lease_conflicts(
+    current: Option<&DesiredState>,
+    next: &DesiredState,
+    leases: &[LeaseLine],
+    now: u64,
+) -> Vec<String> {
+    let Some(d) = &next.dhcp else {
+        return Vec::new();
+    };
+    let existing: BTreeSet<(String, Ipv4Addr)> = current
+        .and_then(|c| c.dhcp.as_ref())
+        .map(|c| c.reservations.iter().map(|r| (r.mac.clone(), r.ip)).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for r in &d.reservations {
+        if existing.contains(&(r.mac.clone(), r.ip)) {
+            continue;
+        }
+        let mac = normalize_mac(&r.mac).unwrap_or_else(|| r.mac.clone());
+        if let Some(l) = leases
+            .iter()
+            .find(|l| l.ip == r.ip && l.mac != mac && (l.expires == 0 || l.expires > now))
+        {
+            out.push(format!(
+                "dhcp reservation {} ({}): {} is leased to another client ({}); pick a free address or let that lease end first",
+                r.mac, r.ip, r.ip, l.mac
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -746,5 +861,106 @@ mod tests {
         );
         assert_eq!(dot_auth_name(Ipv4Addr::new(8, 8, 4, 4)), Some("dns.google"));
         assert_eq!(dot_auth_name(Ipv4Addr::new(9, 9, 9, 9)), None);
+    }
+
+    fn golden() -> DesiredState {
+        serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+    }
+
+    fn mapping(source: &str, protocol: Option<Protocol>, port: Option<u16>, static_port: bool) -> OutboundMapping {
+        OutboundMapping {
+            source: source.into(),
+            protocol,
+            source_port: port,
+            static_port,
+            description: None,
+        }
+    }
+
+    /// Review of #961, finding 2: a static-port mapping appended after a
+    /// broader masquerade mapping never matches (first rule wins).
+    #[test]
+    fn shadowed_static_port_mapping_is_refused() {
+        let mut s = golden();
+        assert!(!validate_state(&s).has_errors(), "{}", validate_state(&s).report());
+        s.nat.outbound_mappings.push(mapping("10.99.0.32/27", None, None, false));
+        s.nat.outbound_mappings.push(mapping("10.99.0.44/32", Some(Protocol::Udp), Some(51820), true));
+        let i = validate_state(&s);
+        assert!(
+            i.errors.iter().any(|e| e.contains("outbound mapping 10.99.0.44/32 udp:51820")
+                && e.contains("earlier mapping 10.99.0.32/27")),
+            "{}",
+            i.report()
+        );
+
+        // More specific first: both apply, nothing to report.
+        let n = s.nat.outbound_mappings.len();
+        s.nat.outbound_mappings.swap(n - 2, n - 1);
+        let i = validate_state(&s);
+        assert!(!i.errors.iter().any(|e| e.contains("outbound mapping")), "{}", i.report());
+
+        // Same static-port setting: redundant, only a warning.
+        let mut s = golden();
+        s.nat.outbound_mappings.push(mapping("10.99.0.150/32", Some(Protocol::Udp), Some(3074), true));
+        let i = validate_state(&s);
+        assert!(!i.has_errors(), "{}", i.report());
+        assert!(i.warnings.iter().any(|w| w.contains("10.99.0.150/32 udp:3074") && w.contains("no effect")));
+    }
+
+    #[test]
+    fn outbound_cover_rules() {
+        let any = mapping("10.99.0.0/24", None, None, false);
+        let tcp = mapping("10.99.0.0/24", Some(Protocol::Tcp), None, false);
+        let both = mapping("10.99.0.0/24", Some(Protocol::TcpUdp), None, false);
+        let udp_port = mapping("10.99.0.44/32", Some(Protocol::Udp), Some(500), true);
+        let host_any = mapping("10.99.0.44/32", None, None, true);
+        assert!(outbound_covers(&any, &udp_port));
+        assert!(outbound_covers(&both, &udp_port));
+        assert!(!outbound_covers(&tcp, &udp_port));
+        assert!(!outbound_covers(&tcp, &host_any));
+        assert!(!outbound_covers(&udp_port, &host_any));
+        assert!(outbound_covers(&host_any, &udp_port));
+        assert!(!outbound_covers(&mapping("10.99.0.0/28", None, None, false), &udp_port));
+        assert!(outbound_covers(&mapping("0.0.0.0/0", None, None, false), &udp_port));
+    }
+
+    /// Review of #961, finding 3: a reservation must not take an address
+    /// another client holds an active lease for.
+    #[test]
+    fn reservation_on_an_active_lease_of_another_client_is_refused() {
+        let current = golden();
+        let leases = parse_lease_file(
+            "2000 02:00:00:00:00:55 10.99.0.44 phone *\n\
+             500 02:00:00:00:00:66 10.99.0.45 old *\n\
+             0 02:00:00:00:00:77 10.99.0.46 forever *\n\
+             duid 00:01:00:01\n",
+        );
+        assert_eq!(leases.len(), 3);
+        let add = |ip: &str, mac: &str| {
+            let mut s = current.clone();
+            s.dhcp.as_mut().unwrap().reservations.push(Reservation {
+                mac: mac.into(),
+                ip: ip.parse().unwrap(),
+                hostname: None,
+                description: None,
+                default_lease_secs: None,
+                max_lease_secs: None,
+                from_overlay: false,
+            });
+            s
+        };
+        let now = 1000;
+        // Active lease of another MAC: refused.
+        let e = reservation_lease_conflicts(Some(&current), &add("10.99.0.44", "aa:bb:cc:00:09:01"), &leases, now);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("10.99.0.44 is leased to another client (02:00:00:00:00:55)"), "{e:?}");
+        // Infinite lease: refused.
+        assert_eq!(reservation_lease_conflicts(Some(&current), &add("10.99.0.46", "aa:bb:cc:00:09:01"), &leases, now).len(), 1);
+        // Expired lease, or the leaseholder itself: allowed.
+        assert!(reservation_lease_conflicts(Some(&current), &add("10.99.0.45", "aa:bb:cc:00:09:01"), &leases, now).is_empty());
+        assert!(reservation_lease_conflicts(Some(&current), &add("10.99.0.44", "02:00:00:00:00:55"), &leases, now).is_empty());
+        // Unchanged reservations are not re-checked.
+        let next = add("10.99.0.44", "aa:bb:cc:00:09:01");
+        assert!(reservation_lease_conflicts(Some(&next), &next, &leases, now).is_empty());
     }
 }

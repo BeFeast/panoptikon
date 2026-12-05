@@ -6,9 +6,10 @@
  * `@/components/gateway-ops/GatewayUi`; transport from `@/lib/gateway-ops`.
  */
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Search } from "lucide-react";
+import { Search, TriangleAlert } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useChange } from "@/components/changes";
 import { TabBar, useGatewayStatus } from "@/components/gateway-ops/GatewayUi";
@@ -36,6 +37,50 @@ export function useGateway<T>(path: string | null) {
     void mutate();
   }, [revision, mutate]);
   return r;
+}
+
+/**
+ * The baseline of a settings form: the values it was opened with. Edits are
+ * planned against it, so a change confirmed by someone else after the form
+ * loaded is refused by the edit's stale check instead of being reverted.
+ * When the Gateway's value moves, the baseline follows silently if the form
+ * is untouched (`load` refills it) or already shows the new value (our own
+ * change landed); otherwise `stale` is set and `reload()` drops the draft.
+ */
+export function useBaseline<T>(fresh: T, current: T, same: (a: T, b: T) => boolean, load: (fresh: T) => void) {
+  const [base, setBase] = useState(fresh);
+  const moved = !same(fresh, base);
+  const landed = moved && same(fresh, current);
+  const untouched = moved && same(current, base);
+  useEffect(() => {
+    // `load` is a fresh closure every render; the guards make this a no-op
+    // once the baseline caught up.
+    if (untouched) load(fresh);
+    if (landed || untouched) setBase(fresh);
+  }, [landed, untouched, fresh, load]);
+  return {
+    base,
+    stale: moved && !landed && !untouched,
+    reload: () => {
+      load(fresh);
+      setBase(fresh);
+    },
+  };
+}
+
+export const STALE_TEXT = "Changed on the Gateway since this form loaded. Reload the current values before applying.";
+
+/** The Gateway's value moved under an open form: reload, dropping the draft. */
+export function StaleNote({ onReload }: { onReload: () => void }) {
+  return (
+    <div role="alert" data-testid="stale-note" className="flex flex-wrap items-center gap-3 rounded-md border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-sm text-mesh-text">
+      <TriangleAlert className="h-4 w-4 shrink-0 text-status-warning" aria-hidden />
+      <span className="min-w-0 flex-1">{STALE_TEXT} Your unapplied edits are dropped.</span>
+      <Button type="button" size="sm" variant="outline" onClick={onReload}>
+        Reload current values
+      </Button>
+    </div>
+  );
 }
 
 /** Gateway status (header pill) plus the confirmed generation and the pending Gateway change. */

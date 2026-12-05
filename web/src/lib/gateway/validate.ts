@@ -8,6 +8,8 @@ import type {
   DnsZone,
   ForwardProtocol,
   HostOverride,
+  Lease,
+  OutboundMapping,
   PortForward,
   Reservation,
 } from "./types";
@@ -291,4 +293,26 @@ export function validateDomainOverride(
     if (bad.length) e.servers = `Use ip or ip:port: ${bad.join(", ")}`;
   }
   return e;
+}
+
+/**
+ * Every packet `b` matches is matched by `a` (source CIDR, protocol, source
+ * port). Mirrors the Gateway check: outbound mappings are evaluated in list
+ * order and the first match wins, so a covered mapping never applies.
+ */
+export function outboundCovers(a: OutboundMapping, b: OutboundMapping): boolean {
+  const [aIp, aPrefix] = a.source.split("/");
+  const [bIp, bPrefix] = b.source.split("/");
+  const ap = Number(aPrefix);
+  const bp = Number(bPrefix);
+  if (!isIPv4(aIp ?? "") || !isIPv4(bIp ?? "") || !Number.isInteger(ap) || !Number.isInteger(bp)) return false;
+  const source = ap <= bp && inSubnet(bIp, aIp, ap);
+  const protocol = !a.protocol || (!!b.protocol && (a.protocol === b.protocol || a.protocol === "tcp/udp"));
+  const port = !a.source_port || a.source_port === b.source_port;
+  return source && protocol && port;
+}
+
+/** A lease that has not ended (`expires` 0 = never), at `now` in seconds. */
+export function leaseActive(l: Pick<Lease, "expires">, now = Date.now() / 1000): boolean {
+  return l.expires === 0 || l.expires > now;
 }

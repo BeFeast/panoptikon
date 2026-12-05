@@ -12,7 +12,7 @@ import { Field, GatewayChangeForm, Segmented, type LocalCheck } from "./GatewayC
 import { forwardEdit, outboundEdit, outboundId } from "@/lib/gateway/edits";
 import { gwPaths } from "@/lib/gateway/labels";
 import type { DesiredState, ForwardProtocol, OutboundMapping, PortForward, Reservation } from "@/lib/gateway/types";
-import { forwardId, inSubnet, ipToInt, isIPv4, validatePortForward } from "@/lib/gateway/validate";
+import { forwardId, inSubnet, ipToInt, isIPv4, outboundCovers, validatePortForward } from "@/lib/gateway/validate";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
 const PROTOCOLS: { value: ForwardProtocol; label: string }[] = [
@@ -160,10 +160,21 @@ export function OutboundForm() {
     description: d.description.trim() || null,
   };
   const dup = outbound?.mappings.some((m) => outboundId(m) === outboundId(value));
+  // New mappings go last and the first matching mapping wins: one covered by
+  // an existing mapping never applies (the Gateway refuses it as well).
+  const cover = !dup && sourceOk ? outbound?.mappings.find((m) => outboundCovers(m, value)) : undefined;
   const checks: LocalCheck[] = [
     { key: "source", title: "Source", state: !d.source ? "idle" : sourceOk ? "ok" : "bad", detail: sourceOk ? `${source} inside the LAN` : "An address or CIDR inside the LAN." },
     { key: "port", title: "Source port", state: portOk ? "ok" : "bad", detail: portOk ? (port ? `${port} keeps its port on the way out` : "every port of this source keeps its number") : "Port 1–65535." },
     { key: "duplicate", title: "Duplicate", state: dup ? "bad" : "ok", detail: dup ? "This mapping already exists." : "no other mapping for this source" },
+    {
+      key: "shadow",
+      title: "Earlier mappings",
+      state: cover ? "bad" : "ok",
+      detail: cover
+        ? `${outboundId(cover)}${cover.static_port ? " (static port)" : " (randomized ports)"} matches all of this traffic first, so this mapping would never apply. Narrow or remove that mapping first.`
+        : "no earlier mapping matches this traffic first",
+    },
     ...(outbound?.outbound_mode === "automatic" ? [{ key: "mode", title: "Outbound mode", state: "warn" as const, detail: "Switches from automatic to hybrid: automatic NAT stays for everything else." }] : []),
   ];
   const bad = checks.find((c) => c.state === "bad");
@@ -186,7 +197,12 @@ export function OutboundForm() {
       emptyDiff="Enter a source."
       onApplied={setOwn}
     >
-      <Field id="ob-source" label="Source (LAN address or CIDR)" help="Outgoing traffic from here keeps its source port (games, VoIP, WireGuard behind NAT).">
+      <Field
+        id="ob-source"
+        label="Source (LAN address or CIDR)"
+        help="Outgoing traffic from here keeps its source port (games, VoIP, WireGuard behind NAT)."
+        error={cover ? `Already covered by ${outboundId(cover)}: mappings apply in order and the first match wins.` : null}
+      >
         <Input id="ob-source" className="font-mono" value={d.source} onChange={(e) => set("source", e.target.value)} placeholder={lan?.address ?? ""} />
       </Field>
       <div className="space-y-1.5">

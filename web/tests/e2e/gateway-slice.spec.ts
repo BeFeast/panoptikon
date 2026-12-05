@@ -80,6 +80,68 @@ async function checkAndApply(page: Page, expectDiff?: string) {
   await expect(banner(page)).toHaveAttribute("data-state", "pending");
 }
 
+type RawState = Record<string, any>;
+
+/**
+ * Another operator's change, straight through the Controller API: read the
+ * desired state, edit it, submit with If-Match, wait for the confirm window
+ * and confirm. Used to move the Gateway under an open form.
+ */
+async function concurrentChange(page: Page, edit: (state: RawState) => void) {
+  const read = await page.request.get("/api/v1/gateway/desired-state");
+  expect(read.ok(), await read.text()).toBeTruthy();
+  const state = (await read.json()) as RawState;
+  edit(state);
+  const submit = await page.request.post("/api/v1/gateway/changes", {
+    headers: { "Idempotency-Key": randomUUID(), "If-Match": read.headers()["etag"], "Content-Type": "application/json" },
+    data: { operation: "apply_desired_state", state, confirm_timeout_seconds: 300 },
+  });
+  expect(submit.ok(), await submit.text()).toBeTruthy();
+  const id = ((await submit.json()) as { id: string }).id;
+  const path = `/api/v1/gateway/changes/${encodeURIComponent(id)}`;
+  await expect
+    .poll(
+      async () => {
+        const status = ((await (await page.request.get(path)).json()) as { status: string }).status;
+        if (status === "pending") {
+          await page.request.post(`${path}/confirm`, { headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" } });
+        }
+        return status;
+      },
+      { timeout: 30_000, intervals: [500, 1000] },
+    )
+    .toBe("confirmed");
+}
+
+/** Dry run of an edited desired state on the Gateway (nothing is applied). */
+async function dryRun(page: Page, edit: (state: RawState) => void): Promise<{ valid: boolean; errors: string[] }> {
+  const read = await page.request.get("/api/v1/gateway/desired-state");
+  const state = (await read.json()) as RawState;
+  edit(state);
+  const r = await page.request.post("/api/v1/gateway/dry-run", { data: state, headers: { "Content-Type": "application/json" } });
+  expect(r.ok(), await r.text()).toBeTruthy();
+  return r.json();
+}
+
+/** SWR refetches on window focus; the change banner refetches on its own poll. */
+async function refocus(page: Page) {
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+/** The form shows the stale state: Check and Apply are blocked, nothing is planned. */
+async function expectStale(page: Page) {
+  await expect(async () => {
+    await refocus(page);
+    await expect(page.getByTestId("stale-note")).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(page.getByTestId("apply-hint")).toContainText("Changed on the Gateway");
+  await expect(page.getByRole("button", { name: "Check", exact: true }).last()).toBeDisabled();
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+}
+
 async function confirm(page: Page) {
   const button = banner(page).getByRole("button", { name: "Confirm", exact: true });
   await expect(button).toBeEnabled({ timeout: 30_000 });
@@ -189,6 +251,22 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await expect(lease).toContainText("e2e-phone");
   await shoot(page, info, "dhcp-leases");
 
+  // Review of #961, finding 3: another client's active lease blocks the address.
+  await page.goto("/gateway/dhcp/new/");
+  await page.locator("#res-mac").fill("02:00:00:00:00:77");
+  await page.locator("#res-ip").fill("10.99.0.155");
+  await expect(page.getByTestId("res-ip-error")).toContainText("10.99.0.155 is leased to e2e-phone");
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Check", exact: true }).last()).toBeDisabled();
+  await shoot(page, info, "dhcp-lease-conflict");
+  // The Gateway refuses it as well, whatever the client sends.
+  const refused = await dryRun(page, (s) =>
+    s.dhcp.reservations.push({ mac: "02:00:00:00:00:77", ip: "10.99.0.155", hostname: null, description: null, default_lease_secs: null, max_lease_secs: null }),
+  );
+  expect(refused.valid).toBe(false);
+  expect(refused.errors.join(" ")).toContain("10.99.0.155 is leased to another client (02:00:00:00:00:55)");
+  await page.goto("/gateway/dhcp/");
+
   await lease.getByRole("link", { name: "Reserve 10.99.0.155" }).click();
   await expect(page.getByRole("heading", { name: "Add reservation" })).toBeVisible();
   await expect(page.locator("#res-mac")).toHaveValue("02:00:00:00:00:55");
@@ -264,6 +342,20 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
   await expect(page.getByTestId("forward-row-tcp-443")).toBeVisible();
   await expect(page.getByTestId("forward-row-udp-55123")).toHaveCount(0);
 
+  // Review of #961, finding 2: a mapping covered by an earlier one never applies.
+  await page.goto("/gateway/port-forwards/new/?type=outbound");
+  await page.locator("#ob-source").fill("10.99.0.150");
+  await page.locator("#ob-port").fill("3074");
+  await expect(page.getByTestId("ob-source-error")).toContainText("Already covered by 10.99.0.150/32");
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+  await shoot(page, info, "outbound-shadowed");
+  const shadowed = await dryRun(page, (s) => {
+    s.nat.outbound_mappings.push({ source: "10.99.0.32/27", protocol: null, static_port: false, description: "broad" });
+    s.nat.outbound_mappings.push({ source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "shadowed" });
+  });
+  expect(shadowed.valid).toBe(false);
+  expect(shadowed.errors.join(" ")).toContain("outbound mapping 10.99.0.44/32 udp:51820: the earlier mapping 10.99.0.32/27");
+
   // Outbound NAT: a static-port mapping.
   await page.goto("/gateway/port-forwards/new/?type=outbound");
   await page.locator("#ob-source").fill("10.99.0.44");
@@ -281,4 +373,72 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
   await confirm(page);
   await page.reload();
   await expect(mapping).toHaveCount(0);
+});
+
+test("Gateway resolver settings: a concurrent change is never reverted; Apply, Confirm, reload", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/dns/?tab=resolver");
+  const upstream = page.locator("#upstream-servers");
+  const dnssec = page.locator("#dns-dnssec");
+  await expect(upstream).toHaveValue("1.1.1.1, 1.0.0.1");
+  await expect(dnssec).toHaveAttribute("aria-checked", "true");
+
+  // Operator A turns DNSSEC off; meanwhile operator B changes the upstream servers.
+  await dnssec.click();
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+  await concurrentChange(page, (s) => (s.dns.upstream_servers = ["8.8.8.8", "8.8.4.4"]));
+  await expectStale(page);
+  await shoot(page, info, "dns-resolver-stale");
+
+  // Reload: B's servers, A's draft dropped; A redoes the edit on top of them.
+  await page.getByTestId("stale-note").getByRole("button", { name: "Reload current values" }).click();
+  await expect(page.getByTestId("stale-note")).toHaveCount(0);
+  await expect(upstream).toHaveValue("8.8.8.8, 8.8.4.4");
+  await expect(dnssec).toHaveAttribute("aria-checked", "true");
+  await dnssec.click();
+  await expect(page.getByTestId("what-changes")).not.toContainText("upstream_servers");
+  await checkAndApply(page);
+  await confirm(page);
+  await expect(page.getByTestId("stale-note")).toHaveCount(0);
+
+  // Save → reload roundtrip: both changes are there.
+  await page.reload();
+  await expect(upstream).toHaveValue("8.8.8.8, 8.8.4.4");
+  await expect(dnssec).toHaveAttribute("aria-checked", "false");
+
+  await concurrentChange(page, (s) => {
+    s.dns.upstream_servers = ["1.1.1.1", "1.0.0.1"];
+    s.dns.dnssec = true;
+  });
+});
+
+test("Gateway DHCP scope: a concurrent change is never reverted; Apply, Confirm, reload", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/gateway/dhcp/?tab=scope");
+  const lease = page.locator("#scope-lease");
+  const maxLease = page.locator("#scope-max-lease");
+  await expect(lease).toHaveValue("7200");
+  await expect(maxLease).toHaveValue("86400");
+
+  await lease.fill("3600");
+  await concurrentChange(page, (s) => (s.dhcp.max_lease_secs = 43200));
+  await expectStale(page);
+  await shoot(page, info, "dhcp-scope-stale");
+
+  await page.getByTestId("stale-note").getByRole("button", { name: "Reload current values" }).click();
+  await expect(maxLease).toHaveValue("43200");
+  await expect(lease).toHaveValue("7200");
+  await lease.fill("3600");
+  await expect(page.getByTestId("what-changes")).not.toContainText("max_lease_secs");
+  await checkAndApply(page);
+  await confirm(page);
+
+  await page.reload();
+  await expect(lease).toHaveValue("3600");
+  await expect(maxLease).toHaveValue("43200");
+
+  await concurrentChange(page, (s) => {
+    s.dhcp.default_lease_secs = 7200;
+    s.dhcp.max_lease_secs = 86400;
+  });
 });

@@ -11,7 +11,7 @@ import { Field, GatewayChangeForm, type LocalCheck } from "./GatewayChangeForm";
 import { reservationEdit } from "@/lib/gateway/edits";
 import { gwPaths, reservationHref } from "@/lib/gateway/labels";
 import type { DesiredState, DhcpScope, Lease, Reservation } from "@/lib/gateway/types";
-import { isMac, normalizeMac, validateReservation } from "@/lib/gateway/validate";
+import { isMac, leaseActive, normalizeMac, validateReservation } from "@/lib/gateway/validate";
 
 interface Draft {
   mac: string;
@@ -42,7 +42,12 @@ export function ReservationForm({ original, prefill }: { original: Reservation |
     description: d.description.trim() || null,
   };
   const { errors, warnings } = validateReservation(value, reservations, original ? original.mac : null, lan, scope);
-  const lease = leases.find((l) => l.ip === value.ip && normalizeMac(l.mac) !== normalizeMac(value.mac));
+  // An active lease of another client on this address: dnsmasq would hand
+  // one address to two clients. Blocked for a new or moved reservation (the
+  // Gateway refuses it too); an unchanged address only shows the lease.
+  const lease = leases.find((l) => l.ip === value.ip && normalizeMac(l.mac) !== normalizeMac(value.mac) && leaseActive(l));
+  const moved = !original || original.ip !== value.ip || normalizeMac(original.mac) !== normalizeMac(value.mac);
+  const leaseError = lease && moved ? `${lease.ip} is leased to ${lease.hostname || lease.mac}${lease.online ? " (online)" : ""}. Pick a free address, or reserve it after that lease ends.` : null;
   const ownLease = leases.find((l) => normalizeMac(l.mac) === normalizeMac(value.mac));
 
   const checks: LocalCheck[] = [
@@ -58,8 +63,8 @@ export function ReservationForm({ original, prefill }: { original: Reservation |
     checks.push({
       key: "conflict",
       title: "Address in use",
-      state: "warn",
-      detail: `${lease.ip} is leased to ${lease.hostname || lease.mac}${lease.online ? " (online)" : ""}. It moves after its lease ends or the client renews.`,
+      state: leaseError ? "bad" : "warn",
+      detail: leaseError ?? `${lease.ip} is leased to ${lease.hostname || lease.mac}${lease.online ? " (online)" : ""}.`,
     });
   }
   if (errors.hostname) checks.push({ key: "hostname", title: "Hostname", state: "bad", detail: errors.hostname });
@@ -93,7 +98,7 @@ export function ReservationForm({ original, prefill }: { original: Reservation |
       <Field
         id="res-ip"
         label="IP address"
-        error={d.ip ? errors.ip : null}
+        error={d.ip ? (errors.ip ?? leaseError) : null}
         warning={warnings.ip}
         help={scope ? `Dynamic pool ${scope.range_start}–${scope.range_end}; pick an address outside it.` : undefined}
       >

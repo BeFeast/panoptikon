@@ -174,8 +174,20 @@ export const DNS_SETTING_KEYS: (keyof DnsSettings)[] = [
   "register_system_host",
 ];
 
+const pickDns = (s: DnsSettings) => Object.fromEntries(DNS_SETTING_KEYS.map((k) => [k, s[k]]));
+
+/** Same resolver settings (the keys the Resolver tab edits). */
+export function sameDnsSettings(a: DnsSettings, b: DnsSettings): boolean {
+  return canonical(pickDns(a)) === canonical(pickDns(b));
+}
+
+/**
+ * `original` is the baseline the form was opened with, not the latest
+ * fetch: the stale check then refuses a change confirmed meanwhile instead
+ * of silently reverting it.
+ */
 export function dnsSettingsEdit(original: DnsSettings, value: DnsSettings): GatewayEdit {
-  const pick = (s: DnsSettings) => Object.fromEntries(DNS_SETTING_KEYS.map((k) => [k, s[k]]));
+  const pick = pickDns;
   return {
     title: "Resolver settings changed",
     target: "Resolver",
@@ -214,8 +226,16 @@ export function reservationEdit(action: Action, original?: Reservation, value?: 
 
 export const SCOPE_KEYS: (keyof DhcpScope)[] = ["range_start", "range_end", "default_lease_secs", "max_lease_secs", "gateway", "dns_servers", "domain"];
 
+const pickScope = (s: DhcpScope) => Object.fromEntries(SCOPE_KEYS.map((k) => [k, s[k] ?? null]));
+
+/** Same DHCP pool and options. */
+export function sameScope(a: DhcpScope, b: DhcpScope): boolean {
+  return canonical(pickScope(a)) === canonical(pickScope(b));
+}
+
+/** `original` is the form's baseline (see `dnsSettingsEdit`). */
 export function scopeEdit(original: DhcpScope, value: DhcpScope): GatewayEdit {
-  const pick = (s: DhcpScope) => Object.fromEntries(SCOPE_KEYS.map((k) => [k, s[k] ?? null]));
+  const pick = pickScope;
   return {
     title: `DHCP scope changed: ${value.range_start}–${value.range_end}`,
     target: "DHCP scope",

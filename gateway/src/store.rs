@@ -1119,6 +1119,18 @@ impl Store {
         lan_verdict(self.host_addrs(), s)
     }
 
+    /// New or moved DHCP reservations that take an address with an active
+    /// lease of another client (dnsmasq lease file on this root; a missing
+    /// file means no leases).
+    pub fn lease_conflicts(&self, current: Option<&DesiredState>, next: &DesiredState) -> Vec<String> {
+        let text = std::fs::read_to_string(
+            self.root
+                .join(render::DNSMASQ_LEASES.trim_start_matches('/')),
+        )
+        .unwrap_or_default();
+        check::reservation_lease_conflicts(current, next, &check::parse_lease_file(&text), now())
+    }
+
     /// Validate and render `state` and compare with the current state and
     /// the installed files. Nothing is written.
     pub fn dry_run(&self, mut state: DesiredState, enforce_protected: bool) -> Result<DryRun> {
@@ -1129,6 +1141,9 @@ impl Store {
         }
         let mut issues = check::validate_state(&state);
         if let Some(e) = self.lan_check(&state) {
+            issues.error(e);
+        }
+        for e in self.lease_conflicts(current.as_ref().map(|(_, c)| c), &state) {
             issues.error(e);
         }
         let protected_fields = match (&current, enforce_protected) {
@@ -1270,6 +1285,9 @@ impl Store {
         }
         let mut issues = check::validate_state(&state);
         if let Some(e) = self.lan_check(&state) {
+            issues.error(e);
+        }
+        for e in self.lease_conflicts(current.as_ref().map(|(_, c)| c), &state) {
             issues.error(e);
         }
         if issues.has_errors() {

@@ -11,10 +11,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { PageTransition } from "@/components/PageTransition";
 import { useChange } from "@/components/changes";
 import { GatewayHeader, GwCard, Kpi, Pill } from "@/components/gateway-ops/GatewayUi";
-import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
+import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, SkeletonRows, STALE_TEXT, StaleNote, TableShell, Th, useBaseline, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
 import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
-import { DNS_SETTING_KEYS, dnsSettingsEdit } from "@/lib/gateway/edits";
+import { dnsSettingsEdit, sameDnsSettings } from "@/lib/gateway/edits";
 import type { DnsSettings, DnsZone, DomainOverride, HostOverride, Reservation } from "@/lib/gateway/types";
 import { hostFqdn, isIPv4, redirectParent, resolveName, splitList } from "@/lib/gateway/validate";
 import { KIND_HELP, KIND_LABEL, KIND_TONE, gwPaths, recordHref } from "@/lib/gateway/labels";
@@ -344,9 +344,21 @@ function ResolverTab({ settings }: { settings: DnsSettings }) {
   const upstream = splitList(servers);
   const bad = upstream.filter((s) => !isIPv4(s));
   const value: DnsSettings = { ...draft, upstream_servers: upstream };
-  const changed = DNS_SETTING_KEYS.some((k) => JSON.stringify(value[k]) !== JSON.stringify(settings[k]));
-  const incomplete = !upstream.length ? "Enter at least one upstream server." : bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : !changed ? "No changes." : null;
-  const edit = incomplete ? null : dnsSettingsEdit(settings, value);
+  const baseline = useBaseline(settings, value, sameDnsSettings, (fresh) => {
+    setDraft(fresh);
+    setServers(fresh.upstream_servers.join(", "));
+  });
+  const changed = !sameDnsSettings(value, baseline.base);
+  const incomplete = baseline.stale
+    ? STALE_TEXT
+    : !upstream.length
+      ? "Enter at least one upstream server."
+      : bad.length
+        ? `Not an IPv4 address: ${bad.join(", ")}`
+        : !changed
+          ? "No changes."
+          : null;
+  const edit = incomplete ? null : dnsSettingsEdit(baseline.base, value);
   const checks: LocalCheck[] = [
     { key: "upstream", title: "Upstream servers", state: bad.length || !upstream.length ? "bad" : "ok", detail: bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : `${upstream.length} servers` },
     ...(!value.forward_tls_upstream ? [{ key: "plain", title: "Plain DNS upstream", state: "warn" as const, detail: "Queries to the upstream servers are not encrypted." }] : []),
@@ -354,6 +366,7 @@ function ResolverTab({ settings }: { settings: DnsSettings }) {
   ];
   return (
     <GatewayChangeForm formTitle="Resolver settings" formHint="Unbound on the Gateway" checks={checks} edit={edit} incomplete={incomplete} diffHint="Unbound" emptyDiff="Change a setting to see the diff.">
+      {baseline.stale && <StaleNote onReload={baseline.reload} />}
       <Field id="upstream-servers" label="Upstream servers" help="Comma separated IPv4 addresses, tried in order." error={bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : null}>
         <Input id="upstream-servers" className="font-mono" value={servers} onChange={(e) => setServers(e.target.value)} />
       </Field>

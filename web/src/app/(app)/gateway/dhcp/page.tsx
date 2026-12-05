@@ -9,9 +9,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { useChange } from "@/components/changes";
 import { GatewayHeader, Kpi, Pill } from "@/components/gateway-ops/GatewayUi";
-import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
+import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, SkeletonRows, STALE_TEXT, StaleNote, TableShell, Th, useBaseline, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
 import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
-import { SCOPE_KEYS, scopeEdit } from "@/lib/gateway/edits";
+import { sameScope, scopeEdit } from "@/lib/gateway/edits";
 import { gwPaths, leaseLeft, reservationHref } from "@/lib/gateway/labels";
 import type { DesiredState, DhcpScope, Lease, Reservation } from "@/lib/gateway/types";
 import { inRange, inSubnet, ipToInt, isDomainName, isIPv4, normalizeMac, splitList } from "@/lib/gateway/validate";
@@ -253,17 +253,19 @@ function ReservationsTab({ reservations, error, leases, inPool }: { reservations
   );
 }
 
+const scopeDraft = (scope: DhcpScope) => ({
+  range_start: scope.range_start,
+  range_end: scope.range_end,
+  default_lease_secs: String(scope.default_lease_secs),
+  max_lease_secs: scope.max_lease_secs ? String(scope.max_lease_secs) : "",
+  gateway: scope.gateway,
+  dns_servers: scope.dns_servers.join(", "),
+  domain: scope.domain,
+});
+
 function ScopeTab({ scope, reservations }: { scope: DhcpScope; reservations: Reservation[] }) {
   const lan = useGateway<DesiredState>(gwPaths.desiredState).data?.lan ?? null;
-  const [d, setD] = useState({
-    range_start: scope.range_start,
-    range_end: scope.range_end,
-    default_lease_secs: String(scope.default_lease_secs),
-    max_lease_secs: scope.max_lease_secs ? String(scope.max_lease_secs) : "",
-    gateway: scope.gateway,
-    dns_servers: scope.dns_servers.join(", "),
-    domain: scope.domain,
-  });
+  const [d, setD] = useState(() => scopeDraft(scope));
   const set = (k: keyof typeof d, v: string) => setD((x) => ({ ...x, [k]: v }));
   const dns = splitList(d.dns_servers);
   const value: DhcpScope = {
@@ -287,13 +289,15 @@ function ScopeTab({ scope, reservations }: { scope: DhcpScope; reservations: Res
     { key: "dns", title: "DNS servers", state: dns.length && dns.every(isIPv4) ? "ok" : "bad", detail: dns.length && dns.every(isIPv4) ? dns.join(", ") : "Comma separated IPv4 addresses." },
     { key: "domain", title: "Domain", state: !value.domain || isDomainName(value.domain) ? "ok" : "bad", detail: value.domain || "none" },
   ];
+  const baseline = useBaseline(scope, value, sameScope, (fresh) => setD(scopeDraft(fresh)));
   const bad = checks.find((c) => c.state === "bad");
-  const changed = SCOPE_KEYS.some((k) => JSON.stringify(value[k] ?? null) !== JSON.stringify(scope[k] ?? null));
-  const incomplete = bad ? `${bad.title}: ${bad.detail}` : !changed ? "No changes." : null;
-  const edit = incomplete ? null : scopeEdit(scope, value);
+  const changed = !sameScope(value, baseline.base);
+  const incomplete = baseline.stale ? STALE_TEXT : bad ? `${bad.title}: ${bad.detail}` : !changed ? "No changes." : null;
+  const edit = incomplete ? null : scopeEdit(baseline.base, value);
 
   return (
     <GatewayChangeForm formTitle="Scope" formHint="pool and options for the LAN" checks={checks} edit={edit} incomplete={incomplete} diffHint="dnsmasq" emptyDiff="Change a field to see the diff.">
+      {baseline.stale && <StaleNote onReload={baseline.reload} />}
       <div className="grid gap-4 sm:grid-cols-2">
         <Field id="scope-start" label="Pool start">
           <Input id="scope-start" className="font-mono" value={d.range_start} onChange={(e) => set("range_start", e.target.value)} />
