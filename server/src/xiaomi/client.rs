@@ -712,6 +712,12 @@ impl XiaomiClient {
             self.set_path_rejects_tokens(api_path, false);
             return Ok(v);
         }
+        // Under `without_login` a rejection leaves the shared session alone:
+        // the endpoint may refuse sessions as such, and dropping the token
+        // here would make the next ordinary read spend a login.
+        if SESSION_ONLY.try_with(|_| ()).is_ok() {
+            return Err(anyhow::Error::new(NoSession));
+        }
 
         // The token was rejected (expiry, router reboot, session purge, or an
         // endpoint that refuses sessions as such). Only one caller at a time
@@ -1096,6 +1102,33 @@ mod tests {
         }
 
         assert_eq!(mock.logins(), 2);
+    }
+
+    /// Gate re-review #2: under `without_login` a rejected token (the
+    /// endpoint answers 401/403) neither logs in nor drops the shared
+    /// session, so the next ordinary read reuses it without a login.
+    #[tokio::test]
+    async fn session_only_rejection_keeps_the_shared_session() {
+        let mock = MockMiwifi::start().await;
+        let client = XiaomiClients::new().client_for(&mock.addr, "pw", None);
+        client.device_list().await.expect("first call");
+        mock.reject_path("xqnetwork/wifi_connect_devices");
+
+        let err = without_login(client.wifi_devices()).await.unwrap_err();
+        assert!(err.downcast_ref::<NoSession>().is_some(), "{err:#}");
+        assert!(client.has_fresh_session().await, "session kept");
+        client.device_list().await.expect("ordinary read");
+        assert_eq!(mock.login_attempts(), 1, "no login spent");
+    }
+
+    /// Under `without_login` a missing session fails without a login POST.
+    #[tokio::test]
+    async fn session_only_without_a_session_does_not_log_in() {
+        let mock = MockMiwifi::start().await;
+        let client = XiaomiClients::new().client_for(&mock.addr, "pw", None);
+        let err = without_login(client.wifi_devices()).await.unwrap_err();
+        assert!(err.downcast_ref::<NoSession>().is_some(), "{err:#}");
+        assert_eq!(mock.login_attempts(), 0);
     }
 
     #[tokio::test]

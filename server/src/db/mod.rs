@@ -934,15 +934,12 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     apply_versioned(pool, 39, CATALOG_INTEGRITY_MIGRATION).await?;
     apply_versioned(pool, 40, MESH_NODE_LABELS_MIGRATION).await?;
     apply_versioned(pool, 41, CHANGE_RESTORE_RETRY_MIGRATION).await?;
-    // 043 also re-runs 039 (idempotent): databases of an earlier draft of
-    // this branch recorded version 39 for another migration and never ran
-    // the catalog MAC normalisation or created idx_alerts_open_groups.
-    apply_versioned(
-        pool,
-        43,
-        &format!("{MESH_LOGIN_RESERVATIONS_MIGRATION}\n;\n{CATALOG_INTEGRITY_MIGRATION}"),
-    )
-    .await?;
+    apply_versioned(pool, 43, MESH_LOGIN_RESERVATIONS_MIGRATION).await?;
+    // Migration 044 re-runs 039 (idempotent): databases of an earlier draft
+    // of the mesh branch recorded version 39 (and possibly an early 043) for
+    // other migrations and never ran the catalog MAC normalisation or created
+    // idx_alerts_open_groups.
+    apply_versioned(pool, 44, CATALOG_INTEGRITY_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
@@ -1128,14 +1125,15 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Gate review #5: a draft database that recorded version 39 for another
-    /// migration (so the catalog migration never ran) converges at 043: the
-    /// alerts index exists and legacy MACs are normalised.
+    /// Gate review #5: a draft database that recorded version 39 (and an
+    /// early 043) for other migrations, so the catalog migration never ran,
+    /// converges at 044: the alerts index exists and legacy MACs are
+    /// normalised.
     #[tokio::test]
-    async fn test_draft_039_database_converges_at_043() {
+    async fn test_draft_039_database_converges_at_044() {
         let pool = init(":memory:").await.unwrap();
-        // Draft state: 39 recorded, its index and MAC normalisation missing,
-        // 043 not applied yet.
+        // Draft state: 39 and an early 043 recorded, the index and MAC
+        // normalisation missing, 044 not applied yet.
         sqlx::query("DROP INDEX idx_alerts_open_groups")
             .execute(&pool)
             .await
@@ -1147,16 +1145,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("DELETE FROM _migrations WHERE version = 43")
+        sqlx::query("DELETE FROM _migrations WHERE version = 44")
             .execute(&pool)
             .await
             .unwrap();
         let recorded_39: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM _migrations WHERE version = 39")
+            sqlx::query_scalar("SELECT COUNT(*) FROM _migrations WHERE version IN (39, 43)")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(recorded_39, 1);
+        assert_eq!(recorded_39, 2);
 
         run_migrations(&pool).await.unwrap();
         let index: i64 = sqlx::query_scalar(

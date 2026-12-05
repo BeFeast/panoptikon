@@ -148,28 +148,7 @@ async fn live_identity(
         );
     };
     if !is_primary {
-        let Some(neighbour) = neighbour_mac.and_then(normalize_mac) else {
-            return Err("node identity check failed: no MAC address recorded for this node".into());
-        };
-        // Makes the node answer, which refreshes its neighbour entry.
-        let _ = client.init_info_no_auth().await;
-        match manager
-            .mac_lookup
-            .mac_of(ip)
-            .and_then(|m| normalize_mac(&m))
-        {
-            Some(mac) if mac == neighbour => {}
-            Some(mac) => {
-                return Err(format!(
-                    "node identity check failed: {ip} answers with MAC {mac}, expected {neighbour}"
-                ))
-            }
-            None => {
-                return Err(format!(
-                "node identity check failed: the MAC address of {ip} is not in the neighbour table"
-            ))
-            }
-        }
+        neighbour_identity(manager, client, ip, neighbour_mac).await?;
     }
     let live = match client.system_status().await {
         Ok(st) => st
@@ -191,6 +170,59 @@ async fn live_identity(
             "node identity check failed: the node on {ip} did not report its MAC"
         )),
     }
+}
+
+/// Unauthenticated identity check of a satellite: the device answering on
+/// `ip` must have the neighbour MAC recorded for the node. No session token
+/// is sent.
+async fn neighbour_identity(
+    manager: &MeshManager,
+    client: &XiaomiClient,
+    ip: &str,
+    neighbour_mac: Option<&str>,
+) -> Result<(), String> {
+    let Some(neighbour) = neighbour_mac.and_then(normalize_mac) else {
+        return Err("node identity check failed: no MAC address recorded for this node".into());
+    };
+    // Makes the node answer, which refreshes its neighbour entry.
+    let _ = client.init_info_no_auth().await;
+    match manager
+        .mac_lookup
+        .mac_of(ip)
+        .and_then(|m| normalize_mac(&m))
+    {
+        Some(mac) if mac == neighbour => Ok(()),
+        Some(mac) => Err(format!(
+            "node identity check failed: {ip} answers with MAC {mac}, expected {neighbour}"
+        )),
+        None => Err(format!(
+            "node identity check failed: the MAC address of {ip} is not in the neighbour table"
+        )),
+    }
+}
+
+/// Identity check before a read reuses the poller's session token (which
+/// travels in the URL): the primary must still be the configured primary,
+/// and a satellite's address must still answer with the MAC of the last
+/// poll. Unauthenticated only, so a moved address never sees the token.
+pub(crate) async fn read_identity(
+    manager: &MeshManager,
+    cfg: &MeshConfig,
+    client: &XiaomiClient,
+    ip: &str,
+    is_primary: bool,
+    neighbour_mac: Option<&str>,
+) -> Result<(), String> {
+    if is_primary {
+        if cfg.primary_ip != ip {
+            return Err("node identity check failed: the primary node address changed".into());
+        }
+        return Ok(());
+    }
+    if cfg.primary_ip == ip {
+        return Err("node identity check failed: the node is now the primary".into());
+    }
+    neighbour_identity(manager, client, ip, neighbour_mac).await
 }
 
 /// Validate the snapshot used for admission against the current configuration.
@@ -4221,6 +4253,37 @@ mod tests {
             body(crate::api::mesh_manage::read_clients(&fresh, m.primary.addr.clone()).await).await;
         assert_eq!(v["available"], false, "{v}");
         assert_eq!(m.primary.login_attempts(), 1, "no login for clients");
+    }
+
+    /// Gate re-review #1: when a satellite's address now answers with
+    /// another MAC, "Load clients" sends no request with the poll's token
+    /// and reports why the list is unavailable.
+    #[tokio::test]
+    async fn mesh_clients_refuse_a_moved_satellite_address() {
+        let m = mesh(false).await;
+        poll(&m).await;
+        let state = app_state(&m);
+        m.macs.set(&m.sat_a.addr, "02:00:00:00:00:99");
+        let authed = m.sat_a.authed_calls();
+        let r = crate::api::mesh_manage::read_clients(&state, m.sat_a.addr.clone()).await;
+        assert_eq!(r.status(), axum::http::StatusCode::OK);
+        let b = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["available"], false, "{v}");
+        assert!(v["note"].as_str().unwrap_or("").contains("identity"), "{v}");
+        assert_eq!(m.sat_a.authed_calls(), authed, "no request with the token");
+        assert_eq!(m.sat_a.login_attempts(), 1);
+        // The address answers with the polled MAC again: the read goes out.
+        m.macs.set(&m.sat_a.addr, "02:00:00:00:00:02");
+        let r = crate::api::mesh_manage::read_clients(&state, m.sat_a.addr.clone()).await;
+        let b = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["available"], true, "{v}");
+        assert_eq!(m.sat_a.login_attempts(), 1);
     }
 
     /// Gate review #3: saving the Xiaomi settings form with the same

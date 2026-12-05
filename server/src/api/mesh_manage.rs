@@ -688,17 +688,15 @@ pub(crate) async fn read_clients(state: &AppState, ip: String) -> Response {
             .into_response();
         }
     }
-    let known = state
+    let node = state
         .mesh_manager
         .snapshot()
-        .and_then(|s| s.node(&ip).map(|n| n.api_ok && !n.ignored));
-    match known {
-        None => return AppError::NotFound.into_response(),
-        Some(false) => {
-            return AppError::Conflict("The node did not answer the last poll.".into())
-                .into_response()
-        }
-        Some(true) => {}
+        .and_then(|s| s.node(&ip).cloned());
+    let Some(node) = node else {
+        return AppError::NotFound.into_response();
+    };
+    if !node.api_ok || node.ignored {
+        return AppError::Conflict("The node did not answer the last poll.".into()).into_response();
     }
     if state.mesh_manager.action_busy() {
         return AppError::Conflict("A mesh action is running; try again when it is done.".into())
@@ -708,19 +706,36 @@ pub(crate) async fn read_clients(state: &AppState, ip: String) -> Response {
     let Some(client) = state.mesh_manager.client_for(&cfg, &ip) else {
         return AppError::Conflict("No router password configured.".into()).into_response();
     };
-    let unavailable = || {
+    let unavailable_because = |note: String| {
         Json(ClientsResponse {
             node: ip.clone(),
             fetched_at: Utc::now(),
             cached: false,
             available: false,
-            note: Some(CLIENTS_AFTER_NEXT_POLL.to_string()),
+            note: Some(note),
             clients: Vec::new(),
         })
         .into_response()
     };
+    let unavailable = || unavailable_because(CLIENTS_AFTER_NEXT_POLL.to_string());
     if !client.has_fresh_session().await {
         return unavailable();
+    }
+    // The session token travels in the URL: make sure the address still
+    // belongs to the polled node before sending it.
+    if let Err(e) = actions::read_identity(
+        &state.mesh_manager,
+        &cfg,
+        &client,
+        &ip,
+        node.is_primary,
+        node.mac.as_deref(),
+    )
+    .await
+    {
+        return unavailable_because(format!(
+            "Clients not read: {e}. The next poll checks the node again."
+        ));
     }
     match crate::xiaomi::client::without_login(client.wifi_devices()).await {
         Err(e)
