@@ -87,13 +87,20 @@ export function ChangeDiffDialog({
             {MODULE_LABELS[change.module] ?? change.module} · {change.target} · {change.summary}
           </DialogDescription>
         </DialogHeader>
+        {(change.module !== "gateway" || change.fields.length > 0) && (
+          <section className="grid gap-2">
+            <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
+            <ChangeFieldsTable fields={change.fields} />
+          </section>
+        )}
         <section className="grid gap-2">
-          <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
-          <ChangeFieldsTable fields={change.fields} />
-        </section>
-        <section className="grid gap-2">
-          <h3 className="text-sm font-semibold text-mesh-text">{change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : "Config"}</h3>
-          <ChangeJsonDiff diff={change.diff} />
+          <h3 className="text-sm font-semibold text-mesh-text">
+            {change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : change.module === "gateway" ? "Rendered config" : "Config"}
+          </h3>
+          <ChangeJsonDiff
+            diff={change.diff}
+            emptyText={change.module === "gateway" ? "No configuration change: a direct command or an identical state." : undefined}
+          />
         </section>
         {change.result && <p className="text-sm text-mesh-text-dim">{change.result}</p>}
       </DialogContent>
@@ -178,7 +185,11 @@ export function ChangeBanner() {
               <p data-testid="change-note" className="mt-1 text-xs text-mesh-text-mute">
                 {change.module === "cutover"
                   ? `${change.summary} Confirm or Roll back only closes the simulation.`
-                  : "Rolls back automatically unless confirmed. Check the service in another tab."}
+                  : change.module === "gateway" && !change.deadline
+                    ? "The Gateway is working on it; steps update live."
+                    : change.module === "gateway"
+                      ? "Check the change from a LAN client. Unless confirmed, the Gateway restores the previous generation by itself."
+                      : "Rolls back automatically unless confirmed. Check the service in another tab."}
               </p>
             </>
           ) : (
@@ -207,7 +218,8 @@ export function ChangeBanner() {
               </Button>
               <Button
                 size="sm"
-                disabled={busy || remaining === 0}
+                disabled={busy || remaining === 0 || !change.deadline}
+                title={change.deadline ? undefined : "Confirm opens once the apply finishes"}
                 onClick={confirm}
                 className="bg-status-online text-[#04210f] shadow-none hover:bg-status-online/90"
               >

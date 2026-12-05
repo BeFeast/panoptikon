@@ -9,6 +9,11 @@
  *   const change = await apply({ op: "toggle", ids, enabled: false });
  *
  * `revision` increments on every transition, so pages can refetch.
+ *
+ * Gateway changes live on the Gateway, not in the Controller feed: when
+ * `/api/v1/modules` advertises `gateway:changes`, the provider also polls
+ * `/api/v1/gateway/changes` and routes Confirm / Roll back of a Gateway
+ * change to the Gateway (`@/lib/gateway-ops`).
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -21,6 +26,13 @@ import {
   type Change,
   type IngressChangeRequest,
 } from "@/lib/changes";
+import {
+  confirmGatewayChange,
+  fetchGatewayChange,
+  fetchGatewayPending,
+  rollbackGatewayChange,
+} from "@/lib/gateway-ops";
+import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
 const POLL_PENDING_MS = 1_000;
 const POLL_IDLE_MS = 5_000;
@@ -91,6 +103,12 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   const pendingRef = useRef<Change | null>(null);
+  const { data: modules } = useModuleConfiguration();
+  const gatewayChanges = modules?.capabilities.includes("gateway:changes") ?? false;
+  const gatewayRef = useRef(gatewayChanges);
+  useEffect(() => {
+    gatewayRef.current = gatewayChanges;
+  }, [gatewayChanges]);
 
   const bump = useCallback(() => setRevision((r) => r + 1), []);
 
@@ -105,6 +123,26 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refresh = useCallback(async () => {
+    const prev = pendingRef.current;
+    // A tracked Gateway change is followed by id until it is terminal (it
+    // may be validating or applying before its decision window opens).
+    if (prev?.module === "gateway") {
+      let c: Change;
+      try {
+        c = await fetchGatewayChange(prev.id);
+      } catch {
+        return;
+      }
+      if (pendingRef.current?.id !== prev.id) return;
+      setClockOffsetMs(Date.parse(c.server_time) - Date.now());
+      if (c.status === "pending") {
+        pendingRef.current = c;
+        setPending(c);
+      } else {
+        settle(c);
+      }
+      return;
+    }
     let res;
     try {
       res = await fetchPendingChange();
@@ -112,8 +150,15 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
       return; // offline or logged out: keep the last known state
     }
     setClockOffsetMs(Date.parse(res.server_time) - Date.now());
-    const prev = pendingRef.current;
-    const next = res.change;
+    let next = res.change;
+    if (!next && gatewayRef.current) {
+      try {
+        next = await fetchGatewayPending();
+        if (next) setClockOffsetMs(Date.parse(next.server_time) - Date.now());
+      } catch {
+        // Gateway unreachable: Controller changes still work
+      }
+    }
     if (prev && (!next || next.id !== prev.id)) {
       // The tracked change was resolved (here, elsewhere or by the timer).
       try {
@@ -176,12 +221,20 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
   );
 
   const act = useCallback(
-    async (fn: (id: string) => Promise<Change>) => {
+    async (fn: (id: string) => Promise<Change>, gatewayFn: (id: string) => Promise<Change>) => {
       const current = pendingRef.current;
       if (!current) return;
       setBusy(true);
       try {
-        settle(await fn(current.id));
+        const next = await (current.module === "gateway" ? gatewayFn : fn)(current.id);
+        // A Gateway rollback is accepted first and restores in the background.
+        if (next.status === "pending") {
+          pendingRef.current = next;
+          setPending(next);
+          bump();
+        } else {
+          settle(next);
+        }
       } catch (e) {
         toast.error(errorText(e));
         await refresh();
@@ -189,11 +242,11 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
         setBusy(false);
       }
     },
-    [refresh, settle],
+    [bump, refresh, settle],
   );
 
-  const confirm = useCallback(() => act(confirmChange), [act]);
-  const rollback = useCallback(() => act(rollbackChange), [act]);
+  const confirm = useCallback(() => act(confirmChange, confirmGatewayChange), [act]);
+  const rollback = useCallback(() => act(rollbackChange, rollbackGatewayChange), [act]);
   const dismissOutcome = useCallback(() => setOutcome(null), []);
 
   const value = useMemo<ChangeContextValue>(

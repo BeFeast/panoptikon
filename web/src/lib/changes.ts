@@ -220,10 +220,12 @@ export function formatFieldValue(v: unknown): string {
   return JSON.stringify(v);
 }
 
-export function statusLabel(c: Pick<Change, "status" | "resolved_by">): string {
+export function statusLabel(c: Pick<Change, "status" | "resolved_by"> & { deadline?: string | null; module?: string }): string {
   switch (c.status) {
     case "pending":
-      return "applied, awaiting confirm";
+      // A Gateway change without a decision window is still validating,
+      // applying, restoring or running a direct command.
+      return c.module === "gateway" && !c.deadline ? "in progress" : "applied, awaiting confirm";
     case "confirmed":
       return "confirmed";
     case "failed":
