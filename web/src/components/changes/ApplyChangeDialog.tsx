@@ -11,7 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { CONFIRM_WINDOW_SECS, type Change, type ChangePlan, type IngressChangeRequest } from "@/lib/changes";
+import { CONFIRM_WINDOW_SECS, type ChangePlan, type IngressChangeRequest } from "@/lib/changes";
 import { useChange } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
 
@@ -21,13 +21,9 @@ function window_(module: string, plan: ChangePlan | null): string {
 }
 
 /**
- * The Apply modal: what the change does (fields + config diff) and how the
+ * The Apply modal: what the change does (fields + Caddy JSON) and how the
  * confirm window works. `onApplied` gets the pending change; the banner
  * takes over from there.
- *
- * Ingress passes `request` (applied through `useChange().apply`). Modules
- * with their own change API (Gateway) pass `submit`, which returns the
- * opened change; the dialog hands it to `useChange().track`.
  */
 export function ApplyChangeDialog({
   open,
@@ -37,9 +33,6 @@ export function ApplyChangeDialog({
   subtitle,
   module = "ingress",
   onApplied,
-  submit,
-  diffLabel,
-  blocker,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -51,36 +44,20 @@ export function ApplyChangeDialog({
   subtitle?: string;
   module?: string;
   onApplied?: (changeId: string) => void;
-  /** Apply through another change API; the change is then tracked in the banner. */
-  submit?: () => Promise<Change>;
-  /** Heading of the diff section (default by module). */
-  diffLabel?: string;
-  /** Why Apply is not possible (e.g. the dry run failed). */
-  blocker?: string | null;
 }) {
-  const { apply, track, pending, busy } = useChange();
+  const { apply, pending, busy } = useChange();
   const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
   const blocked = pending !== null;
 
   const run = async () => {
-    if (!request && !submit) return;
+    if (!request) return;
     setError(null);
-    setSubmitting(true);
     try {
-      let c: Change;
-      if (submit) {
-        c = await submit();
-        track(c);
-      } else {
-        c = await apply(request!);
-      }
+      const c = await apply(request);
       onOpenChange(false);
       onApplied?.(c.id);
     } catch (e) {
       setError((e instanceof Error ? e.message : String(e)).replace(/^API error \d+: /, ""));
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -102,34 +79,20 @@ export function ApplyChangeDialog({
           <ChangeFieldsTable fields={plan?.fields ?? []} />
         </section>
         <section className="grid gap-2">
-          <h3 className="text-sm font-semibold text-mesh-text">{diffLabel ?? (module === "ingress" ? "Caddy JSON" : "Config")}</h3>
-          <ChangeJsonDiff
-            diff={plan?.diff ?? ""}
-            maxHeight="18rem"
-            emptyText={module === "ingress" ? undefined : "No configuration diff."}
-          />
+          <h3 className="text-sm font-semibold text-mesh-text">{module === "ingress" ? "Caddy JSON" : "Config"}</h3>
+          <ChangeJsonDiff diff={plan?.diff ?? ""} maxHeight="18rem" />
         </section>
         <div className="flex gap-2.5 rounded-md border border-mesh-accent/40 bg-mesh-accent/10 p-3 text-sm text-mesh-text">
           <Info aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-mesh-accent" />
           <p>
             Applies immediately. Unless you press <b>Confirm</b> within <b>{window_(module, plan)}</b>,{" "}
-            {module === "ingress"
-              ? "Caddy returns to the previous generation"
-              : module === "gateway"
-                ? "the Gateway restores the previous generation by itself"
-                : "the previous state is restored"}
-            .
+            {module === "ingress" ? "Caddy returns to the previous generation" : "the previous state is restored"}.
             One change at a time across all modules.
           </p>
         </div>
         {blocked && (
           <p role="alert" className="text-sm text-status-warning">
             Another change is pending ({pending.title}). Confirm or roll it back first.
-          </p>
-        )}
-        {blocker && (
-          <p role="alert" className="text-sm text-status-offline">
-            {blocker}
           </p>
         )}
         {error && (
@@ -141,11 +104,8 @@ export function ApplyChangeDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button
-            onClick={run}
-            disabled={busy || submitting || blocked || !!blocker || (!request && !submit) || (!submit && (plan?.fields.length ?? 0) === 0)}
-          >
-            {submitting ? "Applying…" : "Apply"}
+          <Button onClick={run} disabled={busy || blocked || !request || (plan?.fields.length ?? 0) === 0}>
+            Apply
           </Button>
         </DialogFooter>
       </DialogContent>

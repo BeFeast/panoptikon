@@ -16,9 +16,8 @@ import { Input } from "@/components/ui/input";
 import { useChange } from "@/components/changes";
 import { useGateway } from "./GatewayUi";
 import { Field, GatewayChangeForm, Segmented, type LocalCheck } from "./GatewayChangeForm";
-import { gwPaths } from "@/lib/gateway/api";
 import { domainOverrideEdit, hostOverrideEdit, zoneEdit } from "@/lib/gateway/edits";
-import { KIND_HELP, recordHref } from "@/lib/gateway/labels";
+import { KIND_HELP, gwPaths, recordHref } from "@/lib/gateway/labels";
 import type { DesiredState, DnsZone, DomainOverride, HostAlias, HostOverride, Reservation } from "@/lib/gateway/types";
 import {
   coveringCarveOut,

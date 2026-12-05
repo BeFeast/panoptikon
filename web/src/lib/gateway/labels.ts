@@ -1,6 +1,22 @@
-/** Labels and routes shared by the Gateway screens. */
+/** Paths, labels and routes shared by the Gateway DNS / DHCP / Port forward screens. */
 import type { DnsZone, PortForward } from "./types";
 import { forwardId, normalizeMac } from "./validate";
+
+/** Gateway API paths (below the Controller proxy `/api/v1/gateway`). */
+export const gwPaths = {
+  desiredState: "/desired-state",
+  dryRun: "/dry-run",
+  generations: "/generations",
+  dnsHosts: "/dns/hosts",
+  dnsZones: "/dns/zones",
+  dnsDomainOverrides: "/dns/domain-overrides",
+  dnsSettings: "/dns/settings",
+  dhcpScope: "/dhcp/scope",
+  dhcpReservations: "/dhcp/reservations",
+  dhcpLeases: "/dhcp/leases",
+  natForwards: "/nat/forwards",
+  natOutbound: "/nat/outbound",
+} as const;
 
 export const KIND_LABEL: Record<DnsZone["kind"], string> = {
   redirect: "Redirect zone",
@@ -8,7 +24,7 @@ export const KIND_LABEL: Record<DnsZone["kind"], string> = {
   single_name: "Single name",
 };
 
-export const KIND_TONE = { redirect: "violet", carve_out: "mute", single_name: "info" } as const;
+export const KIND_TONE = { redirect: "info", carve_out: "off", single_name: "ok" } as const;
 
 export const KIND_HELP: Record<DnsZone["kind"], string> = {
   redirect: "The zone and every name below it answer the zone address in the LAN (a whole domain to an ingress proxy).",

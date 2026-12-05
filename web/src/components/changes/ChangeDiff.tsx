@@ -55,10 +55,10 @@ export function ChangeJsonDiff({
   emptyText = "Caddy routes do not change.",
 }: {
   diff: string;
+  emptyText?: string;
   maxHeight?: string;
   className?: string;
   testId?: string;
-  emptyText?: string;
 }) {
   if (!diff.trim()) {
     return (

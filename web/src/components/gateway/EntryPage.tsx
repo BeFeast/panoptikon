@@ -9,8 +9,9 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useChange } from "@/components/changes";
 import type { GatewayEdit } from "@/lib/gateway/changes";
+import { GatewayHeader, useCanWrite } from "@/components/gateway-ops/GatewayUi";
 import { useGatewayAction } from "./GatewayChangeForm";
-import { GatewayHeader, PageTabs, useGatewayAccess, useTab } from "./GatewayUi";
+import { QueryTabs, useGenerationInfo, useTab } from "./GatewayUi";
 
 const TABS = ["overview", "edit", "history"] as const;
 export type EntryTab = (typeof TABS)[number];
@@ -44,7 +45,8 @@ export function EntryPage({
   const router = useRouter();
   const tab = useTab(TABS);
   const { outcome, pending } = useChange();
-  const access = useGatewayAccess();
+  const access = useCanWrite("apply_desired_state");
+  const { status } = useGenerationInfo();
   const [deleting, setDeleting] = useState<string | null>(null);
   const del = useGatewayAction(setDeleting);
 
@@ -64,7 +66,7 @@ export function EntryPage({
   if (missing) {
     return (
       <div className="space-y-4">
-        <GatewayHeader back={back} title={title} mono />
+        <GatewayHeader back={back} title={title} mono status={status} />
         <div data-testid="entry-missing" className="mesh-card rounded-lg p-6 text-sm text-mesh-text-dim">
           Not in the Gateway desired state.{" "}
           <Link href={back.href} className="text-mesh-accent hover:underline">
@@ -75,14 +77,15 @@ export function EntryPage({
     );
   }
 
-  const locked = !access.canWrite || !!pending;
+  const locked = !access.allowed || !!pending;
   return (
     <div className="space-y-4">
       <GatewayHeader
         back={back}
         title={title}
         mono
-        subtitle={subtitle}
+        status={status}
+        sub={subtitle}
         actions={
           <>
             {cloneHref && (
@@ -107,7 +110,8 @@ export function EntryPage({
           {del.error}
         </p>
       )}
-      <PageTabs
+      <QueryTabs
+        label="Entry"
         active={tab}
         tabs={[
           { id: "overview", label: "Overview" },

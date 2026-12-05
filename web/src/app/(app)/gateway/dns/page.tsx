@@ -10,31 +10,14 @@ import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { PageTransition } from "@/components/PageTransition";
 import { useChange } from "@/components/changes";
-import {
-  Chip,
-  EmptyRow,
-  GatewayError,
-  GatewayHeader,
-  LinkRow,
-  PageTabs,
-  Panel,
-  SearchBox,
-  SkeletonRows,
-  StatCard,
-  StatGrid,
-  TableShell,
-  Tag,
-  Th,
-  useGateway,
-  useTab,
-} from "@/components/gateway/GatewayUi";
+import { GatewayHeader, GwCard, Kpi, Pill } from "@/components/gateway-ops/GatewayUi";
+import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
 import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
-import { gwPaths } from "@/lib/gateway/api";
 import { DNS_SETTING_KEYS, dnsSettingsEdit } from "@/lib/gateway/edits";
 import type { DnsSettings, DnsZone, DomainOverride, HostOverride, Reservation } from "@/lib/gateway/types";
 import { hostFqdn, isIPv4, redirectParent, resolveName, splitList } from "@/lib/gateway/validate";
-import { KIND_HELP, KIND_LABEL, KIND_TONE, recordHref } from "@/lib/gateway/labels";
+import { KIND_HELP, KIND_LABEL, KIND_TONE, gwPaths, recordHref } from "@/lib/gateway/labels";
 import { cn } from "@/lib/utils";
 
 const TABS = ["hosts", "zones", "domains", "resolver"] as const;
@@ -48,6 +31,7 @@ export default function GatewayDnsPage() {
 }
 
 function DnsPage() {
+  const gw = useGenerationInfo();
   const tab = useTab(TABS);
   const hosts = useGateway<HostOverride[]>(gwPaths.dnsHosts);
   const zones = useGateway<{ zones: DnsZone[] }>(gwPaths.dnsZones);
@@ -63,8 +47,9 @@ function DnsPage() {
     <PageTransition>
       <div className="space-y-4" data-testid="gateway-dns">
         <GatewayHeader
+          status={gw.status}
           title="DNS"
-          subtitle={
+          sub={
             hosts.data && zoneList ? (
               <>
                 Unbound on the Gateway answers the LAN: {hosts.data.length} host overrides, {zoneList.length} split-horizon zones
@@ -82,28 +67,29 @@ function DnsPage() {
             </Button>
           }
         />
-        <StatGrid>
-          <StatCard
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <Kpi
             label="Host overrides"
             testId="stat-hosts"
             value={hosts.data?.length ?? "—"}
             sub={hosts.data ? `${new Set(hosts.data.map((h) => h.domain)).size} domains · ${hosts.data.filter((h) => h.aliases?.length).length} with aliases` : undefined}
           />
-          <StatCard
+          <Kpi
             label="Split horizon"
             testId="stat-zones"
             value={zoneList?.length ?? "—"}
             sub={zoneList ? `${count("redirect")} redirect · ${count("carve_out")} carve-out · ${count("single_name")} single` : undefined}
           />
-          <StatCard label="Domain overrides" testId="stat-domains" value={domains.data?.length ?? "—"} sub="forwarded to other servers" />
-          <StatCard
+          <Kpi label="Domain overrides" testId="stat-domains" value={domains.data?.length ?? "—"} sub="forwarded to other servers" />
+          <Kpi
             label="Upstream"
             testId="stat-upstream"
             value={s ? (s.forward_tls_upstream ? "DoT" : "plain") : "—"}
             sub={s ? `${s.upstream_servers.length} servers · DNSSEC ${s.dnssec ? "on" : "off"}` : undefined}
           />
-        </StatGrid>
-        <PageTabs
+        </div>
+        <QueryTabs
+          label="Sections"
           active={tab}
           tabs={[
             { id: "hosts", label: "Host overrides", count: hosts.data?.length },
@@ -115,7 +101,7 @@ function DnsPage() {
         {tab === "hosts" && <HostsTab hosts={hosts.data ?? null} error={hosts.error} zones={zoneList ?? []} reservations={reservations.data ?? []} />}
         {tab === "zones" && <ZonesTab zones={zoneList} error={zones.error} hosts={hosts.data ?? []} />}
         {tab === "domains" && <DomainsTab domains={domains.data ?? null} error={domains.error} />}
-        {tab === "resolver" && (settings.data ? <ResolverTab settings={settings.data} /> : settings.error ? <GatewayError error={settings.error} /> : <Skeleton className="h-64 w-full" />)}
+        {tab === "resolver" && (settings.data ? <ResolverTab settings={settings.data} /> : settings.error ? <ErrorNote error={settings.error} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );
@@ -125,7 +111,7 @@ function DnsPage() {
 function usePendingKeys(): Set<string> {
   const { pending } = useChange();
   return useMemo(
-    () => new Set(pending?.source === "gateway" ? [pending.fields.map((f) => f.host.toLowerCase()), pending.target.toLowerCase()].flat() : []),
+    () => new Set(pending?.module === "gateway" ? pending.fields.map((f) => f.host.toLowerCase()) : []),
     [pending],
   );
 }
@@ -180,7 +166,7 @@ function HostsTab({ hosts, error, zones, reservations }: { hosts: HostOverride[]
         <Chip active={filter === "other"} onClick={() => setFilter("other")} count={n("other")}>Other</Chip>
         <span className="ml-auto text-xs text-mesh-text-mute">{shown.length} of {rows.length} shown</span>
       </div>
-      <GatewayError error={error} className="m-3" />
+      <ErrorNote error={error} className="m-3" />
       <TableShell testId="host-overrides">
         <thead>
           <tr>
@@ -200,15 +186,15 @@ function HostsTab({ hosts, error, zones, reservations }: { hosts: HostOverride[]
                   {r.fqdn}
                 </Link>
                 {!!r.h.aliases?.length && <div className="mt-0.5 font-mono text-[11px] text-mesh-text-mute">+ {r.h.aliases.map(hostFqdn).join(", ")}</div>}
-                {pendingKeys.has(r.fqdn.toLowerCase()) && <div className="mt-1"><Tag tone="warn">awaiting confirm</Tag></div>}
+                {pendingKeys.has(r.fqdn.toLowerCase()) && <div className="mt-1"><Pill tone="warn">awaiting confirm</Pill></div>}
               </td>
               <td className="px-3 py-3 font-mono text-mesh-text">{r.h.ips.join(", ")}</td>
               <td className="px-3 py-3">
                 {r.shadow ? (
-                  <Tag tone="warn">shadowed by {r.shadow.name}</Tag>
+                  <Pill tone="warn">shadowed by {r.shadow.name}</Pill>
                 ) : r.reserved ? (
                   <div>
-                    <Tag tone="info">{r.reserved.hostname || r.reserved.mac}</Tag>
+                    <Pill tone="info">{r.reserved.hostname || r.reserved.mac}</Pill>
                     <div className="mt-0.5 font-mono text-[11px] text-mesh-text-mute">DHCP reservation</div>
                   </div>
                 ) : (
@@ -250,7 +236,7 @@ function ZonesTab({ zones, error, hosts }: { zones: DnsZone[] | null; error: unk
   return (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
       <Panel>
-        <GatewayError error={error} className="m-3" />
+        <ErrorNote error={error} className="m-3" />
         <TableShell testId="dns-zones" minWidth={640}>
           <thead>
             <tr>
@@ -270,10 +256,10 @@ function ZonesTab({ zones, error, hosts }: { zones: DnsZone[] | null; error: unk
                     {nested && <span aria-hidden className="mr-1 text-mesh-text-mute">└</span>}
                     {z.name}
                   </Link>
-                  {pendingKeys.has(z.name.toLowerCase()) && <div className="mt-1"><Tag tone="warn">awaiting confirm</Tag></div>}
+                  {pendingKeys.has(z.name.toLowerCase()) && <div className="mt-1"><Pill tone="warn">awaiting confirm</Pill></div>}
                 </td>
                 <td className="px-3 py-3">
-                  <Tag tone={KIND_TONE[z.kind]}>{KIND_LABEL[z.kind]}</Tag>
+                  <Pill tone={KIND_TONE[z.kind]}>{KIND_LABEL[z.kind]}</Pill>
                 </td>
                 <td className="px-3 py-3 font-mono">{z.ips.length ? z.ips.join(", ") : <span className="text-mesh-text-mute">public answer (upstream)</span>}</td>
                 <td className="px-3 py-3 text-mesh-text-dim">{z.description || "—"}</td>
@@ -283,7 +269,7 @@ function ZonesTab({ zones, error, hosts }: { zones: DnsZone[] | null; error: unk
         </TableShell>
       </Panel>
       <div className="space-y-4">
-        <Panel title="What does the resolver answer?" aside="from the desired state">
+        <GwCard flush title="What does the resolver answer?" right="from the desired state">
           <div className="space-y-3 p-4">
             <Input value={probe} onChange={(e) => setProbe(e.target.value)} placeholder="name, e.g. app.example.com" aria-label="Name to resolve" className="font-mono" />
             {answer && (
@@ -295,17 +281,17 @@ function ZonesTab({ zones, error, hosts }: { zones: DnsZone[] | null; error: unk
               </div>
             )}
           </div>
-        </Panel>
-        <Panel title="Kinds">
+        </GwCard>
+        <GwCard flush title="Kinds">
           <div className="grid gap-3 p-4 text-sm">
             {(Object.keys(KIND_HELP) as DnsZone["kind"][]).map((k) => (
               <div key={k}>
-                <Tag tone={KIND_TONE[k]}>{KIND_LABEL[k]}</Tag>
+                <Pill tone={KIND_TONE[k]}>{KIND_LABEL[k]}</Pill>
                 <p className="mt-1 text-mesh-text-dim">{KIND_HELP[k]}</p>
               </div>
             ))}
           </div>
-        </Panel>
+        </GwCard>
       </div>
     </div>
   );
@@ -314,7 +300,7 @@ function ZonesTab({ zones, error, hosts }: { zones: DnsZone[] | null; error: unk
 function DomainsTab({ domains, error }: { domains: DomainOverride[] | null; error: unknown }) {
   return (
     <Panel>
-      <GatewayError error={error} className="m-3" />
+      <ErrorNote error={error} className="m-3" />
       <TableShell testId="domain-overrides" minWidth={560}>
         <thead>
           <tr>

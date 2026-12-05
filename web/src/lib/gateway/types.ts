@@ -2,65 +2,9 @@
  * Types of the Panoptikon Gateway management API.
  *
  * Source of truth: `gateway/api/openapi.yaml` (served by `panoptikon-gw serve`).
- * The browser never talks to the gateway: every call goes to the Controller
- * proxy under `/api/v1/gateway/...`, which forwards to the gateway API over mTLS.
+ * Resource types of DNS, DHCP and NAT; change, generation and transport
+ * types live in `@/lib/gateway-ops`.
  */
-
-import type { ApiErrorBody } from "@/lib/api";
-
-// ─── Changes ───────────────────────────────────────────
-
-export type GatewayChangeStatus = "validating" | "applying" | "pending" | "confirmed" | "rolled_back" | "failed";
-
-export interface GatewayChangeStep {
-  name: string;
-  status: "queued" | "running" | "succeeded" | "failed" | "skipped";
-  duration_ms?: number | null;
-}
-
-export interface GatewayChange {
-  id: string;
-  operation?: string;
-  status: GatewayChangeStatus;
-  source?: "api" | "local_recovery";
-  actor?: string | null;
-  decision_scope: "remote" | "local" | "none";
-  generation: number | null;
-  base_generation?: number | null;
-  /** Gateway epoch seconds of the confirm deadline. */
-  deadline: number | null;
-  server_time: number;
-  created_at?: number;
-  steps: GatewayChangeStep[];
-  state_diff?: string;
-  rendered_diff?: string;
-  failure: ApiErrorBody | null;
-}
-
-export interface GatewayChangeList {
-  changes: GatewayChange[];
-}
-
-export interface GatewayDryRun {
-  valid: boolean;
-  errors: string[];
-  warnings: string[];
-  protected_fields: string[];
-  state_diff: string;
-  files_changed: string[];
-  rendered_diff?: string;
-}
-
-export interface Generation {
-  generation: number;
-  status: "pending" | "confirmed" | "rolled_back" | "failed" | "unknown";
-  change_id: string | null;
-  created_at?: number | null;
-  restored_from?: number | null;
-  etag: string | null;
-  has_desired_state: boolean;
-  summary?: string;
-}
 
 // ─── DNS ───────────────────────────────────────────────
 
@@ -180,14 +124,4 @@ export interface DesiredState {
     reflection: boolean;
   };
   [key: string]: unknown;
-}
-
-/**
- * Controller-side access info (`GET /api/v1/gateway/access`), not part of
- * the gateway contract: whether the signed-in Controller user may write.
- */
-export interface GatewayAccess {
-  can_write: boolean;
-  role?: string | null;
-  actor?: string | null;
 }

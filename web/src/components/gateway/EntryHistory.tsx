@@ -12,11 +12,12 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChangeFieldsTable, useChange } from "@/components/changes";
-import { gatewayRequest, gwPaths, errorMessage } from "@/lib/gateway/api";
+import { GwCard, Pill, generationTone } from "@/components/gateway-ops/GatewayUi";
+import { gatewayGet, gatewayErrorText, type Generation } from "@/lib/gateway-ops";
 import { diffFields } from "@/lib/gateway/edits";
+import { gwPaths } from "@/lib/gateway/labels";
 import type { GatewayEdit } from "@/lib/gateway/changes";
-import type { DesiredState, Generation } from "@/lib/gateway/types";
-import { Panel, Tag } from "./GatewayUi";
+import type { DesiredState } from "@/lib/gateway/types";
 import { useGatewayAction } from "./GatewayChangeForm";
 
 const MAX_GENERATIONS = 12;
@@ -25,8 +26,6 @@ interface Version<T> {
   generation: Generation;
   entry: T | null;
 }
-
-const STATUS_TONE = { confirmed: "ok", pending: "warn", rolled_back: "bad", failed: "bad", unknown: "mute" } as const;
 
 function when(epoch?: number | null) {
   if (!epoch) return "";
@@ -55,12 +54,12 @@ export function EntryHistory<T extends object>({
     let live = true;
     (async () => {
       try {
-        const { data } = await gatewayRequest<{ generations: Generation[] }>(`${gwPaths.generations}?limit=${MAX_GENERATIONS}`);
+        const data = await gatewayGet<{ generations: Generation[] }>(`${gwPaths.generations}?limit=${MAX_GENERATIONS}`);
         const list = data.generations.filter((g) => g.has_desired_state);
         const states = await Promise.all(
           list.map((g) =>
-            gatewayRequest<{ state: DesiredState | null }>(`${gwPaths.generations}/${g.generation}`)
-              .then((r) => r.data.state)
+            gatewayGet<{ state: DesiredState | null }>(`${gwPaths.generations}/${g.generation}`)
+              .then((r) => r.state)
               .catch(() => null),
           ),
         );
@@ -68,7 +67,7 @@ export function EntryHistory<T extends object>({
         setVersions(list.map((g, i) => ({ generation: g, entry: states[i] ? select(states[i]!) : null })).filter((_, i) => states[i]));
         setError(null);
       } catch (e) {
-        if (live) setError(errorMessage(e));
+        if (live) setError(gatewayErrorText(e));
       }
     })();
     return () => {
@@ -92,7 +91,7 @@ export function EntryHistory<T extends object>({
   }
 
   return (
-    <Panel title="History" aside={`last ${MAX_GENERATIONS} generations`} testId="entry-history">
+    <GwCard title="History" right={<span className="text-xs text-mesh-text-mute">last {MAX_GENERATIONS} generations</span>} testId="entry-history" flush>
       {error && <p role="alert" className="px-4 py-3 text-sm text-status-offline">{error}</p>}
       {action.error && <p role="alert" className="px-4 py-3 text-sm text-status-offline">{action.error}</p>}
       {!versions && !error && (
@@ -110,7 +109,7 @@ export function EntryHistory<T extends object>({
               <div className="w-44 shrink-0">
                 <div className="font-mono text-sm text-mesh-text">generation {v.generation.generation}</div>
                 <div className="mt-0.5 flex items-center gap-1.5 text-xs text-mesh-text-mute">
-                  <Tag tone={STATUS_TONE[v.generation.status]}>{v.generation.status.replace("_", " ")}</Tag>
+                  <Pill tone={generationTone(v.generation.status)}>{v.generation.status.replace("_", " ")}</Pill>
                   {when(v.generation.created_at)}
                 </div>
               </div>
@@ -131,6 +130,6 @@ export function EntryHistory<T extends object>({
         })}
       </ol>
       {action.dialog}
-    </Panel>
+    </GwCard>
   );
 }

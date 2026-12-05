@@ -8,28 +8,11 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { useChange } from "@/components/changes";
-import {
-  Chip,
-  EmptyRow,
-  GatewayError,
-  GatewayHeader,
-  LinkRow,
-  PageTabs,
-  Panel,
-  SearchBox,
-  SkeletonRows,
-  StatCard,
-  StatGrid,
-  TableShell,
-  Tag,
-  Th,
-  useGateway,
-  useTab,
-} from "@/components/gateway/GatewayUi";
+import { GatewayHeader, GwCard, Kpi, Pill } from "@/components/gateway-ops/GatewayUi";
+import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
 import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
-import { gwPaths } from "@/lib/gateway/api";
 import { SCOPE_KEYS, scopeEdit } from "@/lib/gateway/edits";
-import { leaseLeft, reservationHref } from "@/lib/gateway/labels";
+import { gwPaths, leaseLeft, reservationHref } from "@/lib/gateway/labels";
 import type { DesiredState, DhcpScope, Lease, Reservation } from "@/lib/gateway/types";
 import { inRange, inSubnet, ipToInt, isDomainName, isIPv4, normalizeMac, splitList } from "@/lib/gateway/validate";
 import { cn } from "@/lib/utils";
@@ -45,6 +28,7 @@ export default function GatewayDhcpPage() {
 }
 
 function DhcpPage() {
+  const gw = useGenerationInfo();
   const tab = useTab(TABS);
   const scope = useGateway<DhcpScope>(gwPaths.dhcpScope);
   const reservations = useGateway<Reservation[]>(gwPaths.dhcpReservations);
@@ -61,8 +45,9 @@ function DhcpPage() {
     <PageTransition>
       <div className="space-y-4" data-testid="gateway-dhcp">
         <GatewayHeader
+          status={gw.status}
           title="DHCP"
-          subtitle={
+          sub={
             s ? (
               <>
                 dnsmasq on the Gateway · pool {s.range_start}–{s.range_end} · {reservations.data?.length ?? "…"} reservations{s.domain ? ` · domain ${s.domain}` : ""}
@@ -81,14 +66,14 @@ function DhcpPage() {
             </Button>
           }
         />
-        <StatGrid>
-          <StatCard
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <Kpi
             label="Online now"
             testId="stat-online"
             value={leaseList ? <>{leaseList.filter((l) => l.online).length}<span className="text-base text-mesh-text-mute"> / {leaseList.length}</span></> : "—"}
             sub="leases with a live ARP entry"
           />
-          <StatCard label="Reservations" testId="stat-reservations" value={reservations.data?.length ?? "—"} sub={reservations.data ? `${pinned} inside the dynamic pool` : undefined} />
+          <Kpi label="Reservations" testId="stat-reservations" value={reservations.data?.length ?? "—"} sub={reservations.data ? `${pinned} inside the dynamic pool` : undefined} />
           <div data-testid="stat-pool" className="mesh-card min-w-0 rounded-lg p-4">
             <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-mesh-text-mute">Pool used</div>
             <div className="mt-1 text-2xl font-semibold tabular-nums text-mesh-text">
@@ -100,14 +85,15 @@ function DhcpPage() {
               <div className="h-full bg-status-online" style={{ width: `${poolSize ? Math.min(100, (used / poolSize) * 100) : 0}%` }} />
             </div>
           </div>
-          <StatCard
+          <Kpi
             label="Lease time"
             testId="stat-lease"
             value={s ? (s.default_lease_secs % 3600 === 0 ? `${s.default_lease_secs / 3600} h` : `${s.default_lease_secs} s`) : "—"}
             sub={s ? `${s.default_lease_secs} s${s.max_lease_secs ? `, max ${s.max_lease_secs} s` : ""}` : undefined}
           />
-        </StatGrid>
-        <PageTabs
+        </div>
+        <QueryTabs
+          label="Sections"
           active={tab}
           tabs={[
             { id: "leases", label: "Leases", count: leaseList?.length },
@@ -117,7 +103,7 @@ function DhcpPage() {
         />
         {tab === "leases" && <LeasesTab leases={leaseList} error={leases.error} reservations={reservations.data ?? []} inPool={inPool} />}
         {tab === "reservations" && <ReservationsTab reservations={reservations.data ?? null} error={reservations.error} leases={leaseList ?? []} inPool={inPool} />}
-        {tab === "scope" && (s ? <ScopeTab scope={s} reservations={reservations.data ?? []} /> : scope.error ? <GatewayError error={scope.error} /> : <Skeleton className="h-64 w-full" />)}
+        {tab === "scope" && (s ? <ScopeTab scope={s} reservations={reservations.data ?? []} /> : scope.error ? <ErrorNote error={scope.error} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );
@@ -151,7 +137,7 @@ function LeasesTab({ leases, error, reservations, inPool }: { leases: Lease[] | 
         ))}
         <span className="ml-auto text-xs text-mesh-text-mute">{shown.length} shown</span>
       </div>
-      <GatewayError error={error} className="m-3" />
+      <ErrorNote error={error} className="m-3" />
       <TableShell testId="dhcp-leases">
         <thead>
           <tr>
@@ -182,8 +168,8 @@ function LeasesTab({ leases, error, reservations, inPool }: { leases: Lease[] | 
                 <td className="px-3 py-2.5 font-mono text-mesh-text-dim">{l.online || l.expires === 0 ? leaseLeft(l.expires) : "—"}</td>
                 <td className="px-3 py-2.5">
                   <div className="flex flex-wrap gap-1">
-                    {reserved ? <Tag tone="info">reserved</Tag> : <Tag>dynamic</Tag>}
-                    {reserved && inPool(l.ip) && <Tag tone="warn">pinned in pool</Tag>}
+                    {reserved ? <Pill tone="info">reserved</Pill> : <Pill tone="off">dynamic</Pill>}
+                    {reserved && inPool(l.ip) && <Pill tone="warn">pinned in pool</Pill>}
                   </div>
                 </td>
                 <td className="px-3 py-2.5 text-right">
@@ -214,7 +200,7 @@ function LeasesTab({ leases, error, reservations, inPool }: { leases: Lease[] | 
 function ReservationsTab({ reservations, error, leases, inPool }: { reservations: Reservation[] | null; error: unknown; leases: Lease[]; inPool: (ip: string) => boolean }) {
   const [q, setQ] = useState("");
   const { pending } = useChange();
-  const touched = new Set(pending?.source === "gateway" ? pending.fields.map((f) => f.host.toLowerCase()) : []);
+  const touched = new Set(pending?.module === "gateway" ? pending.fields.map((f) => f.host.toLowerCase()) : []);
   const needle = q.trim().toLowerCase();
   const byMac = new Map(leases.map((l) => [normalizeMac(l.mac), l]));
   const shown = (reservations ?? [])
@@ -225,7 +211,7 @@ function ReservationsTab({ reservations, error, leases, inPool }: { reservations
       <div className="border-b border-mesh-border p-3">
         <SearchBox value={q} onChange={setQ} placeholder="Hostname, IP, MAC, description" label="Search reservations" />
       </div>
-      <GatewayError error={error} className="m-3" />
+      <ErrorNote error={error} className="m-3" />
       <TableShell testId="dhcp-reservations">
         <thead>
           <tr>
@@ -248,10 +234,10 @@ function ReservationsTab({ reservations, error, leases, inPool }: { reservations
                   <Link href={reservationHref(mac)} className="font-semibold text-mesh-text hover:text-mesh-accent">
                     {r.hostname || "(no hostname)"}
                   </Link>
-                  {touched.has(mac) && <div className="mt-1"><Tag tone="warn">awaiting confirm</Tag></div>}
+                  {touched.has(mac) && <div className="mt-1"><Pill tone="warn">awaiting confirm</Pill></div>}
                 </td>
                 <td className="px-3 py-2.5 font-mono">
-                  {r.ip} {inPool(r.ip) && <Tag tone="warn">in pool</Tag>}
+                  {r.ip} {inPool(r.ip) && <Pill tone="warn">in pool</Pill>}
                 </td>
                 <td className="px-3 py-2.5 font-mono text-mesh-text-dim">{mac}</td>
                 <td className="px-3 py-2.5 text-xs">

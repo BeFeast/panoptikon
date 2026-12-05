@@ -8,10 +8,11 @@ import { PageTransition } from "@/components/PageTransition";
 import { DnsRecordForm, type DnsOriginal } from "@/components/gateway/DnsRecordForm";
 import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
-import { DesiredAppliedObserved, KeyValues, Panel, Tag, useGateway, useGatewaySync } from "@/components/gateway/GatewayUi";
-import { gatewayRequest, gwPaths, errorMessage } from "@/lib/gateway/api";
+import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
+import { gatewayCall, gatewayErrorText, type DnsAnswer } from "@/lib/gateway-ops";
 import { domainOverrideEdit, hostOverrideEdit, restoreEdit, zoneEdit } from "@/lib/gateway/edits";
-import { KIND_LABEL, KIND_TONE, recordHref } from "@/lib/gateway/labels";
+import { KIND_LABEL, KIND_TONE, gwPaths, recordHref } from "@/lib/gateway/labels";
 import type { DesiredState, DnsZone, DomainOverride, HostOverride, Reservation } from "@/lib/gateway/types";
 import { hostFqdn, inZone, redirectParent, resolveName } from "@/lib/gateway/validate";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
@@ -77,8 +78,8 @@ function DnsRecord() {
             <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
               <div className="space-y-4">
                 <AnswerPanel name={name} hosts={hosts.data ?? []} zones={zoneList} kindLabel={label} />
-                <Panel title="Settings">
-                  <KeyValues
+                <GwCard flush title="Settings">
+                  <EntryValues
                     testId="record-settings"
                     rows={
                       kind === "host" && host
@@ -99,7 +100,7 @@ function DnsRecord() {
                         : kind === "zone" && zone
                           ? [
                               ["Zone", <span key="n" className="font-mono">{zone.name}</span>],
-                              ["Kind", <Tag key="k" tone={KIND_TONE[zone.kind]}>{KIND_LABEL[zone.kind]}</Tag>],
+                              ["Kind", <Pill key="k" tone={KIND_TONE[zone.kind]}>{KIND_LABEL[zone.kind]}</Pill>],
                               ["Answer", zone.ips.length ? <span key="a" className="font-mono">{zone.ips.join(", ")}</span> : "public answer (upstream)"],
                               ["Description", zone.description || "—"],
                             ]
@@ -112,7 +113,7 @@ function DnsRecord() {
                             : []
                     }
                   />
-                </Panel>
+                </GwCard>
                 {kind === "zone" && zone?.kind === "redirect" && <ZoneChildren zone={zone} zones={zoneList} hosts={hosts.data ?? []} />}
               </div>
               <div className="space-y-4">
@@ -146,7 +147,7 @@ function AnswerPanel({ name, hosts, zones, kindLabel }: { name: string; hosts: H
     </div>
   );
   return (
-    <Panel title="Answer" aside={<Tag tone={r.tone === "warn" ? "warn" : "ok"}>{r.tone === "warn" ? "shadowed" : "desired"}</Tag>} testId="record-answer">
+    <GwCard flush title="Answer" right={<Pill tone={r.tone === "warn" ? "warn" : "ok"}>{r.tone === "warn" ? "shadowed" : "desired"}</Pill>} testId="record-answer">
       <div className="flex flex-col items-stretch gap-2 p-4 md:flex-row md:items-center">
         {box("LAN client asks", name)}
         <span aria-hidden className="text-center text-mesh-text-mute">→</span>
@@ -154,7 +155,7 @@ function AnswerPanel({ name, hosts, zones, kindLabel }: { name: string; hosts: H
         <span aria-hidden className="text-center text-mesh-text-mute">→</span>
         {box("Kind", kindLabel)}
       </div>
-    </Panel>
+    </GwCard>
   );
 }
 
@@ -162,7 +163,7 @@ function ZoneChildren({ zone, zones, hosts }: { zone: DnsZone; zones: DnsZone[];
   const carveOuts = zones.filter((z) => z.kind === "carve_out" && redirectParent(z.name, zones, true)?.name === zone.name);
   const shadowed = hosts.filter((h) => inZone(hostFqdn(h), zone.name));
   return (
-    <Panel title="Below this zone">
+    <GwCard flush title="Below this zone">
       <div className="space-y-3 p-4 text-sm">
         <p className="text-mesh-text-dim">
           Every name ending in <b className="font-mono text-mesh-text">{zone.name}</b> answers <b className="font-mono text-mesh-text">{zone.ips.join(", ")}</b> in the LAN
@@ -179,35 +180,29 @@ function ZoneChildren({ zone, zones, hosts }: { zone: DnsZone; zones: DnsZone[];
           </p>
         )}
       </div>
-    </Panel>
+    </GwCard>
   );
-}
-
-interface DnsAnswer {
-  rcode: string;
-  answers: { type: string; data: string; ttl: number }[];
-  elapsed_ms: number;
 }
 
 /** Desired · applied · observed for one name; observed = a query to the Gateway's Unbound on request. */
 function StatePanel({ name, answer }: { name: string; answer: string }) {
-  const { confirmed, pending } = useGatewaySync();
+  const { confirmed, pending } = useGenerationInfo();
   const [probe, setProbe] = useState<{ ok: boolean; text: string } | null>(null);
   const [probing, setProbing] = useState(false);
   const run = async () => {
     setProbing(true);
     try {
-      const { data } = await gatewayRequest<DnsAnswer>("/diag/dns", { method: "POST", body: JSON.stringify({ name, type: "A" }) });
+      const { data } = await gatewayCall<DnsAnswer>("/diag/dns", { method: "POST", body: { name, type: "A" } });
       const a = data.answers.filter((x) => x.type === "A").map((x) => x.data);
       setProbe({ ok: true, text: `${data.rcode}${a.length ? ` → ${a.join(", ")}` : ""} · ${data.elapsed_ms} ms` });
     } catch (e) {
-      setProbe({ ok: false, text: errorMessage(e) });
+      setProbe({ ok: false, text: gatewayErrorText(e) });
     } finally {
       setProbing(false);
     }
   };
   return (
-    <Panel title="Desired · applied · observed" testId="record-state">
+    <GwCard flush title="Desired · applied · observed" testId="record-state">
       <DesiredAppliedObserved
         desired={
           <>
@@ -232,6 +227,6 @@ function StatePanel({ name, answer }: { name: string; answer: string }) {
           </>
         }
       />
-    </Panel>
+    </GwCard>
   );
 }

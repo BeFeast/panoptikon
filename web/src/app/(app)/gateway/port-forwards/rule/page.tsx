@@ -7,10 +7,10 @@ import { PageTransition } from "@/components/PageTransition";
 import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
 import { ForwardForm } from "@/components/gateway/ForwardForm";
-import { DesiredAppliedObserved, KeyValues, Panel, Tag, useGateway, useGatewaySync } from "@/components/gateway/GatewayUi";
-import { gwPaths } from "@/lib/gateway/api";
+import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { forwardEdit, restoreEdit } from "@/lib/gateway/edits";
-import { protocolLabel, reservationHref } from "@/lib/gateway/labels";
+import { gwPaths, protocolLabel, reservationHref } from "@/lib/gateway/labels";
 import type { DesiredState, PortForward, Reservation } from "@/lib/gateway/types";
 import { forwardId } from "@/lib/gateway/validate";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
@@ -28,7 +28,7 @@ function ForwardRule() {
   const forwards = useGateway<PortForward[]>(gwPaths.natForwards);
   const { data: modules } = useModuleConfiguration();
   const reservations = useGateway<Reservation[]>(modules?.capabilities.includes("gateway:dhcp") ? gwPaths.dhcpReservations : null).data ?? [];
-  const { confirmed, pending } = useGatewaySync();
+  const { confirmed, pending } = useGenerationInfo();
   const f = forwards.data?.find((x) => forwardId(x) === id) ?? null;
   const reserved = f ? reservations.find((r) => r.ip === f.target) : undefined;
   const select = useCallback((s: DesiredState) => s.nat.port_forwards.find((x) => forwardId(x) === id) ?? null, [id]);
@@ -46,11 +46,11 @@ function ForwardRule() {
         overview={
           f && (
             <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
-              <Panel title="Forward">
-                <KeyValues
+              <GwCard flush title="Forward">
+                <EntryValues
                   testId="forward-settings"
                   rows={[
-                    ["Protocol", <Tag key="p" tone="info">{protocolLabel(f.protocol)}</Tag>],
+                    ["Protocol", <Pill key="p" tone="info">{protocolLabel(f.protocol)}</Pill>],
                     ["WAN port", <span key="w" className="font-mono">{f.external_port}</span>],
                     ["Target", <span key="t" className="font-mono">{f.target}:{f.target_port}</span>],
                     [
@@ -68,8 +68,8 @@ function ForwardRule() {
                     ["Description", f.description || "—"],
                   ]}
                 />
-              </Panel>
-              <Panel title="Desired · applied · observed" testId="forward-state">
+              </GwCard>
+              <GwCard flush title="Desired · applied · observed" testId="forward-state">
                 <DesiredAppliedObserved
                   desired={
                     <>
@@ -90,7 +90,7 @@ function ForwardRule() {
                     </>
                   }
                 />
-              </Panel>
+              </GwCard>
             </div>
           )
         }

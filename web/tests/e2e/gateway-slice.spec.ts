@@ -73,9 +73,9 @@ async function checkAndApply(page: Page, expectDiff?: string) {
   await expect(page.getByTestId("ready-callout")).toBeVisible({ timeout: 30_000 });
   if (expectDiff) await expect(page.getByTestId("gateway-diff")).toContainText(expectDiff);
   await page.getByTestId("apply-gateway-change").click();
-  const dialog = page.getByTestId("apply-change-dialog");
-  await expect(dialog).toContainText("5 min");
-  await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await expect(dialog).toContainText("5-minute confirm window");
+  await dialog.getByTestId("gateway-apply-submit").click();
   await expect(dialog).toBeHidden({ timeout: 30_000 });
   await expect(banner(page)).toHaveAttribute("data-state", "pending");
 }
@@ -90,8 +90,7 @@ async function confirm(page: Page) {
 /** Delete… on a detail page → Apply → Confirm → back on the list. */
 async function deleteEntry(page: Page, listUrl: RegExp) {
   await page.getByRole("button", { name: "Delete…" }).click();
-  const dialog = page.getByTestId("apply-change-dialog");
-  await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+  await page.getByTestId("gateway-apply-submit").click();
   await expect(banner(page)).toHaveAttribute("data-state", "pending");
   await confirm(page);
   await expect(page).toHaveURL(listUrl);
@@ -217,7 +216,7 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await expect(page.getByTestId("reservation-settings")).toContainText("slice-expiring");
   await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 40_000 });
   await expect(banner(page)).toContainText("rolled back automatically");
-  await expect(banner(page).getByTestId("change-result")).toContainText("Not confirmed in time");
+  await expect(banner(page).getByTestId("change-result")).toContainText("restored generation");
   await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
   await shoot(page, info, "dhcp-after-auto-rollback");
   await page.reload();
@@ -278,7 +277,7 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
   await expect(mapping).toContainText("static");
   await shoot(page, info, "outbound-nat");
   await mapping.getByRole("button", { name: /^Delete / }).click();
-  await page.getByTestId("apply-change-dialog").getByRole("button", { name: "Apply", exact: true }).click();
+  await page.getByTestId("gateway-apply-submit").click();
   await confirm(page);
   await page.reload();
   await expect(mapping).toHaveCount(0);

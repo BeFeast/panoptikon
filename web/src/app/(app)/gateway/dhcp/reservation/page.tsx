@@ -6,11 +6,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
-import { DesiredAppliedObserved, KeyValues, Panel, Tag, useGateway, useGatewaySync } from "@/components/gateway/GatewayUi";
+import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { ReservationForm } from "@/components/gateway/ReservationForm";
-import { gwPaths } from "@/lib/gateway/api";
 import { reservationEdit, restoreEdit } from "@/lib/gateway/edits";
-import { leaseLeft, recordHref } from "@/lib/gateway/labels";
+import { gwPaths, leaseLeft, recordHref } from "@/lib/gateway/labels";
 import type { DesiredState, DhcpScope, HostOverride, Lease, Reservation } from "@/lib/gateway/types";
 import { hostFqdn, inRange, normalizeMac } from "@/lib/gateway/validate";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
@@ -30,7 +30,7 @@ function ReservationDetail() {
   const scope = useGateway<DhcpScope>(gwPaths.dhcpScope).data;
   const { data: modules } = useModuleConfiguration();
   const hosts = useGateway<HostOverride[]>(modules?.capabilities.includes("gateway:dns") ? gwPaths.dnsHosts : null).data ?? [];
-  const { confirmed, pending } = useGatewaySync();
+  const { confirmed, pending } = useGenerationInfo();
   const r = reservations.data?.find((x) => normalizeMac(x.mac) === mac) ?? null;
   const lease = leases.find((l) => normalizeMac(l.mac) === mac);
   const names = r ? hosts.filter((h) => h.ips.includes(r.ip)) : [];
@@ -48,12 +48,12 @@ function ReservationDetail() {
         overview={
           r && (
             <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
-              <Panel title="Reservation">
-                <KeyValues
+              <GwCard flush title="Reservation">
+                <EntryValues
                   testId="reservation-settings"
                   rows={[
                     ["MAC", <span key="m" className="font-mono">{mac}</span>],
-                    ["IP", <span key="i" className="font-mono">{r.ip} {scope && inRange(r.ip, scope.range_start, scope.range_end) && <Tag tone="warn">inside the pool</Tag>}</span>],
+                    ["IP", <span key="i" className="font-mono">{r.ip} {scope && inRange(r.ip, scope.range_start, scope.range_end) && <Pill tone="warn">inside the pool</Pill>}</span>],
                     ["Hostname", r.hostname ? <span key="h" className="font-mono">{r.hostname}</span> : "—"],
                     ["Description", r.description || "—"],
                     ["Lease time", r.default_lease_secs ? `${r.default_lease_secs} s` : scope ? `scope default (${scope.default_lease_secs} s)` : "scope default"],
@@ -74,8 +74,8 @@ function ReservationDetail() {
                     ],
                   ]}
                 />
-              </Panel>
-              <Panel title="Desired · applied · observed" testId="reservation-state">
+              </GwCard>
+              <GwCard flush title="Desired · applied · observed" testId="reservation-state">
                 <DesiredAppliedObserved
                   desired={
                     <>
@@ -103,7 +103,7 @@ function ReservationDetail() {
                     )
                   }
                 />
-              </Panel>
+              </GwCard>
             </div>
           )
         }

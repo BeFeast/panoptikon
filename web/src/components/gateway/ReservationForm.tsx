@@ -8,9 +8,8 @@ import { Input } from "@/components/ui/input";
 import { useChange } from "@/components/changes";
 import { useGateway } from "./GatewayUi";
 import { Field, GatewayChangeForm, type LocalCheck } from "./GatewayChangeForm";
-import { gwPaths } from "@/lib/gateway/api";
 import { reservationEdit } from "@/lib/gateway/edits";
-import { reservationHref } from "@/lib/gateway/labels";
+import { gwPaths, reservationHref } from "@/lib/gateway/labels";
 import type { DesiredState, DhcpScope, Lease, Reservation } from "@/lib/gateway/types";
 import { isMac, normalizeMac, validateReservation } from "@/lib/gateway/validate";
 

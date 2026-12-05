@@ -12,17 +12,11 @@ import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { Check, Minus, TriangleAlert, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ApplyChangeDialog, ChangeFieldsTable, ChangeJsonDiff, useChange } from "@/components/changes";
-import { errorMessage } from "@/lib/gateway/api";
-import {
-  planBlocker,
-  planGatewayChange,
-  submitGatewayChange,
-  type GatewayEdit,
-  type GatewayPlan,
-} from "@/lib/gateway/changes";
+import { ChangeFieldsTable, ChangeJsonDiff, useChange } from "@/components/changes";
+import { GatewayApplyDialog as ApplyDialog, useCanWrite } from "@/components/gateway-ops/GatewayUi";
+import { gatewayErrorText } from "@/lib/gateway-ops";
+import { planBlocker, planGatewayChange, submitPlan, type GatewayEdit, type GatewayPlan } from "@/lib/gateway/changes";
 import { cn } from "@/lib/utils";
-import { useGatewayAccess } from "./GatewayUi";
 
 export type CheckState = "ok" | "warn" | "bad" | "idle";
 
@@ -90,7 +84,7 @@ export function useGatewayPlan(edit: GatewayEdit | null) {
       setPlan({ key, plan: p });
       return p;
     } catch (e) {
-      setError({ key, message: errorMessage(e) });
+      setError({ key, message: gatewayErrorText(e) });
       setPlan(null);
       return null;
     } finally {
@@ -112,7 +106,11 @@ export function useGatewayPlan(edit: GatewayEdit | null) {
   };
 }
 
-/** The shared Apply dialog for a Gateway plan. */
+/**
+ * The Gateway Apply dialog (`@/components/gateway-ops`) for a plan: field
+ * diff, rendered diff and the 5-minute confirm note; the change then goes
+ * to the shared banner.
+ */
 export function GatewayApplyDialog({
   plan,
   open,
@@ -124,19 +122,36 @@ export function GatewayApplyDialog({
   onOpenChange: (open: boolean) => void;
   onApplied?: (changeId: string) => void;
 }) {
+  const blocker = plan ? planBlocker(plan) : null;
   return (
-    <ApplyChangeDialog
-      open={open}
+    <ApplyDialog
+      open={open && !!plan}
       onOpenChange={onOpenChange}
-      plan={plan?.plan ?? null}
-      request={null}
-      module="gateway"
-      subtitle={plan ? `${plan.meta.target} · generation ${plan.generation ?? "?"} → next` : undefined}
+      title={plan?.edit.title ?? "Apply change"}
+      description={plan ? `${plan.edit.target} · generation ${plan.generation ?? "?"} → next` : undefined}
+      diff={plan ? plan.preview.rendered_diff || plan.preview.state_diff : null}
       diffLabel={plan?.preview.rendered_diff ? "Rendered config" : "Desired state"}
-      blocker={plan ? planBlocker(plan) : null}
-      submit={plan ? () => submitGatewayChange(plan) : undefined}
-      onApplied={onApplied}
-    />
+      disabled={!!blocker}
+      notes={
+        blocker ? (
+          <p role="alert" className="text-sm text-status-offline">
+            {blocker}
+          </p>
+        ) : undefined
+      }
+      submit={async () => {
+        const change = await submitPlan(plan!);
+        onApplied?.(change.id);
+        return change;
+      }}
+    >
+      {plan && plan.edit.fields.length > 0 && (
+        <section className="grid gap-2">
+          <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
+          <ChangeFieldsTable fields={plan.edit.fields} showHost={false} />
+        </section>
+      )}
+    </ApplyDialog>
   );
 }
 
@@ -157,7 +172,7 @@ export function useGatewayAction(onApplied?: (changeId: string) => void) {
       setOpen(true);
       return true;
     } catch (e) {
-      setError(errorMessage(e));
+      setError(gatewayErrorText(e));
       return false;
     } finally {
       setRunning(false);
@@ -204,7 +219,7 @@ export function GatewayChangeForm({
   onApplied?: (changeId: string) => void;
 }) {
   const { pending } = useChange();
-  const access = useGatewayAccess();
+  const access = useCanWrite("apply_desired_state");
   const { plan, error, running, check } = useGatewayPlan(edit);
   const [open, setOpen] = useState(false);
   const own = useOwnChange();
@@ -219,7 +234,7 @@ export function GatewayChangeForm({
   const shown = checked === editKey && (plan || error || running);
   const dry = dryRunCheck(plan, error);
   const localBad = checks.some((c) => c.state === "bad");
-  const blocker = !access.canWrite
+  const blocker = !access.allowed
     ? access.reason
     : pending
       ? `Another change is pending (${pending.title}). Confirm or roll it back first.`

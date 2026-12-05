@@ -10,12 +10,16 @@ pub(super) struct ModuleConfiguration {
     pub capabilities: Vec<&'static str>,
 }
 
+/// Publish the UI feature flags. Gateway modules appear only when the
+/// configured Gateway answers discovery with a compatible contract and
+/// advertises the operations the module reads (`GET /capabilities`, cached
+/// briefly and time-boxed so a slow Gateway never stalls the shell).
 pub(super) async fn get_modules(
     State(state): State<AppState>,
 ) -> Result<Json<ModuleConfiguration>, AppError> {
     let ui_lab_enabled = settings::ui_lab_enabled(&state).await?;
     let caps = match state.gateway_clients.get(&state.db).await {
-        Ok(client) => client.capabilities().await.ok(),
+        Ok(client) => client.capabilities_for_menu().await,
         Err(_) => None,
     };
     Ok(Json(ModuleConfiguration {
@@ -24,7 +28,46 @@ pub(super) async fn get_modules(
     }))
 }
 
-fn module_capabilities(caps: Option<&Value>) -> Vec<&'static str> {
+/// Capability → operations that must all be advertised. A module whose page
+/// is not shipped yet must not be listed here (its menu entry would 404).
+const GATEWAY_MODULES: &[(&str, &[&str])] = &[
+    ("gateway", &["getStatus"]),
+    ("gateway:firewall", &["getRuleset"]),
+    ("gateway:ddns", &["getDdns"]),
+    ("gateway:logs", &["getLogs"]),
+    ("gateway:history", &["listGenerations", "getGeneration"]),
+    ("gateway:changes", &["listChanges", "getChange"]),
+    ("gateway:dns", &["listDnsHosts", "listDnsZones"]),
+    (
+        "gateway:dhcp",
+        &["getDhcpScope", "listDhcpReservations", "listDhcpLeases"],
+    ),
+    ("gateway:port-forwards", &["listPortForwards"]),
+    (
+        "gateway:write",
+        &[
+            "getDesiredState",
+            "dryRun",
+            "submitChange",
+            "apply_desired_state",
+            "listChanges",
+            "getChange",
+            "confirmChange",
+            "rollbackChange",
+        ],
+    ),
+];
+
+/// Diagnostics is one page with a tab per probe; any one probe is enough.
+const DIAGNOSTIC_OPERATIONS: &[&str] = &[
+    "diagPing",
+    "diagTraceroute",
+    "diagDns",
+    "getArp",
+    "getConntrack",
+];
+
+pub(super) fn module_capabilities(caps: Option<&Value>) -> Vec<&'static str> {
     let mut result = vec!["controller"];
     let Some(caps) = caps.filter(|caps| {
         caps["contract_version"]
@@ -41,36 +84,129 @@ fn module_capabilities(caps: Option<&Value>) -> Vec<&'static str> {
     else {
         return result;
     };
-    let supports = |required: &[&str]| {
-        required
-            .iter()
-            .all(|op| operations.iter().any(|value| value == *op))
-    };
-    for (id, required) in [
-        ("gateway:dns", &["listDnsHosts", "listDnsZones"][..]),
-        (
-            "gateway:dhcp",
-            &["getDhcpScope", "listDhcpReservations", "listDhcpLeases"],
-        ),
-        ("gateway:port-forwards", &["listPortForwards"]),
-        ("gateway:changes", &["listChanges", "getChange"]),
-        (
-            "gateway:write",
-            &[
-                "getDesiredState",
-                "dryRun",
-                "submitChange",
-                "apply_desired_state",
-                "listChanges",
-                "getChange",
-                "confirmChange",
-                "rollbackChange",
-            ],
-        ),
-    ] {
-        if supports(required) {
+    let has = |op: &str| operations.iter().any(|value| value == op);
+    // Every Gateway page hangs below the Overview: without status nothing shows.
+    if !has("getStatus") {
+        return result;
+    }
+    for (id, required) in GATEWAY_MODULES {
+        if required.iter().all(|op| has(op)) {
             result.push(id);
         }
     }
+    if DIAGNOSTIC_OPERATIONS.iter().any(|op| has(op)) {
+        result.push("gateway:diagnostics");
+    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn caps(version: &str, ops: &[&str]) -> Value {
+        json!({"contract_version": version, "modules": [{"id": "gateway", "operations": ops, "limits": {}}]})
+    }
+
+    const ALL: &[&str] = &[
+        "getCapabilities",
+        "getStatus",
+        "getDesiredState",
+        "dryRun",
+        "submitChange",
+        "getChange",
+        "listChanges",
+        "confirmChange",
+        "rollbackChange",
+        "listGenerations",
+        "getGeneration",
+        "getRuleset",
+        "getConntrack",
+        "getArp",
+        "getDdns",
+        "getLogs",
+        "diagPing",
+        "diagTraceroute",
+        "diagDns",
+        "apply_desired_state",
+        "restore_generation",
+        "restart_service",
+        "update_ddns",
+    ];
+
+    #[test]
+    fn no_gateway_means_controller_only() {
+        assert_eq!(module_capabilities(None), vec!["controller"]);
+    }
+
+    #[test]
+    fn full_v1_contract_lists_every_shipped_module() {
+        let c = module_capabilities(Some(&caps("1.1.0", ALL)));
+        for id in [
+            "controller",
+            "gateway",
+            "gateway:firewall",
+            "gateway:ddns",
+            "gateway:logs",
+            "gateway:history",
+            "gateway:changes",
+            "gateway:write",
+            "gateway:diagnostics",
+        ] {
+            assert!(c.contains(&id), "{id} missing from {c:?}");
+        }
+        // DNS, DHCP and port forwards need their list operations.
+        for id in ["gateway:dns", "gateway:dhcp", "gateway:port-forwards"] {
+            assert!(!c.contains(&id), "{id} listed without its operations");
+        }
+        let mut ops = ALL.to_vec();
+        ops.extend([
+            "listDnsHosts",
+            "listDnsZones",
+            "getDhcpScope",
+            "listDhcpReservations",
+            "listDhcpLeases",
+            "listPortForwards",
+        ]);
+        let c = module_capabilities(Some(&caps("1.1.0", &ops)));
+        for id in ["gateway:dns", "gateway:dhcp", "gateway:port-forwards"] {
+            assert!(c.contains(&id), "{id} missing from {c:?}");
+        }
+    }
+
+    #[test]
+    fn incompatible_major_hides_gateway() {
+        assert_eq!(
+            module_capabilities(Some(&caps("2.0.0", ALL))),
+            vec!["controller"]
+        );
+        assert_eq!(
+            module_capabilities(Some(&json!({"modules": []}))),
+            vec!["controller"]
+        );
+    }
+
+    #[test]
+    fn modules_follow_advertised_operations() {
+        let c = module_capabilities(Some(&caps("1.1.0", &["getStatus", "getLogs", "getArp"])));
+        assert_eq!(
+            c,
+            vec![
+                "controller",
+                "gateway",
+                "gateway:logs",
+                "gateway:diagnostics"
+            ]
+        );
+        // Without status no Gateway page is reachable.
+        let c = module_capabilities(Some(&caps("1.1.0", &["getLogs", "getRuleset"])));
+        assert_eq!(c, vec!["controller"]);
+        // A read-only Gateway (no change protocol) shows pages without writes.
+        let c = module_capabilities(Some(&caps(
+            "1.1.0",
+            &["getStatus", "listGenerations", "getGeneration"],
+        )));
+        assert!(c.contains(&"gateway:history") && !c.contains(&"gateway:write"));
+    }
 }

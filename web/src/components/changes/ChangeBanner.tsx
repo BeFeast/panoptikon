@@ -87,15 +87,20 @@ export function ChangeDiffDialog({
             {MODULE_LABELS[change.module] ?? change.module} · {change.target} · {change.summary}
           </DialogDescription>
         </DialogHeader>
-        <section className="grid gap-2">
-          <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
-          <ChangeFieldsTable fields={change.fields} />
-        </section>
+        {(change.module !== "gateway" || change.fields.length > 0) && (
+          <section className="grid gap-2">
+            <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
+            <ChangeFieldsTable fields={change.fields} />
+          </section>
+        )}
         <section className="grid gap-2">
           <h3 className="text-sm font-semibold text-mesh-text">
-            {change.diff_label ?? (change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : "Config")}
+            {change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : change.module === "gateway" ? "Rendered config" : "Config"}
           </h3>
-          <ChangeJsonDiff diff={change.diff} emptyText={change.module === "ingress" ? undefined : "No configuration diff."} />
+          <ChangeJsonDiff
+            diff={change.diff}
+            emptyText={change.module === "gateway" ? "No configuration change: a direct command or an identical state." : undefined}
+          />
         </section>
         {change.result && <p className="text-sm text-mesh-text-dim">{change.result}</p>}
       </DialogContent>
@@ -106,7 +111,7 @@ export function ChangeDiffDialog({
 /**
  * Full-width bar under the top bar: the pending change with steps,
  * countdown, Diff / Roll back / Confirm; then its outcome until dismissed.
- * One component for every module (Ingress, Gateway).
+ * One component for every module (Ingress now, DNS / Gateway next).
  */
 export function ChangeBanner() {
   const { pending, outcome, clockOffsetMs, busy, confirm, rollback, dismissOutcome } = useChange();
@@ -126,9 +131,6 @@ export function ChangeBanner() {
   const total = change.confirm_timeout_secs * 1000;
   const fraction = remaining === null || total <= 0 ? 0 : Math.min(1, remaining / total);
   const moduleLabel = MODULE_LABELS[change.module] ?? change.module;
-  // Sources that know more than `status` (Gateway) say what is allowed.
-  const canConfirm = change.can_confirm ?? true;
-  const canRollback = change.can_rollback ?? true;
 
   return (
     <div
@@ -181,11 +183,11 @@ export function ChangeBanner() {
                 />
               </div>
               <p data-testid="change-note" className="mt-1 text-xs text-mesh-text-mute">
-                {change.result
-                  ? change.result
-                  : change.module === "cutover"
-                    ? `${change.summary} Confirm or Roll back only closes the simulation.`
-                    : change.source === "gateway"
+                {change.module === "cutover"
+                  ? `${change.summary} Confirm or Roll back only closes the simulation.`
+                  : change.module === "gateway" && !change.deadline
+                    ? "The Gateway is working on it; steps update live."
+                    : change.module === "gateway"
                       ? "Check the change from a LAN client. Unless confirmed, the Gateway restores the previous generation by itself."
                       : "Rolls back automatically unless confirmed. Check the service in another tab."}
               </p>
@@ -208,7 +210,7 @@ export function ChangeBanner() {
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy || !canRollback}
+                disabled={busy}
                 onClick={rollback}
                 className="border-status-offline/60 text-status-offline hover:border-status-offline hover:bg-status-offline/10"
               >
@@ -216,7 +218,8 @@ export function ChangeBanner() {
               </Button>
               <Button
                 size="sm"
-                disabled={busy || remaining === 0 || !canConfirm}
+                disabled={busy || remaining === 0 || !change.deadline}
+                title={change.deadline ? undefined : "Confirm opens once the apply finishes"}
                 onClick={confirm}
                 className="bg-status-online text-[#04210f] shadow-none hover:bg-status-online/90"
               >
@@ -228,11 +231,9 @@ export function ChangeBanner() {
               <Button size="sm" variant="ghost" onClick={() => setDiffOpen(true)}>
                 Diff
               </Button>
-              {change.source !== "gateway" && (
-                <Button size="sm" variant="ghost" asChild>
-                  <Link href="/changes/">History</Link>
-                </Button>
-              )}
+              <Button size="sm" variant="ghost" asChild>
+                <Link href={change.module === "gateway" ? "/gateway/history/" : "/changes/"}>History</Link>
+              </Button>
               <Button size="icon" variant="ghost" aria-label="Dismiss" onClick={dismissOutcome} className="h-9 w-9">
                 <X className="h-4 w-4" />
               </Button>

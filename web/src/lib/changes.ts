@@ -1,11 +1,10 @@
 /**
- * Change workflow shared by every module (Ingress, Gateway).
+ * Change workflow shared by every module (Ingress now; DNS / Gateway next).
  *
  * A change is applied immediately and stays `pending` until Confirm. The
  * server rolls it back when it is not confirmed before `deadline`
- * (Ingress: 2 min, Gateway: 5 min) or when the controller restarts. One
- * pending change at a time across all modules. Gateway changes live on the
- * Gateway API; `@/lib/gateway/changes` maps them onto `Change`.
+ * (Ingress: 2 min) or when the controller restarts. One pending change at a
+ * time across all modules.
  *
  * Server API:
  *   GET  /api/v1/changes?module=&host_id=&limit=   feed, newest first
@@ -59,13 +58,6 @@ export interface Change {
   /** Milliseconds to the deadline when the server answered (pending only). */
   remaining_ms: number | null;
   server_time: string;
-  /** Where the change lives: the Controller (default) or the Gateway API. */
-  source?: "controller" | "gateway";
-  /** Set by sources that know better than `status` (Gateway: decision scope, rollback in progress). */
-  can_confirm?: boolean;
-  can_rollback?: boolean;
-  /** Heading of `diff` in the Diff dialog (e.g. "Rendered config"). */
-  diff_label?: string;
 }
 
 export interface PendingResponse {
@@ -226,6 +218,7 @@ export const FIELD_LABELS: Record<string, string> = {
   external_port: "WAN port",
   target: "Target",
   target_port: "Target port",
+  filter: "Filter",
   source: "Source",
   source_port: "Source port",
   static_port: "Static port",
@@ -238,10 +231,14 @@ export const FIELD_LABELS: Record<string, string> = {
   upstream_servers: "Upstream servers",
   forward_tls_upstream: "DNS over TLS",
   dnssec: "DNSSEC",
+  harden_dnssec_stripped: "Harden DNSSEC stripped",
   rebind_protection: "Rebind protection",
   hide_identity: "Hide identity",
   hide_version: "Hide version",
   forwarding: "Forwarding",
+  register_dhcp: "Register DHCP leases",
+  register_dhcp_static: "Register DHCP reservations",
+  register_system_host: "Register the Gateway name",
 };
 
 export function fieldLabel(field: string): string {
@@ -256,10 +253,12 @@ export function formatFieldValue(v: unknown): string {
   return JSON.stringify(v);
 }
 
-export function statusLabel(c: Pick<Change, "status" | "resolved_by">): string {
+export function statusLabel(c: Pick<Change, "status" | "resolved_by"> & { deadline?: string | null; module?: string }): string {
   switch (c.status) {
     case "pending":
-      return "applied, awaiting confirm";
+      // A Gateway change without a decision window is still validating,
+      // applying, restoring or running a direct command.
+      return c.module === "gateway" && !c.deadline ? "in progress" : "applied, awaiting confirm";
     case "confirmed":
       return "confirmed";
     case "failed":

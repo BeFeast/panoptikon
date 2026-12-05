@@ -141,87 +141,49 @@ import type {
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-export interface ApiErrorBody {
-  code: string;
-  message: string;
-  details: string[];
-  source?: "controller" | "gateway";
-  retryable?: boolean;
-  request_id?: string;
-}
-
-export class ApiError extends Error {
-  constructor(
-    public status: number,
-    public body: ApiErrorBody,
-    public headers: Headers = new Headers(),
-  ) {
-    super(body.message);
-    this.name = "ApiError";
-  }
-}
-
-export async function apiRequest<T>(
+async function request<T>(
   path: string,
-  options: RequestInit & { timeoutMs?: number; requireJson?: boolean } = {},
-): Promise<{ data: T; headers: Headers }> {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, requireJson, ...init } = options;
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<T> {
+  const timeoutMs = init?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const headers = new Headers(init.headers);
-  if (!headers.has("content-type")) headers.set("Content-Type", "application/json");
 
   try {
     const res = await fetch(`${API_BASE}${path}`, {
-      credentials: "include",
+      credentials: "include", // always send session cookie (HttpOnly, set by server)
       ...init,
-      signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
-      headers,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
     });
-    if (res.status === 401
-        && typeof window !== "undefined"
-        && !window.location.pathname.startsWith("/login")
-        && !window.location.pathname.startsWith("/setup")) {
-      window.location.href = "/login";
+    if (res.status === 401) {
+      if (typeof window !== "undefined"
+          && !window.location.pathname.startsWith("/login")
+          && !window.location.pathname.startsWith("/setup")) {
+        window.location.href = "/login";
+      }
+      throw new Error("Unauthorized");
     }
     if (!res.ok) {
-      const body = await res.json().catch(() => null);
-      const message = typeof body?.message === "string" ? body.message
-        : typeof body?.error === "string" ? body.error
-        : res.status === 401 ? "Unauthorized" : res.statusText || `HTTP ${res.status}`;
-      throw new ApiError(res.status, {
-        code: typeof body?.code === "string" ? body.code : "http_error",
-        message,
-        details: Array.isArray(body?.details) ? body.details.filter((detail: unknown) => typeof detail === "string") : [],
-        source: body?.source,
-        retryable: body?.retryable === true,
-        request_id: body?.request_id ?? res.headers.get("x-request-id") ?? undefined,
-      }, res.headers);
+      let detail = res.statusText;
+      try {
+        const body = await res.json();
+        if (body?.message) detail = body.message;
+        else if (body?.error) detail = body.error;
+      } catch {
+        // body wasn't JSON — keep statusText
+      }
+      throw new Error(`API error ${res.status}: ${detail}`);
     }
-    if (requireJson && res.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
-      throw new ApiError(res.status, {
-        code: "unexpected_response",
-        message: "The API returned an unexpected response format.",
-        details: [],
-      }, res.headers);
+    if (res.status === 204 || res.headers.get("content-length") === "0") {
+      return undefined as unknown as T;
     }
-    const data = res.status === 204 || res.headers.get("content-length") === "0"
-      ? undefined
-      : await res.json();
-    return { data: data as T, headers: res.headers };
+    return res.json();
   } finally {
     clearTimeout(timer);
-  }
-}
-
-async function request<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
-  try {
-    return (await apiRequest<T>(path, init)).data;
-  } catch (error) {
-    if (error instanceof ApiError) {
-      throw new Error(error.status === 401 ? "Unauthorized" : `API error ${error.status}: ${error.message}`);
-    }
-    throw error;
   }
 }
 
