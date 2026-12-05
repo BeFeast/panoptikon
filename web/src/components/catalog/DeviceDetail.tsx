@@ -391,7 +391,7 @@ function NetworkTab({
   const [choosing, setChoosing] = useState<"reserve" | "dns" | null>(null);
   const [chosenIp, setChosenIp] = useState("");
   const [dnsIp, setDnsIp] = useState("");
-  const addresses = networkAddressChoices(d, Date.now(), scanFreshMs);
+  const addresses = networkAddressChoices(d, undefined, scanFreshMs);
   const multiple = addresses.length > 1;
   const singleIp = addresses.length === 1 ? addresses[0] : "";
   const ip = customIp ?? singleIp;
@@ -406,7 +406,7 @@ function NetworkTab({
   const dnsError = !addresses.length && !isIpv4(dnsIp) ? "No current IPv4 address: enter the address to point at." : !isDnsLabel(label) ? "Name: letters, digits and dashes, e.g. printer-office." : null;
 
   const review = async (action: "reserve" | "dns", address: string, explicit = false) => {
-    if (!explicit && !networkAddressChoices(d, Date.now(), scanFreshMs).includes(address)) {
+    if (!explicit && !networkAddressChoices(d, undefined, scanFreshMs).includes(address)) {
       toast.error("This address is no longer current. Choose an address again.");
       setChoosing(null);
       return;
