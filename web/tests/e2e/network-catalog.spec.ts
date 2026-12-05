@@ -458,6 +458,7 @@ test.describe("Network catalog", () => {
   for (const [what, failure] of [
     ["an error", { status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } }],
     ["a body without leases", { status: 200, json: {} }],
+    ["the Gateway's unreadable-file 503", { status: 503, json: { code: "leases_unreadable", message: "the DHCP leases could not be read" } }],
   ] as const) test(`a lease re-read returning ${what} keeps the known conflict and still needs Apply anyway`, async ({ page }) => {
     const dev = await createDevice(page);
     const gw = await mockGateway(page, dev);
@@ -554,7 +555,8 @@ test.describe("Network catalog", () => {
   for (const [what, reply] of [
     ["an error", { status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } }],
     ["a body without leases", { status: 200, json: {} }],
-  ] as const) test(`Apply warns when reading the leases returns ${what} and does not block`, async ({ page }) => {
+    ["the Gateway's unreadable-file 503", { status: 503, json: { code: "leases_unreadable", message: "the DHCP leases could not be read" } }],
+  ] as const) test(`unreadable leases (${what}) need Apply anyway, never count as no conflict`, async ({ page }) => {
     const dev = await createDevice(page);
     const gw = await mockGateway(page, dev);
     await isolate(page, dev);
@@ -565,10 +567,44 @@ test.describe("Network catalog", () => {
     await page.getByTestId("reserve-ip").click();
 
     const diff = page.getByTestId("gateway-apply-dialog");
-    await expect(diff.getByTestId("gateway-lease-unreadable")).toContainText("DHCP leases could not be read");
+    await expect(diff.getByTestId("gateway-lease-unreadable")).toContainText("lease conflicts are unknown");
     const apply = diff.getByRole("button", { name: "Apply", exact: true });
     await expect(apply).toBeEnabled();
     await page.screenshot({ path: `tests/screenshots/catalog-leases-unreadable-${reply.status}.png` });
+    await apply.click();
+    await expect(diff.getByTestId("gateway-lease-unreadable")).toBeVisible();
+    expect(gw.submits).toHaveLength(0);
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
+    await apply.click();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+  });
+
+  test("a clean check followed by a failed Apply-time read is never sent silently", async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    await isolate(page, dev);
+    let failing = false;
+    const data = gatewayData(dev);
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) =>
+      failing
+        ? r.fulfill({ status: 503, json: { code: "leases_unreadable", message: "the DHCP leases could not be read" } })
+        : r.fulfill({ json: { leases: data.leases } }),
+    );
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
+    await page.getByTestId("reserve-ip").click();
+    const diff = page.getByTestId("gateway-apply-dialog");
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeEnabled();
+    await expect(diff.getByTestId("gateway-lease-warning")).toHaveCount(0);
+    await expect(diff.getByTestId("gateway-lease-unreadable")).toHaveCount(0);
+    failing = true;
+    await apply.click();
+    await expect(diff.getByTestId("gateway-lease-unreadable")).toContainText("could not re-check the DHCP leases");
+    expect(gw.submits).toHaveLength(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-lease-recheck-failed-clean.png" });
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
     await apply.click();
     await expect(diff).toBeHidden({ timeout: 15000 });
     expect(gw.submits).toHaveLength(1);
