@@ -31,6 +31,9 @@ pub const SERVER_CERT: &str = "server.crt";
 pub const SERVER_KEY: &str = "server.key";
 pub const CLIENT_CERT: &str = "client.crt";
 pub const CLIENT_KEY: &str = "client.key";
+/// Server chain and key in one file on the gateway (`pki install-server`);
+/// preferred over the legacy `server.crt` + `server.key`.
+pub const SERVER_PEM: &str = "server.pem";
 /// Per-client key pins next to the server certificate on the gateway.
 pub const CLIENT_PINS: &str = "clients.pins";
 /// Marker that makes pinning durable (a missing pin file then refuses

@@ -133,7 +133,7 @@ enum Cmd {
         /// LAN address:port to bind (only this address).
         #[arg(long)]
         listen: std::net::SocketAddr,
-        /// Directory with ca.crt, server.crt, server.key and the optional clients.pins.
+        /// Directory with ca.crt, server.pem (or server.crt + server.key) and the optional clients.pins.
         #[arg(long)]
         tls_dir: PathBuf,
         /// Client certificate CN allowed to use the API. Repeatable.
@@ -277,9 +277,9 @@ enum PkiCmd {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
     },
-    /// Install FROM/server.crt and FROM/server.key into TLS_DIR (pair checked;
-    /// key 0640 with group panoptikon-gw-api so the API user can read it). Run
-    /// as root on the gateway, then restart panoptikon-gw-api.
+    /// Install FROM/server.crt and FROM/server.key as TLS_DIR/server.pem in one
+    /// rename (pair checked; 0640, group panoptikon-gw-api so the API user can
+    /// read it). Run as root on the gateway, then restart panoptikon-gw-api.
     InstallServer {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
@@ -728,7 +728,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     let gid = unsafe { (*gr).gr_gid };
                     api::tls::install_server(&tls_dir, &from, Some(gid))?;
                     eprintln!(
-                        "server.crt, server.key (0640, group {}) installed in {}; restart panoptikon-gw-api",
+                        "server.pem (0640, group {}) installed in {}; restart panoptikon-gw-api",
                         panoptikon_gw::render::API_USER,
                         tls_dir.display()
                     );

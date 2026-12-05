@@ -386,54 +386,112 @@ fn write_pins_file(dir: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// `pki install-server`: install `<from>/server.crt` and `<from>/server.key`
-/// into the API TLS directory. Refuses a certificate and key that do not
-/// match. The key becomes `0640` and, with `key_gid`, group-owned by the API
-/// user (it must read the key; a root-only `0600` key makes the service
-/// restart-loop). Both files are replaced by rename.
-pub fn install_server(tls_dir: &Path, from: &Path, key_gid: Option<u32>) -> Result<()> {
-    let cert_path = from.join(pki::SERVER_CERT);
-    let key_path = from.join(pki::SERVER_KEY);
-    let chain = certs(&cert_path)?;
-    let key = PrivateKeyDer::from_pem_file(&key_path)
-        .with_context(|| format!("reading {}", key_path.display()))?;
+/// The server certificate chain and key, parsed from one byte buffer.
+type ServerIdentity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+/// Certificate chain and key from PEM bytes, checked to form a usable pair.
+fn identity_from_pem(cert_pem: &[u8], key_pem: &[u8], what: &str) -> Result<ServerIdentity> {
+    let chain = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("{what}: parsing the certificate chain"))?;
+    if chain.is_empty() {
+        bail!("{what}: no certificate");
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .with_context(|| format!("{what}: reading the private key"))?;
     ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .with_context(|| {
-            format!(
-                "{} and {} do not form a usable pair",
-                cert_path.display(),
-                key_path.display()
+        .with_single_cert(chain.clone(), key.clone_key())
+        .with_context(|| format!("{what}: certificate and key do not form a usable pair"))?;
+    Ok((chain, key))
+}
+
+/// The server certificate and key the API starts with. `server.pem` (chain
+/// and key in one file, written by `pki install-server`) wins; without it
+/// the legacy pair `server.crt` + `server.key` is used. Each file is read
+/// once, so the chain and key always come from the same generation.
+fn server_identity(dir: &Path) -> Result<ServerIdentity> {
+    let combined = dir.join(pki::SERVER_PEM);
+    match std::fs::read(&combined) {
+        Ok(pem) => identity_from_pem(&pem, &pem, &combined.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (crt, key) = (dir.join(pki::SERVER_CERT), dir.join(pki::SERVER_KEY));
+            let cert_pem =
+                std::fs::read(&crt).with_context(|| format!("reading {}", crt.display()))?;
+            let key_pem =
+                std::fs::read(&key).with_context(|| format!("reading {}", key.display()))?;
+            identity_from_pem(
+                &cert_pem,
+                &key_pem,
+                &format!("{} + {}", crt.display(), key.display()),
             )
-        })?;
-    let stage = |src: &Path, mode: u32, gid: Option<u32>| -> Result<tempfile::NamedTempFile> {
-        use std::io::Write as _;
-        use std::os::unix::fs::PermissionsExt;
-        let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".server.")
-            .tempfile_in(tls_dir)
-            .with_context(|| format!("creating a temporary file in {}", tls_dir.display()))?;
-        if let Some(gid) = gid {
-            std::os::unix::fs::fchown(tmp.as_file(), None, Some(gid))
-                .with_context(|| format!("setting group {gid} on the new key"))?;
         }
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))?;
-        tmp.write_all(&bytes)?;
-        tmp.as_file().sync_all()?;
-        Ok(tmp)
-    };
-    let new_key = stage(&key_path, 0o640, key_gid)?;
-    let new_cert = stage(&cert_path, 0o644, None)?;
-    new_key
-        .persist(tls_dir.join(pki::SERVER_KEY))
-        .context("replacing server.key")?;
-    new_cert
-        .persist(tls_dir.join(pki::SERVER_CERT))
-        .context("replacing server.crt")?;
+        Err(e) => Err(e).with_context(|| format!("reading {}", combined.display())),
+    }
+}
+
+/// `pki install-server`: install `<from>/server.crt` and `<from>/server.key`
+/// as one file, `<tls_dir>/server.pem` (chain, then key).
+///
+/// Each source is read once; the pair is checked on exactly those bytes,
+/// which are then written to a temporary file in `tls_dir` (mode `0640`,
+/// group `key_gid` set before any byte is written) and switched in with a
+/// single rename. A crash at any point leaves either the previous identity
+/// or the new one, never a mixed pair; `server_identity` prefers
+/// `server.pem` over the legacy `server.crt` + `server.key`, which are
+/// removed afterwards. The API user must be able to read the file: a
+/// root-only key makes the service restart-loop.
+pub fn install_server(tls_dir: &Path, from: &Path, key_gid: Option<u32>) -> Result<()> {
+    let cert_path = from.join(pki::SERVER_CERT);
+    let key_path = from.join(pki::SERVER_KEY);
+    let cert_pem =
+        std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+    let key_pem =
+        std::fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
+    identity_from_pem(&cert_pem, &key_pem, &from.display().to_string())?;
+    let mut combined = cert_pem;
+    if !combined.ends_with(b"\n") {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(&key_pem);
+    stage_and_switch(tls_dir, &combined, key_gid, |_| Ok(()))?;
+    for legacy in [pki::SERVER_CERT, pki::SERVER_KEY] {
+        match std::fs::remove_file(tls_dir.join(legacy)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing the legacy {legacy}")),
+        }
+    }
+    sync_dir(tls_dir)
+}
+
+/// Write `bytes` to a temporary file in `tls_dir` and rename it to
+/// `server.pem`. `before_switch` runs between the two (tests use it to fail
+/// there, standing in for a crash).
+fn stage_and_switch(
+    tls_dir: &Path,
+    bytes: &[u8],
+    gid: Option<u32>,
+    before_switch: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".server.")
+        .tempfile_in(tls_dir)
+        .with_context(|| format!("creating a temporary file in {}", tls_dir.display()))?;
+    if let Some(gid) = gid {
+        std::os::unix::fs::fchown(tmp.as_file(), None, Some(gid))
+            .with_context(|| format!("setting group {gid} on the new server.pem"))?;
+    }
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o640))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    before_switch(tmp.path())?;
+    tmp.persist(tls_dir.join(pki::SERVER_PEM))
+        .context("replacing server.pem")?;
     sync_dir(tls_dir)
 }
 
@@ -450,51 +508,99 @@ pub fn disable_pins(dir: &Path) -> Result<()> {
     sync_dir(dir)
 }
 
-/// Rate limit for "refused … not pinned" journal lines: the first refusal
-/// of a CN + key is logged at once, later ones at most once per
-/// [`RefusalLog::INTERVAL`] with the number suppressed in between. A revoked
-/// client that keeps a connection open cannot flood the journal.
+/// Rate limit for "refused … not pinned" journal lines.
+///
+/// - Per CN + key: the first refusal is logged at once, later ones at most
+///   once per [`RefusalLog::INTERVAL`] with the number suppressed in between.
+/// - Global: at most [`RefusalLog::GLOBAL_MAX`] lines per interval across
+///   all pairs. The next line after a full window reports how many lines
+///   were dropped.
+/// - The table holds [`RefusalLog::MAX_ENTRIES`] pairs. When it is full, the
+///   pair refused least recently is evicted, so active pairs keep their
+///   state under high-cardinality refusals.
 #[derive(Default)]
 pub struct RefusalLog {
-    seen: Mutex<RefusalTable>,
+    state: Mutex<RefusalState>,
 }
 
-/// (CN, pin) → (last logged line, refusals suppressed since then).
-type RefusalTable = std::collections::HashMap<(String, String), (std::time::Instant, u64)>;
+#[derive(Default)]
+struct RefusalState {
+    /// (CN, pin) → entry.
+    pairs: std::collections::HashMap<(String, String), RefusalEntry>,
+    window_start: Option<std::time::Instant>,
+    window_lines: usize,
+    dropped: u64,
+}
+
+struct RefusalEntry {
+    last_line: std::time::Instant,
+    last_seen: std::time::Instant,
+    suppressed: u64,
+}
 
 impl RefusalLog {
     pub const INTERVAL: Duration = Duration::from_secs(60);
-    /// Distinct CN + key pairs remembered; the table is reset beyond this.
+    pub const GLOBAL_MAX: usize = 20;
     const MAX_ENTRIES: usize = 1024;
 
     /// The journal line for this refusal, or `None` when it is suppressed.
     pub fn note(&self, cn: &str, pin: &str, now: std::time::Instant) -> Option<String> {
-        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let key = (cn.to_string(), pin.to_string());
-        if !seen.contains_key(&key) && seen.len() >= Self::MAX_ENTRIES {
-            seen.clear();
+        if !st.pairs.contains_key(&key) && st.pairs.len() >= Self::MAX_ENTRIES {
+            let oldest = st
+                .pairs
+                .iter()
+                .min_by_key(|(_, e)| e.last_seen)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                st.pairs.remove(&k);
+            }
         }
-        match seen.get_mut(&key) {
+        let line = match st.pairs.get_mut(&key) {
             None => {
-                seen.insert(key, (now, 0));
-                Some(format!("refused CN {cn:?} key {pin}: not pinned"))
+                st.pairs.insert(
+                    key,
+                    RefusalEntry {
+                        last_line: now,
+                        last_seen: now,
+                        suppressed: 0,
+                    },
+                );
+                format!("refused CN {cn:?} key {pin}: not pinned")
             }
-            Some((last, suppressed)) if now.duration_since(*last) < Self::INTERVAL => {
-                *suppressed += 1;
-                None
-            }
-            Some((last, suppressed)) => {
-                let n = std::mem::take(suppressed);
-                *last = now;
-                Some(if n == 0 {
-                    format!("refused CN {cn:?} key {pin}: not pinned")
-                } else {
-                    format!(
+            Some(e) => {
+                e.last_seen = now;
+                if now.duration_since(e.last_line) < Self::INTERVAL {
+                    e.suppressed += 1;
+                    return None;
+                }
+                e.last_line = now;
+                match std::mem::take(&mut e.suppressed) {
+                    0 => format!("refused CN {cn:?} key {pin}: not pinned"),
+                    n => format!(
                         "refused CN {cn:?} key {pin}: not pinned ({n} more refusal(s) since the last line)"
-                    )
-                })
+                    ),
+                }
             }
+        };
+        // Global budget per window.
+        if st
+            .window_start
+            .is_none_or(|w| now.duration_since(w) >= Self::INTERVAL)
+        {
+            st.window_start = Some(now);
+            st.window_lines = 0;
         }
+        if st.window_lines >= Self::GLOBAL_MAX {
+            st.dropped += 1;
+            return None;
+        }
+        st.window_lines += 1;
+        Some(match std::mem::take(&mut st.dropped) {
+            0 => line,
+            n => format!("{line} [{n} refusal line(s) dropped by the global journal limit]"),
+        })
     }
 }
 
@@ -506,8 +612,9 @@ pub struct Tls {
     pub pins: Arc<ClientPins>,
 }
 
-/// Server config from `<dir>/{ca.crt,server.crt,server.key}` plus the
-/// optional `<dir>/clients.pins`. `ca.crt` may hold several CAs (overlap
+/// Server config from `<dir>/ca.crt`, the server identity (`server.pem`, or
+/// the legacy `server.crt` + `server.key`) and the optional
+/// `<dir>/clients.pins`. `ca.crt` may hold several CAs (overlap
 /// during CA rotation).
 pub fn server_config(dir: &Path) -> Result<Tls> {
     let tls = server_config_unchecked(dir)?;
@@ -534,13 +641,11 @@ fn rustls_config(dir: &Path) -> Result<Arc<ServerConfig>> {
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .context("client certificate verifier")?;
-    let key_path = dir.join(pki::SERVER_KEY);
-    let key = PrivateKeyDer::from_pem_file(&key_path)
-        .with_context(|| format!("reading {}", key_path.display()))?;
+    let (chain, key) = server_identity(dir)?;
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs(&dir.join(pki::SERVER_CERT))?, key)
+        .with_single_cert(chain, key)
         .context("server certificate and key")?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
@@ -790,49 +895,157 @@ mod tests {
             )
             .unwrap();
         assert!(later.contains("500 more refusal(s)"), "{later}");
-        let quiet = t0 + RefusalLog::INTERVAL * 3;
-        let again = log.note("controller", PIN_A, quiet).unwrap();
+        let again = log
+            .note("controller", PIN_A, t0 + RefusalLog::INTERVAL * 3)
+            .unwrap();
         assert!(!again.contains("more"), "{again}");
-        // The table stays bounded.
-        for i in 0..(RefusalLog::MAX_ENTRIES * 2) {
-            log.note(&format!("cn{i}"), PIN_A, quiet);
-        }
-        assert!(log.seen.lock().unwrap().len() <= RefusalLog::MAX_ENTRIES);
     }
 
     #[test]
-    fn install_server_sets_a_key_the_api_user_can_read() {
+    fn refusal_log_has_a_global_limit_and_evicts_inactive_pairs() {
+        let log = RefusalLog::default();
+        let t0 = std::time::Instant::now();
+        assert!(log.note("active", PIN_A, t0).is_some());
+        // Thousands of distinct pairs within one window: the global budget
+        // caps the journal, and the active pair is refreshed between them.
+        let mut lines = 1;
+        for i in 0..5000u64 {
+            let at = t0 + Duration::from_millis(i);
+            if log.note(&format!("cn{i}"), PIN_A, at).is_some() {
+                lines += 1;
+            }
+            if i % 100 == 0 {
+                assert!(log.note("active", PIN_A, at).is_none(), "per-pair limit");
+            }
+        }
+        assert_eq!(lines, RefusalLog::GLOBAL_MAX, "global budget per window");
+        {
+            let st = log.state.lock().unwrap();
+            assert!(st.pairs.len() <= RefusalLog::MAX_ENTRIES);
+            assert!(st
+                .pairs
+                .contains_key(&("active".to_string(), PIN_A.to_string())));
+        }
+        // Next window: the active pair is not treated as new, and the dropped
+        // lines are reported.
+        let next = log
+            .note(
+                "active",
+                PIN_A,
+                t0 + RefusalLog::INTERVAL + Duration::from_secs(10),
+            )
+            .unwrap();
+        assert!(next.contains("more refusal(s)"), "{next}");
+        assert!(
+            next.contains("dropped by the global journal limit"),
+            "{next}"
+        );
+    }
+
+    fn server_pair(dir: &Path, name: &str) -> PathBuf {
+        let ca = dir.join("ca");
+        if !ca.exists() {
+            pki::init(&ca, "Test CA", 30).unwrap();
+        }
+        let out = dir.join(name);
+        let ip = ["127.0.0.1".parse().unwrap()];
+        pki::issue(&ca, &out, pki::Kind::Server, "gw", &ip, &[], 30).unwrap();
+        out
+    }
+
+    fn leaf_of(dir: &Path) -> Vec<u8> {
+        server_identity(dir).unwrap().0[0].as_ref().to_vec()
+    }
+
+    fn leaf_file(path: &Path) -> Vec<u8> {
+        CertificateDer::from_pem_file(path)
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    }
+
+    #[test]
+    fn install_server_switches_one_file_readable_by_the_api_user() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let tmp = tempfile::tempdir().unwrap();
-        let ca = tmp.path().join("ca");
-        pki::init(&ca, "Test CA", 30).unwrap();
-        let ip = ["127.0.0.1".parse().unwrap()];
-        let a = tmp.path().join("a");
-        pki::issue(&ca, &a, pki::Kind::Server, "gw", &ip, &[], 30).unwrap();
-        let b = tmp.path().join("b");
-        pki::issue(&ca, &b, pki::Kind::Server, "gw", &ip, &[], 30).unwrap();
+        let a = server_pair(tmp.path(), "a");
+        let b = server_pair(tmp.path(), "b");
         let tls = tmp.path().join("api");
         std::fs::create_dir(&tls).unwrap();
-        // The tool writes the key 0600 on the CA host.
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // The CA host writes the key 0600.
         assert_eq!(mode(&a.join(pki::SERVER_KEY)), 0o600);
+
+        // Legacy flat layout (a deployed gateway before #959) still loads.
+        std::fs::copy(a.join(pki::SERVER_CERT), tls.join(pki::SERVER_CERT)).unwrap();
+        std::fs::copy(a.join(pki::SERVER_KEY), tls.join(pki::SERVER_KEY)).unwrap();
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+
         let gid = unsafe { libc::getgid() };
-        install_server(&tls, &a, Some(gid)).unwrap();
-        let key = tls.join(pki::SERVER_KEY);
-        assert_eq!(mode(&key), 0o640);
-        assert_eq!(std::fs::metadata(&key).unwrap().gid(), gid);
-        assert_eq!(mode(&tls.join(pki::SERVER_CERT)), 0o644);
-        // A certificate with another key's private key is refused, and the
-        // installed pair stays as it was.
+        install_server(&tls, &b, Some(gid)).unwrap();
+        let pem = tls.join(pki::SERVER_PEM);
+        assert_eq!(mode(&pem), 0o640);
+        assert_eq!(std::fs::metadata(&pem).unwrap().gid(), gid);
+        assert!(!tls.join(pki::SERVER_KEY).exists(), "legacy key removed");
+        assert!(!tls.join(pki::SERVER_CERT).exists(), "legacy cert removed");
+        // Startup loads chain and key from the same file and generation.
+        assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
+        rustls_config_for_test(&tls, &a);
+
+        // A mismatched pair is refused and nothing changes.
         let mixed = tmp.path().join("mixed");
         std::fs::create_dir(&mixed).unwrap();
         std::fs::copy(a.join(pki::SERVER_CERT), mixed.join(pki::SERVER_CERT)).unwrap();
         std::fs::copy(b.join(pki::SERVER_KEY), mixed.join(pki::SERVER_KEY)).unwrap();
+        let before = std::fs::read(&pem).unwrap();
         assert!(install_server(&tls, &mixed, Some(gid)).is_err());
-        assert_eq!(
-            std::fs::read(&key).unwrap(),
-            std::fs::read(a.join(pki::SERVER_KEY)).unwrap()
-        );
+        assert_eq!(std::fs::read(&pem).unwrap(), before);
+    }
+
+    /// `rustls_config` needs a CA file too; give it one and build the config.
+    fn rustls_config_for_test(tls: &Path, any_issued: &Path) {
+        if !tls.join(pki::CA_CERT).exists() {
+            std::fs::copy(any_issued.join(pki::CA_CERT), tls.join(pki::CA_CERT)).unwrap();
+        }
+        rustls_config(tls).unwrap();
+    }
+
+    #[test]
+    fn interrupted_install_leaves_a_consistent_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = server_pair(tmp.path(), "a");
+        let b = server_pair(tmp.path(), "b");
+        let tls = tmp.path().join("api");
+        std::fs::create_dir(&tls).unwrap();
+        install_server(&tls, &a, None).unwrap();
+        let installed = std::fs::read(tls.join(pki::SERVER_PEM)).unwrap();
+
+        // Fail after the new file is fully written, before the switch (the
+        // only step between the old and the new identity).
+        let mut combined = std::fs::read(b.join(pki::SERVER_CERT)).unwrap();
+        combined.extend(std::fs::read(b.join(pki::SERVER_KEY)).unwrap());
+        let err = stage_and_switch(&tls, &combined, None, |staged| {
+            assert!(staged.exists());
+            Err(anyhow!("simulated crash"))
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(tls.join(pki::SERVER_PEM)).unwrap(), installed);
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+        rustls_config_for_test(&tls, &a);
+
+        // A real crash leaves the staged temporary behind; it is ignored,
+        // and stale legacy files of another key never win over server.pem.
+        std::fs::write(tls.join(".server.leftover"), &combined).unwrap();
+        std::fs::copy(b.join(pki::SERVER_CERT), tls.join(pki::SERVER_CERT)).unwrap();
+        std::fs::copy(b.join(pki::SERVER_KEY), tls.join(pki::SERVER_KEY)).unwrap();
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+        rustls_config_for_test(&tls, &a);
+
+        // A legacy pair whose files come from different generations is
+        // refused at startup instead of serving a broken identity.
+        std::fs::remove_file(tls.join(pki::SERVER_PEM)).unwrap();
+        std::fs::copy(a.join(pki::SERVER_KEY), tls.join(pki::SERVER_KEY)).unwrap();
+        assert!(server_identity(&tls).is_err());
     }
 
     #[test]

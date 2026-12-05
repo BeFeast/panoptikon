@@ -31,8 +31,8 @@ Files in the API TLS directory `/etc/panoptikon-gw/api/` on the gateway:
 | File | Owner, mode | Read | Purpose |
 |---|---|---|---|
 | `ca.crt` | `root:root 0644` | at service start | trusted client CA(s); may hold several during a planned CA rotation |
-| `server.crt` | `root:root 0644` | at service start | the gateway's server certificate |
-| `server.key` | `root:panoptikon-gw-api 0640` (`pki install-server`) | at service start | its key; the API user must be able to read it |
+| `server.pem` | `root:panoptikon-gw-api 0640` (`pki install-server`) | at service start | server certificate chain and key in one file; the API user must be able to read it |
+| `server.crt`, `server.key` | `root:root 0644`, `root:panoptikon-gw-api 0640` | at service start, only without `server.pem` | legacy layout of gateways set up before #959; `pki install-server` replaces it |
 | `clients.pins` | `root:root 0644` | checked on every request | pinned client keys |
 | `clients.pins.required` | `root:root 0644` | checked on every request | marker: pinning is in force |
 
@@ -73,8 +73,10 @@ openssl x509 -in client.crt -pubkey -noout \
 
 Every refusing state is logged as `refusing every client: <reason>` when it
 starts. Refused requests are logged as `refused CN "<cn>" key sha256/…: not
-pinned`: the first one per CN and key at once, then at most one line per
-minute with the number of refusals in between. Changes take effect on the next request, including
+pinned`. The first one per CN and key is logged at once, then at most one line
+per minute with the number of refusals in between. Across all clients the
+journal gets at most 20 such lines a minute, and the next line reports how
+many were dropped. Changes take effect on the next request, including
 requests on connections that are already open. No restart is needed. The API
 checks the two files with `stat` on each request and reads `clients.pins` again
 only when its metadata changes.
@@ -235,14 +237,16 @@ None of these steps turns pinning off. Only
   names the problem:
   - one of the pin states above;
   - `clients.pins` without the marker;
-  - a missing `server.key`, or one the API user cannot read (a root-only
-    `0600` key makes the service restart-loop);
+  - a missing server identity (`server.pem`, or the legacy `server.crt` +
+    `server.key`), one whose certificate and key do not match, or a key the
+    API user cannot read (a root-only `0600` key makes the service
+    restart-loop);
   - a `ca.crt` without certificates.
 
   Fix it, then run `sudo systemctl restart panoptikon-gw-api`:
   - pin cases: `pki pins-install`;
   - server key: `pki install-server`, then check
-    `sudo -u panoptikon-gw-api test -r /etc/panoptikon-gw/api/server.key`.
+    `sudo -u panoptikon-gw-api test -r /etc/panoptikon-gw/api/server.pem`.
 - **The Controller cannot connect at all (TLS error, no HTTP status).** Its
   certificate is not signed by a CA in the gateway's `ca.crt` or has expired.
   Check with `openssl verify -CAfile /etc/panoptikon-gw/api/ca.crt client.crt`.
@@ -277,17 +281,22 @@ either CA.
    and restart the API. The Controller trusts it through the bundle:
 
    ```sh
-   sudo panoptikon-gw pki install-server --from <copied-dir>
-   sudo -u panoptikon-gw-api test -r /etc/panoptikon-gw/api/server.key && echo readable
-   sudo systemctl restart panoptikon-gw-api
+   sudo sh -ec '
+     panoptikon-gw pki install-server --from <copied-dir>
+     runuser -u panoptikon-gw-api -- test -r /etc/panoptikon-gw/api/server.pem
+     systemctl restart panoptikon-gw-api
+   '
    ```
 
    `issue-server` writes the key as `0600` for the CA host. `install-server`
-   checks that certificate and key match. It installs the key as
-   `root:panoptikon-gw-api 0640`, because the unprivileged API service must
-   read it: a root-only key makes the service restart-loop. Do not copy
-   `server.key` into place by hand. Restart only after the `readable` check
-   passes.
+   reads each source file once and checks that certificate and key match on
+   exactly those bytes. It writes them into one file, `server.pem`
+   (`root:panoptikon-gw-api 0640`, because the unprivileged API service must
+   read it), and switches it in with a single rename. A crash leaves the old
+   or the new identity, never a mixed pair. The API prefers `server.pem` over
+   the legacy `server.crt` + `server.key`, which `install-server` removes.
+   Do not copy key files into place by hand. With `sh -e`, a failed step stops
+   before the restart.
    (`issue-server` and `issue-client` put the new CA's `ca.crt` into their
    output directory. Use that file only on clients that no longer need the old
    CA.)
@@ -310,18 +319,34 @@ So the Controller stops calling the Gateway first, and resumes only once it
 trusts the new CA alone. The Gateway UI and API proxy on the Controller are
 unavailable for the whole procedure.
 
-1. **Suspend Controller → Gateway calls.** As an admin, clear the gateway API
-   URL in the Controller settings:
+1. **Suspend Controller → Gateway calls**, from a shell with an admin session
+   cookie for the Controller. Every command must succeed. Stop at the first
+   error: an expired session answers `401` and changes nothing.
 
    ```sh
-   curl -X PATCH https://<controller>/api/v1/settings \
-     -H 'Content-Type: application/json' -b '<admin session cookie>' \
-     -d '{"gateway_api_url": ""}'
+   set -e
+   C=https://<controller>; J='<admin session cookie jar>'
+   # a. No change may be waiting for confirmation (confirm or roll it back in the UI first).
+   curl --fail-with-body -sS -b "$J" "$C/api/v1/gateway/status" | jq -e '.pending_change_id == null'
+   # b. Note the URL to restore in step 8.
+   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" | jq -r .gateway_api_url
+   # c. Clear it.
+   curl --fail-with-body -sS -b "$J" -X PATCH "$C/api/v1/settings" \
+     -H 'Content-Type: application/json' -d '{"gateway_api_url": ""}' > /dev/null
+   # d. Check that it is really empty.
+   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" | jq -e '.gateway_api_url == null'
    ```
 
-   With no URL the Controller makes no Gateway connection: every Gateway route
-   answers "not configured". Requests already in flight finish. Note the old
-   URL for step 8. The certificate path settings stay as they are.
+   With no URL the Controller opens no new Gateway connection: every Gateway
+   route answers "not configured". Requests already in flight finish. Wait
+   for them on the gateway until no Controller connection to the API port is
+   left (default 8443). This must print nothing for at least a minute:
+
+   ```sh
+   sudo ss -Htn state established '( sport = :8443 )'
+   ```
+
+   The certificate path settings stay as they are.
 2. **Confirm that pinning is enabled** on the gateway (`clients.pins.required`
    exists and the journal shows pinned keys). If it is not, enable it first
    ([Migration](#migration-from-v11-ca--cn-only)). Pins refuse client
@@ -336,18 +361,24 @@ unavailable for the whole procedure.
    the new CA's `ca.crt` (new CA only, no bundle) to a new directory.
 6. **Gateway cutover**, on the console or over SSH from a trusted host. Copy
    the new CA's `ca.crt`, the server directory from step 4 and the new pin list
-   to the gateway, then:
+   to the gateway, then run the whole cutover as one chain. Any failed step
+   stops it before the restart, and the running API keeps its old in-memory
+   identity until the problem is fixed:
 
    ```sh
-   sudo install -o root -g root -m 0644 <new-ca.crt> /etc/panoptikon-gw/api/ca.crt
-   sudo panoptikon-gw pki install-server --from <server-dir>
-   sudo -u panoptikon-gw-api test -r /etc/panoptikon-gw/api/server.key && echo readable
-   sudo panoptikon-gw pki pins-install --from <new-pins>
-   sudo systemctl restart panoptikon-gw-api
+   sudo sh -ec '
+     install -o root -g root -m 0644 <new-ca.crt> /etc/panoptikon-gw/api/ca.crt
+     panoptikon-gw pki install-server --from <server-dir>
+     panoptikon-gw pki pins-install --from <new-pins>
+     runuser -u panoptikon-gw-api -- test -r /etc/panoptikon-gw/api/server.pem
+     systemctl restart panoptikon-gw-api
+     systemctl is-active panoptikon-gw-api
+   '
    ```
 
-   Restart only after `readable` is printed. Old client keys are now refused
-   twice: by the CA and by the pins.
+   Old client keys are now refused twice: by the CA and by the pins. If the
+   chain stops, fix the failing step and run the chain again. Every step is
+   safe to repeat.
 7. **Controller trust switch** (calls still suspended): in one settings update,
    point `gateway_api_client_cert_path`, `gateway_api_client_key_path` and
    `gateway_api_ca_cert_path` at the directory from step 5. From now on the
@@ -377,7 +408,8 @@ tracked in [#967](https://git.oklabs.uk/BeFeast/panoptikon/issues/967).
 | Pin file removed after pinning took effect: every client refused, also after a restart; reinstall recovers; only `pins-disable` + restart returns to CA + CN | same test, `marker_keeps_pinning_across_restarts_until_disabled`, `pins_follow_the_file_and_never_fall_back` | automated |
 | FIFO or oversized pin file fails closed without blocking | `special_and_oversized_files_fail_closed` | automated |
 | Deny-all: the last key is refused on its open connection and after a restart, startup succeeds, the replacement pin restores access without a restart | `revoke_all_cuts_off_the_last_key_until_a_replacement_is_pinned`, `revoke_all_is_a_valid_deny_all_state` | automated |
-| `install-server`: key `0640` with the API group, mismatched pair refused | `install_server_sets_a_key_the_api_user_can_read` | automated |
-| Refusal journal lines are rate-limited per CN + key | `refusal_log_is_rate_limited` | automated |
+| `install-server`: one `server.pem` (`0640`, API group), mismatched pair refused, legacy `server.crt` + `server.key` still load | `install_server_switches_one_file_readable_by_the_api_user` | automated |
+| Interrupted install leaves the previous pair; `server.pem` beats stale legacy files; a mixed legacy pair is refused at startup | `interrupted_install_leaves_a_consistent_pair` | automated |
+| Refusal journal lines are rate-limited per CN + key and globally; inactive pairs are evicted first | `refusal_log_is_rate_limited`, `refusal_log_has_a_global_limit_and_evicts_inactive_pairs` | automated |
 | Same steps against `panoptikon-gw-api` on the isolated Gateway VM, Controller UI connected during the planned rotation | isolated Gateway VM | **pending** (not run by #959) |
 | CA-compromise cutover on the isolated Gateway VM | isolated Gateway VM | **pending** |
