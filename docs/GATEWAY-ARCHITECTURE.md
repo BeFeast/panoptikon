@@ -87,6 +87,10 @@ allow-listed and versioned; it is not a general-purpose root command channel.
 - **Remote:** mutually authenticated TLS is required when Core and routerd run on
   different hosts. Each endpoint has a rotatable identity, and authorization is
   bound to the advertised device and capabilities.
+  **Current:** the v0 management API (`panoptikon-gw serve`) authenticates
+  clients with its API CA, an allowed CN and optional per-client key pins; one
+  key is revoked by removing its pin, without a CA rotation
+  ([runbook](gateway-mtls-runbook.md)).
 - The transports carry the same versioned contract. Transport selection must not
   change transaction semantics.
 
