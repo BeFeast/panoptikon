@@ -211,7 +211,9 @@ function OverviewTab({
   const [saving, setSaving] = useState(false);
   const owners = useMemo(() => catalogOwners(catalog), [catalog]);
   const editable = !!(d.deviceId || d.mac);
-  const initial = { owner: d.owner ?? "", tags: d.tags.join(", ") };
+  // What the form started from. A catalog refresh must not move it, or an untouched
+  // field would look edited and overwrite a concurrent change made elsewhere.
+  const [initial, setInitial] = useState(() => ({ owner: d.owner ?? "", tags: d.tags.join(", ") }));
   const edits = catalogEdits(initial, { owner, tags });
   const dirty = !catalogEditsEmpty(edits);
 
@@ -222,6 +224,7 @@ function OverviewTab({
       // form started from, so a tag added elsewhere meanwhile (bulk Add tag) is kept.
       // Only fields the operator changed go out, so a concurrent edit of the others is kept.
       const newId = await saveCatalogFields(d, edits);
+      setInitial({ owner, tags });
       toast.success("Saved to the Controller");
       await onSaved();
       onFollow(newId);
