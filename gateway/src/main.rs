@@ -274,6 +274,18 @@ enum PkiCmd {
         root: PathBuf,
         #[arg(long)]
         from: PathBuf,
+        /// SHA-256 of the installed clients.pins as printed by `pki
+        /// pins-list` (or `none` when there is none); refused if it changed.
+        #[arg(long)]
+        expect: String,
+    },
+    /// Print the installed clients.pins and its SHA-256 (the value for
+    /// `pins-install --expect`; `none` when there is no file).
+    PinsList {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
     },
     /// Revoke one key: remove every clients.pins entry with this SPKI pin,
     /// under any CN. Update the master pin list on the CA host the same way.
@@ -770,26 +782,40 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     tls_dir,
                     root,
                     from,
+                    expect,
                 } => {
-                    let n = api::tls::install_pins(&PinPaths::new(&tls_dir, &root), &from)?;
+                    let (n, digest) =
+                        api::tls::install_pins(&PinPaths::new(&tls_dir, &root), &from, &expect)?;
                     eprintln!(
                         "{n} pin(s) installed in {}; pinning is enforced from now on",
                         tls_dir.display()
                     );
+                    println!("sha256 {digest}");
+                }
+                PkiCmd::PinsList { tls_dir, root } => {
+                    let paths = PinPaths::new(&tls_dir, &root);
+                    if let Ok(text) = std::fs::read_to_string(&paths.pins) {
+                        eprint!("{text}");
+                    }
+                    println!("sha256 {}", api::tls::pins_digest(&paths)?);
                 }
                 PkiCmd::PinsRevoke {
                     tls_dir,
                     root,
                     spki,
                 } => {
-                    let cns = api::tls::revoke_pin(&PinPaths::new(&tls_dir, &root), &spki)?;
+                    let paths = PinPaths::new(&tls_dir, &root);
+                    let cns = api::tls::revoke_pin(&paths, &spki)?;
                     eprintln!(
                         "{spki} revoked (was pinned under {}); remove it from the master pin list on the CA host too",
                         cns.join(", ")
                     );
+                    println!("sha256 {}", api::tls::pins_digest(&paths)?);
                 }
                 PkiCmd::PinsRevokeAll { tls_dir, root } => {
-                    api::tls::revoke_all_pins(&PinPaths::new(&tls_dir, &root))?;
+                    let paths = PinPaths::new(&tls_dir, &root);
+                    api::tls::revoke_all_pins(&paths)?;
+                    println!("sha256 {}", api::tls::pins_digest(&paths)?);
                     eprintln!(
                         "every client key is revoked in {} (deny-all); restore access with `pki pins-install`",
                         tls_dir.display()
@@ -835,12 +861,16 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     } else {
                         name
                     };
-                    let warnings = api::tls::install_server(&tls_dir, &from, Some(gid), &names)?;
-                    for w in warnings {
+                    let report = api::tls::install_server(&tls_dir, &from, Some(gid), &names)?;
+                    for w in &report.warnings {
                         eprintln!("\n*** WARNING: {w} ***\n");
                     }
+                    let kept = match &report.backup {
+                        Some(name) => format!("the replaced identity is {name}"),
+                        None => "nothing was replaced (no backup)".into(),
+                    };
                     eprintln!(
-                        "server.pem (0640, group {}) installed in {}; the replaced identity is server.pem.prev; restart panoptikon-gw-api",
+                        "server.pem (0640, group {}) installed in {}; {kept}; restart panoptikon-gw-api",
                         panoptikon_gw::render::API_USER,
                         tls_dir.display()
                     );

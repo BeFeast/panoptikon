@@ -372,7 +372,9 @@ fn write_pins(tls_dir: &Path, lines: &[String]) {
     }
     let src = tls_dir.parent().unwrap().join("new.pins");
     std::fs::write(&src, text).unwrap();
-    api::tls::install_pins(&pin_paths(tls_dir), &src).unwrap();
+    let paths = pin_paths(tls_dir);
+    let expect = api::tls::pins_digest(&paths).unwrap();
+    api::tls::install_pins(&paths, &src, &expect).unwrap();
 }
 
 /// #959: a pinned client key can be revoked alone. Planned rotation keeps

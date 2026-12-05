@@ -382,14 +382,38 @@ fn check_unique_keys(set: &BTreeSet<(String, String)>, what: &str) -> Result<()>
     Ok(())
 }
 
+/// SHA-256 (hex) of the installed `clients.pins`, or `none` without one. An
+/// operator passes it back as `pins-install --expect`, so an install from
+/// a stale copy cannot undo a change made since.
+pub fn pins_digest(paths: &PinPaths) -> Result<String> {
+    use sha2::Digest as _;
+    match std::fs::read(&paths.pins) {
+        Ok(b) => Ok(format!("{:x}", sha2::Sha256::digest(&b))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("none".into()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", paths.pins.display())),
+    }
+}
+
 /// `pki pins-install`: validate `from`, replace `clients.pins` atomically
 /// (rename) and make pinning durable with the marker. Refuses an empty pin
 /// set (it would lock every client out) and a key pinned under two CNs.
 /// Returns the pin count.
-pub fn install_pins(paths: &PinPaths, from: &Path) -> Result<usize> {
-    // Take the lock before reading `from`: a revoke that runs meanwhile is
-    // either fully before this read or waits for this install.
+///
+/// `expect` must be the digest of the installed file ([`pins_digest`],
+/// checked under the lock): an install prepared from an older copy is
+/// refused instead of restoring a key revoked since. Returns the pin count
+/// and the new digest.
+pub fn install_pins(paths: &PinPaths, from: &Path, expect: &str) -> Result<(usize, String)> {
+    // Take the lock before reading `from` and the installed file: a revoke
+    // that runs meanwhile is either fully before these reads or waits.
     let _lock = pins_write_lock(paths)?;
+    let current = pins_digest(paths)?;
+    if !expect.eq_ignore_ascii_case(&current) {
+        bail!(
+            "{} changed since your copy (installed sha256 {current}, --expect {expect}); fetch the current list (`pki pins-list`), apply your change to it and install again",
+            paths.pins.display()
+        );
+    }
     let bytes = read_pin_file(from)
         .map_err(|e| anyhow!(e))?
         .ok_or_else(|| anyhow!("{} does not exist", from.display()))?;
@@ -402,7 +426,7 @@ pub fn install_pins(paths: &PinPaths, from: &Path) -> Result<usize> {
     }
     check_unique_keys(&set, &from.display().to_string())?;
     write_pins_file(paths, &bytes)?;
-    Ok(set.len())
+    Ok((set.len(), pins_digest(paths)?))
 }
 
 /// `pki pins-revoke --spki PIN`: remove every entry of that key from the
@@ -628,7 +652,7 @@ pub fn install_server(
     from: &Path,
     key_gid: Option<u32>,
     expected_names: &[String],
-) -> Result<Vec<String>> {
+) -> Result<InstallReport> {
     install_server_with(tls_dir, from, key_gid, expected_names, |_| Ok(()))
 }
 
@@ -640,7 +664,7 @@ fn install_server_with(
     key_gid: Option<u32>,
     expected_names: &[String],
     before_switch: impl FnOnce(&Path) -> Result<()>,
-) -> Result<Vec<String>> {
+) -> Result<InstallReport> {
     let cert_path = from.join(pki::SERVER_CERT);
     let key_path = from.join(pki::SERVER_KEY);
     let cert_pem =
@@ -673,20 +697,44 @@ fn install_server_with(
         bail!("assembled server.pem does not load back as the checked pair");
     }
     let current = tls_dir.join(pki::SERVER_PEM);
-    match std::fs::read(&current) {
-        // Back up whatever is there (even an unusable file) under a new name;
-        // an existing backup is never overwritten.
-        Ok(old) => {
-            write_server_backup(tls_dir, &old, key_gid)?;
-            prune_server_backups(tls_dir)?;
-        }
+    let old = match std::fs::read(&current) {
+        Ok(old) => Some(old),
         // First switch from the legacy pair: it stays in place
         // (`--restore-legacy`).
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", current.display())),
-    }
+    };
     stage_and_switch(tls_dir, pki::SERVER_PEM, &combined, key_gid, before_switch)?;
-    Ok(warnings)
+    // Only after a successful switch: back up the replaced file (unless a
+    // backup with the same bytes exists), then prune. An interrupted
+    // install leaves the backups exactly as they were.
+    let mut backup = None;
+    if let Some(old) = old.filter(|old| *old != combined) {
+        backup = Some(match existing_backup_with(tls_dir, &old)? {
+            Some(name) => name,
+            None => write_server_backup(tls_dir, &old, key_gid)?,
+        });
+        prune_server_backups(tls_dir)?;
+    }
+    Ok(InstallReport { warnings, backup })
+}
+
+/// What `install-server` did: warnings to show loudly, and the backup that
+/// holds the replaced `server.pem` (if there was one).
+#[derive(Debug)]
+pub struct InstallReport {
+    pub warnings: Vec<String>,
+    pub backup: Option<String>,
+}
+
+/// A backup whose bytes equal `bytes`, if any.
+fn existing_backup_with(tls_dir: &Path, bytes: &[u8]) -> Result<Option<String>> {
+    for name in server_backups(tls_dir)? {
+        if std::fs::read(tls_dir.join(&name)).ok().as_deref() == Some(bytes) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 /// Server identity backups kept in the TLS directory.
@@ -751,14 +799,28 @@ fn write_server_backup(tls_dir: &Path, bytes: &[u8], gid: Option<u32>) -> Result
 }
 
 /// Delete the oldest backups beyond [`MAX_SERVER_BACKUPS`] (called after the
-/// new backup is synced).
+/// new backup is synced). The newest backup that loads is never deleted, so
+/// a working identity stays restorable even behind unusable ones.
 fn prune_server_backups(tls_dir: &Path) -> Result<()> {
     let names = server_backups(tls_dir)?;
     if names.len() <= MAX_SERVER_BACKUPS {
         return Ok(());
     }
-    for old in &names[..names.len() - MAX_SERVER_BACKUPS] {
+    let newest_good = names.iter().rev().find(|n| {
+        std::fs::read(tls_dir.join(n))
+            .ok()
+            .is_some_and(|pem| identity_from_pem(&pem, &pem, n).is_ok())
+    });
+    let mut excess = names.len() - MAX_SERVER_BACKUPS;
+    for old in &names {
+        if excess == 0 {
+            break;
+        }
+        if Some(old) == newest_good {
+            continue;
+        }
         std::fs::remove_file(tls_dir.join(old)).with_context(|| format!("removing {old}"))?;
+        excess -= 1;
     }
     sync_dir(tls_dir)
 }
@@ -1203,6 +1265,13 @@ mod tests {
         ClientPins::new(paths_in(dir))
     }
 
+    /// `pins-install` the way an operator does it: with the digest of the
+    /// installed file, fetched just before.
+    fn inst(paths: &PinPaths, from: &Path) -> Result<usize> {
+        let expect = pins_digest(paths)?;
+        install_pins(paths, from, &expect).map(|(n, _)| n)
+    }
+
     #[test]
     fn pins_follow_the_file_and_never_fall_back() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1245,17 +1314,14 @@ mod tests {
         let src = tmp.path().join("new.pins");
         std::fs::write(&src, "# nothing\n").unwrap();
         assert!(
-            install_pins(&paths_in(&dir), &src).is_err(),
+            inst(&paths_in(&dir), &src).is_err(),
             "empty pin set refused"
         );
         std::fs::write(&src, "controller nonsense\n").unwrap();
-        assert!(
-            install_pins(&paths_in(&dir), &src).is_err(),
-            "invalid pins refused"
-        );
+        assert!(inst(&paths_in(&dir), &src).is_err(), "invalid pins refused");
         assert!(!dir.join(pki::CLIENT_PINS).exists());
         std::fs::write(&src, format!("controller {PIN_A}\n")).unwrap();
-        assert_eq!(install_pins(&paths_in(&dir), &src).unwrap(), 1);
+        assert_eq!(inst(&paths_in(&dir), &src).unwrap(), 1);
         assert!(paths_in(&dir).marker.exists());
         let pins = pins_in(&dir);
         assert!(pins.check().is_ok());
@@ -1271,7 +1337,7 @@ mod tests {
         assert!(restarted.check().is_err());
 
         // Reinstall restores service without a restart.
-        assert_eq!(install_pins(&paths_in(&dir), &src).unwrap(), 1);
+        assert_eq!(inst(&paths_in(&dir), &src).unwrap(), 1);
         assert!(restarted.allows(Some("controller"), Some(PIN_A)));
 
         // Leaving pinning: disable, and the running process stays closed;
@@ -1290,7 +1356,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let src = tmp.path().join("new.pins");
         std::fs::write(&src, format!("controller {PIN_A}\n")).unwrap();
-        install_pins(&paths_in(&dir), &src).unwrap();
+        inst(&paths_in(&dir), &src).unwrap();
         let pins = pins_in(&dir);
         assert!(pins.allows(Some("controller"), Some(PIN_A)));
         // The last key goes: refused at once, startup still succeeds.
@@ -1308,7 +1374,7 @@ mod tests {
         assert!(!pins_in(&fresh).allows(Some("controller"), Some(PIN_A)));
         // A replacement pin restores access without a restart.
         std::fs::write(&src, format!("controller {PIN_B}\n")).unwrap();
-        install_pins(&paths_in(&dir), &src).unwrap();
+        inst(&paths_in(&dir), &src).unwrap();
         assert!(restarted.allows(Some("controller"), Some(PIN_B)));
         assert!(!restarted.allows(Some("controller"), Some(PIN_A)));
     }
@@ -1567,7 +1633,7 @@ mod tests {
         );
         let src = tmp.path().join("new.pins");
         std::fs::write(&src, format!("controller {PIN_A}\n")).unwrap();
-        install_pins(&paths, &src).unwrap();
+        inst(&paths, &src).unwrap();
         assert!(paths.marker.exists());
         assert!(!tls.join("clients.pins.required").exists());
         // Restoring an old TLS directory without any pin file does not turn
@@ -1592,7 +1658,7 @@ mod tests {
         let src = tmp.path().join("new.pins");
         // The same key under two CNs is refused at install.
         std::fs::write(&src, format!("controller {PIN_A}\nbackup {PIN_A}\n")).unwrap();
-        let err = install_pins(&paths_in(&dir), &src).unwrap_err();
+        let err = inst(&paths_in(&dir), &src).unwrap_err();
         assert!(err.to_string().contains("pinned under both"), "{err}");
         // A file written by hand may still list it twice: revoke removes all.
         std::fs::write(
@@ -1600,7 +1666,7 @@ mod tests {
             format!("# master\ncontroller {PIN_A}\ncontroller {PIN_B}  # new\n"),
         )
         .unwrap();
-        install_pins(&paths_in(&dir), &src).unwrap();
+        inst(&paths_in(&dir), &src).unwrap();
         std::fs::write(
             dir.join(pki::CLIENT_PINS),
             format!("controller {PIN_A}\nbackup {PIN_A}\ncontroller {PIN_B}\n"),
@@ -1648,7 +1714,7 @@ mod tests {
         assert!(install_server(&tls, &b, None, &["gw.example.test".into()]).is_err());
         assert!(!tls.join(pki::SERVER_PEM).exists());
         // No configured name: installed, with a loud warning.
-        let warnings = install_server(&tls, &b, None, &[]).unwrap();
+        let warnings = install_server(&tls, &b, None, &[]).unwrap().warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("NOT checked"), "{warnings:?}");
         assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
@@ -1687,40 +1753,77 @@ mod tests {
     #[test]
     fn server_backups_are_never_overwritten_and_capped() {
         let tmp = tempfile::tempdir().unwrap();
+        let tls = tmp.path().join("api");
+        std::fs::create_dir(&tls).unwrap();
+        let ip = ["127.0.0.1".to_string()];
+        let first = server_pair(tmp.path(), "s0");
+        install_server(&tls, &first, None, &ip).unwrap();
+        let mut made = Vec::new();
+        for i in 1..=(MAX_SERVER_BACKUPS + 3) {
+            let next = server_pair(tmp.path(), &format!("s{i}"));
+            let report = install_server(&tls, &next, None, &ip).unwrap();
+            let name = report.backup.expect("the replaced identity is backed up");
+            assert!(!made.contains(&name), "a backup name is never reused");
+            made.push(name);
+            assert!(server_backups(&tls).unwrap().len() <= MAX_SERVER_BACKUPS);
+        }
+        let names = server_backups(&tls).unwrap();
+        assert_eq!(names, made[made.len() - MAX_SERVER_BACKUPS..].to_vec());
+        // Installing the identity in use again creates no backup.
+        let last = server_pair(tmp.path(), "last");
+        install_server(&tls, &last, None, &ip).unwrap();
+        let before = server_backups(&tls).unwrap();
+        let again = install_server(&tls, &last, None, &ip).unwrap();
+        assert!(again.backup.is_none());
+        assert_eq!(server_backups(&tls).unwrap(), before);
+        // A replaced identity already backed up reuses that backup.
+        restore_previous_server(&tls, None).unwrap();
+        let newest = server_backups(&tls).unwrap().pop().unwrap();
+        let other = server_pair(tmp.path(), "other");
+        let report = install_server(&tls, &other, None, &ip).unwrap();
+        assert_eq!(report.backup.as_deref(), Some(newest.as_str()));
+        assert_eq!(server_backups(&tls).unwrap(), before);
+    }
+
+    /// Review 9: a corrupt server.pem, one good backup, and interrupted
+    /// installs: the good backup stays and stays restorable.
+    #[test]
+    fn interrupted_installs_never_prune_the_working_backup() {
+        let tmp = tempfile::tempdir().unwrap();
         let a = server_pair(tmp.path(), "a");
         let b = server_pair(tmp.path(), "b");
         let tls = tmp.path().join("api");
         std::fs::create_dir(&tls).unwrap();
         let ip = ["127.0.0.1".to_string()];
         install_server(&tls, &a, None, &ip).unwrap();
-        let mut seen = std::collections::BTreeSet::new();
-        for i in 0..(MAX_SERVER_BACKUPS + 3) {
-            let from = if i % 2 == 0 { &b } else { &a };
-            install_server(&tls, from, None, &ip).unwrap();
-            let names = server_backups(&tls).unwrap();
-            assert!(names.len() <= MAX_SERVER_BACKUPS);
-            seen.insert(names.last().unwrap().clone());
+        install_server(&tls, &b, None, &ip).unwrap();
+        let good = server_backups(&tls).unwrap();
+        assert_eq!(good.len(), 1);
+        std::fs::write(tls.join(pki::SERVER_PEM), "corrupt\n").unwrap();
+        for i in 0..(MAX_SERVER_BACKUPS + 2) {
+            let c = server_pair(tmp.path(), &format!("c{i}"));
+            let r = install_server_with(&tls, &c, None, &ip, |_| Err(anyhow!("crash {i}")));
+            assert!(r.is_err());
         }
         assert_eq!(
-            seen.len(),
-            MAX_SERVER_BACKUPS + 3,
-            "each install adds a new backup"
+            server_backups(&tls).unwrap(),
+            good,
+            "no backup written or pruned"
         );
-        let names = server_backups(&tls).unwrap();
-        assert_eq!(names.len(), MAX_SERVER_BACKUPS);
-        let mut sorted = names.clone();
-        sorted.sort();
-        assert_eq!(names, sorted);
-        // The kept ones are the newest.
-        let newest: Vec<_> = seen
-            .iter()
-            .rev()
-            .take(MAX_SERVER_BACKUPS)
-            .cloned()
-            .collect();
-        for n in newest {
-            assert!(names.contains(&n), "{n}");
+        // Successful installs after unusable backups never prune the newest
+        // backup that loads.
+        std::fs::write(tls.join(pki::SERVER_PEM), "corrupt 0\n").unwrap();
+        for i in 0..(MAX_SERVER_BACKUPS + 2) {
+            let c = server_pair(tmp.path(), &format!("d{i}"));
+            install_server(&tls, &c, None, &ip).unwrap();
+            // Make the identity in use unusable again before the next install.
+            std::fs::write(tls.join(pki::SERVER_PEM), format!("corrupt {}\n", i + 1)).unwrap();
         }
+        let names = server_backups(&tls).unwrap();
+        assert!(names.len() <= MAX_SERVER_BACKUPS);
+        assert!(names.contains(&good[0]), "{names:?}");
+        restore_previous_server(&tls, Some(&good[0])).unwrap();
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
     }
 
     /// Review 8: B (the identity in use) is unusable, A exists only as a
@@ -1740,30 +1843,50 @@ mod tests {
         let a_bytes = std::fs::read(tls.join(&a_backup)).unwrap();
         // B becomes unusable; A exists only as its backup.
         std::fs::write(tls.join(pki::SERVER_PEM), "garbage B\n").unwrap();
-        // Installing C fails after backing B up and before the switch.
+        // Installing C fails before the switch: nothing changes.
         let err = install_server_with(&tls, &c, None, &ip, |_| Err(anyhow!("simulated crash")));
         assert!(err.is_err());
         assert_eq!(
             std::fs::read_to_string(tls.join(pki::SERVER_PEM)).unwrap(),
             "garbage B\n"
         );
-        let names = server_backups(&tls).unwrap();
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert_eq!(
-            std::fs::read(tls.join(&a_backup)).unwrap(),
-            a_bytes,
-            "A untouched"
-        );
-        // The newest backup is the unusable B: refused, nothing changes.
-        assert!(restore_previous_server(&tls, None).is_err());
-        assert_eq!(
-            std::fs::read_to_string(tls.join(pki::SERVER_PEM)).unwrap(),
-            "garbage B\n"
-        );
-        // A is restorable by name.
-        restore_previous_server(&tls, Some(&a_backup)).unwrap();
+        assert_eq!(server_backups(&tls).unwrap(), vec![a_backup.clone()]);
+        assert_eq!(std::fs::read(tls.join(&a_backup)).unwrap(), a_bytes);
+        // A is restorable (newest backup, and by name).
+        restore_previous_server(&tls, None).unwrap();
         assert_eq!(std::fs::read(tls.join(pki::SERVER_PEM)).unwrap(), a_bytes);
+        restore_previous_server(&tls, Some(&a_backup)).unwrap();
         assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+    }
+
+    /// Review 9: a revoke that lands between an operator's copy of the pins
+    /// and their install makes the install fail; the revoked key stays out.
+    #[test]
+    fn install_from_a_stale_copy_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("api");
+        std::fs::create_dir(&dir).unwrap();
+        let paths = paths_in(&dir);
+        assert_eq!(pins_digest(&paths).unwrap(), "none");
+        let src = tmp.path().join("master.pins");
+        std::fs::write(&src, format!("controller {PIN_A}\nbackup {PIN_B}\n")).unwrap();
+        assert!(install_pins(&paths, &src, "0123").is_err(), "wrong digest");
+        let (_, d0) = install_pins(&paths, &src, "none").unwrap();
+        assert_eq!(d0, pins_digest(&paths).unwrap());
+        // Operator copies the list (digest d0) ...
+        let copy = std::fs::read(dir.join(pki::CLIENT_PINS)).unwrap();
+        // ... a revoke lands meanwhile ...
+        revoke_pin(&paths, PIN_B).unwrap();
+        // ... and the install of the edited copy is refused.
+        std::fs::write(&src, [copy, b"# edited\n".to_vec()].concat()).unwrap();
+        let err = install_pins(&paths, &src, &d0).unwrap_err();
+        assert!(err.to_string().contains("changed since your copy"), "{err}");
+        let pins = pins_in(&dir);
+        assert!(
+            !pins.allows(Some("backup"), Some(PIN_B)),
+            "revoked key stays out"
+        );
+        assert!(pins.allows(Some("controller"), Some(PIN_A)));
     }
 
     /// Review 8: `pins-install` reads `--from` only once it holds the lock,
@@ -1776,12 +1899,12 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let src = tmp.path().join("new.pins");
         std::fs::write(&src, format!("controller {PIN_A}\ncontroller {PIN_B}\n")).unwrap();
-        install_pins(&paths_in(&dir), &src).unwrap();
+        inst(&paths_in(&dir), &src).unwrap();
         // Another pin command holds the lock; meanwhile an install starts.
         let held = pins_write_lock(&paths_in(&dir)).unwrap();
         let paths = paths_in(&dir);
         let src2 = src.clone();
-        let install = std::thread::spawn(move || install_pins(&paths, &src2));
+        let install = std::thread::spawn(move || inst(&paths, &src2));
         std::thread::sleep(std::time::Duration::from_millis(300));
         // The source changes before the lock is released (A revoked there).
         std::fs::write(&src, format!("controller {PIN_B}\n")).unwrap();
@@ -1867,7 +1990,7 @@ mod tests {
                 text.push_str(&format!("c{i} {p}\n"));
             }
             std::fs::write(&src, &text).unwrap();
-            install_pins(&paths_in(&dir), &src).unwrap();
+            inst(&paths_in(&dir), &src).unwrap();
             let (x, y) = (pins[2 * round].clone(), pins[2 * round + 1].clone());
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let spawn = |key: String| {
@@ -1912,12 +2035,12 @@ mod tests {
         assert_eq!(text.len() as u64, MAX_PIN_FILE);
         let src = tmp.path().join("new.pins");
         std::fs::write(&src, &text).unwrap();
-        install_pins(&paths_in(&dir), &src).unwrap();
+        inst(&paths_in(&dir), &src).unwrap();
         // One byte more is refused before anything changes.
         let mut over = text.clone();
         over.insert(over.len() - 1, 'x');
         std::fs::write(&src, &over).unwrap();
-        assert!(install_pins(&paths_in(&dir), &src).is_err());
+        assert!(inst(&paths_in(&dir), &src).is_err());
         assert_eq!(
             std::fs::read_to_string(dir.join(pki::CLIENT_PINS)).unwrap(),
             text
