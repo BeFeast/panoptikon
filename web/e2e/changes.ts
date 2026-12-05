@@ -1,0 +1,37 @@
+import { expect, type Page } from "@playwright/test";
+
+/**
+ * Change-workflow helpers shared by the Ingress specs. One change can be
+ * pending at a time across the whole controller, and spec files run in
+ * parallel, so a spec waits for the slot before it applies.
+ */
+export async function waitForNoPendingChange(page: Page, timeoutMs = 150_000) {
+  await expect
+    .poll(
+      async () => {
+        const r = await page.request.get("/api/v1/changes/pending");
+        return r.ok() ? (await r.json()).change === null : false;
+      },
+      { timeout: timeoutMs, intervals: [500, 1000, 2000] },
+    )
+    .toBe(true);
+}
+
+/** The global banner of the pending change. */
+export function changeBanner(page: Page) {
+  return page.getByTestId("change-banner");
+}
+
+/** Click Apply in the Apply dialog and wait for the pending banner. */
+export async function applyFromDialog(page: Page) {
+  const dialog = page.getByTestId("apply-change-dialog");
+  await expect(dialog).toBeVisible({ timeout: 30_000 });
+  await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(changeBanner(page)).toHaveAttribute("data-state", "pending", { timeout: 30_000 });
+}
+
+/** Confirm the pending change from the banner. */
+export async function confirmFromBanner(page: Page) {
+  await changeBanner(page).getByRole("button", { name: "Confirm", exact: true }).click();
+  await expect(changeBanner(page)).toHaveAttribute("data-state", "confirmed", { timeout: 15_000 });
+}

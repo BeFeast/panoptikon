@@ -7,6 +7,7 @@ import { WebSocketProvider } from "@/components/providers/WebSocketProvider";
 import { SWRProvider } from "@/components/providers/SWRProvider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ModuleRouteGuard } from "@/modules/ModuleRouteGuard";
+import { ChangeBanner, ChangeProvider } from "@/components/changes";
 
 /**
  * Authenticated app layout with sidebar + topbar.
@@ -20,11 +21,13 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (
     <SWRProvider>
     <WebSocketProvider>
+    <ChangeProvider>
       <TooltipProvider delayDuration={300}>
         <div className="app-mesh-bg relative flex h-screen overflow-clip">
           <Sidebar />
           <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-clip">
             <TopBar mobileMenu={<MobileSidebar />} />
+            <ChangeBanner />
             <Breadcrumbs />
             <main className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pb-8 pt-4 md:px-6 md:pb-10 md:pt-6">
               <div className="mx-auto w-full max-w-[1700px]">
@@ -35,6 +38,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         </div>
         <CommandPalette />
       </TooltipProvider>
+    </ChangeProvider>
     </WebSocketProvider>
     </SWRProvider>
   );

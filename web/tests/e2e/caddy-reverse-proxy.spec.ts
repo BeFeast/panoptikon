@@ -3,7 +3,7 @@ import { createCaddyHost } from "../../e2e/caddy";
 
 /**
  * Reverse Proxy UI: list filters + keyboard, create → save → reload on the
- * host page, test before save, and undo from the per-host history.
+ * host page and test before save. Undo from History: caddy-host-page.spec.ts.
  */
 test.describe("Reverse Proxy UI", () => {
   test.beforeEach(async ({ page }) => {
@@ -87,6 +87,7 @@ test.describe("Reverse Proxy UI", () => {
     await expect(page.getByTestId("host-title")).toHaveText(domain, { timeout: 30000 });
     await page.reload();
     await expect(page.getByTestId("host-title")).toHaveText(domain, { timeout: 15000 });
+    await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.locator("#forward-host")).toHaveValue("127.0.0.1");
     await expect(page.locator("#forward-port")).toHaveValue("8080");
     await expect(page.locator("#hsts")).toBeChecked();
@@ -101,31 +102,10 @@ test.describe("Reverse Proxy UI", () => {
     await expect(page.getByTestId("test-upstream")).toContainText("unreachable", { timeout: 30000 });
   });
 
-  test("undo restores the previous definition", async ({ page }) => {
-    test.setTimeout(90_000);
-    const domain = `rp-undo-${Date.now()}.example.com`;
-    await createCaddyHost(page, domain, "10.0.0.21", "8080");
-    await page.locator("#forward-port").fill("9090");
-    await page.getByRole("button", { name: "Update" }).click();
-    await page.getByRole("button", { name: "Save & push" }).click();
-    await expect(page.getByText(`Updated ${domain}`)).toBeVisible({ timeout: 30000 });
-    await expect(page.locator("#forward-port")).toHaveValue("9090");
-
-    const update = page.getByTestId("revision").filter({ hasText: "update" }).first();
-    await expect(update).toBeVisible({ timeout: 15000 });
-    await update.locator("summary").click();
-    await expect(update).toContainText("9090");
-    await page.screenshot({ path: "tests/screenshots/caddy-rp-history.png", fullPage: true });
-    await update.getByRole("button", { name: /Undo/ }).click();
-    await expect(page.locator("#forward-port")).toHaveValue("8080", { timeout: 15000 });
-    await page.reload();
-    await expect(page.locator("#forward-port")).toHaveValue("8080", { timeout: 15000 });
-    await expect(page.getByTestId("revision").filter({ hasText: "restore" }).first()).toBeVisible();
-  });
-
   test("access log panel explains how to enable logs", async ({ page }) => {
     const domain = `rp-logs-${Date.now()}.example.com`;
     await createCaddyHost(page, domain, "10.0.0.31", "80");
+    await page.getByRole("tab", { name: "Access log" }).click();
     await expect(page.getByTestId("logs-off")).toBeVisible({ timeout: 15000 });
   });
 });

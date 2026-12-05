@@ -89,6 +89,9 @@ pub struct Revision {
     pub created_at: String,
     /// Whether this revision has a `before` snapshot to restore.
     pub restorable: bool,
+    /// The definition before this change (None on create). The Host page
+    /// submits it as a normal change so undo gets the confirm window too.
+    pub before: Option<Value>,
 }
 
 type RevisionRow = (
@@ -127,6 +130,10 @@ pub async fn list(
                     diff: diff.unwrap_or_default(),
                     created_at,
                     restorable: before.is_some(),
+                    before: before
+                        .as_deref()
+                        .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                        .filter(|v| !v.is_null()),
                 },
             )
             .collect(),
@@ -134,7 +141,7 @@ pub async fn list(
 }
 
 /// Write a full snapshot back (insert or replace by id).
-async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppError> {
+pub(crate) async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO caddy_proxy_hosts (id, domain, forward_host, forward_port, forward_scheme, enabled, \
            tls_enabled, kind, aliases, path_routes, force_https, hsts, hsts_subdomains, \

@@ -17,6 +17,7 @@ pub struct ApiErrorBody {
 /// Implements [`IntoResponse`] so handlers can return `Result<T, AppError>`
 /// and axum will convert errors into structured JSON responses with the
 /// appropriate HTTP status code.
+#[derive(Debug)]
 pub enum AppError {
     /// Database query failed.
     Database(sqlx::Error),
@@ -85,6 +86,24 @@ impl IntoResponse for AppError {
             }
         };
         (status, Json(ApiErrorBody { code, message })).into_response()
+    }
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppError::NotFound => write!(f, "Resource not found"),
+            AppError::Unauthorized => write!(f, "Authentication required"),
+            AppError::Database(e) => write!(f, "{e}"),
+            AppError::Validation(m)
+            | AppError::Conflict(m)
+            | AppError::UnprocessableEntity(m)
+            | AppError::PreconditionRequired(m)
+            | AppError::Internal(m)
+            | AppError::BadGateway(m)
+            | AppError::ServiceUnavailable(m)
+            | AppError::TooManyRequests(m) => write!(f, "{m}"),
+        }
     }
 }
 

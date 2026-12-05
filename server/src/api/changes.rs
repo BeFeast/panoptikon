@@ -1,0 +1,507 @@
+//! One change workflow shared by modules: a change is applied immediately,
+//! stays `pending` until the operator confirms it, and is rolled back by the
+//! server when it is not confirmed before its deadline or when the
+//! controller restarts while it is pending. One pending change at a time.
+//!
+//! The table holds the module's before-state, so the rollback does not
+//! depend on the browser: closing the page does not stop the timer.
+
+use std::time::Duration;
+
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::Row;
+use tracing::{error, info, warn};
+
+use super::{AppError, AppState};
+
+/// How often the server looks for pending changes past their deadline.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+pub const STATUS_PENDING: &str = "pending";
+pub const STATUS_CONFIRMED: &str = "confirmed";
+pub const STATUS_ROLLED_BACK: &str = "rolled_back";
+pub const STATUS_FAILED: &str = "failed";
+
+/// Who resolved a change.
+pub const BY_OPERATOR: &str = "operator";
+pub const BY_TIMER: &str = "timer";
+pub const BY_RESTART: &str = "restart";
+pub const BY_APPLY_FAILED: &str = "apply_failed";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChangeStep {
+    pub key: String,
+    pub label: String,
+    /// `ok` | `warn` | `failed` | `skipped` | `active`
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ChangeStep {
+    pub fn new(key: &str, label: impl Into<String>, state: &str, detail: Option<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            state: state.into(),
+            detail,
+        }
+    }
+}
+
+/// One field of one host (or other object) that the change modifies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FieldChange {
+    pub host: String,
+    pub field: String,
+    pub before: Value,
+    pub after: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Change {
+    pub id: String,
+    pub module: String,
+    pub target: String,
+    pub op: String,
+    pub title: String,
+    pub summary: String,
+    pub status: String,
+    pub resolved_by: Option<String>,
+    pub result: String,
+    pub host_ids: Vec<String>,
+    pub steps: Vec<ChangeStep>,
+    pub fields: Vec<FieldChange>,
+    pub diff: String,
+    pub confirm_timeout_secs: i64,
+    pub created_at: String,
+    pub deadline: Option<String>,
+    pub resolved_at: Option<String>,
+    /// Milliseconds left until the deadline when this was read (pending only).
+    pub remaining_ms: Option<i64>,
+    pub server_time: String,
+}
+
+/// Everything needed to insert a change row.
+pub struct NewChange {
+    pub module: String,
+    pub target: String,
+    pub op: String,
+    pub title: String,
+    pub summary: String,
+    pub status: String,
+    pub resolved_by: Option<String>,
+    pub result: String,
+    pub host_ids: Vec<String>,
+    pub steps: Vec<ChangeStep>,
+    pub fields: Vec<FieldChange>,
+    pub diff: String,
+    /// Module-specific before-state used by the rollback.
+    pub before: Value,
+    pub confirm_timeout_secs: i64,
+}
+
+pub fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn json_col<T: serde::de::DeserializeOwned + Default>(v: Option<String>) -> T {
+    v.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+const COLUMNS: &str = "id, module, target, op, title, summary, status, resolved_by, result, \
+     host_ids, steps, fields, diff, confirm_timeout_secs, created_at, deadline, resolved_at";
+
+fn from_row(r: &sqlx::sqlite::SqliteRow, now: DateTime<Utc>) -> Change {
+    let status: String = r.get("status");
+    let deadline: Option<String> = r.get("deadline");
+    let remaining_ms = if status == STATUS_PENDING {
+        deadline
+            .as_deref()
+            .and_then(parse_ts)
+            .map(|d| (d - now).num_milliseconds().max(0))
+    } else {
+        None
+    };
+    Change {
+        id: r.get("id"),
+        module: r.get("module"),
+        target: r.get("target"),
+        op: r.get("op"),
+        title: r.get("title"),
+        summary: r.get("summary"),
+        status,
+        resolved_by: r.get("resolved_by"),
+        result: r.get("result"),
+        host_ids: json_col(r.get("host_ids")),
+        steps: json_col(r.get("steps")),
+        fields: json_col(r.get("fields")),
+        diff: r.get("diff"),
+        confirm_timeout_secs: r.get("confirm_timeout_secs"),
+        created_at: r.get("created_at"),
+        deadline,
+        resolved_at: r.get("resolved_at"),
+        remaining_ms,
+        server_time: ts(now),
+    }
+}
+
+fn db_err(e: sqlx::Error) -> AppError {
+    AppError::Internal(e.to_string())
+}
+
+pub async fn load(state: &AppState, id: &str) -> Result<Option<Change>, AppError> {
+    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM changes WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(db_err)?;
+    Ok(row.map(|r| from_row(&r, Utc::now())))
+}
+
+/// The pending change of any module, if there is one.
+pub async fn pending_change(state: &AppState) -> Result<Option<Change>, AppError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM changes WHERE status = 'pending' ORDER BY created_at LIMIT 1"
+    ))
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok(row.map(|r| from_row(&r, Utc::now())))
+}
+
+/// The stored before-state of a change.
+pub async fn load_before(state: &AppState, id: &str) -> Result<Value, AppError> {
+    let v: Option<String> = sqlx::query_scalar("SELECT before FROM changes WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(db_err)?;
+    Ok(v.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null))
+}
+
+/// Insert a change. A `pending` change gets `deadline = now + timeout`;
+/// the partial unique index refuses a second pending change.
+pub async fn insert(state: &AppState, c: NewChange) -> Result<Change, AppError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let pending = c.status == STATUS_PENDING;
+    let deadline = pending.then(|| ts(now + chrono::Duration::seconds(c.confirm_timeout_secs)));
+    let resolved_at = (!pending).then(|| ts(now));
+    sqlx::query(
+        "INSERT INTO changes (id, module, target, op, title, summary, status, resolved_by, result, \
+           host_ids, steps, fields, diff, before, confirm_timeout_secs, created_at, deadline, resolved_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&c.module)
+    .bind(&c.target)
+    .bind(&c.op)
+    .bind(&c.title)
+    .bind(&c.summary)
+    .bind(&c.status)
+    .bind(&c.resolved_by)
+    .bind(&c.result)
+    .bind(serde_json::to_string(&c.host_ids).unwrap_or_default())
+    .bind(serde_json::to_string(&c.steps).unwrap_or_default())
+    .bind(serde_json::to_string(&c.fields).unwrap_or_default())
+    .bind(&c.diff)
+    .bind(serde_json::to_string(&c.before).unwrap_or_default())
+    .bind(c.confirm_timeout_secs)
+    .bind(ts(now))
+    .bind(deadline)
+    .bind(resolved_at)
+    .execute(&state.db)
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(ref d) if d.message().contains("UNIQUE") => {
+            AppError::Conflict("another change is pending: confirm or roll it back first".into())
+        }
+        e => db_err(e),
+    })?;
+    load(state, &id).await?.ok_or(AppError::NotFound)
+}
+
+/// Record the outcome of a pending change.
+pub async fn resolve(
+    state: &AppState,
+    id: &str,
+    status: &str,
+    by: &str,
+    result: &str,
+    steps: &[ChangeStep],
+) -> Result<Change, AppError> {
+    sqlx::query(
+        "UPDATE changes SET status = ?, resolved_by = ?, result = ?, steps = ?, resolved_at = ? \
+         WHERE id = ?",
+    )
+    .bind(status)
+    .bind(by)
+    .bind(result)
+    .bind(serde_json::to_string(steps).unwrap_or_default())
+    .bind(ts(Utc::now()))
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    load(state, id).await?.ok_or(AppError::NotFound)
+}
+
+/// Mark the "awaiting confirm" step with its outcome.
+pub fn settle_confirm_step(steps: &mut [ChangeStep], state: &str, label: &str) {
+    if let Some(s) = steps.iter_mut().find(|s| s.key == "confirm") {
+        s.state = state.into();
+        s.label = label.into();
+    }
+}
+
+// ─── Transitions ────────────────────────────────────────────
+
+/// Confirm the pending change `id`. Refused once the deadline has passed:
+/// the timer owns the change then.
+pub async fn confirm_change(state: &AppState, id: &str) -> Result<Change, AppError> {
+    let _guard = state.change_lock.lock().await;
+    let c = load(state, id).await?.ok_or(AppError::NotFound)?;
+    if c.status != STATUS_PENDING {
+        return Err(AppError::Conflict(format!(
+            "change is already {}",
+            c.status.replace('_', " ")
+        )));
+    }
+    if c.remaining_ms == Some(0) {
+        drop(_guard);
+        let _ = rollback_change(state, id, BY_TIMER).await;
+        return Err(AppError::Conflict(
+            "the confirm deadline has passed; the change was rolled back".into(),
+        ));
+    }
+    let mut steps = c.steps.clone();
+    settle_confirm_step(&mut steps, "ok", "Confirmed");
+    let out = resolve(
+        state,
+        id,
+        STATUS_CONFIRMED,
+        BY_OPERATOR,
+        "confirmed by operator",
+        &steps,
+    )
+    .await?;
+    info!(change = %id, title = %c.title, "Change confirmed");
+    Ok(out)
+}
+
+/// Roll back the pending change `id` (operator, timer or restart).
+pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Change, AppError> {
+    let _guard = state.change_lock.lock().await;
+    let c = load(state, id).await?.ok_or(AppError::NotFound)?;
+    if c.status != STATUS_PENDING {
+        return Err(AppError::Conflict(format!(
+            "change is already {}",
+            c.status.replace('_', " ")
+        )));
+    }
+    let before = load_before(state, id).await?;
+    let mut steps = c.steps.clone();
+    settle_confirm_step(
+        &mut steps,
+        "skipped",
+        match by {
+            BY_OPERATOR => "Rolled back",
+            BY_RESTART => "Controller restarted",
+            _ => "Not confirmed in time",
+        },
+    );
+    let restore = match c.module.as_str() {
+        "ingress" => super::ingress::restore(state, &before, by).await,
+        other => Err(format!("no rollback handler for module {other}")),
+    };
+    let (step, mut result) = match restore {
+        Ok(detail) => (
+            ChangeStep::new("rollback", "Roll back", "ok", Some(detail)),
+            String::new(),
+        ),
+        Err(e) => (
+            ChangeStep::new("rollback", "Roll back", "failed", Some(e.clone())),
+            format!(" (rollback error: {e})"),
+        ),
+    };
+    steps.push(step);
+    let why = match by {
+        BY_OPERATOR => "rolled back by operator".to_string(),
+        BY_RESTART => {
+            "rolled back automatically: the controller restarted while the change was pending"
+                .into()
+        }
+        _ => format!(
+            "rolled back automatically: not confirmed within {}",
+            human_secs(c.confirm_timeout_secs)
+        ),
+    };
+    result.insert_str(0, &why);
+    let out = resolve(state, id, STATUS_ROLLED_BACK, by, &result, &steps).await?;
+    warn!(change = %id, title = %c.title, by, "Change rolled back");
+    Ok(out)
+}
+
+pub fn human_secs(s: i64) -> String {
+    if s >= 60 && s % 60 == 0 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// Roll back every pending change whose deadline is at or before `now`.
+pub async fn expire_due(state: &AppState, now: DateTime<Utc>) -> usize {
+    let pending: Vec<(String, Option<String>)> =
+        match sqlx::query_as("SELECT id, deadline FROM changes WHERE status = 'pending'")
+            .fetch_all(&state.db)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                error!("change watchdog: {e}");
+                return 0;
+            }
+        };
+    let mut n = 0;
+    for (id, deadline) in pending {
+        let due = deadline
+            .as_deref()
+            .and_then(parse_ts)
+            .is_none_or(|d| d <= now);
+        if due && rollback_change(state, &id, BY_TIMER).await.is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Roll back every pending change (controller start).
+pub async fn rollback_all_pending(state: &AppState, by: &str) -> usize {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM changes WHERE status = 'pending'")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    let mut n = 0;
+    for id in ids {
+        if rollback_change(state, &id, by).await.is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Poll for due changes every `interval` (spawned by `start_change_watchdog`).
+pub async fn watch_loop(state: AppState, interval: Duration) {
+    loop {
+        tokio::time::sleep(interval).await;
+        expire_due(&state, Utc::now()).await;
+    }
+}
+
+/// On start, a change left pending by the previous process is rolled back
+/// (nobody can confirm it in time any more); then the deadline timer runs.
+pub fn start_change_watchdog(state: AppState) {
+    tokio::spawn(async move {
+        let n = rollback_all_pending(&state, BY_RESTART).await;
+        if n > 0 {
+            warn!(
+                count = n,
+                "Rolled back changes left pending by the previous run"
+            );
+        }
+        watch_loop(state, WATCH_INTERVAL).await;
+    });
+}
+
+// ─── Handlers ───────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListQuery {
+    pub module: Option<String>,
+    pub host_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// GET /api/v1/changes — newest first.
+pub async fn list(
+    State(state): State<AppState>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<Change>>, AppError> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let mut sql = format!("SELECT {COLUMNS} FROM changes WHERE 1 = 1");
+    if q.module.is_some() {
+        sql.push_str(" AND module = ?");
+    }
+    if q.host_id.is_some() {
+        sql.push_str(" AND instr(host_ids, ?) > 0");
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+    let mut query = sqlx::query(&sql);
+    if let Some(m) = &q.module {
+        query = query.bind(m);
+    }
+    if let Some(h) = &q.host_id {
+        query = query.bind(format!("\"{h}\""));
+    }
+    let rows = query
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await
+        .map_err(db_err)?;
+    let now = Utc::now();
+    Ok(Json(rows.iter().map(|r| from_row(r, now)).collect()))
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingResponse {
+    pub change: Option<Change>,
+    pub server_time: String,
+}
+
+/// GET /api/v1/changes/pending
+pub async fn pending(State(state): State<AppState>) -> Result<Json<PendingResponse>, AppError> {
+    Ok(Json(PendingResponse {
+        change: pending_change(&state).await?,
+        server_time: ts(Utc::now()),
+    }))
+}
+
+/// GET /api/v1/changes/{id}
+pub async fn get_one(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Change>, AppError> {
+    load(&state, &id).await?.ok_or(AppError::NotFound).map(Json)
+}
+
+/// POST /api/v1/changes/{id}/confirm
+pub async fn confirm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Change>, AppError> {
+    confirm_change(&state, &id).await.map(Json)
+}
+
+/// POST /api/v1/changes/{id}/rollback
+pub async fn rollback(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Change>, AppError> {
+    rollback_change(&state, &id, BY_OPERATOR).await.map(Json)
+}

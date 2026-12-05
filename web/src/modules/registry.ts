@@ -1,6 +1,6 @@
 import {
   Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive,
-  Gauge, Globe, LayoutDashboard, Lock, MonitorSmartphone, Network, Router,
+  Gauge, Globe, History, LayoutDashboard, Lock, MonitorSmartphone, Network, Router,
   ScrollText, Search, Server, Settings, Share2, Shield, Workflow,
   type LucideIcon,
 } from "lucide-react";
@@ -47,6 +47,7 @@ export interface ModuleConfiguration {
 export const modules: readonly ModuleEntry[] = [
   { id: "dashboard", title: "Dashboard", route: "/dashboard", icon: LayoutDashboard, group: "overview", backend: "controller", status: "current" },
   { id: "alerts", title: "Alerts", route: "/alerts", icon: Bell, group: "overview", backend: "controller", status: "current", dashboardTile: "alerts" },
+  { id: "changes", title: "Changes", route: "/changes", icon: History, group: "overview", backend: "controller", status: "current" },
 
   // The Controller must advertise the capability when each Gateway route is shipped.
   { id: "gateway", title: "Gateway", route: "/gateway", icon: Router, group: "gateway", backend: "gateway", status: "current", capability: "gateway", exact: true, dashboardTile: "gateway" },
@@ -92,9 +93,21 @@ export const modules: readonly ModuleEntry[] = [
   { id: "settings", title: "Settings", route: "/settings", icon: Settings, group: "settings", backend: "controller", status: "current" },
 ];
 
+function routeMatches(pathname: string, entry: Module): boolean {
+  return pathname === entry.route || (!entry.exact && pathname.startsWith(`${entry.route}/`));
+}
+
+/** Active = the path is under the entry and no more specific menu entry owns it. */
 export function isModuleActive(path: string, entry: Module): boolean {
   const pathname = path.replace(/\/$/, "");
-  return pathname === entry.route || (!entry.exact && pathname.startsWith(`${entry.route}/`));
+  if (!routeMatches(pathname, entry)) return false;
+  return !modules.some(
+    (other) =>
+      other !== entry &&
+      other.menu !== false &&
+      other.route.length > entry.route.length &&
+      routeMatches(pathname, other),
+  );
 }
 
 export function moduleForPath(pathname: string): ModuleEntry | undefined {

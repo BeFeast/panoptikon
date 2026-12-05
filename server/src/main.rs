@@ -148,6 +148,10 @@ async fn main() -> Result<()> {
     // Xiaomi mesh health poller (read-only).
     panoptikon_server::mesh_manage::start(state.db.clone(), state.mesh_manager.clone());
 
+    // Roll back a change left pending by the previous run, then watch the
+    // confirm deadlines of new ones (Ingress auto-rollback).
+    api::changes::start_change_watchdog(state.clone());
+
     // Sync proxy host config to Caddy on startup.
     api::caddy::start_caddy_sync_task(state.clone());
 

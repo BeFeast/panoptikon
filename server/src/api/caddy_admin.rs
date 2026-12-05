@@ -327,23 +327,14 @@ pub(crate) async fn load_enabled_hosts(state: &AppState) -> Result<Vec<ProxyHost
     super::caddy::load_generator_rows(state).await
 }
 
-/// Would the config still generate with `row` replacing host `id` (or added)?
-/// Only host-level problems are reported (duplicate names, zones the DNS
-/// token does not cover, invalid fields); a gate that is not configured yet
-/// is not the host's fault, so neutral gate values are used for the check.
-pub(crate) async fn check_host_generates(
+/// Generate the config for `rows` with neutral admin-gate values, so only
+/// host-level problems surface (a gate that is not configured yet is not a
+/// host's fault). Used for checks and per-host plans of the change workflow.
+pub(crate) async fn neutral_config(
     state: &AppState,
-    id: Option<&str>,
-    row: Option<ProxyHostRow>,
-) -> Result<(), AppError> {
+    rows: Vec<ProxyHostRow>,
+) -> Result<Value, crate::caddy::ConfigError> {
     let s = CaddySettings::load(state).await;
-    let mut rows = load_enabled_hosts(state)
-        .await
-        .map_err(AppError::Internal)?;
-    if let Some(id) = id {
-        rows.retain(|r| r.id != id);
-    }
-    rows.extend(row);
     let mut input = s.input(rows);
     input.admin_listen = DEFAULT_ADMIN_LISTEN.into();
     input.lan_ip = "127.0.0.1".into();
@@ -362,7 +353,25 @@ pub(crate) async fn check_host_generates(
     if input.dns_resolvers.is_empty() {
         input.dns_resolvers = split_list(DEFAULT_RESOLVERS);
     }
-    match build_caddy_config(&input) {
+    build_caddy_config(&input)
+}
+
+/// Would the config still generate with `row` replacing host `id` (or added)?
+/// Only host-level problems are reported (duplicate names, zones the DNS
+/// token does not cover, invalid fields).
+pub(crate) async fn check_host_generates(
+    state: &AppState,
+    id: Option<&str>,
+    row: Option<ProxyHostRow>,
+) -> Result<(), AppError> {
+    let mut rows = load_enabled_hosts(state)
+        .await
+        .map_err(AppError::Internal)?;
+    if let Some(id) = id {
+        rows.retain(|r| r.id != id);
+    }
+    rows.extend(row);
+    match neutral_config(state, rows).await {
         Err(
             e @ (crate::caddy::ConfigError::Host { .. }
             | crate::caddy::ConfigError::ZoneNotAllowed(_)),
@@ -952,6 +961,13 @@ pub async fn config_preview(
 ) -> Result<Json<Value>, AppError> {
     let (_, doc) = generate(&state).await?;
     Ok(Json(if q.raw { doc } else { redact_secrets(&doc) }))
+}
+
+/// Read the live config back and compare it with what SQLite generates.
+pub(crate) async fn read_back(state: &AppState) -> Result<PlanChanges, String> {
+    let (s, doc) = generate(state).await.map_err(|e| e.to_string())?;
+    let live = fetch_live_config(state, &s, s.auth_password(), 10).await?;
+    Ok(compare(&doc, &live))
 }
 
 #[derive(Debug, Serialize)]
