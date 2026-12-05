@@ -631,11 +631,12 @@ test.describe("Network catalog", () => {
       { url: expect.stringMatching(new RegExp(`/api/v1/devices/${dev.id}$`)), method: "PATCH", body: { owner: "Tag Owner", tags_add: ["server", "media"], tags_order: ["server", "media"] } },
     ]);
     await page.reload();
-    await expect(page.locator("#dev-tags")).toHaveValue("iot, server, media", { timeout: 15000 });
+    // The operator's order first; the tag added meanwhile is kept after it.
+    await expect(page.locator("#dev-tags")).toHaveValue("server, media, iot", { timeout: 15000 });
     await expect(page.locator("#dev-owner")).toHaveValue("Tag Owner");
     await page.screenshot({ path: "tests/screenshots/catalog-tags-diff.png", fullPage: true });
 
-    // Removing a tag sends only that removal.
+    // Removing a tag (and reordering) is saved.
     await page.locator("#dev-tags").fill("iot, server");
     await page.getByTestId("save-owner-tags").click();
     await expect(page.getByText("Saved to the Controller").first()).toBeVisible();
