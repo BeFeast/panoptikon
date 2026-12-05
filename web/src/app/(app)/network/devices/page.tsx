@@ -18,6 +18,7 @@ import {
   catalogTags,
   filterCatalog,
   matchesFilter,
+  type CatalogDevice,
   type CatalogFilter,
   type CatalogSource,
 } from "@/lib/catalog";
@@ -29,6 +30,9 @@ interface BulkResult {
 }
 
 const FILTERS = Object.keys(FILTER_LABELS) as CatalogFilter[];
+
+// A Gateway-only row gains a Controller ID when its first write creates a record.
+const selectionKey = (d: CatalogDevice) => d.mac ? `mac:${d.mac}` : d.key;
 
 export default function DevicesCatalogPage() {
   return (
@@ -89,17 +93,16 @@ function DevicesCatalog() {
     });
 
   async function bulk(write: (id: string) => Promise<void>) {
-    const rows = catalog.filter((d) => selected.has(d.key));
+    const rows = catalog.filter((d) => selected.has(selectionKey(d)));
     if (!rows.length || saving) return;
     setSaving(true);
     setBulkResults([]);
     const results: BulkResult[] = [];
     try {
       for (const d of rows) {
-        let key = d.key;
+        const key = selectionKey(d);
         try {
-          key = await ensureDevice(d);
-          await write(key);
+          await write(await ensureDevice(d));
           results.push({ key, name: d.name, error: null });
         } catch (e) {
           results.push({ key, name: d.name, error: e instanceof Error ? e.message : String(e) });
@@ -266,7 +269,7 @@ function DevicesCatalog() {
                     list.map((d) => (
                       <tr
                         key={d.key}
-                        className={cx(s.row, selected.has(d.key) && s.rowSel)}
+                        className={cx(s.row, selected.has(selectionKey(d)) && s.rowSel)}
                         data-testid="catalog-row"
                         data-key={d.key}
                         onClick={() => router.push(deviceHref(d.key))}
@@ -274,9 +277,9 @@ function DevicesCatalog() {
                         <td onClick={(e) => e.stopPropagation()}>
                           <input
                             type="checkbox"
-                            checked={selected.has(d.key)}
+                            checked={selected.has(selectionKey(d))}
                             disabled={saving || (!d.deviceId && !d.mac)}
-                            onChange={() => toggle(d.key)}
+                            onChange={() => toggle(selectionKey(d))}
                             aria-label={`Select ${d.name}`}
                           />
                         </td>

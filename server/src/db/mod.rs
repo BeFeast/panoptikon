@@ -961,6 +961,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_migration_canonicalizes_legacy_macs_without_removing_ids() {
+        let pool = init(":memory:").await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at) VALUES
+                ('legacy', '02-00-5E-00-00-01', datetime('now'), datetime('now')),
+                ('existing', '02:00:5e:00:00:02', datetime('now'), datetime('now')),
+                ('alias', '02:00:5E:00:00:02', datetime('now'), datetime('now'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for _ in 0..2 {
+            // The fixture adds legacy rows after database initialization.
+            sqlx::query("DELETE FROM _migrations WHERE version = 39")
+                .execute(&pool)
+                .await
+                .unwrap();
+            apply_versioned(&pool, 39, CATALOG_INTEGRITY_MIGRATION)
+                .await
+                .unwrap();
+        }
+        let devices: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, mac FROM devices ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            devices,
+            [
+                ("alias".into(), "02:00:5E:00:00:02".into()),
+                ("existing".into(), "02:00:5e:00:00:02".into()),
+                ("legacy".into(), "02:00:5e:00:00:01".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn test_migrations_idempotent() {
         let pool = init(":memory:").await.expect("First init failed");
         // Running migrations again should not fail (idempotent).

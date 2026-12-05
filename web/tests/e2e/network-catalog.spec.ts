@@ -295,7 +295,7 @@ test.describe("Network catalog", () => {
     await page.getByRole("button", { name: "Add tag", exact: true }).click();
 
     const results = page.getByTestId("catalog-bulk-results");
-    await expect(results.getByRole("listitem").filter({ hasText: failed.name })).toContainText("Failed. The tag could not be saved.");
+    await expect(results.getByRole("listitem").filter({ hasText: failed.name })).toContainText("Failed. API error 409: The tag could not be saved.");
     await expect(results.getByRole("listitem").filter({ hasText: saved.name })).toContainText("Saved");
     await expect(failedCheck).toBeChecked();
     await expect(savedCheck).not.toBeChecked();
