@@ -1016,46 +1016,63 @@ fn rollback_ignores_lease_conflicts() {
     assert!(current.dhcp.unwrap().reservations.contains(&kept));
 }
 
-/// Re-review of #961, finding 2: restoring a historic generation goes
-/// through apply; a lease conflict there names the reservation and address.
+/// Re-review #3 of #961: restoring a confirmed generation never runs the
+/// shadowing or lease checks; pre-existing shadowing and a lease conflict
+/// do not block it.
 #[test]
-fn restore_reports_the_blocking_lease() {
+fn restore_with_existing_shadowing_and_leases_succeeds() {
+    use panoptikon_gw::model::{OutboundMapping, Protocol};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     std::fs::create_dir(&root).unwrap();
-    let base = bootstrap(&root);
+    let mut shadowed = merged_fixture();
+    shadowed.nat.outbound_mappings.push(OutboundMapping {
+        source: "10.99.0.32/27".into(),
+        protocol: None,
+        source_port: None,
+        static_port: false,
+        description: Some("broad".into()),
+    });
+    shadowed.nat.outbound_mappings.push(OutboundMapping {
+        source: "10.99.0.44/32".into(),
+        protocol: Some(Protocol::Udp),
+        source_port: Some(51820),
+        static_port: true,
+        description: Some("shadowed".into()),
+    });
+    let base = bootstrap_state(&root, shadowed);
     let first = Store::new(&root).current_generation().unwrap();
     let kept = base.dhcp.as_ref().unwrap().reservations[0].clone();
     let mut next = base.clone();
+    next.nat.outbound_mappings.pop();
     next.dhcp.as_mut().unwrap().reservations.remove(0);
     cli_apply(&root, next).unwrap();
     Store::new(&root).confirm(&cli()).unwrap();
     write_lease(&root, "02:00:00:00:00:99", kept.ip);
     let st = Store::new(&root);
     let (_, current) = st.current().unwrap().unwrap();
-    let e = st
-        .restore(first, Some(store::etag(&current)), 60, &cli())
-        .unwrap_err();
-    assert_eq!(
-        (e.status, e.error.as_str()),
-        (409, "lease_conflict"),
-        "{e:?}"
-    );
+    // The dry run of the same state reports both, as warnings.
+    let dry = st.dry_run(base.clone(), false).unwrap();
+    assert!(dry.valid, "{dry:?}");
+    let codes: Vec<&str> = dry
+        .confirm_warnings
+        .iter()
+        .map(|w| w.code.as_str())
+        .collect();
     assert!(
-        e.message
-            .starts_with(&format!("restoring generation {first} is blocked"))
-            && e.message.contains(&format!("{} ({})", kept.mac, kept.ip))
-            && e.message.contains("02:00:00:00:00:99"),
-        "{}",
-        e.message
+        codes.contains(&"outbound_shadowed") && codes.contains(&"lease_conflict"),
+        "{dry:?}"
     );
+    st.restore(first, Some(store::etag(&current)), 60, &cli())
+        .unwrap();
+    let (_, restored) = Store::new(&root).current().unwrap().unwrap();
+    assert_eq!(restored.nat.outbound_mappings, base.nat.outbound_mappings);
 }
 
-/// Re-review of #961, finding 2: an unreadable lease file is a retryable
-/// refusal for a generation that adds a reservation, and is not read at all
-/// for other changes.
+/// Re-review #3 of #961: an unreadable lease file is a dry-run warning; the
+/// apply goes through without reading it.
 #[test]
-fn unreadable_leases_block_only_new_reservations() {
+fn unreadable_leases_only_warn_in_dry_run() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     std::fs::create_dir(&root).unwrap();
@@ -1076,18 +1093,28 @@ fn unreadable_leases_block_only_new_reservations() {
             max_lease_secs: None,
             from_overlay: false,
         });
-    let e = cli_apply(&root, add.clone()).unwrap_err();
-    assert_eq!(
-        (e.status, e.error.as_str()),
-        (503, "leases_unavailable"),
-        "{e:?}"
-    );
+    let dry = Store::new(&root).dry_run(add.clone(), false).unwrap();
+    assert!(dry.valid, "{dry:?}");
+    assert_eq!(dry.confirm_warnings.len(), 1, "{dry:?}");
+    assert_eq!(dry.confirm_warnings[0].code, "leases_unreadable");
+    assert!(dry
+        .warnings
+        .iter()
+        .any(|w| w.contains("DHCP leases could not be read")));
+    cli_apply(&root, add).unwrap();
+}
+
+/// An empty lease file: nothing to report.
+#[test]
+fn empty_lease_file_reports_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    std::fs::create_dir_all(root.join("var/lib/misc")).unwrap();
+    std::fs::write(root.join("var/lib/misc/dnsmasq.leases"), "").unwrap();
+    let mut add = base.clone();
+    add.dhcp.as_mut().unwrap().reservations[0].ip = "10.99.0.44".parse().unwrap();
     let dry = Store::new(&root).dry_run(add, false).unwrap();
-    assert!(
-        !dry.valid && dry.errors.iter().any(|e| e.contains("try again")),
-        "{dry:?}"
-    );
-    let mut dns = base.clone();
-    dns.dns.host_overrides[0].description = Some("lease file not needed".into());
-    cli_apply(&root, dns).unwrap();
+    assert!(dry.valid && dry.confirm_warnings.is_empty(), "{dry:?}");
 }

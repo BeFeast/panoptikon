@@ -160,10 +160,12 @@ export function OutboundForm() {
     description: d.description.trim() || null,
   };
   const dup = outbound?.mappings.some((m) => outboundId(m) === outboundId(value));
-  // New mappings go last and the first matching mapping wins: one covered by
-  // an existing mapping never applies (the Gateway refuses it as well).
+  // New mappings go last and the first matching mapping wins: when earlier
+  // mappings without static port match all of this traffic, it keeps no
+  // static port. A warning, as on the Gateway (Apply asks to acknowledge it).
   const covering = !dup && sourceOk && outbound ? outboundShadowers(outbound.mappings, value) : null;
-  const coverText = covering ? covering.map((m) => `${outboundId(m)}${m.static_port ? " (static port)" : " (randomized ports)"}`).join(", ") : "";
+  const random = covering?.filter((m) => !m.static_port) ?? [];
+  const shadowText = random.length ? `Earlier mappings without static port (${random.map(outboundId).join(", ")}) match this traffic first, so it keeps no static port.` : null;
   const checks: LocalCheck[] = [
     { key: "source", title: "Source", state: !d.source ? "idle" : sourceOk ? "ok" : "bad", detail: sourceOk ? `${source} inside the LAN` : "An address or CIDR inside the LAN." },
     { key: "port", title: "Source port", state: portOk ? "ok" : "bad", detail: portOk ? (port ? `${port} keeps its port on the way out` : "every port of this source keeps its number") : "Port 1–65535." },
@@ -171,10 +173,8 @@ export function OutboundForm() {
     {
       key: "shadow",
       title: "Earlier mappings",
-      state: covering ? "bad" : "ok",
-      detail: covering
-        ? `${coverText} ${covering.length === 1 ? "matches" : "together match"} all of this traffic first, so this mapping would never apply. Narrow or remove ${covering.length === 1 ? "that mapping" : "those mappings"} first.`
-        : "no earlier mapping matches this traffic first",
+      state: shadowText ? "warn" : "ok",
+      detail: shadowText ?? "no earlier mapping without static port matches this traffic first",
     },
     ...(outbound?.outbound_mode === "automatic" ? [{ key: "mode", title: "Outbound mode", state: "warn" as const, detail: "Switches from automatic to hybrid: automatic NAT stays for everything else." }] : []),
   ];
@@ -202,7 +202,7 @@ export function OutboundForm() {
         id="ob-source"
         label="Source (LAN address or CIDR)"
         help="Outgoing traffic from here keeps its source port (games, VoIP, WireGuard behind NAT)."
-        error={covering ? `Already covered by ${covering.map(outboundId).join(" + ")}: mappings apply in order and the first match wins.` : null}
+        warning={shadowText}
       >
         <Input id="ob-source" className="font-mono" value={d.source} onChange={(e) => set("source", e.target.value)} placeholder={lan?.address ?? ""} />
       </Field>

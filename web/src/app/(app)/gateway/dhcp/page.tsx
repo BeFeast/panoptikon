@@ -33,6 +33,8 @@ function DhcpPage() {
   const scope = useGateway<DhcpScope>(gwPaths.dhcpScope);
   const reservations = useGateway<Reservation[]>(gwPaths.dhcpReservations);
   const leases = useGateway<{ leases: Lease[] }>(gwPaths.dhcpLeases);
+  // The Scope form edits the confirmed state (see useBaseline).
+  const desired = useGateway<DesiredState>(tab === "scope" ? gwPaths.desiredState : null);
   const s = scope.data;
   const leaseList = leases.data?.leases ?? null;
   const poolSize = s ? ipToInt(s.range_end) - ipToInt(s.range_start) + 1 : 0;
@@ -103,7 +105,7 @@ function DhcpPage() {
         />
         {tab === "leases" && <LeasesTab leases={leaseList} error={leases.error} reservations={reservations.data ?? []} inPool={inPool} />}
         {tab === "reservations" && <ReservationsTab reservations={reservations.data ?? null} error={reservations.error} leases={leaseList ?? []} inPool={inPool} />}
-        {tab === "scope" && (s ? <ScopeTab scope={s} reservations={reservations.data ?? []} /> : scope.error ? <ErrorNote error={scope.error} /> : <Skeleton className="h-64 w-full" />)}
+        {tab === "scope" && (desired.data?.dhcp ? <ScopeTab scope={desired.data.dhcp} lan={desired.data.lan} reservations={reservations.data ?? []} /> : scope.error ? <ErrorNote error={scope.error} /> : desired.error ? <ErrorNote error={desired.error} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );
@@ -263,8 +265,7 @@ const scopeDraft = (scope: DhcpScope) => ({
   domain: scope.domain,
 });
 
-function ScopeTab({ scope, reservations }: { scope: DhcpScope; reservations: Reservation[] }) {
-  const lan = useGateway<DesiredState>(gwPaths.desiredState).data?.lan ?? null;
+function ScopeTab({ scope, lan, reservations }: { scope: DhcpScope; lan: DesiredState["lan"]; reservations: Reservation[] }) {
   const [d, setD] = useState(() => scopeDraft(scope));
   const set = (k: keyof typeof d, v: string) => setD((x) => ({ ...x, [k]: v }));
   const dns = splitList(d.dns_servers);

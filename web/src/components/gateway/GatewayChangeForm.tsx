@@ -123,6 +123,10 @@ export function GatewayApplyDialog({
   onApplied?: (changeId: string) => void;
 }) {
   const blocker = plan ? planBlocker(plan) : null;
+  const warnings = plan?.preview.confirm_warnings ?? [];
+  // The acknowledgement belongs to one plan: a new Check asks again.
+  const [acked, setAcked] = useState<GatewayPlan | null>(null);
+  const ack = acked !== null && acked === plan;
   return (
     <ApplyDialog
       open={open && !!plan}
@@ -131,12 +135,14 @@ export function GatewayApplyDialog({
       description={plan ? `${plan.edit.target} · generation ${plan.generation ?? "?"} → next` : undefined}
       diff={plan ? plan.preview.rendered_diff || plan.preview.state_diff : null}
       diffLabel={plan?.preview.rendered_diff ? "Rendered config" : "Desired state"}
-      disabled={!!blocker}
+      disabled={!!blocker || (warnings.length > 0 && !ack)}
       notes={
         blocker ? (
           <p role="alert" className="text-sm text-status-offline">
             {blocker}
           </p>
+        ) : warnings.length > 0 ? (
+          <ConfirmWarnings warnings={warnings} checked={ack} onChange={(v) => setAcked(v ? plan : null)} />
         ) : undefined
       }
       submit={async () => {
@@ -152,6 +158,26 @@ export function GatewayApplyDialog({
         </section>
       )}
     </ApplyDialog>
+  );
+}
+
+/** Dry-run warnings that never block: listed, then "Apply anyway" to go on. */
+function ConfirmWarnings({ warnings, checked, onChange }: { warnings: { code: string; message: string }[]; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <div data-testid="confirm-warnings" className="space-y-2 rounded-md border border-status-warning/40 bg-status-warning/10 p-3 text-sm text-mesh-text">
+      <ul className="space-y-1">
+        {warnings.map((w, i) => (
+          <li key={i} data-code={w.code} className="flex gap-2">
+            <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" aria-hidden />
+            <span className="break-words">{w.message}</span>
+          </li>
+        ))}
+      </ul>
+      <label className="flex items-center gap-2 text-xs text-mesh-text-dim">
+        <input type="checkbox" data-testid="apply-anyway" checked={checked} onChange={(e) => onChange(e.target.checked)} className="h-4 w-4 accent-mesh-accent" />
+        Apply anyway. The 5-minute confirm window and automatic rollback still apply.
+      </label>
+    </div>
   );
 }
 

@@ -40,44 +40,35 @@ export function useGateway<T>(path: string | null) {
 }
 
 /**
- * The baseline of a settings form: the confirmed values it was opened with.
- * Edits are planned against it, so a change confirmed by someone else after
- * the form loaded is refused by the edit's stale check instead of being
- * reverted. When the confirmed value moves, the baseline follows silently if
- * the form is untouched (`load` refills it) or already shows the new value
- * (our own change landed); otherwise `stale` is set and `reload()` drops the
- * draft. A value served while a Gateway change awaits its decision is not
- * confirmed: the baseline never follows it, and after a rollback the draft
- * stays as it was.
+ * The baseline of a settings form: the confirmed values, read only from
+ * `GET /desired-state` (the If-Match base). The fine-grained resources show
+ * the installed generation while a change awaits its decision; this one
+ * never does, so a pending value (even one fetched before the change banner
+ * knows about it) never becomes the baseline and a rollback never drops the
+ * draft. Edits are planned against the baseline, so a change confirmed by
+ * someone else after the form loaded is refused by the edit's stale check
+ * instead of being reverted. When the confirmed value moves, the baseline
+ * follows silently if the form is untouched (`load` refills it) or already
+ * shows the new value (our own change landed); otherwise `stale` is set and
+ * `reload()` drops the draft.
  */
-export function useBaseline<T>(fresh: T, current: T, same: (a: T, b: T) => boolean, load: (fresh: T) => void) {
-  const { pending, outcome } = useChange();
-  const gwPending = pending?.module === "gateway";
-  const confirmed = outcome?.module === "gateway" && outcome.status === "confirmed";
-  const [base, setBase] = useState(fresh);
-  // Last value seen while a change was pending. Until the refetch after a
-  // rollback replaces it, it is still the undecided value.
-  const [undecided, setUndecided] = useState<T | null>(null);
-  const waiting = gwPending || (!confirmed && undecided !== null && same(fresh, undecided));
-  useEffect(() => {
-    if (gwPending) setUndecided(fresh);
-    else if (undecided !== null && (confirmed || !same(fresh, undecided))) setUndecided(null);
-  }, [gwPending, confirmed, fresh, undecided, same]);
-  const moved = !waiting && !same(fresh, base);
-  const landed = moved && same(fresh, current);
+export function useBaseline<T>(confirmed: T, current: T, same: (a: T, b: T) => boolean, load: (fresh: T) => void) {
+  const [base, setBase] = useState(confirmed);
+  const moved = !same(confirmed, base);
+  const landed = moved && same(confirmed, current);
   const untouched = moved && same(current, base);
   useEffect(() => {
     // `load` is a fresh closure every render; the guards make this a no-op
     // once the baseline caught up.
-    if (untouched) load(fresh);
-    if (landed || untouched) setBase(fresh);
-  }, [landed, untouched, fresh, load]);
+    if (untouched) load(confirmed);
+    if (landed || untouched) setBase(confirmed);
+  }, [landed, untouched, confirmed, load]);
   return {
     base,
     stale: moved && !landed && !untouched,
     reload: () => {
-      load(fresh);
-      setBase(fresh);
+      load(confirmed);
+      setBase(confirmed);
     },
   };
 }

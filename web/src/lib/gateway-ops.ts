@@ -149,6 +149,8 @@ export interface DryRunResult {
   state_diff: string;
   files_changed: string[];
   rendered_diff?: string;
+  /** Shown before Apply; the operator acknowledges them ("Apply anyway"). They never block. */
+  confirm_warnings?: { code: string; message: string }[];
 }
 
 export interface DdnsStatus {

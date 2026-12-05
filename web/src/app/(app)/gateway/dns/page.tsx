@@ -15,7 +15,7 @@ import { Chip, EmptyRow, ErrorNote, LinkRow, Panel, QueryTabs, SearchBox, Skelet
 import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/GatewayChangeForm";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 import { dnsSettingsEdit, sameDnsSettings } from "@/lib/gateway/edits";
-import type { DnsSettings, DnsZone, DomainOverride, HostOverride, Reservation } from "@/lib/gateway/types";
+import type { DesiredState, DnsSettings, DnsZone, DomainOverride, HostOverride, Reservation } from "@/lib/gateway/types";
 import { hostFqdn, isIPv4, redirectParent, resolveName, splitList } from "@/lib/gateway/validate";
 import { KIND_HELP, KIND_LABEL, KIND_TONE, gwPaths, recordHref } from "@/lib/gateway/labels";
 import { cn } from "@/lib/utils";
@@ -37,6 +37,8 @@ function DnsPage() {
   const zones = useGateway<{ zones: DnsZone[] }>(gwPaths.dnsZones);
   const domains = useGateway<DomainOverride[]>(gwPaths.dnsDomainOverrides);
   const settings = useGateway<DnsSettings>(gwPaths.dnsSettings);
+  // The Resolver form edits the confirmed state (see useBaseline).
+  const desired = useGateway<DesiredState>(tab === "resolver" ? gwPaths.desiredState : null);
   const { data: modules } = useModuleConfiguration();
   const reservations = useGateway<Reservation[]>(modules?.capabilities.includes("gateway:dhcp") ? gwPaths.dhcpReservations : null);
   const zoneList = zones.data?.zones ?? null;
@@ -101,7 +103,7 @@ function DnsPage() {
         {tab === "hosts" && <HostsTab hosts={hosts.data ?? null} error={hosts.error} zones={zoneList ?? []} reservations={reservations.data ?? []} />}
         {tab === "zones" && <ZonesTab zones={zoneList} error={zones.error} hosts={hosts.data ?? []} />}
         {tab === "domains" && <DomainsTab domains={domains.data ?? null} error={domains.error} />}
-        {tab === "resolver" && (settings.data ? <ResolverTab settings={settings.data} /> : settings.error ? <ErrorNote error={settings.error} /> : <Skeleton className="h-64 w-full" />)}
+        {tab === "resolver" && (desired.data ? <ResolverTab confirmed={desired.data.dns} /> : desired.error ? <ErrorNote error={desired.error} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );
@@ -338,13 +340,13 @@ const TOGGLES: [keyof DnsSettings, string, string][] = [
   ["hide_version", "Hide version", "Refuse version.server and version.bind queries."],
 ];
 
-function ResolverTab({ settings }: { settings: DnsSettings }) {
-  const [draft, setDraft] = useState<DnsSettings>(settings);
-  const [servers, setServers] = useState(settings.upstream_servers.join(", "));
+function ResolverTab({ confirmed }: { confirmed: DnsSettings }) {
+  const [draft, setDraft] = useState<DnsSettings>(confirmed);
+  const [servers, setServers] = useState(confirmed.upstream_servers.join(", "));
   const upstream = splitList(servers);
   const bad = upstream.filter((s) => !isIPv4(s));
   const value: DnsSettings = { ...draft, upstream_servers: upstream };
-  const baseline = useBaseline(settings, value, sameDnsSettings, (fresh) => {
+  const baseline = useBaseline(confirmed, value, sameDnsSettings, (fresh) => {
     setDraft(fresh);
     setServers(fresh.upstream_servers.join(", "));
   });
