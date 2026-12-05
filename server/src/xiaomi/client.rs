@@ -211,6 +211,9 @@ pub struct XiaomiClient {
     prefer_plain: Arc<AtomicBool>,
     /// The persisted login method was read from the ledger store.
     auth_mode_loaded: Arc<AtomicBool>,
+    /// Counts successful logins: a write path compares it with the value it
+    /// verified the node's identity on, so a renewed session is re-verified.
+    generation: Arc<std::sync::atomic::AtomicU64>,
     /// Endpoints that rejected a fresh token, with when: they may not force a
     /// re-login (bounds login churn from one broken endpoint).
     rejecting_paths: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
@@ -245,6 +248,7 @@ impl XiaomiClient {
             ledger: None,
             prefer_plain: Arc::new(AtomicBool::new(false)),
             auth_mode_loaded: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             rejecting_paths: Arc::new(std::sync::Mutex::new(HashMap::new())),
             renewal_gate: Arc::new(Mutex::new(())),
         }
@@ -480,6 +484,11 @@ impl XiaomiClient {
             .map(|tok| tok.token.clone())
     }
 
+    /// Session generation: changes with every successful login.
+    pub fn session_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     /// Whether a fresh token is cached, so the next authenticated call needs
     /// no login.
     pub async fn has_fresh_session(&self) -> bool {
@@ -518,6 +527,7 @@ impl XiaomiClient {
                     token: token.clone(),
                     obtained_at: Instant::now(),
                 });
+                self.generation.fetch_add(1, Ordering::SeqCst);
                 Ok(token)
             }
             // A refused permit is not a router failure: no backoff, so the

@@ -269,6 +269,7 @@ test.describe("Mesh health page", () => {
         observed_at: expect.any(String),
         expected_target: RADIO_TARGET,
         expected_writes: FIX_PLAN,
+        expected_mac: null,
       },
     ]);
     await page.screenshot({ path: "tests/screenshots/mesh-health-fix-requested.png" });

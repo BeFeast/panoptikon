@@ -261,7 +261,7 @@ export default function MeshHealthPage() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fixMeshDrift(fixNode, confirmationPoll, target, writes);
+      const res = await fixMeshDrift(fixNode, confirmationPoll, target, writes, shown?.mac ?? null);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {
@@ -278,7 +278,7 @@ export default function MeshHealthPage() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await rebootMeshNode(node.ip, confirmationPoll);
+      const res = await rebootMeshNode(node.ip, confirmationPoll, node.mac);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {

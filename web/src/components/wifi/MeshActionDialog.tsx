@@ -56,9 +56,33 @@ export function MeshActionDialog({
   const [typed, setTyped] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  // The node (MAC), the plan and the poll the confirmation is for. A refresh
+  // that shows another device or another plan resets the confirmation.
+  const [pin, setPin] = useState<{ mac: string | null; plan: string; polledAt: string | null } | null>(null);
+  const [nodeChanged, setNodeChanged] = useState(false);
   const change = useOptionalChange();
 
+  // A dialog closed from outside starts fresh next time.
+  if (!open && (pin || nodeChanged)) {
+    setPin(null);
+    setNodeChanged(false);
+  }
   if (!node || !state) return null;
+  const seen = {
+    mac: node.mac,
+    plan: kind === "fix" ? JSON.stringify(node.fix_plan ?? []) : "",
+    polledAt: state.polled_at,
+  };
+  if (open && !pin) {
+    setPin(seen);
+  } else if (open && pin && (pin.mac !== seen.mac || pin.plan !== seen.plan)) {
+    setPin(seen);
+    setTyped("");
+    setNodeChanged(true);
+  } else if (open && pin && pin.polledAt !== seen.polledAt) {
+    // Same device, same plan: the confirmation carries over to the new poll.
+    setPin(seen);
+  }
   const title = nodeTitle(node, labels);
   const word = confirmWord(node, labels);
   const need = kind === "fix" ? state.fix_logins_needed ?? 2 : state.reboot_logins_needed ?? 6;
@@ -72,19 +96,22 @@ export function MeshActionDialog({
     if (!o) {
       setTyped("");
       setError(null);
+      setPin(null);
+      setNodeChanged(false);
     }
     onOpenChange(o);
   };
 
   const run = async () => {
-    if (!matches || blocked || !state.polled_at) return;
+    const polledAt = pin?.polledAt;
+    if (!matches || blocked || !polledAt || !pin) return;
     setSending(true);
     setError(null);
     try {
       const res =
         kind === "fix"
-          ? await fixMeshDrift(node.ip, state.polled_at, node.target, node.fix_plan ?? [])
-          : await rebootMeshNode(node.ip, state.polled_at);
+          ? await fixMeshDrift(node.ip, polledAt, node.target, node.fix_plan ?? [], pin.mac)
+          : await rebootMeshNode(node.ip, polledAt, pin.mac);
       toast.success(res.message);
       onStarted?.(res.message);
       close(false);
@@ -148,6 +175,12 @@ export function MeshActionDialog({
           </p>
         )}
 
+        {nodeChanged && (
+          <p role="alert" data-testid="mesh-node-changed" className="text-sm font-medium text-mesh-bad">
+            Node changed since this dialog was opened (another device or another plan). Check the rows above and re-confirm.
+          </p>
+        )}
+
         <label className="grid gap-1.5 text-sm text-mesh-text-dim">
           <span>
             Type <b className="font-mono text-mesh-text">{word}</b> to confirm
@@ -157,7 +190,10 @@ export function MeshActionDialog({
             autoComplete="off"
             value={typed}
             disabled={blocked !== null}
-            onChange={(e) => setTyped(e.target.value)}
+            onChange={(e) => {
+              setTyped(e.target.value);
+              setNodeChanged(false);
+            }}
             onKeyDown={(e) => e.key === "Enter" && run()}
             placeholder={word}
             className="h-9 rounded-md border border-mesh-border-strong bg-mesh-bg px-3 font-mono text-sm text-mesh-text placeholder:text-mesh-text-mute focus:border-mesh-accent focus:outline-none disabled:opacity-50"

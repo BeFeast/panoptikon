@@ -175,6 +175,20 @@ async fn apply_versioned(pool: &SqlitePool, version: i64, sql: &str) -> Result<(
         if stmt.is_empty() {
             continue;
         }
+        // `ALTER TABLE t ADD COLUMN c …` is skipped when the column exists,
+        // so a migration renumbered or re-run on a database that already has
+        // it does not fail with "duplicate column".
+        if let Some((table, column)) = added_column(stmt) {
+            let exists: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                    .bind(&table)
+                    .bind(&column)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if exists > 0 {
+                continue;
+            }
+        }
         sqlx::query(stmt).execute(&mut *tx).await?;
     }
     sqlx::query("INSERT INTO _migrations (version) VALUES (?)")
@@ -182,6 +196,22 @@ async fn apply_versioned(pool: &SqlitePool, version: i64, sql: &str) -> Result<(
         .execute(&mut *tx)
         .await?;
     tx.commit().await
+}
+
+/// Table and column of an `ALTER TABLE <t> ADD [COLUMN] <c> …` statement.
+fn added_column(stmt: &str) -> Option<(String, String)> {
+    let words: Vec<&str> = stmt.split_whitespace().collect();
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    if upper.len() < 5 || upper[0] != "ALTER" || upper[1] != "TABLE" || upper[3] != "ADD" {
+        return None;
+    }
+    let column = if upper[4] == "COLUMN" {
+        words.get(5)?
+    } else {
+        words.get(4)?
+    };
+    let clean = |w: &str| w.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string();
+    Some((clean(words[2]), clean(column)))
 }
 
 pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
@@ -1013,6 +1043,37 @@ mod tests {
                 ("legacy".to_owned(), "02:00:5e:00:00:01".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_add_column_migration_is_idempotent() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE _migrations (version INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (a TEXT, b TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // `b` exists already (e.g. the migration ran under another number).
+        apply_versioned(
+            &pool,
+            900,
+            "ALTER TABLE t ADD COLUMN b TEXT;\nALTER TABLE t ADD COLUMN c INTEGER NOT NULL DEFAULT 0;",
+        )
+        .await
+        .expect("existing column skipped");
+        let cols: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('t')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cols, 3);
+        assert_eq!(
+            added_column("ALTER TABLE changes ADD COLUMN restore_state TEXT"),
+            Some(("changes".into(), "restore_state".into()))
+        );
+        assert_eq!(added_column("CREATE TABLE x (a TEXT)"), None);
     }
 
     #[tokio::test]

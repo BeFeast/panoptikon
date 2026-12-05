@@ -398,6 +398,8 @@ pub async fn init(db: &SqlitePool, manager: &MeshManager) {
     ledger.set_limit(cfg.login_budget_per_day);
     ledger.attach_store(db.clone()).await;
     store::mark_interrupted(db).await;
+    // A reservation lives only as long as its change is pending.
+    crate::xiaomi::ledger::drop_orphan_reservations(db).await;
 }
 
 /// Start the background poller.

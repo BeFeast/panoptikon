@@ -430,12 +430,19 @@ pub struct FixRequest {
     /// Fix writes exactly these fields or nothing.
     #[serde(default)]
     pub expected_writes: Option<Vec<actions::ExpectedWrite>>,
+    /// The node's MAC as the dialog showed it; 409 `node_changed` when the
+    /// confirmed observation names another device.
+    #[serde(default)]
+    pub expected_mac: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RebootRequest {
     pub confirmed: bool,
     pub observed_at: DateTime<Utc>,
+    /// The node's MAC as the dialog showed it (see [`FixRequest`]).
+    #[serde(default)]
+    pub expected_mac: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -472,6 +479,7 @@ pub async fn fix(
         body.observed_at,
         expected,
         writes,
+        body.expected_mac.as_deref(),
     )
     .await
     {
@@ -523,7 +531,15 @@ pub async fn reboot(
         .await;
         return AppError::NotFound.into_response();
     }
-    match actions::start_reboot(&state.db, &state.mesh_manager, &ip, body.observed_at).await {
+    match actions::start_reboot(
+        &state.db,
+        &state.mesh_manager,
+        &ip,
+        body.observed_at,
+        body.expected_mac.as_deref(),
+    )
+    .await
+    {
         Ok(id) => (
             StatusCode::ACCEPTED,
             Json(ActionStarted {

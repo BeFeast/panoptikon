@@ -261,6 +261,40 @@ pub async fn insert(state: &AppState, c: NewChange) -> Result<Change, AppError> 
 /// [`insert`] for callers that only hold the database pool.
 pub async fn insert_db(db: &SqlitePool, c: NewChange) -> Result<Change, AppError> {
     let id = uuid::Uuid::new_v4().to_string();
+    let mut conn = db.acquire().await.map_err(db_err)?;
+    insert_row(&mut *conn, &id, &c).await?;
+    drop(conn);
+    load_db(db, &id).await?.ok_or(AppError::NotFound)
+}
+
+/// Insert a pending mesh change together with the login reservation its
+/// automatic restore needs, in one transaction: either both exist or
+/// neither does. `Conflict` when the node has no login slot left for it.
+pub async fn insert_with_restore_reservation(
+    db: &SqlitePool,
+    c: NewChange,
+    node: &str,
+) -> Result<Change, AppError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut tx = db.begin().await.map_err(db_err)?;
+    insert_row(&mut *tx, &id, &c).await?;
+    let reserved = crate::xiaomi::ledger::reserve_restore_slot(&mut *tx, node, &id)
+        .await
+        .map_err(db_err)?;
+    if !reserved {
+        return Err(AppError::Conflict(
+            "no login slot left for the automatic restore of this change".into(),
+        ));
+    }
+    tx.commit().await.map_err(db_err)?;
+    load_db(db, &id).await?.ok_or(AppError::NotFound)
+}
+
+async fn insert_row(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    c: &NewChange,
+) -> Result<(), AppError> {
     let now = Utc::now();
     let pending = c.status == STATUS_PENDING;
     let deadline = pending.then(|| ts(now + chrono::Duration::seconds(c.confirm_timeout_secs)));
@@ -270,7 +304,7 @@ pub async fn insert_db(db: &SqlitePool, c: NewChange) -> Result<Change, AppError
            host_ids, steps, fields, diff, before, confirm_timeout_secs, created_at, deadline, resolved_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&c.module)
     .bind(&c.target)
     .bind(&c.op)
@@ -288,7 +322,7 @@ pub async fn insert_db(db: &SqlitePool, c: NewChange) -> Result<Change, AppError
     .bind(ts(now))
     .bind(deadline)
     .bind(resolved_at)
-    .execute(db)
+    .execute(conn)
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(ref d) if d.message().contains("UNIQUE") => {
@@ -296,7 +330,7 @@ pub async fn insert_db(db: &SqlitePool, c: NewChange) -> Result<Change, AppError
         }
         e => db_err(e),
     })?;
-    load_db(db, &id).await?.ok_or(AppError::NotFound)
+    Ok(())
 }
 
 /// Record what a pending change actually applied, once the module finished
@@ -365,19 +399,24 @@ pub async fn close_unapplied_db(
 async fn mark_restore_failed(
     state: &AppState,
     c: &Change,
+    by: &str,
     error: &str,
     result: &str,
     steps: &[ChangeStep],
 ) -> Result<Change, AppError> {
     let attempts = c.restore_attempts + 1;
-    // Counted from this attempt; from the deadline only when the attempt
-    // ran before it (an early timer in tests, clock skew).
+    // Counted from this attempt. A timer attempt that ran before the
+    // deadline (an early timer in tests, clock skew) counts from the
+    // deadline; an operator's Roll back always from now.
     let now = Utc::now();
-    let base = c
-        .deadline
-        .as_deref()
-        .and_then(parse_ts)
-        .map_or(now, |d| d.max(now));
+    let base = if by == BY_OPERATOR {
+        now
+    } else {
+        c.deadline
+            .as_deref()
+            .and_then(parse_ts)
+            .map_or(now, |d| d.max(now))
+    };
     let next = ts(base + restore_retry_delay(attempts));
     sqlx::query(
         "UPDATE changes SET restore_state = ?, restore_error = ?, restore_attempts = ?, \
@@ -405,7 +444,8 @@ fn still_applying(c: &Change) -> bool {
         .any(|s| s.state == "active" && s.key != "confirm")
 }
 
-/// Record the outcome of a pending change.
+/// Record the outcome of a pending change. A change that is no longer
+/// pending keeps its outcome: a terminal status is never overwritten.
 pub async fn resolve(
     state: &AppState,
     id: &str,
@@ -417,7 +457,7 @@ pub async fn resolve(
     sqlx::query(
         "UPDATE changes SET status = ?, resolved_by = ?, result = ?, steps = ?, resolved_at = ?, \
            restore_state = NULL, next_restore_at = NULL \
-         WHERE id = ?",
+         WHERE id = ? AND status = 'pending'",
     )
     .bind(status)
     .bind(by)
@@ -436,8 +476,8 @@ pub async fn resolve(
 /// for the restore.
 async fn release_login_reservation(db: &SqlitePool, id: &str) {
     let res = sqlx::query(
-        "DELETE FROM mesh_login_reservations WHERE node_ip = \
-           (SELECT target FROM changes WHERE id = ? AND module = 'mesh' AND status != 'pending')",
+        "DELETE FROM mesh_restore_reservations WHERE change_id = ? \
+           AND (SELECT status FROM changes WHERE id = mesh_restore_reservations.change_id) != 'pending'",
     )
     .bind(id)
     .execute(db)
@@ -518,6 +558,17 @@ pub async fn confirm_change(state: &AppState, id: &str) -> Result<Change, AppErr
 
 /// Roll back the pending change `id` (operator, timer or restart).
 pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Change, AppError> {
+    rollback_change_due(state, id, by, None).await
+}
+
+/// [`rollback_change`]; the watchdog passes its clock, so a failed restore
+/// whose retry time moved meanwhile is re-checked under the change lock.
+async fn rollback_change_due(
+    state: &AppState,
+    id: &str,
+    by: &str,
+    due_at: Option<DateTime<Utc>>,
+) -> Result<Change, AppError> {
     let _guard = state.change_lock.lock().await;
     let c = load(state, id).await?.ok_or(AppError::NotFound)?;
     if c.status != STATUS_PENDING {
@@ -525,6 +576,16 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
             "change is already {}",
             c.status.replace('_', " ")
         )));
+    }
+    if let Some(now) = due_at {
+        let not_yet = c
+            .next_restore_at
+            .as_deref()
+            .and_then(parse_ts)
+            .is_some_and(|t| t > now);
+        if not_yet {
+            return Err(AppError::Conflict("restore retry not due yet".into()));
+        }
     }
     let before = load_before(state, id).await?;
     let mut steps = c.steps.clone();
@@ -549,9 +610,10 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
     let restore = match c.module.as_str() {
         "ingress" => super::ingress::restore(state, &before, by).await,
         "cutover" => super::cutover::restore(&before),
+        // Reads the change again under the mesh action lock: a Fix still
+        // applying may have narrowed or closed it meanwhile.
         "mesh" => {
-            crate::mesh_manage::actions::restore_fix(&state.db, &state.mesh_manager, &before, by)
-                .await
+            crate::mesh_manage::actions::restore_fix(&state.db, &state.mesh_manager, id, by).await
         }
         other => Err(format!("no rollback handler for module {other}")),
     };
@@ -574,6 +636,12 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
             format!(" (rollback error: {e})"),
         ),
     };
+    // The change may have been closed while the restore waited (e.g. the
+    // Fix sent nothing and closed it as failed): keep that outcome.
+    let now_row = load(state, id).await?.ok_or(AppError::NotFound)?;
+    if now_row.status != STATUS_PENDING {
+        return Ok(now_row);
+    }
     // A retried rollback replaces the step of the previous attempt.
     steps.retain(|s| s.key != "rollback");
     steps.push(step);
@@ -584,7 +652,7 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
                 "restore failed (attempt {attempts}): {e}. The previous settings are written back \
                  automatically once possible; Roll back retries now, Confirm keeps the current settings."
             );
-            let out = mark_restore_failed(state, &c, e, &result, &steps).await?;
+            let out = mark_restore_failed(state, &c, by, e, &result, &steps).await?;
             warn!(change = %id, title = %c.title, by, attempts, "Change rollback failed; retry scheduled");
             return Ok(out);
         }
@@ -645,7 +713,11 @@ pub async fn expire_due(state: &AppState, now: DateTime<Utc>) -> usize {
                 .as_deref()
                 .and_then(parse_ts)
                 .is_none_or(|t| t <= now);
-        if due && rollback_change(state, &id, BY_TIMER).await.is_ok() {
+        if due
+            && rollback_change_due(state, &id, BY_TIMER, Some(now))
+                .await
+                .is_ok()
+        {
             n += 1;
         }
     }

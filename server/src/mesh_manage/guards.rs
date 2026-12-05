@@ -204,6 +204,9 @@ pub enum Refusal {
     /// The rolling hourly login budget has no room for the automatic restore
     /// of a Fix (and the Fix's own login, when it needs one).
     RestoreLoginCapacity,
+    /// The node the dialog was opened for (its MAC) is not the node in the
+    /// current observation.
+    NodeChanged,
 }
 
 impl Refusal {
@@ -232,6 +235,7 @@ impl Refusal {
             Self::ChangePending { .. } => "change_pending",
             Self::DesiredChanged => "desired_changed",
             Self::RestoreLoginCapacity => "restore_login_capacity",
+            Self::NodeChanged => "node_changed",
         }
     }
 }
@@ -316,6 +320,10 @@ impl std::fmt::Display for Refusal {
             Self::DesiredChanged => write!(
                 f,
                 "The desired radio settings changed since this dialog was opened. Reopen it to see what would be written."
+            ),
+            Self::NodeChanged => write!(
+                f,
+                "The node changed since this dialog was opened (another device on its address). Reopen it and confirm again."
             ),
             Self::RestoreLoginCapacity => write!(
                 f,

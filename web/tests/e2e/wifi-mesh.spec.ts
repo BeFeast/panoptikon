@@ -71,6 +71,8 @@ class MeshMock {
   restoreFails = false;
   /** The desired settings changed since the dialog opened: Fix answers 409. */
   fixConflict = false;
+  /** MAC of the drifted node in the current poll. */
+  driftedMac = "02:00:00:00:00:53";
 
   private pending(): boolean {
     if (this.change === null || this.confirmed || this.change.status !== "pending") return false;
@@ -155,6 +157,7 @@ class MeshMock {
         node({ ip: "192.0.2.52", name: "Basement", reboot: refusal }),
         node({
           ip: DRIFTED,
+          mac: this.driftedMac,
           name: "Floor 2",
           radio: { ...TARGET, band5_bandwidth: this.drifted ? "80" : "160" },
           drift: this.drifted ? [{ field: "band5_bandwidth", want: "160", got: "80", fixable: true }] : [],
@@ -217,6 +220,11 @@ class MeshMock {
     await page.route("**/api/v1/mesh/manage/fix", (r) => {
       this.fixPosts += 1;
       this.fixBody = r.request().postDataJSON() as Json;
+      if (this.fixBody?.expected_mac !== this.driftedMac) {
+        return r.fulfill(
+          json({ code: "node_changed", message: "The node changed since this dialog was opened. Reopen it and confirm again." }, 409),
+        );
+      }
       if (this.fixConflict) {
         return r.fulfill(
           json(
@@ -415,6 +423,31 @@ test.describe("Wi-Fi mesh pages", () => {
     await expect(banner).toHaveAttribute("data-state", "confirmed", { timeout: 15_000 });
     await expect(banner.getByTestId("change-result")).toContainText("after the automatic restore failed");
     await expect(page.locator('[data-testid="radio-table"] tr[data-field="band5_bandwidth"]')).toContainText("160 MHz");
+  });
+
+  test("a new device on the node's address resets the typed confirmation", async ({ page }, info) => {
+    test.setTimeout(60_000);
+    const mock = new MeshMock();
+    await mock.install(page);
+    await login(page);
+    await page.goto(`/wifi/node/?ip=${DRIFTED}&tab=radio`);
+    const dialog = await openFixDialog(page);
+    const input = dialog.getByTestId("mesh-confirm-input");
+    await input.fill(DRIFTED);
+    await expect(dialog.getByTestId("mesh-action-submit")).toBeEnabled();
+    // The next poll (the page refreshes every 15 s) sees another device.
+    mock.driftedMac = "02:00:00:00:00:99";
+    await expect(dialog.getByTestId("mesh-node-changed")).toBeVisible({ timeout: 25_000 });
+    await expect(input).toHaveValue("");
+    await expect(dialog.getByTestId("mesh-action-submit")).toBeDisabled();
+    expect(mock.fixPosts).toBe(0);
+    await shot(page, info, "wifi-mesh-node-changed-dark");
+    // Confirmed again for the device now shown: the request names its MAC.
+    await input.fill(DRIFTED);
+    await dialog.getByTestId("mesh-action-submit").click();
+    await expect(dialog).toBeHidden();
+    expect(mock.fixPosts).toBe(1);
+    expect(mock.fixBody?.expected_mac).toBe("02:00:00:00:00:99");
   });
 
   test("Fix is refused with a conflict when the desired settings changed", async ({ page }, info) => {

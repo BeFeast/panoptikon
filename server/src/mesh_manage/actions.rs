@@ -224,6 +224,18 @@ fn confirmed_node(
     snapshot.node(ip).cloned().ok_or(Refusal::UnknownNode)
 }
 
+/// The dialog names the node by the MAC it showed: it must still be the
+/// node of the confirmed observation.
+fn check_expected_mac(node: &NodeSnapshot, expected_mac: Option<&str>) -> Result<(), Refusal> {
+    let shown = expected_mac.and_then(normalize_mac);
+    let current = node.mac.as_deref().and_then(normalize_mac);
+    if shown == current {
+        Ok(())
+    } else {
+        Err(Refusal::NodeChanged)
+    }
+}
+
 /// Check the identity captured at admission, including the current neighbour
 /// entry for a satellite. This also runs before the job's first authenticated read.
 fn check_identity(
@@ -246,21 +258,85 @@ fn check_identity(
 }
 
 /// Run right before each write leaves, including after a session renewal.
+/// The session on which a job verified the node's authenticated MAC. A
+/// write leaves only on that session: after any re-login the identity is
+/// checked again first ([`ensure_verified`]), and a renewal inside a write
+/// request refuses that write ([`Verified::current`] in the dispatch checks).
+#[derive(Clone)]
+struct Verified {
+    client: XiaomiClient,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Verified {
+    /// Mark the client's current session as verified.
+    fn new(client: &XiaomiClient) -> Self {
+        Self {
+            client: client.clone(),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(
+                client.session_generation(),
+            )),
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.client.session_generation() == self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn mark(&self) {
+        self.generation.store(
+            self.client.session_generation(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    fn refusal() -> DispatchRefused {
+        DispatchRefused(
+            "the router session was renewed after the node identity check".into(),
+        )
+    }
+}
+
+/// Before a write: if the session changed since the identity check, check
+/// the node's authenticated MAC again on the new session.
+async fn ensure_verified(
+    manager: &MeshManager,
+    cfg: &MeshConfig,
+    ip: &str,
+    is_primary: bool,
+    ids: (Option<&str>, Option<&str>),
+    verified: &Verified,
+) -> Result<(), String> {
+    if verified.current() {
+        return Ok(());
+    }
+    live_identity(manager, cfg, &verified.client, ip, is_primary, ids.0, ids.1).await?;
+    // The status read above ran on the session now in use.
+    verified.mark();
+    Ok(())
+}
+
 fn dispatch_check(
     db: &SqlitePool,
     manager: &Arc<MeshManager>,
     planned: &MeshConfig,
     node: &NodeSnapshot,
     reboot: bool,
+    verified: &Verified,
 ) -> impl Fn() -> CheckFuture + Send + Sync + 'static {
     let db = db.clone();
     let manager = manager.clone();
     let planned = planned.clone();
     let node = node.clone();
+    let verified = verified.clone();
     move || {
         let (db, manager, planned, node) =
             (db.clone(), manager.clone(), planned.clone(), node.clone());
+        let verified = verified.clone();
         Box::pin(async move {
+            if !verified.current() {
+                return Err(Verified::refusal().into());
+            }
             let cfg = MeshConfig::load(&db).await;
             let check = check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)
                 .and_then(|()| {
@@ -345,6 +421,7 @@ pub async fn start_fix(
     observed_at: DateTime<Utc>,
     expected: &RadioTarget,
     expected_writes: &[ExpectedWrite],
+    expected_mac: Option<&str>,
 ) -> Result<Option<i64>, StartError> {
     let cfg = MeshConfig::load(db).await;
     let admitted = check_fix(
@@ -361,6 +438,10 @@ pub async fn start_fix(
             return Err(refusal.into());
         }
     };
+    if let Err(refusal) = check_expected_mac(&node, expected_mac) {
+        record_refusal(db, "fix", ip, &refusal).await;
+        return Err(refusal.into());
+    }
     let current = cfg.desired.radio_for(ip);
     if *expected != current
         || node.target != current
@@ -413,18 +494,15 @@ pub async fn start_fix(
             return Err(Refusal::StateUnavailable.into());
         }
     }
-    // Reserve one login of the node for the automatic restore, atomically,
-    // with room left for the Fix's own login when its session expired.
-    // Ordinary logins cannot take the reserved slot; only the restore uses it.
+    // The automatic restore needs one login of the node (reserved together
+    // with the pending change, before the first write), plus the Fix's own
+    // login when its session expired. Refuse early when they do not fit.
     let ledger = manager.clients.ledger();
     let needs_login = match manager.client_for(&cfg, ip) {
         Some(c) => !c.has_fresh_session().await,
         None => true,
     };
-    match ledger
-        .reserve_restore_slot(ip, u32::from(needs_login))
-        .await
-    {
+    match ledger.restore_slot_free(ip, u32::from(needs_login)).await {
         Ok(true) => {}
         Ok(false) => {
             let refusal = Refusal::RestoreLoginCapacity;
@@ -438,13 +516,9 @@ pub async fn start_fix(
             return Err(refusal.into());
         }
     }
-    let id = match store::insert_action(db, "fix", ip, "running", None).await {
-        Ok(id) => id,
-        Err(e) => {
-            ledger.release_restore_slot(ip).await;
-            return Err(StartError::Internal(e.to_string()));
-        }
-    };
+    let id = store::insert_action(db, "fix", ip, "running", None)
+        .await
+        .map_err(|e| StartError::Internal(e.to_string()))?;
 
     let db = db.clone();
     let manager = manager.clone();
@@ -476,7 +550,7 @@ pub async fn start_fix(
                             &db,
                             &manager,
                             &cfg,
-                            &client,
+                            &Verified::new(&client),
                             &node,
                             &mut applied,
                             &mut change_id,
@@ -538,7 +612,7 @@ pub async fn start_fix(
                 tracing::error!(node = %ip, "fix wrote without a pending change");
             }
             // No change to restore: the reserved restore login is not needed.
-            (None, true) => manager.clients.ledger().release_restore_slot(ip).await,
+            (None, true) => {}
         }
         store::finish_action(&db, id, state, &note).await;
         let desc = format!("Mesh fix {ip}: {note}");
@@ -591,6 +665,25 @@ fn credentials(i: &WifiRadioIface, band: &str) -> Result<(String, String, String
             "could not read the current SSID, password and encryption of {band}; not touching it"
         )),
     }
+}
+
+/// SSID, password and encryption of a band, read now (for the next POST
+/// only; never stored).
+async fn fresh_credentials(
+    client: &XiaomiClient,
+    wifi_index: u8,
+) -> Result<(String, String, String), String> {
+    let (ifname, band) = if wifi_index == WIFI_INDEX_5G {
+        (IFACE_5G, "5 GHz")
+    } else {
+        (IFACE_24G, "2.4 GHz")
+    };
+    let ifaces = client
+        .wifi_radios()
+        .await
+        .map_err(|e| format!("reading {band} before the write: {e:#}; not sent"))?;
+    let i = iface(&ifaces, ifname).ok_or_else(|| format!("{band} interface not found; not sent"))?;
+    credentials(i, band)
 }
 
 /// One field a Fix writes to one band, as the dialog lists it.
@@ -730,16 +823,14 @@ fn same_writes(expected: &[ExpectedWrite], plan: &[PlannedWrite]) -> bool {
         })
 }
 
-/// One `set_wifi` call to make. Holds the Wi-Fi password: no `Debug`.
+/// One `set_wifi` call to make. No secrets: the SSID, password and
+/// encryption are read from the node right before the POST and not kept.
 struct BandPlan {
     label: String,
     /// The band as it was before the write (restored without Confirm).
     previous: BandSettings,
     wifi_index: u8,
     on: bool,
-    ssid: String,
-    password: String,
-    encryption: String,
     channel: String,
     bandwidth: String,
     txpwr: String,
@@ -799,11 +890,12 @@ async fn fix_node(
     db: &SqlitePool,
     manager: &Arc<MeshManager>,
     cfg: &MeshConfig,
-    client: &XiaomiClient,
+    verified: &Verified,
     node: &NodeSnapshot,
     applied_out: &mut Vec<AppliedBand>,
     change_out: &mut Option<String>,
 ) -> Result<String, FixError> {
+    let client = &verified.client;
     let ip = &node.ip;
     let timing = manager.timing;
     let ifaces = client
@@ -849,28 +941,18 @@ async fn fix_node(
                 .into(),
         ));
     }
-    // Credentials are read again here (the plan only checked they exist).
     let plans: Vec<Result<BandPlan, String>> = radio_plans
         .into_iter()
         .map(|p| {
-            p.and_then(|rp| {
-                let band = rp.after.band();
-                let i = iface(&ifaces, rp.after.ifname())
-                    .ok_or_else(|| format!("{band} interface not found"))?;
-                let (ssid, password, encryption) = credentials(i, band)?;
-                Ok(BandPlan {
+            p.map(|rp| BandPlan {
                     label: rp.after.label(),
                     previous: rp.previous,
                     wifi_index: rp.after.wifi_index,
                     on: rp.after.on,
-                    ssid,
-                    password,
-                    encryption,
                     channel: rp.after.channel,
                     bandwidth: rp.after.bandwidth,
                     txpwr: rp.after.txpwr,
                 })
-            })
         })
         .collect();
 
@@ -914,6 +996,34 @@ async fn fix_node(
             // The router restarts Wi-Fi after each set_wifi.
             tokio::time::sleep(timing.fix_band_gap).await;
         }
+        // SSID, password and encryption from a read made right before the
+        // POST: the band is sent back with exactly what it has now.
+        let (ssid, password, encryption) =
+            match fresh_credentials(client, plan.wifi_index).await {
+                Ok(c) => c,
+                Err(e) => {
+                    errors.push(e);
+                    break;
+                }
+            };
+        // That read (or anything before it) may have logged in again: the
+        // write leaves only on a session the node's MAC was checked on.
+        if let Err(e) = ensure_verified(
+            manager,
+            cfg,
+            ip,
+            node.is_primary,
+            (node.mac.as_deref(), node.auth_mac.as_deref()),
+            verified,
+        )
+        .await
+        {
+            if applied.is_empty() && applied_out.is_empty() {
+                return Err(FixError::Stopped(format!("{e}; nothing sent")));
+            }
+            errors.push(e);
+            break;
+        }
         let gate = match write_permit(db, manager).await {
             Ok(gate) => gate,
             Err(r) if applied.is_empty() => return Err(FixError::Stopped(r.to_string())),
@@ -922,15 +1032,15 @@ async fn fix_node(
                 break;
             }
         };
-        let check = dispatch_check(db, manager, cfg, node, false);
+        let check = dispatch_check(db, manager, cfg, node, false, verified);
         let res = client
             .set_wifi(
                 &SetWifiRequest {
                     wifi_index: plan.wifi_index,
                     on: plan.on,
-                    ssid: &plan.ssid,
-                    password: &plan.password,
-                    encryption: &plan.encryption,
+                    ssid: &ssid,
+                    password: &password,
+                    encryption: &encryption,
                     channel: &plan.channel,
                     bandwidth: &plan.bandwidth,
                     txpwr: &plan.txpwr,
@@ -1213,7 +1323,8 @@ async fn record_pending_fix(
         Some(p) => format!("Fix radio drift on {p} ({ip})"),
         None => format!("Fix radio drift on {ip}"),
     };
-    changes::insert_db(
+    // The change and the restore's login reservation are one transaction.
+    changes::insert_with_restore_reservation(
         db,
         NewChange {
             module: "mesh".into(),
@@ -1231,6 +1342,7 @@ async fn record_pending_fix(
             before: serde_json::to_value(restore).map_err(|e| e.to_string())?,
             confirm_timeout_secs: FIX_CONFIRM_SECS,
         },
+        ip,
     )
     .await
     .map_err(|e| e.to_string())
@@ -1281,22 +1393,36 @@ async fn finish_fix_window(
 }
 
 /// Rollback handler of a mesh change (shared change workflow): write the
-/// radio settings from before the Fix back. Waits for a running mesh action,
-/// and passes the same write gate, management switch and quiet window as
-/// every other write.
+/// radio settings from before the Fix back. Waits for a running mesh action
+/// (a Fix still applying), then reads the change again: a change closed
+/// meanwhile is left alone, and only the bands its row now records as sent
+/// are restored. Passes the write gate and the management switch; the quiet
+/// window does not apply.
 pub async fn restore_fix(
     db: &SqlitePool,
     manager: &Arc<MeshManager>,
-    before: &Value,
+    change_id: &str,
     by: &str,
 ) -> Result<String, String> {
-    let snap: FixRestore =
-        serde_json::from_value(before.clone()).map_err(|e| format!("bad snapshot: {e}"))?;
     let lock = tokio::time::timeout(RESTORE_LOCK_WAIT, manager.action_lock.clone().lock_owned())
         .await
         .map_err(|_| {
             "another mesh action kept running; previous radio settings not restored".to_string()
         })?;
+    match changes::load_db(db, change_id).await {
+        Ok(Some(c)) if c.status == changes::STATUS_PENDING => {}
+        Ok(Some(c)) => {
+            return Ok(format!(
+                "change already {}; nothing restored",
+                c.status.replace('_', " ")
+            ))
+        }
+        Ok(None) => return Err("change not found; nothing restored".into()),
+        Err(_) => return Err("change state unreadable; nothing restored".into()),
+    }
+    // A snapshot that does not parse is reported without its content.
+    let snap: FixRestore = serde_json::from_value(changes::load_before_db(db, change_id).await)
+        .map_err(|_| "stored restore snapshot unreadable; nothing restored".to_string())?;
     *manager.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningAction {
         kind: "restore".to_string(),
         nodes: vec![snap.node_ip.clone()],
@@ -1308,7 +1434,7 @@ pub async fn restore_fix(
     };
     // Logins of this restore may use the slot its Fix reserved.
     let res = crate::xiaomi::ledger::with_restore_reservation(
-        &snap.node_ip,
+        change_id,
         restore_node(db, manager, &snap),
     )
     .await
@@ -1346,12 +1472,18 @@ fn restore_check(
     manager: &Arc<MeshManager>,
     planned: &MeshConfig,
     snap: &FixRestore,
+    verified: &Verified,
 ) -> impl Fn() -> CheckFuture + Send + Sync + 'static {
     let (db, manager, planned, snap) = (db.clone(), manager.clone(), planned.clone(), snap.clone());
+    let verified = verified.clone();
     move || {
         let (db, manager, planned, snap) =
             (db.clone(), manager.clone(), planned.clone(), snap.clone());
+        let verified = verified.clone();
         Box::pin(async move {
+            if !verified.current() {
+                return Err(Verified::refusal().into());
+            }
             let cfg = MeshConfig::load(&db).await;
             check_restore(cfg.manage_enabled).map_err(|r| DispatchRefused(r.to_string()))?;
             if cfg.primary_ip != planned.primary_ip
@@ -1399,6 +1531,7 @@ async fn restore_node(
     )
     .await
     .map_err(|e| format!("{e}; previous radio settings not restored"))?;
+    let verified = Verified::new(&client);
     let ifaces = client
         .wifi_radios()
         .await
@@ -1426,17 +1559,29 @@ async fn restore_node(
         if !done.is_empty() {
             tokio::time::sleep(timing.fix_band_gap).await;
         }
-        let Some(i) = iface(&ifaces, band.ifname()) else {
-            errors.push(format!("{} interface not found", band.band()));
-            continue;
-        };
-        let (ssid, password, encryption) = match credentials(i, band.band()) {
+        // Credentials from a read right before the POST, never stored.
+        let (ssid, password, encryption) = match fresh_credentials(&client, band.wifi_index).await
+        {
             Ok(c) => c,
             Err(e) => {
                 errors.push(e);
                 continue;
             }
         };
+        // A re-login since the identity check: check the node again first.
+        if let Err(e) = ensure_verified(
+            manager,
+            &cfg,
+            ip,
+            snap.is_primary,
+            (snap.mac.as_deref(), snap.auth_mac.as_deref()),
+            &verified,
+        )
+        .await
+        {
+            errors.push(e);
+            break;
+        }
         let gate = match restore_write_permit(db, manager).await {
             Ok(g) => g,
             Err(r) => {
@@ -1444,7 +1589,7 @@ async fn restore_node(
                 break;
             }
         };
-        let check = restore_check(db, manager, &cfg, snap);
+        let check = restore_check(db, manager, &cfg, snap, &verified);
         let res = client
             .set_wifi(
                 &SetWifiRequest {
@@ -1464,7 +1609,7 @@ async fn restore_node(
         match res {
             Ok(()) => done.push(band),
             Err(e) => {
-                errors.push(format!("set_wifi {}: {e}", band.label()));
+                errors.push(format!("set_wifi {}: {e:#}", band.label()));
                 break;
             }
         }
@@ -1622,6 +1767,7 @@ pub async fn start_reboot(
     manager: &Arc<MeshManager>,
     ip: &str,
     observed_at: DateTime<Utc>,
+    expected_mac: Option<&str>,
 ) -> Result<i64, StartError> {
     let cfg = MeshConfig::load(db).await;
     // Check the guards first, so a refused reboot never holds the action
@@ -1651,7 +1797,9 @@ pub async fn start_reboot(
         record_refusal(db, "reboot", ip, &refusal).await;
         return Err(refusal.into());
     }
-    let node = match confirmed_node(manager, &cfg, ip, observed_at) {
+    let node = match confirmed_node(manager, &cfg, ip, observed_at)
+        .and_then(|node| check_expected_mac(&node, expected_mac).map(|()| node))
+    {
         Ok(node) => node,
         Err(refusal) => {
             record_refusal(db, "reboot", ip, &refusal).await;
@@ -1767,6 +1915,7 @@ async fn reboot_job(
     {
         return ("refused", format!("not sent: {e}"));
     }
+    let verified = Verified::new(client);
 
     if let Err(note) = peers_answer_now(manager, cfg, ip).await {
         return ("refused", note);
@@ -1798,6 +1947,19 @@ async fn reboot_job(
         }
     };
 
+    // The pre-check may have logged in again: same node on the new session?
+    if let Err(e) = ensure_verified(
+        manager,
+        cfg,
+        ip,
+        node.is_primary,
+        (node.mac.as_deref(), node.auth_mac.as_deref()),
+        &verified,
+    )
+    .await
+    {
+        return ("refused", format!("not sent: {e}"));
+    }
     // Writes still allowed? Hold the gate while recording and sending.
     let gate = match write_permit(db, manager).await {
         Ok(g) => g,
@@ -1837,7 +1999,7 @@ async fn reboot_job(
     }
     let sent_at = Utc::now();
     let sent = Instant::now();
-    let check = dispatch_check(db, manager, cfg, node, true);
+    let check = dispatch_check(db, manager, cfg, node, true, &verified);
     let answer = client.reboot(&check).await;
     drop(gate);
     match answer {
@@ -2077,8 +2239,16 @@ mod tests {
             latest_observation(manager),
             &target,
             &writes,
+            shown_mac(manager, ip).as_deref(),
         )
         .await
+    }
+
+    /// The MAC the dialog shows for `ip` (the node's MAC in the last poll).
+    fn shown_mac(manager: &MeshManager, ip: &str) -> Option<String> {
+        manager
+            .snapshot()
+            .and_then(|s| s.node(ip).and_then(|n| n.mac.clone()))
     }
 
     /// What the Fix dialog lists for `ip` (the node's plan in the last poll).
@@ -2105,7 +2275,14 @@ mod tests {
         manager: &Arc<MeshManager>,
         ip: &str,
     ) -> Result<i64, StartError> {
-        super::start_reboot(db, manager, ip, latest_observation(manager)).await
+        super::start_reboot(
+            db,
+            manager,
+            ip,
+            latest_observation(manager),
+            shown_mac(manager, ip).as_deref(),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -2123,13 +2300,21 @@ mod tests {
                 &m.sat_b.addr,
                 first.polled_at,
                 &first.node(&m.sat_b.addr).unwrap().target,
-                &shown_writes(&m.manager, &m.sat_b.addr)
+                &shown_writes(&m.manager, &m.sat_b.addr),
+                shown_mac(&m.manager, &m.sat_b.addr).as_deref()
             )
             .await,
             Err(StartError::Refused(Refusal::TargetChanged))
         ));
         assert!(matches!(
-            super::start_reboot(&m.db, &m.manager, &m.sat_b.addr, first.polled_at).await,
+            super::start_reboot(
+                &m.db,
+                &m.manager,
+                &m.sat_b.addr,
+                first.polled_at,
+                shown_mac(&m.manager, &m.sat_b.addr).as_deref()
+            )
+            .await,
             Err(StartError::Refused(Refusal::TargetChanged))
         ));
         assert!(m.sat_b.set_wifi_calls().is_empty());
@@ -3595,7 +3780,8 @@ mod tests {
                 &m.sat_b.addr,
                 snap.polled_at,
                 &other,
-                &shown_writes(&m.manager, &m.sat_b.addr)
+                &shown_writes(&m.manager, &m.sat_b.addr),
+                shown_mac(&m.manager, &m.sat_b.addr).as_deref()
             )
             .await,
             Err(StartError::Refused(Refusal::DesiredChanged))
@@ -3616,7 +3802,8 @@ mod tests {
                 &m.sat_b.addr,
                 snap.polled_at,
                 &shown,
-                &shown_writes(&m.manager, &m.sat_b.addr)
+                &shown_writes(&m.manager, &m.sat_b.addr),
+                shown_mac(&m.manager, &m.sat_b.addr).as_deref()
             )
             .await,
             Err(StartError::Refused(Refusal::DesiredChanged))
@@ -3634,7 +3821,8 @@ mod tests {
                 &m.sat_b.addr,
                 snap.polled_at,
                 &new_target,
-                &shown_writes(&m.manager, &m.sat_b.addr)
+                &shown_writes(&m.manager, &m.sat_b.addr),
+                shown_mac(&m.manager, &m.sat_b.addr).as_deref()
             )
             .await,
             Err(StartError::Refused(Refusal::DesiredChanged))
@@ -3888,7 +4076,8 @@ mod tests {
                 &m.sat_b.addr,
                 snap.polled_at,
                 &target,
-                &partial
+                &partial,
+                shown_mac(&m.manager, &m.sat_b.addr).as_deref()
             )
             .await,
             Err(StartError::Refused(Refusal::DesiredChanged))
@@ -3936,13 +4125,15 @@ mod tests {
             let state = state.clone();
             tokio::spawn(async move { changes::expire_due(&state, due_after_window()).await })
         };
-        // First read, then the read-back after writing the snapshot.
+        // First read, the read right before the write, then the read-back.
         wait_held(&m.sat_b, 1).await;
         m.sat_b.release(0);
         wait_held(&m.sat_b, 2).await;
         m.sat_b.release(1);
-        // The first stability read is held; the Fix's 160 MHz write lands late.
         wait_held(&m.sat_b, 3).await;
+        m.sat_b.release(2);
+        // The first stability read is held; the Fix's 160 MHz write lands late.
+        wait_held(&m.sat_b, 4).await;
         m.sat_b.set_radio("wl0", "bandwidth", "160");
         m.sat_b.release_all();
         assert_eq!(task.await.unwrap(), 1);
@@ -4054,5 +4245,237 @@ mod tests {
         let still = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
         assert_eq!(still.restore_attempts, 1);
         assert_eq!(m.sat_b.set_wifi_calls().len(), 1);
+    }
+
+    // ── Review r6 (third review of 43fda62) ─────────────────
+
+    /// As if the rolling hour had passed.
+    async fn clear_login_events(db: &SqlitePool) {
+        sqlx::query("DELETE FROM mesh_login_events")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    async fn reservations(db: &SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT change_id, node_ip FROM mesh_restore_reservations ORDER BY change_id")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    /// r6 A: the reservation belongs to its change: written with it, kept
+    /// at startup while the change is pending, released only by that change.
+    #[tokio::test]
+    async fn mesh_restore_reservation_belongs_to_its_change() {
+        let m = mesh(true).await;
+        let state = app_state(&m);
+        let c = fixed_and_pending(&m).await;
+        assert_eq!(
+            reservations(&m.db).await,
+            vec![(c.id.clone(), m.sat_b.addr.clone())]
+        );
+        // A reservation left by a change that is gone (e.g. a crash).
+        sqlx::query(
+            "INSERT INTO mesh_restore_reservations (change_id, node_ip, created_at) \
+             VALUES ('gone', ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(&m.sat_a.addr)
+        .execute(&m.db)
+        .await
+        .unwrap();
+        // Startup drops it and keeps the pending change's own.
+        let manager = restarted(m.macs.clone());
+        crate::mesh_manage::init(&m.db, &manager).await;
+        assert_eq!(
+            reservations(&m.db).await,
+            vec![(c.id.clone(), m.sat_b.addr.clone())]
+        );
+        // Resolving the change releases its reservation, by change id.
+        changes::confirm_change(&state, &c.id).await.unwrap();
+        assert!(reservations(&m.db).await.is_empty());
+    }
+
+    /// r6 A: no login room for the restore: neither the change nor a
+    /// reservation is written (one transaction).
+    #[tokio::test]
+    async fn mesh_change_and_reservation_are_written_together() {
+        let m = mesh(true).await;
+        poll(&m).await;
+        // The poll used one hourly login; take the other.
+        m.manager
+            .clients
+            .ledger()
+            .consume_for_test(&m.sat_b.addr, 1)
+            .await;
+        let res = changes::insert_with_restore_reservation(
+            &m.db,
+            NewChange {
+                module: "mesh".into(),
+                target: m.sat_b.addr.clone(),
+                op: "fix".into(),
+                title: "t".into(),
+                summary: String::new(),
+                status: changes::STATUS_PENDING.into(),
+                resolved_by: None,
+                result: String::new(),
+                host_ids: vec![],
+                steps: vec![],
+                fields: vec![],
+                diff: String::new(),
+                before: Value::Null,
+                confirm_timeout_secs: FIX_CONFIRM_SECS,
+            },
+            &m.sat_b.addr,
+        )
+        .await;
+        assert!(res.is_err());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM changes")
+            .fetch_one(&m.db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(reservations(&m.db).await.is_empty());
+    }
+
+    /// r6 B: the session is renewed during a Fix and another device answers
+    /// on the new session: its MAC is checked before the write, nothing is
+    /// sent.
+    #[tokio::test]
+    async fn mesh_fix_checks_the_mac_again_after_a_relogin() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        m.sat_b.hold_path("xqnetwork/wifi_detail_all");
+        let id = start_fix(&m.db, &m.manager, &m.sat_b.addr)
+            .await
+            .unwrap()
+            .expect("fix starts");
+        wait_held(&m.sat_b, 1).await;
+        // An hour later the session expires; the next read logs in again,
+        // and the device now on the address reports another MAC. (The
+        // restore reservation holds one of the two hourly slots.)
+        clear_login_events(&m.db).await;
+        sat_b_client(&m)
+            .age_stok_for_test(Duration::from_secs(31 * 60))
+            .await;
+        m.sat_b.set_status_mac(Some("02:00:00:00:00:99"));
+        m.sat_b.release_all();
+        let row = wait_finished(&m, id).await;
+        assert_ne!(row.state, "ok", "{:?}", row.note);
+        assert!(
+            row.note.as_deref().unwrap_or("").contains("identity"),
+            "{:?}",
+            row.note
+        );
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+        assert!(changes::pending_change_db(&m.db).await.unwrap().is_none());
+    }
+
+    /// r6 B: same renewal, same device: verified again and written.
+    #[tokio::test]
+    async fn mesh_fix_continues_after_a_relogin_on_the_same_node() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        m.sat_b.hold_path("xqnetwork/wifi_detail_all");
+        let id = start_fix(&m.db, &m.manager, &m.sat_b.addr)
+            .await
+            .unwrap()
+            .expect("fix starts");
+        wait_held(&m.sat_b, 1).await;
+        clear_login_events(&m.db).await;
+        sat_b_client(&m)
+            .age_stok_for_test(Duration::from_secs(31 * 60))
+            .await;
+        m.sat_b.release_all();
+        let row = wait_finished(&m, id).await;
+        assert_eq!(row.state, "ok", "{:?}", row.note);
+        assert_eq!(m.sat_b.set_wifi_calls().len(), 1);
+        assert_eq!(m.sat_b.logins(), 2);
+    }
+
+    /// r6 C: an operator's Roll back waits for a Fix that then sends
+    /// nothing and closes its change as failed: the rollback keeps that
+    /// outcome and writes nothing.
+    #[tokio::test]
+    async fn mesh_rollback_keeps_a_terminal_outcome_reached_while_it_waited() {
+        let m = mesh_timed(true, Duration::from_millis(400)).await;
+        let state = app_state(&m);
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        let id = start_fix(&m.db, &m.manager, &m.sat_b.addr)
+            .await
+            .unwrap()
+            .expect("fix starts");
+        // The change is recorded; the job waits before its first write.
+        let mut c = None;
+        for _ in 0..200 {
+            if let Some(p) = changes::pending_change_db(&m.db).await.unwrap() {
+                c = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let c = c.expect("pending change recorded");
+        let rollback = {
+            let state = state.clone();
+            let cid = c.id.clone();
+            tokio::spawn(async move {
+                changes::rollback_change(&state, &cid, changes::BY_OPERATOR).await
+            })
+        };
+        // The quiet window starts: the Fix sends nothing.
+        let now = Utc::now();
+        let window = format!(
+            "{}-{}",
+            now.format("%H:%M"),
+            (now + chrono::Duration::minutes(5)).format("%H:%M")
+        );
+        set(&m.db, KEY_QUIET_WINDOW, &window).await;
+        let row = wait_finished(&m, id).await;
+        assert_eq!(row.state, "skipped", "{:?}", row.note);
+        let out = rollback.await.unwrap().unwrap();
+        assert_eq!(out.status, changes::STATUS_FAILED, "{}", out.result);
+        let stored = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, changes::STATUS_FAILED);
+        assert_eq!(stored.resolved_by.as_deref(), Some(changes::BY_APPLY_FAILED));
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+    }
+
+    /// r6 D: the dialog names the node by the MAC it showed; another
+    /// device in the confirmed observation is refused (409).
+    #[tokio::test]
+    async fn mesh_actions_refuse_another_mac_than_the_dialog_showed() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        let snap = poll(&m).await;
+        let target = MeshConfig::load(&m.db).await.desired.radio_for(&m.sat_b.addr);
+        assert!(matches!(
+            super::start_fix(
+                &m.db,
+                &m.manager,
+                &m.sat_b.addr,
+                snap.polled_at,
+                &target,
+                &shown_writes(&m.manager, &m.sat_b.addr),
+                Some("02:00:00:00:00:99")
+            )
+            .await,
+            Err(StartError::Refused(Refusal::NodeChanged))
+        ));
+        assert!(matches!(
+            super::start_reboot(
+                &m.db,
+                &m.manager,
+                &m.sat_a.addr,
+                snap.polled_at,
+                Some("02:00:00:00:00:99")
+            )
+            .await,
+            Err(StartError::Refused(Refusal::NodeChanged))
+        ));
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+        assert_eq!(m.sat_a.reboots(), 0);
     }
 }

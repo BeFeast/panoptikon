@@ -2161,7 +2161,8 @@ export function fixMeshDrift(
   node: string,
   observedAt: string,
   expectedTarget: import("./types").MeshRadioTarget,
-  expectedWrites: import("./types").MeshPlannedWrite[]
+  expectedWrites: import("./types").MeshPlannedWrite[],
+  expectedMac: string | null
 ): Promise<import("./types").MeshActionStarted> {
   return apiPost<import("./types").MeshActionStarted>(
     "/api/v1/mesh/manage/fix",
@@ -2171,17 +2172,20 @@ export function fixMeshDrift(
       observed_at: observedAt,
       expected_target: expectedTarget,
       expected_writes: expectedWrites,
+      expected_mac: expectedMac,
     }
   );
 }
 
+/** Reboot one node. `expectedMac` is the node's MAC the dialog showed. */
 export function rebootMeshNode(
   ip: string,
-  observedAt: string
+  observedAt: string,
+  expectedMac: string | null
 ): Promise<import("./types").MeshActionStarted> {
   return apiPost<import("./types").MeshActionStarted>(
     `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/reboot`,
-    { confirmed: true, observed_at: observedAt }
+    { confirmed: true, observed_at: observedAt, expected_mac: expectedMac }
   );
 }
 
