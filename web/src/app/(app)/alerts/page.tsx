@@ -52,6 +52,7 @@ import { timeAgo } from "@/lib/format";
 import { useApiFetch } from "@/hooks/useApiFetch";
 import { useWsEvent } from "@/lib/ws";
 import { PageTransition } from "@/components/PageTransition";
+import { AlertGroupsCard } from "@/components/catalog/AlertGroupsCard";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { Spark } from "@/components/mesh";
 import { EmptyState } from "@/components/mesh/state/EmptyState";
@@ -565,6 +566,8 @@ function AlertsPageInner() {
             </div>
           ))}
         </div>
+
+        <AlertGroupsCard revision={(alerts ?? []).length} />
 
         {/* Two-pane: list + detail — source 96-216 */}
         <div
