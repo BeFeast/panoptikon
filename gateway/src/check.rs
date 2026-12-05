@@ -511,21 +511,17 @@ fn validate_dns(s: &DesiredState, i: &mut Issues) {
     }
 }
 
-/// A client certificate CN as accepted in `management.api.allowed_client_cns`
-/// (it ends up in a systemd ExecStart line).
 /// Warning code for host-override addresses that are not host addresses.
 pub const DNS_OVERRIDE_UNUSUAL_ADDRESS: &str = "dns_override_unusual_address";
 
-/// Host-override addresses against the applied generation (`baseline`).
+/// Host-override records whose address is not a host address, as warnings.
 ///
-/// Imported pfSense states may hold blackhole overrides (`0.0.0.0`,
-/// `127.0.0.1`), so the rule applies to new addresses only: an address that
-/// the same name already had in the baseline passes with a warning, and so
-/// does every address when there is no baseline yet (CLI bootstrap of an
-/// import). New addresses may be the unspecified address (an intentional
-/// blackhole, warned) but not loopback, multicast, 255.255.255.255 or the
-/// LAN network/broadcast address. Runs on dry-run and apply, not inside
-/// [`validate_state`], because it needs the baseline.
+/// Never an error (project decision, as for lease conflicts): imported
+/// pfSense states hold blackhole overrides (`0.0.0.0`, `127.0.0.1`) and the
+/// Gateway must keep applying and restoring them. Each (name, address)
+/// record the renderer emits, aliases included, is compared with the
+/// applied generation (`baseline`) only to say whether it is new. The
+/// Controller UI refuses non-host addresses an operator types.
 pub fn dns_override_addresses(s: &DesiredState, baseline: Option<&DesiredState>) -> Issues {
     let mut i = Issues::default();
     let old: Option<BTreeSet<(String, IpAddr)>> =
@@ -534,14 +530,13 @@ pub fn dns_override_addresses(s: &DesiredState, baseline: Option<&DesiredState>)
         let Some(why) = non_host_address(ip, &s.lan) else {
             continue;
         };
-        let existing = old.as_ref().is_none_or(|o| o.contains(&(name.clone(), ip)));
-        if existing || ip.is_unspecified() {
-            i.warn(format!(
-                "{DNS_OVERRIDE_UNUSUAL_ADDRESS}: dns host override {name}: {ip} is {why}"
-            ));
-        } else {
-            i.error(format!("dns host override {name}: {ip} is {why}"));
-        }
+        let new = old
+            .as_ref()
+            .is_some_and(|o| !o.contains(&(name.clone(), ip)));
+        i.warn(format!(
+            "{DNS_OVERRIDE_UNUSUAL_ADDRESS}: dns host override {name}: {ip} is {why}{}",
+            if new { " (new record)" } else { "" }
+        ));
     }
     i
 }
@@ -598,6 +593,8 @@ pub fn non_host_address(ip: IpAddr, lan: &crate::model::Lan) -> Option<&'static 
     }
 }
 
+/// A client certificate CN as accepted in `management.api.allowed_client_cns`
+/// (it ends up in a systemd ExecStart line).
 pub fn is_client_cn(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -824,65 +821,57 @@ mod tests {
     }
 
     #[test]
-    fn dns_override_addresses_check_new_entries_only() {
+    fn dns_override_addresses_only_warn() {
         let golden = || -> DesiredState {
             serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
         };
         let base = golden();
-        assert!(dns_override_addresses(&base, Some(&base)).errors.is_empty());
-        // The golden LAN is 10.99.0.1/24. New addresses of these classes are refused.
+        assert_eq!(
+            dns_override_addresses(&base, Some(&base)),
+            Issues::default()
+        );
+        // The golden LAN is 10.99.0.1/24.
         for (ip, why) in [
+            ("0.0.0.0", "unspecified"),
             ("127.0.0.1", "loopback"),
             ("224.0.0.251", "multicast"),
             ("255.255.255.255", "the broadcast address"),
             ("10.99.0.0", "LAN network"),
             ("10.99.0.255", "LAN broadcast"),
+            ("::", "unspecified"),
             ("::1", "loopback"),
             ("ff02::1", "multicast"),
             ("::ffff:127.0.0.1", "IPv4-mapped"),
             ("::ffff:10.99.0.255", "IPv4-mapped"),
-            ("::ffff:0.0.0.0", "IPv4-mapped"),
-            ("::ffff:198.51.100.7", "IPv4-mapped"),
         ] {
             let mut s = golden();
             s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];
-            let issues = dns_override_addresses(&s, Some(&base));
-            assert!(
-                issues
-                    .errors
-                    .iter()
-                    .any(|e| e.contains(ip) && e.contains(why)),
-                "{ip}: {:?}",
-                issues.errors
-            );
-            // The same address already in the baseline only warns.
-            let issues = dns_override_addresses(&s, Some(&s));
-            assert!(issues.errors.is_empty(), "{ip}: {:?}", issues.errors);
-            assert!(issues.warnings[0].starts_with(DNS_OVERRIDE_UNUSUAL_ADDRESS));
-            // No baseline (bootstrap of an import): warn only.
-            assert!(dns_override_addresses(&s, None).errors.is_empty());
-        }
-        // An intentional blackhole is allowed even when new, with a warning.
-        for ip in ["0.0.0.0", "::"] {
-            let mut s = golden();
-            s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];
-            let issues = dns_override_addresses(&s, Some(&base));
-            assert!(issues.errors.is_empty(), "{ip}: {:?}", issues.errors);
-            assert!(issues.warnings[0].contains("unspecified"));
+            for (baseline, new) in [(Some(&base), true), (Some(&s), false), (None, false)] {
+                let issues = dns_override_addresses(&s, baseline);
+                assert!(issues.errors.is_empty(), "{ip}: {:?}", issues.errors);
+                assert_eq!(issues.warnings.len(), 1, "{ip}: {:?}", issues.warnings);
+                let w = &issues.warnings[0];
+                assert!(
+                    w.starts_with(DNS_OVERRIDE_UNUSUAL_ADDRESS)
+                        && w.contains(ip)
+                        && w.contains(why),
+                    "{w}"
+                );
+                assert_eq!(w.ends_with("(new record)"), new, "{w}");
+            }
         }
         let mut s = golden();
         s.dns.host_overrides[0].ips = vec![
             "10.99.0.254".parse().unwrap(),
             "198.51.100.7".parse().unwrap(),
         ];
-        let issues = dns_override_addresses(&s, Some(&base));
-        assert!(issues.errors.is_empty() && issues.warnings.is_empty());
+        assert_eq!(dns_override_addresses(&s, Some(&base)), Issues::default());
     }
 
-    /// Each alias is its own A record: a new alias on an existing loopback
-    /// override is a new (name, address) pair and is refused.
+    /// Each alias is its own record: a new alias on an existing loopback
+    /// override is a new record and is named in the warning.
     #[test]
-    fn dns_override_aliases_are_checked_as_records() {
+    fn dns_override_aliases_are_warned_as_records() {
         let golden = || -> DesiredState {
             serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
         };
@@ -895,23 +884,22 @@ mod tests {
         base.dns.host_overrides[0].ips = vec!["127.0.0.1".parse().unwrap()];
         base.dns.host_overrides[0].aliases = vec![alias("old")];
 
-        // Unchanged, alias included: warnings only (primary and alias).
         let issues = dns_override_addresses(&base, Some(&base));
-        assert!(issues.errors.is_empty(), "{:?}", issues.errors);
+        assert!(issues.errors.is_empty());
         assert_eq!(issues.warnings.len(), 2, "{:?}", issues.warnings);
-        assert!(issues
-            .warnings
-            .iter()
-            .any(|w| w.contains("old.example.test")));
+        assert!(issues.warnings.iter().all(|w| !w.ends_with("(new record)")));
 
-        // A new alias on the same loopback address is refused.
         let mut s = base.clone();
         s.dns.host_overrides[0].aliases.push(alias("new"));
         let issues = dns_override_addresses(&s, Some(&base));
-        assert_eq!(issues.errors.len(), 1, "{:?}", issues.errors);
-        assert!(
-            issues.errors[0].contains("new.example.test") && issues.errors[0].contains("127.0.0.1")
-        );
+        assert!(issues.errors.is_empty());
+        let new: Vec<_> = issues
+            .warnings
+            .iter()
+            .filter(|w| w.ends_with("(new record)"))
+            .collect();
+        assert_eq!(new.len(), 1, "{:?}", issues.warnings);
+        assert!(new[0].contains("new.example.test") && new[0].contains("127.0.0.1"));
     }
 
     #[test]

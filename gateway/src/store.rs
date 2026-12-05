@@ -1273,14 +1273,11 @@ impl Store {
             }
         }
         let mut issues = check::validate_state(&state);
-        // A restore re-applies a generation that already ran on the router:
-        // its own records are the baseline, so unusual addresses only warn.
-        let baseline = if req.restored_from.is_some() {
-            Some(&state)
-        } else {
-            current.as_ref().map(|(_, c)| c)
-        };
-        issues.extend(check::dns_override_addresses(&state, baseline));
+        // Warnings only: never blocks an apply or restore.
+        issues.extend(check::dns_override_addresses(
+            &state,
+            current.as_ref().map(|(_, c)| c),
+        ));
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
         }

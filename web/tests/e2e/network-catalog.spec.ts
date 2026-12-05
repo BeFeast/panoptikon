@@ -498,37 +498,51 @@ test.describe("Network catalog", () => {
     const lease = gatewayData(dev).leases[0];
     const printer = gatewayData(dev).leases[1];
     const stranger = randomDocMac();
-    // Scripted lease reads (holder MAC, delay); unscripted reads see the device itself.
-    const script: { mac: string; delay: number }[] = [];
+    // Scripted lease reads: a holder MAC and, optionally, a gate the answer waits for.
+    // Unscripted reads see the device itself.
+    const script: { mac: string; gate?: Promise<void> }[] = [];
+    let served = 0;
     await page.route("**/api/v1/gateway/dhcp/leases", async (r) => {
-      const step = script.shift() ?? { mac: dev.mac, delay: 0 };
-      if (step.delay) await new Promise((done) => setTimeout(done, step.delay));
+      const step = script.shift() ?? { mac: dev.mac };
+      served++;
+      if (step.gate) await step.gate;
       await r.fulfill({ json: { leases: [{ ...lease, mac: step.mac, online: false }, printer] } }).catch(() => {});
     });
+    const held = () => {
+      let open!: () => void;
+      const gate = new Promise<void>((done) => (open = done));
+      return { gate, open };
+    };
     await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
     await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
-    // Plan read: clean. Open-time read: clean, but answers only after 4 s.
-    script.push({ mac: dev.mac, delay: 0 }, { mac: dev.mac, delay: 4000 });
+    // Plan read: clean. Open-time read: clean, held until released below.
+    const openRead = held();
+    script.push({ mac: dev.mac }, { mac: dev.mac, gate: openRead.gate });
+    const before = served;
     await page.getByTestId("reserve-ip").click();
     const diff = page.getByTestId("gateway-apply-dialog");
     const apply = diff.getByRole("button", { name: "Apply", exact: true });
     await expect(apply).toBeEnabled();
+    await expect.poll(() => served - before).toBe(2); // the open-time read is in flight
     // The Apply-time read (answered at once) finds another holder.
-    script.push({ mac: stranger, delay: 0 });
+    script.push({ mac: stranger });
     await apply.click();
     const warning = diff.getByTestId("gateway-lease-warning");
     await expect(warning).toContainText(stranger);
     expect(gw.submits).toHaveLength(0);
-    // The late clean answer of the open-time read must not clear the warning.
-    await page.waitForTimeout(4500);
+    // Now the clean open-time answer arrives late; it must not clear the warning.
+    openRead.open();
+    await page.waitForLoadState("networkidle");
     await expect(warning).toContainText(stranger);
     await expect(diff.getByRole("checkbox", { name: "Apply anyway" })).not.toBeChecked();
     expect(gw.submits).toHaveLength(0);
 
-    // A slow Apply-time read and a double click: one submission.
+    // A held Apply-time read and a double click: one submission.
     await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
-    script.push({ mac: stranger, delay: 1500 });
+    const applyRead = held();
+    script.push({ mac: stranger, gate: applyRead.gate });
     await apply.dblclick();
+    applyRead.open();
     await expect(diff).toBeHidden({ timeout: 15000 });
     expect(gw.submits).toHaveLength(1);
   });

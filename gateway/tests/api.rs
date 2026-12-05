@@ -973,7 +973,8 @@ fn host_override(host: &str, domain: &str, ip: &str) -> panoptikon_gw::model::Ho
 }
 
 /// Imported blackhole overrides (`127.0.0.1`, `0.0.0.0`) do not block other
-/// changes; new non-host addresses are refused, a new `0.0.0.0` only warns.
+/// changes, and new non-host addresses only warn: the Gateway never blocks
+/// on DNS override addresses.
 #[test]
 fn existing_blackhole_overrides_do_not_block_other_changes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1025,25 +1026,23 @@ fn existing_blackhole_overrides_do_not_block_other_changes() {
         .any(|w| w.contains("127.0.0.1") && w.contains("loopback")));
     Store::new(&root).confirm(&cli()).unwrap();
 
-    // A new override on the LAN broadcast address is refused.
+    // A new override on the LAN broadcast address: a warning marked new, not a refusal.
     let broadcast = next.lan.broadcast().to_string();
     let mut bad = next.clone();
     bad.dns
         .host_overrides
         .push(host_override("bcast", &domain, &broadcast));
     let dry = Store::new(&root).dry_run(bad.clone(), false).unwrap();
-    assert!(!dry.valid);
-    let e = cli_apply(&root, bad).unwrap_err();
-    assert_eq!(e.status, 422, "{e}");
+    assert!(dry.valid, "{:?}", dry.errors);
     assert!(
-        e.details
-            .iter()
-            .any(|d| d.contains(&broadcast) && d.contains("LAN broadcast")),
+        dry.warnings.iter().any(|w| w.contains(&broadcast)
+            && w.contains("LAN broadcast")
+            && w.ends_with("(new record)")),
         "{:?}",
-        e.details
+        dry.warnings
     );
 
-    // A new intentional blackhole passes with a warning.
+    // A new blackhole applies with a warning.
     let mut hole = next.clone();
     hole.dns
         .host_overrides
@@ -1055,9 +1054,8 @@ fn existing_blackhole_overrides_do_not_block_other_changes() {
         .any(|w| w.contains("blocked.") && w.contains("unspecified")));
 }
 
-/// Restoring a generation that already ran (with a loopback override that a
-/// later generation removed) only warns: the check compares against the
-/// restored generation itself.
+/// Import a 127.0.0.1 override, remove it, confirm, restore the import: the
+/// restore succeeds (as on main) with a warning.
 #[test]
 fn restore_of_a_generation_with_a_loopback_override_only_warns() {
     let tmp = tempfile::tempdir().unwrap();
