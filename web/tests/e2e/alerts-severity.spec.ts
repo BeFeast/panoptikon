@@ -39,8 +39,8 @@ test.describe('Alerts page severity indicators', () => {
     const emptyState = page.getByText('All clear!');
 
     if (await emptyState.isVisible().catch(() => false)) {
-      // The severity cards remain visible when all buckets are empty.
-      await expect(summaryBar).toBeVisible();
+      // No alerts — the empty state replaces the severity cards.
+      await expect(summaryBar).not.toBeVisible();
       await page.screenshot({ path: 'tests/screenshots/alerts-summary-empty.png', fullPage: true });
       return;
     }
