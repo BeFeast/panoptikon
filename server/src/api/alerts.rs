@@ -5,6 +5,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::HashMap;
 
 use super::{AppError, AppState};
 
@@ -39,6 +40,8 @@ pub struct ListAlertsQuery {
     /// Filter by alert type: new_device, device_online, device_offline, agent_offline, high_bandwidth.
     #[serde(rename = "type")]
     pub alert_type: Option<String>,
+    /// Only alerts of this device.
+    pub device_id: Option<String>,
 }
 
 /// Request body for acknowledging an alert.
@@ -113,6 +116,11 @@ pub async fn list(
         }
     }
 
+    let device_id = params.device_id.as_deref().filter(|d| !d.is_empty());
+    if device_id.is_some() {
+        conditions.push("device_id = ?".to_string());
+    }
+
     let where_clause = if conditions.is_empty() {
         String::new()
     } else {
@@ -124,14 +132,14 @@ pub async fn list(
          FROM alerts {where_clause} ORDER BY created_at DESC LIMIT ?"#
     );
 
-    let rows = sqlx::query(&query_str)
-        .bind(limit)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to list alerts: {e}");
-            AppError::Internal(e.to_string())
-        })?;
+    let mut query = sqlx::query(&query_str);
+    if let Some(d) = device_id {
+        query = query.bind(d);
+    }
+    let rows = query.bind(limit).fetch_all(&state.db).await.map_err(|e| {
+        tracing::error!("Failed to list alerts: {e}");
+        AppError::Internal(e.to_string())
+    })?;
 
     let alerts: Vec<Alert> = rows
         .into_iter()
@@ -139,6 +147,164 @@ pub async fn list(
         .collect();
 
     Ok(Json(alerts))
+}
+
+/// One group of alerts: same type for the same device (or agent).
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct AlertGroup {
+    /// Stable key: `type:device:<id>`, `type:agent:<id>` or `type:none`.
+    pub key: String,
+    #[serde(rename = "type")]
+    pub alert_type: String,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub agent_id: Option<String>,
+    /// Highest severity in the group.
+    pub severity: String,
+    pub count: i64,
+    pub unread: i64,
+    pub first_at: String,
+    pub last_at: String,
+    /// Id and message of the newest alert of the group.
+    pub latest_id: String,
+    pub latest_message: String,
+}
+
+/// `GET /api/v1/alerts/groups` response.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AlertGroups {
+    /// Alerts considered (after the status filter).
+    pub total: i64,
+    pub groups: Vec<AlertGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlertGroupsQuery {
+    /// active (default): not acknowledged; all: every alert.
+    pub status: Option<String>,
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s {
+        "CRITICAL" => 3,
+        "WARNING" => 2,
+        _ => 1,
+    }
+}
+
+/// Fold alerts (any order) into groups by type and device (or agent).
+/// Groups are sorted by severity, then by the newest alert.
+pub fn group_alerts(alerts: &[Alert], device_names: &HashMap<String, String>) -> Vec<AlertGroup> {
+    let mut groups: Vec<AlertGroup> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for a in alerts {
+        let key = match (&a.device_id, &a.agent_id) {
+            (Some(d), _) => format!("{}:device:{d}", a.alert_type),
+            (None, Some(g)) => format!("{}:agent:{g}", a.alert_type),
+            (None, None) => format!("{}:none", a.alert_type),
+        };
+        let unread = i64::from(!a.is_read);
+        match index.get(&key) {
+            Some(&i) => {
+                let g = &mut groups[i];
+                g.count += 1;
+                g.unread += unread;
+                if severity_rank(&a.severity) > severity_rank(&g.severity) {
+                    g.severity = a.severity.clone();
+                }
+                if a.created_at < g.first_at {
+                    g.first_at = a.created_at.clone();
+                }
+                if a.created_at > g.last_at {
+                    g.last_at = a.created_at.clone();
+                    g.latest_id = a.id.clone();
+                    g.latest_message = a.message.clone();
+                }
+            }
+            None => {
+                index.insert(key.clone(), groups.len());
+                groups.push(AlertGroup {
+                    key,
+                    alert_type: a.alert_type.clone(),
+                    device_id: a.device_id.clone(),
+                    device_name: a
+                        .device_id
+                        .as_ref()
+                        .and_then(|d| device_names.get(d).cloned()),
+                    agent_id: a.agent_id.clone(),
+                    severity: a.severity.clone(),
+                    count: 1,
+                    unread,
+                    first_at: a.created_at.clone(),
+                    last_at: a.created_at.clone(),
+                    latest_id: a.id.clone(),
+                    latest_message: a.message.clone(),
+                });
+            }
+        }
+    }
+    groups.sort_by(|a, b| {
+        severity_rank(&b.severity)
+            .cmp(&severity_rank(&a.severity))
+            .then_with(|| b.last_at.cmp(&a.last_at))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    groups
+}
+
+/// Most recent alerts considered for grouping.
+const GROUP_SCAN_LIMIT: i64 = 20_000;
+
+/// Load alerts and fold them into groups (see [`group_alerts`]).
+pub async fn load_alert_groups(
+    db: &sqlx::SqlitePool,
+    status: Option<&str>,
+) -> Result<AlertGroups, sqlx::Error> {
+    let filter = match status {
+        Some("all") => "",
+        _ => "WHERE acknowledged_at IS NULL",
+    };
+    let rows = sqlx::query(&format!(
+        r#"SELECT id, type, device_id, agent_id, message, details, is_read, severity, acknowledged_at, acknowledged_by, created_at
+         FROM alerts {filter} ORDER BY created_at DESC LIMIT ?"#
+    ))
+    .bind(GROUP_SCAN_LIMIT)
+    .fetch_all(db)
+    .await?;
+    let alerts: Vec<Alert> = rows
+        .into_iter()
+        .filter_map(|r| Alert::from_row(r).ok())
+        .collect();
+    let names: HashMap<String, String> = sqlx::query(
+        "SELECT id, COALESCE(NULLIF(custom_name, ''), NULLIF(name, ''), hostname) AS label FROM devices",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .filter_map(|r| {
+        let id: String = r.try_get("id").ok()?;
+        let label: Option<String> = r.try_get("label").ok()?;
+        label.map(|l| (id, l))
+    })
+    .collect();
+    Ok(AlertGroups {
+        total: alerts.len() as i64,
+        groups: group_alerts(&alerts, &names),
+    })
+}
+
+/// GET /api/v1/alerts/groups — alerts folded by type and device.
+pub async fn groups(
+    State(state): State<AppState>,
+    Query(params): Query<AlertGroupsQuery>,
+) -> Result<Json<AlertGroups>, AppError> {
+    load_alert_groups(&state.db, params.status.as_deref())
+        .await
+        .map(Json)
+        .map_err(|e| {
+            tracing::error!("Failed to group alerts: {e}");
+            AppError::Internal(e.to_string())
+        })
 }
 
 /// POST /api/v1/alerts/:id/read — mark an alert as read.
@@ -810,5 +976,157 @@ mod tests {
             active_id, alert1,
             "The acknowledged alert should not appear in active filter"
         );
+    }
+
+    fn alert(id: &str, t: &str, device: Option<&str>, sev: &str, at: &str, read: bool) -> Alert {
+        Alert {
+            id: id.into(),
+            alert_type: t.into(),
+            device_id: device.map(Into::into),
+            agent_id: None,
+            message: format!("{t} {id}"),
+            details: None,
+            is_read: read,
+            severity: sev.into(),
+            acknowledged_at: None,
+            acknowledged_by: None,
+            created_at: at.into(),
+        }
+    }
+
+    #[test]
+    fn group_alerts_folds_by_type_and_device() {
+        let alerts = vec![
+            alert(
+                "1",
+                "device_offline",
+                Some("d1"),
+                "WARNING",
+                "2026-12-01T10:00:00Z",
+                false,
+            ),
+            alert(
+                "2",
+                "device_online",
+                Some("d1"),
+                "INFO",
+                "2026-12-01T10:05:00Z",
+                true,
+            ),
+            alert(
+                "3",
+                "device_offline",
+                Some("d1"),
+                "WARNING",
+                "2026-12-01T11:00:00Z",
+                false,
+            ),
+            alert(
+                "4",
+                "device_offline",
+                Some("d2"),
+                "CRITICAL",
+                "2026-12-01T09:00:00Z",
+                true,
+            ),
+            alert(
+                "5",
+                "certificate_expiring",
+                None,
+                "WARNING",
+                "2026-12-01T08:00:00Z",
+                false,
+            ),
+            alert(
+                "6",
+                "device_offline",
+                Some("d1"),
+                "WARNING",
+                "2026-12-01T10:30:00Z",
+                false,
+            ),
+        ];
+        let names = HashMap::from([("d1".to_string(), "nas".to_string())]);
+        let groups = group_alerts(&alerts, &names);
+        assert_eq!(groups.len(), 4, "6 alerts fold into 4 groups");
+        // Critical first, then by newest alert.
+        assert_eq!(groups[0].key, "device_offline:device:d2");
+        assert_eq!(groups[0].severity, "CRITICAL");
+        let nas = &groups[1];
+        assert_eq!(nas.key, "device_offline:device:d1");
+        assert_eq!(nas.count, 3);
+        assert_eq!(nas.unread, 3);
+        assert_eq!(nas.device_name.as_deref(), Some("nas"));
+        assert_eq!(nas.first_at, "2026-12-01T10:00:00Z");
+        assert_eq!(nas.last_at, "2026-12-01T11:00:00Z");
+        assert_eq!(nas.latest_id, "3");
+        assert_eq!(groups[2].key, "certificate_expiring:none");
+        assert_eq!(groups[3].alert_type, "device_online");
+        assert_eq!(groups[3].unread, 0);
+        assert_eq!(groups[3].severity, "INFO");
+    }
+
+    #[test]
+    fn group_alerts_raises_severity_to_the_highest_member() {
+        let alerts = vec![
+            alert(
+                "1",
+                "high_bandwidth",
+                Some("d1"),
+                "INFO",
+                "2026-12-01T10:00:00Z",
+                false,
+            ),
+            alert(
+                "2",
+                "high_bandwidth",
+                Some("d1"),
+                "CRITICAL",
+                "2026-12-01T09:00:00Z",
+                false,
+            ),
+        ];
+        let groups = group_alerts(&alerts, &HashMap::new());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].severity, "CRITICAL");
+        assert_eq!(groups[0].latest_id, "1", "latest is by time, not severity");
+        assert!(group_alerts(&[], &HashMap::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn load_alert_groups_skips_acknowledged_unless_all() {
+        let pool = test_db().await;
+        let d1 = insert_test_device(&pool, "AA:BB:CC:DD:EE:71").await;
+        let d2 = insert_test_device(&pool, "AA:BB:CC:DD:EE:72").await;
+        sqlx::query("UPDATE devices SET custom_name = 'printer' WHERE id = ?")
+            .bind(&d2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            insert_test_alert(&pool, &d1, "device_offline", "WARNING").await;
+        }
+        let acked = insert_test_alert(&pool, &d2, "new_device", "INFO").await;
+        sqlx::query("UPDATE alerts SET acknowledged_at = datetime('now') WHERE id = ?")
+            .bind(&acked)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let active = load_alert_groups(&pool, None).await.unwrap();
+        assert_eq!(active.total, 5);
+        assert_eq!(active.groups.len(), 1);
+        assert_eq!(active.groups[0].count, 5);
+        assert_eq!(active.groups[0].device_name.as_deref(), Some("test-device"));
+
+        let all = load_alert_groups(&pool, Some("all")).await.unwrap();
+        assert_eq!(all.total, 6);
+        assert_eq!(all.groups.len(), 2);
+        let printer = all
+            .groups
+            .iter()
+            .find(|g| g.device_id.as_deref() == Some(d2.as_str()))
+            .unwrap();
+        assert_eq!(printer.device_name.as_deref(), Some("printer"));
     }
 }
