@@ -6,7 +6,7 @@ import { Check, CircleDashed, Minus, RotateCcw, TriangleAlert, X } from "lucide-
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { MODULE_LABELS, statusLabel, type Change, type ChangeStep } from "@/lib/changes";
+import { MODULE_LABELS, restoreFailed, statusLabel, stillApplying, type Change, type ChangeStep } from "@/lib/changes";
 import { formatCountdown, useChange, useChangeCountdown } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
 
@@ -56,12 +56,23 @@ const PILL: Record<Change["status"], string> = {
   failed: "border-status-offline/40 bg-status-offline/15 text-status-offline",
 };
 
-export function ChangeStatusPill({ change, className }: { change: Pick<Change, "status" | "resolved_by">; className?: string }) {
+export function ChangeStatusPill({
+  change,
+  className,
+}: {
+  change: Pick<Change, "status" | "resolved_by"> & { restore_state?: Change["restore_state"] };
+  className?: string;
+}) {
+  const failedRestore = restoreFailed(change);
   return (
     <span
       data-testid="change-status"
-      data-status={change.status}
-      className={cn("inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold", PILL[change.status], className)}
+      data-status={failedRestore ? "restore_failed" : change.status}
+      className={cn(
+        "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold",
+        failedRestore ? PILL.failed : PILL[change.status],
+        className,
+      )}
     >
       {statusLabel(change)}
     </span>
@@ -136,6 +147,8 @@ export function ChangeBanner() {
 
   if (!change) return null;
   const isPending = change.status === "pending";
+  const failedRestore = restoreFailed(change);
+  const applying = isPending && stillApplying(change);
   const total = change.confirm_timeout_secs * 1000;
   const fraction = remaining === null || total <= 0 ? 0 : Math.min(1, remaining / total);
   const moduleLabel = MODULE_LABELS[change.module] ?? change.module;
@@ -146,6 +159,7 @@ export function ChangeBanner() {
       aria-live="polite"
       data-testid="change-banner"
       data-state={change.status}
+      data-restore={failedRestore ? "failed" : undefined}
       data-change-id={change.id}
       className={cn(
         "relative z-20 border-b px-3 py-2.5 md:px-6",
@@ -158,7 +172,9 @@ export function ChangeBanner() {
     >
       <div className="flex flex-col gap-2 md:flex-row md:items-center md:gap-4">
         <div className="flex w-16 shrink-0 items-center justify-center md:w-20">
-          {isPending ? (
+          {failedRestore ? (
+            <TriangleAlert aria-hidden data-testid="change-restore-icon" className="h-6 w-6 text-status-offline" />
+          ) : isPending ? (
             <span data-testid="change-countdown" className="font-mono text-2xl font-semibold tabular-nums text-mesh-text">
               {remaining === null ? "—" : formatCountdown(remaining)}
             </span>
@@ -182,7 +198,14 @@ export function ChangeBanner() {
             </span>
           </div>
           <ChangeSteps steps={change.steps} className="mt-1" />
-          {isPending ? (
+          {failedRestore ? (
+            <p data-testid="change-restore-failed" role="alert" className="mt-1 text-xs text-status-offline">
+              Automatic restore failed{change.restore_error ? `: ${change.restore_error}` : ""}. Retrying
+              {change.next_restore_at ? ` at ${new Date(change.next_restore_at).toLocaleTimeString()}` : " automatically"}
+              {change.restore_attempts ? ` (attempt ${change.restore_attempts + 1})` : ""}. Roll back retries now; Confirm
+              keeps the current settings.
+            </p>
+          ) : isPending ? (
             <>
               <div className="mt-1.5 h-0.5 w-full max-w-xl overflow-hidden rounded bg-mesh-border">
                 <div
@@ -228,8 +251,14 @@ export function ChangeBanner() {
               </Button>
               <Button
                 size="sm"
-                disabled={busy || remaining === 0 || !change.deadline}
-                title={change.deadline ? undefined : "Confirm opens once the apply finishes"}
+                disabled={busy || applying || (!failedRestore && (remaining === 0 || !change.deadline))}
+                title={
+                  applying || !change.deadline
+                    ? "Confirm opens once the apply finishes"
+                    : failedRestore
+                      ? "Keep the current settings and stop the restore retries"
+                      : undefined
+                }
                 onClick={confirm}
                 className="bg-status-online text-[#04210f] shadow-none hover:bg-status-online/90"
               >

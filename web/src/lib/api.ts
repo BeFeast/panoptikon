@@ -2152,13 +2152,18 @@ export function updateMeshManageConfig(
   );
 }
 
+/**
+ * Start a Fix. `expectedTarget` is the radio target the dialog showed: the
+ * server answers 409 `desired_changed` when the desired settings differ.
+ */
 export function fixMeshDrift(
   node: string,
-  observedAt: string
+  observedAt: string,
+  expectedTarget: import("./types").MeshRadioTarget
 ): Promise<import("./types").MeshActionStarted> {
   return apiPost<import("./types").MeshActionStarted>(
     "/api/v1/mesh/manage/fix",
-    { node, confirmed: true, observed_at: observedAt }
+    { node, confirmed: true, observed_at: observedAt, expected_target: expectedTarget }
   );
 }
 

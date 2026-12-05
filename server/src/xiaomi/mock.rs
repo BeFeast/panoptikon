@@ -246,6 +246,11 @@ impl MockMiwifi {
         }
     }
 
+    /// Stop holding new requests; requests already held stay held.
+    pub fn stop_holding(&self) {
+        *self.state.hold_endpoint.lock().unwrap() = None;
+    }
+
     /// Stop holding and release everything still waiting.
     pub fn release_all(&self) {
         self.state.release_all.store(true, Ordering::SeqCst);

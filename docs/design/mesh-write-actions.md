@@ -21,6 +21,8 @@ Both actions require explicit confirmation of a node in the current mesh observa
 ## Invariants
 
 1. **Nothing is written while management is off or inside the quiet window.**
+   (Exception: the automatic restore of an unconfirmed Fix runs inside the
+   quiet window; the switch still stops it, see 12.)
    The switch and the window are read under a write gate right before every
    router write; the configuration endpoint holds the same gate while it
    saves them. The client checks the clock again immediately before each
@@ -86,16 +88,29 @@ Automatic healing, MLO and backhaul changes (no verified write API), and
 rebooting nodes that are not verified members of the mesh.
 12. **Fix is confirmed or restored.** Before a band is written, its current
     on/off, channel, width and TX power are read; a band whose settings
-    cannot be read completely is not touched. Anything sent opens a pending
-    change in the shared change workflow (`changes`, module `mesh`, 300 s),
-    verified or not. The stored before-state holds no SSID, password or
-    encryption: they are read from the node again when the settings are
-    written back. Without Confirm the server writes the snapshot back at the
-    deadline, also when the page is closed; a controller restart writes it
-    back at startup. The restore takes the action lock, passes the write gate,
-    management switch and quiet window like every write, checks that the node
-    is still the one written to (satellite MAC), and reads the result back. A
-    refused or failed restore is recorded on the change and raises an alert.
+    cannot be read completely is not touched. The pending change in the
+    shared change workflow (`changes`, module `mesh`, 300 s) and its restore
+    snapshot are recorded **before the first `set_wifi`**, so a controller
+    that dies between the bands or during the read-back still leaves a record
+    the startup watchdog restores. Confirm is refused until the apply step
+    finishes; then the change is narrowed to the bands actually sent
+    (verified or not) and the 300 s window starts. A Fix that sent nothing
+    closes its change as failed. The stored before-state holds no SSID,
+    password or encryption: they are read from the node again when the
+    settings are written back. Without Confirm the server writes the snapshot
+    back at the deadline, also when the page is closed; a controller restart
+    writes it back at startup. The restore takes the action lock and the
+    write gate, needs the management switch but **not** the quiet window,
+    checks that the node is still the one written to (live MAC, see 15), and
+    reads the result back. It is idempotent: a band already on its saved
+    settings is not written again.
+    A restore that fails (node unreachable, login budget exhausted, switch
+    off, identity mismatch, action lock busy) does **not** close the change:
+    it stays pending with `restore_state = restore_failed`, the error and an
+    attempt count, and the watchdog retries it after 1, 2, 4 … min (capped at
+    30 min, counted from the deadline). Roll back retries at once; Confirm
+    stops the retries and keeps the node's current settings. Each failed
+    attempt raises an alert.
 13. **A pending change blocks every mesh action.** While any change waits for
     Confirm, Fix and Reboot are refused (`change_pending`), so the restore at
     the deadline never meets a running action.
@@ -103,5 +118,21 @@ rebooting nodes that are not verified members of the mesh.
     (default 60 per node) and the rolling hourly cap (2 per node) are shown
     per node; Fix needs 2 logins of today's budget, Reboot 6. With less, the
     action is blocked in the dialog and refused by the server. Fix, restore
-    and reads reuse the node's session.
+    and reads reuse the node's session. A Fix also needs room in the rolling
+    hour for its own restore login (plus its own login when its session has
+    expired); otherwise it is refused (`restore_login_capacity`).
+15. **The node is identified by its live MAC before every job.** Fix, Reboot
+    and restore read the MAC of the device answering on the node's address
+    right before their first authenticated request and compare it with the
+    MAC recorded for the node: the primary's own MAC from its unauthenticated
+    topology, a satellite's from the neighbour table after an unauthenticated
+    request. A missing or different MAC refuses the job.
+16. **Fix writes what the dialog showed.** The dialog sends the node's radio
+    target with the request; the server refuses with 409 `desired_changed`
+    when the desired settings differ from it or from the target of the poll
+    the dialog showed, and the job refuses to write a field that drifted only
+    after that poll.
+17. **Only operators and admins resolve changes.** Confirm and Roll back of
+    any change need the `operator` or `admin` role (403 for `read-only`), the
+    same roles as Fix and Reboot.
 

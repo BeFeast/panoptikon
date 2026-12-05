@@ -5,6 +5,12 @@
 //!
 //! The table holds the module's before-state, so the rollback does not
 //! depend on the browser: closing the page does not stop the timer.
+//!
+//! A mesh rollback that cannot be written (node unreachable, login budget
+//! exhausted, management switched off) does not close the change: it stays
+//! pending with `restore_state = restore_failed` and the watchdog retries it
+//! with a growing delay until it succeeds or an operator confirms the
+//! current state.
 
 use std::time::Duration;
 
@@ -33,6 +39,25 @@ pub const BY_OPERATOR: &str = "operator";
 pub const BY_TIMER: &str = "timer";
 pub const BY_RESTART: &str = "restart";
 pub const BY_APPLY_FAILED: &str = "apply_failed";
+
+/// `restore_state` of a pending change whose rollback failed and is retried.
+pub const RESTORE_FAILED: &str = "restore_failed";
+/// First retry delay of a failed rollback; doubles per attempt up to
+/// [`RESTORE_RETRY_MAX`].
+const RESTORE_RETRY_FIRST: i64 = 60;
+const RESTORE_RETRY_MAX: i64 = 30 * 60;
+
+/// Modules whose failed rollback keeps the change pending and is retried.
+/// Other modules record the failure and close the change.
+fn restore_is_retried(module: &str) -> bool {
+    module == "mesh"
+}
+
+/// Delay before retry number `attempts + 1` of a failed rollback.
+fn restore_retry_delay(attempts: i64) -> chrono::Duration {
+    let shift = (attempts.max(1) - 1).min(10) as u32;
+    chrono::Duration::seconds((RESTORE_RETRY_FIRST << shift).min(RESTORE_RETRY_MAX))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChangeStep {
@@ -86,6 +111,13 @@ pub struct Change {
     /// Milliseconds left until the deadline when this was read (pending only).
     pub remaining_ms: Option<i64>,
     pub server_time: String,
+    /// `restore_failed` while a failed rollback waits for its next retry.
+    pub restore_state: Option<String>,
+    /// Why the last rollback attempt failed.
+    pub restore_error: Option<String>,
+    pub restore_attempts: i64,
+    /// When the watchdog retries the rollback.
+    pub next_restore_at: Option<String>,
 }
 
 /// Everything needed to insert a change row.
@@ -123,7 +155,8 @@ fn json_col<T: serde::de::DeserializeOwned + Default>(v: Option<String>) -> T {
 }
 
 const COLUMNS: &str = "id, module, target, op, title, summary, status, resolved_by, result, \
-     host_ids, steps, fields, diff, confirm_timeout_secs, created_at, deadline, resolved_at";
+     host_ids, steps, fields, diff, confirm_timeout_secs, created_at, deadline, resolved_at, \
+     restore_state, restore_error, restore_attempts, next_restore_at";
 
 fn from_row(r: &sqlx::sqlite::SqliteRow, now: DateTime<Utc>) -> Change {
     let status: String = r.get("status");
@@ -156,6 +189,10 @@ fn from_row(r: &sqlx::sqlite::SqliteRow, now: DateTime<Utc>) -> Change {
         resolved_at: r.get("resolved_at"),
         remaining_ms,
         server_time: ts(now),
+        restore_state: r.get("restore_state"),
+        restore_error: r.get("restore_error"),
+        restore_attempts: r.get("restore_attempts"),
+        next_restore_at: r.get("next_restore_at"),
     }
 }
 
@@ -262,6 +299,110 @@ pub async fn insert_db(db: &SqlitePool, c: NewChange) -> Result<Change, AppError
     load_db(db, &id).await?.ok_or(AppError::NotFound)
 }
 
+/// Record what a pending change actually applied, once the module finished
+/// applying it: rows, diff, steps, the before-state the rollback restores,
+/// and a fresh confirm window from now. Only touches a still-pending change.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_applied_db(
+    db: &SqlitePool,
+    id: &str,
+    summary: &str,
+    steps: &[ChangeStep],
+    fields: &[FieldChange],
+    diff: &str,
+    before: &Value,
+    confirm_timeout_secs: i64,
+) -> Result<Change, AppError> {
+    let deadline = ts(Utc::now() + chrono::Duration::seconds(confirm_timeout_secs));
+    let res = sqlx::query(
+        "UPDATE changes SET summary = ?, steps = ?, fields = ?, diff = ?, before = ?, deadline = ? \
+         WHERE id = ? AND status = 'pending' AND restore_state IS NULL",
+    )
+    .bind(summary)
+    .bind(serde_json::to_string(steps).unwrap_or_default())
+    .bind(serde_json::to_string(fields).unwrap_or_default())
+    .bind(diff)
+    .bind(serde_json::to_string(before).unwrap_or_default())
+    .bind(deadline)
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(db_err)?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "the change is no longer pending (rolled back meanwhile)".into(),
+        ));
+    }
+    load_db(db, id).await?.ok_or(AppError::NotFound)
+}
+
+/// Close a pending change whose apply sent nothing: there is nothing to
+/// confirm or restore.
+pub async fn close_unapplied_db(
+    db: &SqlitePool,
+    id: &str,
+    result: &str,
+    steps: &[ChangeStep],
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE changes SET status = ?, resolved_by = ?, result = ?, steps = ?, resolved_at = ? \
+         WHERE id = ? AND status = 'pending'",
+    )
+    .bind(STATUS_FAILED)
+    .bind(BY_APPLY_FAILED)
+    .bind(result)
+    .bind(serde_json::to_string(steps).unwrap_or_default())
+    .bind(ts(Utc::now()))
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Keep a change pending after a failed rollback and schedule the retry.
+async fn mark_restore_failed(
+    state: &AppState,
+    c: &Change,
+    error: &str,
+    result: &str,
+    steps: &[ChangeStep],
+) -> Result<Change, AppError> {
+    let attempts = c.restore_attempts + 1;
+    // Counted from the deadline when the timer ran early (tests, clock skew).
+    let now = Utc::now();
+    let base = c
+        .deadline
+        .as_deref()
+        .and_then(parse_ts)
+        .map_or(now, |d| d.max(now));
+    let next = ts(base + restore_retry_delay(attempts));
+    sqlx::query(
+        "UPDATE changes SET restore_state = ?, restore_error = ?, restore_attempts = ?, \
+           next_restore_at = ?, result = ?, steps = ? \
+         WHERE id = ? AND status = 'pending'",
+    )
+    .bind(RESTORE_FAILED)
+    .bind(error)
+    .bind(attempts)
+    .bind(&next)
+    .bind(result)
+    .bind(serde_json::to_string(steps).unwrap_or_default())
+    .bind(&c.id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    load(state, &c.id).await?.ok_or(AppError::NotFound)
+}
+
+/// A step other than "awaiting confirm" is still running: the module is
+/// still applying the change.
+fn still_applying(c: &Change) -> bool {
+    c.steps
+        .iter()
+        .any(|s| s.state == "active" && s.key != "confirm")
+}
+
 /// Record the outcome of a pending change.
 pub async fn resolve(
     state: &AppState,
@@ -272,7 +413,8 @@ pub async fn resolve(
     steps: &[ChangeStep],
 ) -> Result<Change, AppError> {
     sqlx::query(
-        "UPDATE changes SET status = ?, resolved_by = ?, result = ?, steps = ?, resolved_at = ? \
+        "UPDATE changes SET status = ?, resolved_by = ?, result = ?, steps = ?, resolved_at = ?, \
+           restore_state = NULL, next_restore_at = NULL \
          WHERE id = ?",
     )
     .bind(status)
@@ -307,6 +449,31 @@ pub async fn confirm_change(state: &AppState, id: &str) -> Result<Change, AppErr
             "change is already {}",
             c.status.replace('_', " ")
         )));
+    }
+    if still_applying(&c) {
+        return Err(AppError::Conflict(
+            "the change is still being applied; confirm once it is done".into(),
+        ));
+    }
+    // The rollback failed and is being retried: Confirm stops the retries
+    // and keeps the settings the node has now.
+    if c.restore_state.as_deref() == Some(RESTORE_FAILED) {
+        let mut steps = c.steps.clone();
+        if let Some(s) = steps.iter_mut().find(|s| s.key == "rollback") {
+            s.state = "skipped".into();
+            s.label = "Roll back stopped".into();
+        }
+        let out = resolve(
+            state,
+            id,
+            STATUS_CONFIRMED,
+            BY_OPERATOR,
+            "confirmed by operator after the automatic restore failed: the node keeps its current settings",
+            &steps,
+        )
+        .await?;
+        info!(change = %id, title = %c.title, "Change confirmed after a failed restore");
+        return Ok(out);
     }
     if c.remaining_ms == Some(0) {
         drop(_guard);
@@ -360,9 +527,18 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
         }
         other => Err(format!("no rollback handler for module {other}")),
     };
-    let (step, mut result) = match restore {
+    let (step, mut result) = match &restore {
         Ok(detail) => (
-            ChangeStep::new("rollback", "Roll back", "ok", Some(detail)),
+            ChangeStep::new("rollback", "Roll back", "ok", Some(detail.clone())),
+            String::new(),
+        ),
+        Err(e) if restore_is_retried(&c.module) => (
+            ChangeStep::new(
+                "rollback",
+                "Roll back failed, retrying",
+                "failed",
+                Some(e.clone()),
+            ),
             String::new(),
         ),
         Err(e) => (
@@ -370,7 +546,21 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
             format!(" (rollback error: {e})"),
         ),
     };
+    // A retried rollback replaces the step of the previous attempt.
+    steps.retain(|s| s.key != "rollback");
     steps.push(step);
+    if let Err(e) = &restore {
+        if restore_is_retried(&c.module) {
+            let attempts = c.restore_attempts + 1;
+            let result = format!(
+                "restore failed (attempt {attempts}): {e}. The previous settings are written back \
+                 automatically once possible; Roll back retries now, Confirm keeps the current settings."
+            );
+            let out = mark_restore_failed(state, &c, e, &result, &steps).await?;
+            warn!(change = %id, title = %c.title, by, attempts, "Change rollback failed; retry scheduled");
+            return Ok(out);
+        }
+    }
     let why = match by {
         BY_OPERATOR => "rolled back by operator".to_string(),
         BY_RESTART => {
@@ -383,6 +573,12 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
         ),
     };
     result.insert_str(0, &why);
+    if c.restore_attempts > 0 && restore.is_ok() {
+        result.push_str(&format!(
+            " (restored after {} failed attempt(s))",
+            c.restore_attempts
+        ));
+    }
     let out = resolve(state, id, STATUS_ROLLED_BACK, by, &result, &steps).await?;
     warn!(change = %id, title = %c.title, by, "Change rolled back");
     Ok(out)
@@ -398,11 +594,12 @@ pub fn human_secs(s: i64) -> String {
 
 /// Roll back every pending change whose deadline is at or before `now`.
 pub async fn expire_due(state: &AppState, now: DateTime<Utc>) -> usize {
-    let pending: Vec<(String, Option<String>)> =
-        match sqlx::query_as("SELECT id, deadline FROM changes WHERE status = 'pending'")
-            .fetch_all(&state.db)
-            .await
-        {
+    let pending: Vec<(String, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT id, deadline, next_restore_at FROM changes WHERE status = 'pending'",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
             Ok(v) => v,
             Err(e) => {
                 error!("change watchdog: {e}");
@@ -410,11 +607,16 @@ pub async fn expire_due(state: &AppState, now: DateTime<Utc>) -> usize {
             }
         };
     let mut n = 0;
-    for (id, deadline) in pending {
+    for (id, deadline, next_restore) in pending {
         let due = deadline
             .as_deref()
             .and_then(parse_ts)
-            .is_none_or(|d| d <= now);
+            .is_none_or(|d| d <= now)
+            // A failed rollback waits for its retry time.
+            && next_restore
+                .as_deref()
+                .and_then(parse_ts)
+                .is_none_or(|t| t <= now);
         if due && rollback_change(state, &id, BY_TIMER).await.is_ok() {
             n += 1;
         }
@@ -522,6 +724,9 @@ pub async fn get_one(
 }
 
 /// POST /api/v1/changes/{id}/confirm
+///
+/// Read-only sessions are refused by `auth_middleware` (every non-GET
+/// request), so Confirm and Roll back need the operator or admin role.
 pub async fn confirm(
     State(state): State<AppState>,
     Path(id): Path<String>,

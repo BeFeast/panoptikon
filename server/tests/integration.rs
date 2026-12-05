@@ -1352,7 +1352,11 @@ async fn test_mesh_management_writes_require_role() {
         client
             .post(format!("{base_url}/api/v1/mesh/manage/{path}"))
             .header("Cookie", cookie)
-            .json(&serde_json::json!({"node": "192.0.2.10", "confirmed": true, "observed_at":"2026-01-01T00:00:00Z"}))
+            .json(&serde_json::json!({
+                "node": "192.0.2.10", "confirmed": true, "observed_at":"2026-01-01T00:00:00Z",
+                "expected_target": {"band5_on": true, "band5_bandwidth": "160", "band5_channel": "40",
+                                    "band5_txpwr": "max", "band24_on": true}
+            }))
             .send()
     };
 
@@ -1427,6 +1431,55 @@ async fn test_mesh_management_writes_require_role() {
 
     // admin: configuration allowed.
     assert_eq!(put_config(admin).await.unwrap().status(), StatusCode::OK);
+}
+
+/// PR #954 review r4 #3: Confirm and Roll back of a change need the same
+/// roles as the mesh Fix and Reboot; a read-only session gets 403 and the
+/// change stays pending.
+#[tokio::test]
+async fn test_change_confirm_and_rollback_require_write_role() {
+    let (base_url, pool) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let read_only = session_for_role(&pool, "read-only").await;
+    let operator = session_for_role(&pool, "operator").await;
+    sqlx::query(
+        "INSERT INTO changes (id, module, target, op, title, status, before, created_at, deadline) \
+         VALUES ('chg-ro', 'mesh', '192.0.2.10', 'fix', 'Fix radio drift on 192.0.2.10', 'pending', \
+                 '{}', strftime('%Y-%m-%dT%H:%M:%fZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%fZ','now','+300 seconds'))",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert change");
+    let post = |action: &str, cookie: &str| {
+        client
+            .post(format!("{base_url}/api/v1/changes/chg-ro/{action}"))
+            .header("Cookie", cookie.to_string())
+            .send()
+    };
+    for action in ["confirm", "rollback"] {
+        assert_eq!(
+            post(action, &read_only).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "read-only {action}"
+        );
+        let anonymous = client
+            .post(format!("{base_url}/api/v1/changes/chg-ro/{action}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{action}");
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM changes WHERE id = 'chg-ro'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+
+    let confirmed = post("confirm", &operator).await.unwrap();
+    assert_eq!(confirmed.status(), StatusCode::OK);
+    let body: Value = confirmed.json().await.unwrap();
+    assert_eq!(body["status"], "confirmed", "{body}");
 }
 
 // ── Review r2 (write path), written before the fixes ─────────

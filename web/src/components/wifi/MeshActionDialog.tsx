@@ -80,11 +80,15 @@ export function MeshActionDialog({
     setSending(true);
     setError(null);
     try {
-      const res = kind === "fix" ? await fixMeshDrift(node.ip, state.polled_at) : await rebootMeshNode(node.ip, state.polled_at);
+      const res =
+        kind === "fix"
+          ? await fixMeshDrift(node.ip, state.polled_at, node.target)
+          : await rebootMeshNode(node.ip, state.polled_at);
       toast.success(res.message);
       onStarted?.(res.message);
       close(false);
-      // The confirm window opens when the job has written and verified.
+      // The pending change is recorded before the first write; Confirm
+      // opens once the job has written and verified.
       if (kind === "fix") change?.refresh();
     } catch (e) {
       setError((e instanceof Error ? e.message : String(e)).replace(/^API error \d+: /, ""));

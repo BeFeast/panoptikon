@@ -198,6 +198,12 @@ pub enum Refusal {
     ChangePending {
         title: String,
     },
+    /// The desired radio settings changed after the operator opened the
+    /// Fix dialog: what would be written is not what was shown.
+    DesiredChanged,
+    /// The rolling hourly login budget has no room for the automatic restore
+    /// of a Fix (and the Fix's own login, when it needs one).
+    RestoreLoginCapacity,
 }
 
 impl Refusal {
@@ -224,6 +230,8 @@ impl Refusal {
             Self::RebootLoginCapacity => "reboot_login_capacity",
             Self::LoginBudgetLow { .. } => "login_budget_low",
             Self::ChangePending { .. } => "change_pending",
+            Self::DesiredChanged => "desired_changed",
+            Self::RestoreLoginCapacity => "restore_login_capacity",
         }
     }
 }
@@ -304,6 +312,14 @@ impl std::fmt::Display for Refusal {
             Self::ChangePending { title } => write!(
                 f,
                 "A change is waiting for Confirm ({title}). Confirm it or roll it back first."
+            ),
+            Self::DesiredChanged => write!(
+                f,
+                "The desired radio settings changed since this dialog was opened. Reopen it to see what would be written."
+            ),
+            Self::RestoreLoginCapacity => write!(
+                f,
+                "The rolling hourly login budget has no room for the automatic restore of this Fix; try again later."
             ),
         }
     }
@@ -431,6 +447,16 @@ pub fn check_fix(
         return Err(Refusal::QuietWindow {
             window: quiet.to_string(),
         });
+    }
+    Ok(())
+}
+
+/// Guard of an automatic restore write. Only the management switch applies:
+/// a restore undoes an unconfirmed Fix, so the quiet window must not keep the
+/// node on settings nobody confirmed.
+pub fn check_restore(management_enabled: bool) -> Result<(), Refusal> {
+    if !management_enabled {
+        return Err(Refusal::ManagementDisabled);
     }
     Ok(())
 }

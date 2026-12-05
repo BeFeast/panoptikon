@@ -422,6 +422,10 @@ pub struct FixRequest {
     pub node: IpAddr,
     pub confirmed: bool,
     pub observed_at: DateTime<Utc>,
+    /// The node's radio target as shown in the dialog. Required: the Fix is
+    /// refused with 409 `desired_changed` when the desired settings differ.
+    #[serde(default)]
+    pub expected_target: Option<crate::mesh_manage::desired::RadioTarget>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -448,11 +452,18 @@ pub async fn fix(
     if !body.confirmed {
         return AppError::Validation("Explicit confirmation is required.".into()).into_response();
     }
+    let Some(expected) = body.expected_target.as_ref() else {
+        return AppError::Validation(
+            "expected_target (the radio target shown in the dialog) is required.".into(),
+        )
+        .into_response();
+    };
     match actions::start_fix(
         &state.db,
         &state.mesh_manager,
         &body.node.to_string(),
         body.observed_at,
+        expected,
     )
     .await
     {

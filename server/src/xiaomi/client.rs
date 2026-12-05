@@ -431,6 +431,12 @@ impl XiaomiClient {
             .map(|tok| tok.token.clone())
     }
 
+    /// Whether a fresh token is cached, so the next authenticated call needs
+    /// no login.
+    pub async fn has_fresh_session(&self) -> bool {
+        self.cached_stok().await.is_some()
+    }
+
     /// Get a valid stok token, logging in if necessary.
     ///
     /// Concurrent callers that find no valid token wait for a single login

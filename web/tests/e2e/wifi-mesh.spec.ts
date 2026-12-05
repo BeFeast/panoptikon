@@ -58,14 +58,46 @@ class MeshMock {
   confirmed = false;
   fixPosts = 0;
   rebootPosts = 0;
+  /** Body of the last Fix request. */
+  fixBody: Json | null = null;
+  /** The automatic restore fails (node unreachable): the change stays pending. */
+  restoreFails = false;
+  /** The desired settings changed since the dialog opened: Fix answers 409. */
+  fixConflict = false;
 
   private pending(): boolean {
-    return this.change !== null && !this.confirmed && Date.now() < this.deadline;
+    if (this.change === null || this.confirmed || this.change.status !== "pending") return false;
+    return Date.now() < this.deadline || this.change.restore_state === "restore_failed";
   }
 
   /** After the deadline the restore puts the previous radio back. */
   private settle() {
-    if (this.change && !this.confirmed && Date.now() >= this.deadline && this.change.status === "pending") {
+    if (
+      this.restoreFails &&
+      this.change &&
+      !this.confirmed &&
+      Date.now() >= this.deadline &&
+      this.change.status === "pending" &&
+      this.change.restore_state !== "restore_failed"
+    ) {
+      const error = "reading radio state: connection refused";
+      this.change = {
+        ...this.change,
+        restore_state: "restore_failed",
+        restore_error: error,
+        restore_attempts: 1,
+        next_restore_at: new Date(Date.now() + 60_000).toISOString(),
+        result: `restore failed (attempt 1): ${error}.`,
+        steps: [
+          ...(this.change.steps as Json[]).map((s) =>
+            s.key === "confirm" ? { ...s, state: "skipped", label: "Not confirmed in time" } : s,
+          ),
+          { key: "rollback", label: "Roll back failed, retrying", state: "failed", detail: error },
+        ],
+      };
+      return;
+    }
+    if (!this.restoreFails && this.change && !this.confirmed && Date.now() >= this.deadline && this.change.status === "pending") {
       this.change = {
         ...this.change,
         status: "rolled_back",
@@ -86,7 +118,7 @@ class MeshMock {
 
   state(): Json {
     this.settle();
-    const pending: Json | null = this.pending() ? { ...(this.change as Json), remaining_ms: this.deadline - Date.now() } : null;
+    const pending: Json | null = this.pending() ? { ...(this.change as Json), remaining_ms: Math.max(0, this.deadline - Date.now()) } : null;
     const budget = { used: 60 - this.budgetLeft, limit: 60, remaining: this.budgetLeft, refused: 0, hourly_used: 1, hourly_limit: 2 };
     const refusal = pending ? { allowed: false, code: "change_pending", reason: `A change is waiting for Confirm (${pending.title}).`, cooldown_until: null } : ALLOWED;
     return {
@@ -170,6 +202,18 @@ class MeshMock {
     await page.route("**/api/v1/mesh/manage/latency*", (r) => r.fulfill(json({ hours: 24, nodes: {} })));
     await page.route("**/api/v1/mesh/manage/fix", (r) => {
       this.fixPosts += 1;
+      this.fixBody = r.request().postDataJSON() as Json;
+      if (this.fixConflict) {
+        return r.fulfill(
+          json(
+            {
+              code: "desired_changed",
+              message: "The desired radio settings changed since this dialog was opened. Reopen it to see what would be written.",
+            },
+            409,
+          ),
+        );
+      }
       this.openWindow();
       return r.fulfill(json({ action_ids: [7], message: `Fix started for ${DRIFTED}.` }, 202));
     });
@@ -196,16 +240,22 @@ class MeshMock {
       const path = url.pathname;
       const now = new Date().toISOString();
       if (path.endsWith("/changes/pending")) {
-        const pending = this.pending() ? { ...(this.change as Json), remaining_ms: this.deadline - Date.now(), server_time: now } : null;
+        const pending = this.pending()
+          ? { ...(this.change as Json), remaining_ms: Math.max(0, this.deadline - Date.now()), server_time: now }
+          : null;
         return r.fulfill(json({ change: pending, server_time: now }));
       }
       if (path.endsWith("/confirm") && this.change) {
         this.confirmed = true;
+        const afterFailedRestore = this.change.restore_state === "restore_failed";
         this.change = {
           ...this.change,
           status: "confirmed",
           resolved_by: "operator",
-          result: "confirmed by operator",
+          restore_state: null,
+          result: afterFailedRestore
+            ? "confirmed by operator after the automatic restore failed: the node keeps its current settings"
+            : "confirmed by operator",
           remaining_ms: null,
           steps: (this.change.steps as Json[]).map((s) => (s.key === "confirm" ? { ...s, state: "ok", label: "Confirmed" } : s)),
         };
@@ -271,6 +321,8 @@ test.describe("Wi-Fi mesh pages", () => {
     await submit.click();
     await expect(dialog).toBeHidden();
     expect(mock.fixPosts).toBe(1);
+    // The dialog sends the target it showed; the server refuses a changed one.
+    expect(mock.fixBody?.expected_target).toEqual(TARGET);
 
     const banner = page.getByTestId("change-banner");
     await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 15_000 });
@@ -313,6 +365,53 @@ test.describe("Wi-Fi mesh pages", () => {
     await page.goto("/wifi/topology/");
     await expect(page.getByTestId("topo-node")).toHaveCount(4);
     await shot(page, info, "wifi-mesh-topology-light");
+  });
+
+  test("a failed restore stays pending as restore failed until Confirm keeps the radio", async ({ page }, info) => {
+    test.setTimeout(60_000);
+    const mock = new MeshMock();
+    mock.restoreFails = true;
+    await mock.install(page);
+    await login(page);
+    await page.goto(`/wifi/node/?ip=${DRIFTED}&tab=radio`);
+    const dialog = await openFixDialog(page);
+    await dialog.getByTestId("mesh-confirm-input").fill(DRIFTED);
+    await dialog.getByTestId("mesh-action-submit").click();
+    await expect(dialog).toBeHidden();
+
+    const banner = page.getByTestId("change-banner");
+    await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 15_000 });
+    // The deadline passes, the restore fails: still pending, visibly failed.
+    await expect(banner).toHaveAttribute("data-restore", "failed", { timeout: 20_000 });
+    await expect(banner).toHaveAttribute("data-state", "pending");
+    await expect(banner.getByTestId("change-status")).toHaveText("restore failed, retrying");
+    await expect(banner.getByTestId("change-restore-failed")).toContainText("Automatic restore failed: reading radio state: connection refused");
+    await expect(banner.locator('[data-step="rollback"]')).toHaveAttribute("data-state", "failed");
+    await shot(page, info, "wifi-mesh-restore-failed-dark");
+
+    const confirm = banner.getByRole("button", { name: "Confirm" });
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await expect(banner).toHaveAttribute("data-state", "confirmed", { timeout: 15_000 });
+    await expect(banner.getByTestId("change-result")).toContainText("after the automatic restore failed");
+    await expect(page.locator('[data-testid="radio-table"] tr[data-field="band5_bandwidth"]')).toContainText("160 MHz");
+  });
+
+  test("Fix is refused with a conflict when the desired settings changed", async ({ page }, info) => {
+    const mock = new MeshMock();
+    mock.fixConflict = true;
+    await mock.install(page);
+    await login(page);
+    await page.goto(`/wifi/node/?ip=${DRIFTED}&tab=radio`);
+    const dialog = await openFixDialog(page);
+    await dialog.getByTestId("mesh-confirm-input").fill(DRIFTED);
+    await dialog.getByTestId("mesh-action-submit").click();
+    await expect(dialog.getByTestId("mesh-action-error")).toContainText("desired radio settings changed since this dialog was opened");
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId("change-banner")).toHaveCount(0);
+    expect(mock.fixPosts).toBe(1);
+    expect(mock.fixBody?.expected_target).toEqual(TARGET);
+    await shot(page, info, "wifi-mesh-fix-conflict-dark");
   });
 
   test("an exhausted login budget blocks Fix and Reboot", async ({ page }, info) => {

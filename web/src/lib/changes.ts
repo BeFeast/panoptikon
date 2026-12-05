@@ -58,6 +58,23 @@ export interface Change {
   /** Milliseconds to the deadline when the server answered (pending only). */
   remaining_ms: number | null;
   server_time: string;
+  /** `restore_failed` while a failed automatic restore waits for its retry. */
+  restore_state?: "restore_failed" | null;
+  /** Why the last restore attempt failed. */
+  restore_error?: string | null;
+  restore_attempts?: number;
+  /** When the server retries the restore. */
+  next_restore_at?: string | null;
+}
+
+/** The automatic restore failed and is retried; the change stays pending. */
+export function restoreFailed(c: Pick<Change, "status" | "restore_state"> | null | undefined): boolean {
+  return c?.status === "pending" && c.restore_state === "restore_failed";
+}
+
+/** A step other than "awaiting confirm" is still running (Confirm waits). */
+export function stillApplying(c: Pick<Change, "steps"> | null | undefined): boolean {
+  return !!c?.steps.some((s) => s.state === "active" && s.key !== "confirm");
 }
 
 export interface PendingResponse {
@@ -222,9 +239,12 @@ export function formatFieldValue(v: unknown): string {
   return JSON.stringify(v);
 }
 
-export function statusLabel(c: Pick<Change, "status" | "resolved_by"> & { deadline?: string | null; module?: string }): string {
+export function statusLabel(
+  c: Pick<Change, "status" | "resolved_by"> & { deadline?: string | null; module?: string; restore_state?: string | null },
+): string {
   switch (c.status) {
     case "pending":
+      if (c.restore_state === "restore_failed") return "restore failed, retrying";
       // A Gateway change without a decision window is still validating,
       // applying, restoring or running a direct command.
       return c.module === "gateway" && !c.deadline ? "in progress" : "applied, awaiting confirm";

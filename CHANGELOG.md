@@ -28,7 +28,14 @@
   5-minute confirm window in the shared change workflow: without Confirm the
   node's previous radio settings are written back by the server, also after a
   page close or a restart. Fix and Reboot are blocked while any change is
-  pending and when the node's login budget is too low.
+  pending and when the node's login budget is too low. The pending change and
+  its restore snapshot are written before the first router write; a restore
+  that fails stays pending as `restore_failed` and is retried (inside the
+  quiet window too) until it succeeds or an operator confirms. Fix, Reboot and
+  restore check the node's live MAC (the primary included), a Fix is refused
+  with 409 when the desired settings changed since the dialog opened, and
+  Confirm / Roll back of any change need the operator or admin role
+  (migration 040).
 - **User administration is admin-only** — creating, changing or deleting
   users now needs the `admin` role; before, any signed-in account could change
   roles, including its own.
