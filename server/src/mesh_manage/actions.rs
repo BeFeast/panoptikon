@@ -280,7 +280,8 @@ impl Verified {
     }
 
     fn current(&self) -> bool {
-        self.client.session_generation() == self.generation.load(std::sync::atomic::Ordering::SeqCst)
+        self.client.session_generation()
+            == self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn mark(&self) {
@@ -291,9 +292,7 @@ impl Verified {
     }
 
     fn refusal() -> DispatchRefused {
-        DispatchRefused(
-            "the router session was renewed after the node identity check".into(),
-        )
+        DispatchRefused("the router session was renewed after the node identity check".into())
     }
 }
 
@@ -682,7 +681,8 @@ async fn fresh_credentials(
         .wifi_radios()
         .await
         .map_err(|e| format!("reading {band} before the write: {e:#}; not sent"))?;
-    let i = iface(&ifaces, ifname).ok_or_else(|| format!("{band} interface not found; not sent"))?;
+    let i =
+        iface(&ifaces, ifname).ok_or_else(|| format!("{band} interface not found; not sent"))?;
     credentials(i, band)
 }
 
@@ -945,14 +945,14 @@ async fn fix_node(
         .into_iter()
         .map(|p| {
             p.map(|rp| BandPlan {
-                    label: rp.after.label(),
-                    previous: rp.previous,
-                    wifi_index: rp.after.wifi_index,
-                    on: rp.after.on,
-                    channel: rp.after.channel,
-                    bandwidth: rp.after.bandwidth,
-                    txpwr: rp.after.txpwr,
-                })
+                label: rp.after.label(),
+                previous: rp.previous,
+                wifi_index: rp.after.wifi_index,
+                on: rp.after.on,
+                channel: rp.after.channel,
+                bandwidth: rp.after.bandwidth,
+                txpwr: rp.after.txpwr,
+            })
         })
         .collect();
 
@@ -998,14 +998,13 @@ async fn fix_node(
         }
         // SSID, password and encryption from a read made right before the
         // POST: the band is sent back with exactly what it has now.
-        let (ssid, password, encryption) =
-            match fresh_credentials(client, plan.wifi_index).await {
-                Ok(c) => c,
-                Err(e) => {
-                    errors.push(e);
-                    break;
-                }
-            };
+        let (ssid, password, encryption) = match fresh_credentials(client, plan.wifi_index).await {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(e);
+                break;
+            }
+        };
         // That read (or anything before it) may have logged in again: the
         // write leaves only on a session the node's MAC was checked on.
         if let Err(e) = ensure_verified(
@@ -1560,8 +1559,7 @@ async fn restore_node(
             tokio::time::sleep(timing.fix_band_gap).await;
         }
         // Credentials from a read right before the POST, never stored.
-        let (ssid, password, encryption) = match fresh_credentials(&client, band.wifi_index).await
-        {
+        let (ssid, password, encryption) = match fresh_credentials(&client, band.wifi_index).await {
             Ok(c) => c,
             Err(e) => {
                 errors.push(e);
@@ -4258,10 +4256,12 @@ mod tests {
     }
 
     async fn reservations(db: &SqlitePool) -> Vec<(String, String)> {
-        sqlx::query_as("SELECT change_id, node_ip FROM mesh_restore_reservations ORDER BY change_id")
-            .fetch_all(db)
-            .await
-            .unwrap()
+        sqlx::query_as(
+            "SELECT change_id, node_ip FROM mesh_restore_reservations ORDER BY change_id",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
     }
 
     /// r6 A: the reservation belongs to its change: written with it, kept
@@ -4439,7 +4439,10 @@ mod tests {
         assert_eq!(out.status, changes::STATUS_FAILED, "{}", out.result);
         let stored = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
         assert_eq!(stored.status, changes::STATUS_FAILED);
-        assert_eq!(stored.resolved_by.as_deref(), Some(changes::BY_APPLY_FAILED));
+        assert_eq!(
+            stored.resolved_by.as_deref(),
+            Some(changes::BY_APPLY_FAILED)
+        );
         assert!(m.sat_b.set_wifi_calls().is_empty());
     }
 
@@ -4450,7 +4453,10 @@ mod tests {
         let m = mesh(true).await;
         m.sat_b.set_radio("wl0", "bandwidth", "80");
         let snap = poll(&m).await;
-        let target = MeshConfig::load(&m.db).await.desired.radio_for(&m.sat_b.addr);
+        let target = MeshConfig::load(&m.db)
+            .await
+            .desired
+            .radio_for(&m.sat_b.addr);
         assert!(matches!(
             super::start_fix(
                 &m.db,

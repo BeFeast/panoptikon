@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Info, Loader2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -58,31 +58,32 @@ export function MeshActionDialog({
   const [sending, setSending] = useState(false);
   // The node (MAC), the plan and the poll the confirmation is for. A refresh
   // that shows another device or another plan resets the confirmation.
-  const [pin, setPin] = useState<{ mac: string | null; plan: string; polledAt: string | null } | null>(null);
+  const pin = useRef<{ mac: string | null; plan: string; polledAt: string | null } | null>(null);
   const [nodeChanged, setNodeChanged] = useState(false);
   const change = useOptionalChange();
 
-  // A dialog closed from outside starts fresh next time.
-  if (!open && (pin || nodeChanged)) {
-    setPin(null);
-    setNodeChanged(false);
-  }
+  const seenMac = node?.mac ?? null;
+  const seenPlan = kind === "fix" ? JSON.stringify(node?.fix_plan ?? []) : "";
+  const seenPoll = state?.polled_at ?? null;
+  useEffect(() => {
+    if (!open || !node) {
+      // A closed dialog starts fresh next time.
+      pin.current = null;
+      setNodeChanged(false);
+      return;
+    }
+    const seen = { mac: seenMac, plan: seenPlan, polledAt: seenPoll };
+    const prev = pin.current;
+    if (prev && (prev.mac !== seen.mac || prev.plan !== seen.plan)) {
+      // Another device or another plan: the confirmation does not carry over.
+      setTyped("");
+      setNodeChanged(true);
+    }
+    // Same device and plan: the confirmation carries over to the new poll.
+    pin.current = seen;
+  }, [open, node, seenMac, seenPlan, seenPoll]);
+
   if (!node || !state) return null;
-  const seen = {
-    mac: node.mac,
-    plan: kind === "fix" ? JSON.stringify(node.fix_plan ?? []) : "",
-    polledAt: state.polled_at,
-  };
-  if (open && !pin) {
-    setPin(seen);
-  } else if (open && pin && (pin.mac !== seen.mac || pin.plan !== seen.plan)) {
-    setPin(seen);
-    setTyped("");
-    setNodeChanged(true);
-  } else if (open && pin && pin.polledAt !== seen.polledAt) {
-    // Same device, same plan: the confirmation carries over to the new poll.
-    setPin(seen);
-  }
   const title = nodeTitle(node, labels);
   const word = confirmWord(node, labels);
   const need = kind === "fix" ? state.fix_logins_needed ?? 2 : state.reboot_logins_needed ?? 6;
@@ -96,22 +97,23 @@ export function MeshActionDialog({
     if (!o) {
       setTyped("");
       setError(null);
-      setPin(null);
+      pin.current = null;
       setNodeChanged(false);
     }
     onOpenChange(o);
   };
 
   const run = async () => {
-    const polledAt = pin?.polledAt;
-    if (!matches || blocked || !polledAt || !pin) return;
+    const shown = pin.current;
+    const polledAt = shown?.polledAt;
+    if (!matches || blocked || !polledAt || !shown) return;
     setSending(true);
     setError(null);
     try {
       const res =
         kind === "fix"
-          ? await fixMeshDrift(node.ip, polledAt, node.target, node.fix_plan ?? [], pin.mac)
-          : await rebootMeshNode(node.ip, polledAt, pin.mac);
+          ? await fixMeshDrift(node.ip, polledAt, node.target, node.fix_plan ?? [], shown.mac)
+          : await rebootMeshNode(node.ip, polledAt, shown.mac);
       toast.success(res.message);
       onStarted?.(res.message);
       close(false);

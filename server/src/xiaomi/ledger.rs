@@ -289,7 +289,8 @@ impl LoginLedger {
         // restore itself.
         // The login and the use of a restore reservation are one transaction.
         let change = restore_change();
-        let own = "(SELECT COUNT(*) FROM mesh_restore_reservations WHERE change_id = ? AND node_ip = ?)";
+        let own =
+            "(SELECT COUNT(*) FROM mesh_restore_reservations WHERE change_id = ? AND node_ip = ?)";
         let attempt = async {
             let mut tx = db.begin().await?;
             let res = sqlx::query(&format!(
@@ -319,11 +320,13 @@ impl LoginLedger {
             .await?;
             if res.rows_affected() == 1 && !change.is_empty() {
                 // Consumed by this login: only the restore of `change` uses it.
-                sqlx::query("DELETE FROM mesh_restore_reservations WHERE change_id = ? AND node_ip = ?")
-                    .bind(&change)
-                    .bind(node)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "DELETE FROM mesh_restore_reservations WHERE change_id = ? AND node_ip = ?",
+                )
+                .bind(&change)
+                .bind(node)
+                .execute(&mut *tx)
+                .await?;
             }
             tx.commit().await?;
             Ok::<_, sqlx::Error>(res)
@@ -607,7 +610,10 @@ pub async fn drop_orphan_reservations(db: &SqlitePool) {
     .await;
     match res {
         Ok(r) if r.rows_affected() > 0 => {
-            tracing::info!(count = r.rows_affected(), "dropped orphan restore login reservations")
+            tracing::info!(
+                count = r.rows_affected(),
+                "dropped orphan restore login reservations"
+            )
         }
         Ok(_) => {}
         Err(e) => tracing::warn!("orphan restore reservations not checked: {e}"),
@@ -753,4 +759,3 @@ mod tests {
         cleanup(&path);
     }
 }
-
