@@ -887,16 +887,7 @@ fn run_actions_until(root: &Path, actions: &[Vec<String>], deadline: Option<f64>
             None => (false, a[0].clone()),
         };
         let line = format!("{prog} {}", a[1..].join(" "));
-        let timeout = match deadline {
-            Some(deadline) => {
-                let remaining = deadline - uptime();
-                if remaining <= 0.0 {
-                    bail!("the confirmation deadline expired during apply");
-                }
-                Duration::from_secs_f64(remaining).min(ACTION_TIMEOUT)
-            }
-            None => ACTION_TIMEOUT,
-        };
+        let timeout = action_timeout(deadline, uptime())?;
         let ok = if !is_live(root) {
             eprintln!("apply: (root {}) would run: {line}", root.display());
             !root.join(".panoptikon-gw-fail-actions").exists()
@@ -924,10 +915,29 @@ fn run_actions_until(root: &Path, actions: &[Vec<String>], deadline: Option<f64>
     Ok(())
 }
 
+/// Least time left before the confirm deadline for starting another action.
+/// With less, the action would be killed almost at once (GNU `timeout` with a
+/// sub-second limit), so the apply stops and the rollback path takes over.
+const MIN_ACTION_WINDOW: f64 = 1.0;
+
+/// Time limit of the next action: [`ACTION_TIMEOUT`], cut to what is left
+/// before `deadline` (uptime seconds). Refuses to start one with less than
+/// [`MIN_ACTION_WINDOW`] left.
+fn action_timeout(deadline: Option<f64>, now: f64) -> Result<Duration> {
+    let Some(deadline) = deadline else {
+        return Ok(ACTION_TIMEOUT);
+    };
+    let remaining = deadline - now;
+    if remaining.is_nan() || remaining < MIN_ACTION_WINDOW {
+        bail!("the confirmation deadline expired during apply");
+    }
+    Ok(Duration::from_secs_f64(remaining).min(ACTION_TIMEOUT))
+}
+
 /// GNU timeout limits the command and its process group, including shell
 /// children. Keep stdout reserved for the helper's JSON response.
 fn action_status(prog: &str, args: &[String], timeout: Duration) -> std::io::Result<ExitStatus> {
-    let seconds = format!("{:.3}s", timeout.as_secs_f64().max(0.001));
+    let seconds = format!("{:.3}s", timeout.as_secs_f64().max(MIN_ACTION_WINDOW));
     Command::new("timeout")
         .args(["--kill-after=2s", "--", &seconds, prog])
         .args(args)
@@ -1678,6 +1688,27 @@ pub fn boot(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_need_a_second_before_the_deadline() {
+        assert_eq!(action_timeout(None, 5.0).unwrap(), ACTION_TIMEOUT);
+        assert_eq!(action_timeout(Some(1000.0), 5.0).unwrap(), ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(Some(15.0), 5.0).unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            action_timeout(Some(6.0), 5.0).unwrap(),
+            Duration::from_secs(1)
+        );
+        for left in [0.999, 0.5, 0.001, 0.0, -3.0] {
+            assert!(
+                action_timeout(Some(5.0 + left), 5.0).is_err(),
+                "{left} s before the deadline must not start an action"
+            );
+        }
+        assert!(action_timeout(Some(f64::NAN), 5.0).is_err());
+    }
 
     #[test]
     fn slow_apply_action_is_terminated() {

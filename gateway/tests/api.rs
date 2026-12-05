@@ -101,7 +101,7 @@ async fn start(root: &Path, tls_dir: &Path) -> Server {
     let addr: SocketAddr = listener.local_addr().unwrap();
     let st = AppState::new(
         root.to_path_buf(),
-        Priv::InProcess(root.to_path_buf()),
+        Priv::in_process(root.to_path_buf()),
         [CN.to_string()].into_iter().collect(),
     );
     let cfg = api::tls::server_config(tls_dir).unwrap();
@@ -950,4 +950,191 @@ async fn exports_created_before_the_api_group_are_reshared() {
     let c = client(&pki.server, Some(&pki.client));
     assert_eq!(export_ids(&c, &s, 0, 10).await, vec![generation]);
     assert_eq!(std::fs::metadata(&export).unwrap().mode() & 0o777, 0o640);
+}
+
+async fn status_of(c: &reqwest::Client, server: &Server) -> Value {
+    let (code, v) = json_of(
+        c.get(format!("{}/status", server.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    v
+}
+
+/// #960: many parallel reads share the bounded helper connections; none is
+/// refused, and the change history stays paginated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reads_share_the_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let first = submit_configuration(&c, &s, "concurrent-reads-change-1").await;
+    let (http, _) = decision(
+        &c,
+        &s,
+        first["id"].as_str().unwrap(),
+        "confirm",
+        "concurrent-reads-confirm-1",
+    )
+    .await;
+    assert_eq!(http, 200);
+    let second = submit_configuration(&c, &s, "concurrent-reads-change-2").await;
+
+    let paths = [
+        "status",
+        "exports?after_generation=0",
+        "changes?limit=1",
+        "generations?limit=2",
+        "dns/hosts",
+        "audit?lines=5",
+    ];
+    let reads: Vec<_> = (0..48)
+        .map(|i| {
+            let c = c.clone();
+            let url = format!("{}/{}", s.base, paths[i % paths.len()]);
+            tokio::spawn(async move {
+                let r = c.get(&url).send().await.unwrap();
+                (url, r.status().as_u16(), r.text().await.unwrap())
+            })
+        })
+        .collect();
+    for read in reads {
+        let (url, code, body) = read.await.unwrap();
+        assert_eq!(code, 200, "{url}: {body}");
+        if url.ends_with("changes?limit=1") {
+            let page: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["changes"].as_array().unwrap().len(), 1);
+            assert_eq!(page["changes"][0]["id"], second["id"]);
+            assert_eq!(page["pending_change_id"], second["id"]);
+        }
+    }
+}
+
+/// #960: `GET /status` reuses a live observation for a short time, but
+/// never across a change of the applied generation, and the reused answer
+/// keeps its own `checked_at`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reuses_observations_only_for_the_same_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+
+    let before = status_of(&c, &s).await;
+    let old = before["applied"]["generation"].as_u64().unwrap();
+    assert_eq!(before["observed"]["generation"], old);
+    let change = submit_configuration(&c, &s, "status-cache-change-01").await;
+    let n = change["generation"].as_u64().unwrap();
+    assert_ne!(n, old);
+    // The applied generation changed: a fresh observation, at once.
+    let after = status_of(&c, &s).await;
+    assert_eq!(after["applied"]["generation"], n);
+    assert_eq!(after["observed"]["generation"], n, "{after}");
+
+    // Drift appears after the cached observation was taken.
+    let primed_at = std::time::Instant::now();
+    let primed = status_of(&c, &s).await;
+    assert!(primed["observed"]["drift"].as_array().unwrap().is_empty());
+    let link = root.join("etc/dnsmasq.d/panoptikon-dhcp.conf");
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "# edited by hand\n").unwrap();
+    let reused = status_of(&c, &s).await;
+    if primed_at.elapsed() < api::OBSERVATION_TTL {
+        assert_eq!(reused["observed"], primed["observed"]);
+    }
+    tokio::time::sleep(api::OBSERVATION_TTL + Duration::from_millis(100)).await;
+    let fresh = status_of(&c, &s).await;
+    let drift = fresh["observed"]["drift"].as_array().unwrap();
+    assert!(drift.iter().any(|d| d["code"] == "managed_link"), "{fresh}");
+    assert_eq!(fresh["observed"]["matches_applied"], false);
+    assert_eq!(fresh["observed"]["generation"], n);
+}
+
+/// #960: expired receipts are pruned on the next write; replays inside the
+/// window, change records and the confirmed export queue survive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_receipts_are_pruned_without_losing_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let old = Store::new(&root).current_generation().unwrap();
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+
+    let first = submit_configuration(&c, &s, "prune-test-change-0001").await;
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let first_gen = first["generation"].as_u64().unwrap();
+    let (http, _) = decision(&c, &s, &first_id, "confirm", "prune-test-confirm-001").await;
+    assert_eq!(http, 200);
+    let receipts = root.join(store::STORE_REL).join("receipts");
+    let expired: Vec<PathBuf> = std::fs::read_dir(&receipts)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(expired.len(), 2, "submit and confirm receipts");
+    let past = std::time::SystemTime::now()
+        - Duration::from_secs(panoptikon_gw::changes::IDEMPOTENCY_RETENTION_SECS + 60);
+    for path in &expired {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+
+    let second = submit_configuration(&c, &s, "prune-test-change-0002").await;
+    for path in &expired {
+        assert!(!path.exists(), "{} survived", path.display());
+    }
+    // The open change keeps its receipt and replays as before.
+    let (code, replay) = decision(
+        &c,
+        &s,
+        second["id"].as_str().unwrap(),
+        "confirm",
+        "prune-test-confirm-002",
+    )
+    .await;
+    assert_eq!(code, 200, "{replay}");
+    let (code, again) = decision(
+        &c,
+        &s,
+        second["id"].as_str().unwrap(),
+        "confirm",
+        "prune-test-confirm-002",
+    )
+    .await;
+    assert_eq!((code, &again), (200, &replay));
+    // History is kept (far below the retained count).
+    let (code, record) = json_of(
+        c.get(format!("{}/changes/{first_id}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200, "{record}");
+    assert_eq!(record["status"], "confirmed");
+    let newest = second["generation"].as_u64().unwrap();
+    assert_eq!(
+        export_ids(&c, &s, 0, 10).await,
+        vec![old, first_gen, newest]
+    );
 }

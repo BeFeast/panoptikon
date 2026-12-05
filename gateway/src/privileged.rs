@@ -27,6 +27,18 @@ use crate::store::{Caller, Decision, SResult, Store, StoreError};
 /// Largest request accepted on the socket.
 pub const MAX_REQUEST: u64 = 8 * 1024 * 1024;
 
+/// Helper connections systemd accepts at once (`MaxConnections=` of
+/// `panoptikon-gw-priv.socket`). systemd closes any connection above this
+/// limit right away, and it counts a connection until its helper instance
+/// has exited, which can be shortly after the client read the answer. The
+/// API therefore runs at most [`API_CONCURRENCY`] calls at once and queues
+/// the rest ([`crate::api::Priv`]); the difference is headroom for
+/// instances that are still exiting.
+pub const MAX_CONNECTIONS: usize = 16;
+
+/// Helper calls the API runs at once.
+pub const API_CONCURRENCY: usize = MAX_CONNECTIONS / 2;
+
 /// Services the API may restart. nftables is left out on purpose: the
 /// ruleset changes only through an apply with rollback.
 pub const RESTARTABLE: &[&str] = &[

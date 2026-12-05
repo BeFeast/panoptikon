@@ -146,7 +146,7 @@
     {
       "path": "etc/systemd/system/panoptikon-gw-priv.socket",
       "mode": "0644",
-      "sha256": "ad0859ba7a0f704c44827e1820f0247eb487175ca1752f24f2e85ee29f329202"
+      "sha256": "e6758b6a27499a22ceb072fb59546ab517c476d53615057a393dd6eec463c5f7"
     },
     {
       "path": "etc/systemd/system/panoptikon-gw-priv@.service",

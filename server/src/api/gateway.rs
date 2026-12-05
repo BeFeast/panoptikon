@@ -309,7 +309,12 @@ pub async fn proxy(
         }
     };
     // Older browsers may send neither Origin nor Fetch Metadata for a
-    // form POST. Require the JSON media type when those signals are absent.
+    // form POST. Require the JSON media type when those signals are absent:
+    // a cross-site form cannot send `application/json` without a CORS
+    // preflight. Originless Controller clients (scripts, CLI) therefore send
+    // `Content-Type: application/json` on every write, including decisions
+    // without a body (gateway/api/openapi.yaml). Browser requests with
+    // Origin or Fetch Metadata are checked by the auth middleware instead.
     if needs_write_role(&method)
         && !headers.contains_key(header::ORIGIN)
         && !headers.contains_key("sec-fetch-site")
@@ -848,6 +853,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 415, "originless form writes must be refused");
+
+        // Originless writes: only the JSON media type passes, with or
+        // without parameters and with or without a body (#960).
+        let confirm = || {
+            http.post(format!("{base}/api/v1/gateway/changes/chg-test/confirm"))
+                .header("cookie", cookie("admin-tok"))
+                .header("Idempotency-Key", "gateway-originless-test")
+        };
+        for (content_type, why) in [
+            (None, "no media type"),
+            (Some("application/x-www-form-urlencoded"), "HTML form"),
+            (Some("multipart/form-data; boundary=x"), "multipart form"),
+            (Some("application/jsonx"), "lookalike media type"),
+        ] {
+            let mut request = confirm();
+            if let Some(content_type) = content_type {
+                request = request.header("content-type", content_type);
+            }
+            let r = request.send().await.unwrap();
+            assert_eq!(r.status(), 415, "{why}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["code"], "json_required", "{why}");
+        }
+        for content_type in ["application/json", "Application/JSON; charset=utf-8"] {
+            let r = confirm()
+                .header("content-type", content_type)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 409, "{content_type} reaches the gateway");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["code"], "transaction_decided");
+        }
+        // A same-origin browser write carries Fetch Metadata instead.
+        let r = confirm()
+            .header("origin", &base)
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409, "same-origin browser decision");
 
         let r = http
             .post(format!("{base}/api/v1/gateway/changes"))

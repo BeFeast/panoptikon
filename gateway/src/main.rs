@@ -589,12 +589,12 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 {
                     bail!("serve address or allowed client names differ from the active LAN management settings");
                 }
-                api::Priv::Socket(priv_socket)
+                api::Priv::socket(priv_socket)
             } else {
                 if !listen.ip().is_loopback() {
                     bail!("a scratch root may only serve on loopback");
                 }
-                api::Priv::InProcess(root.clone())
+                api::Priv::in_process(root.clone())
             };
             let cfg = api::tls::server_config(&tls_dir)?;
             let rt = tokio::runtime::Builder::new_multi_thread()

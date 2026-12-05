@@ -10,7 +10,7 @@ SocketGroup=panoptikon-gw-api
 SocketMode=0660
 DirectoryMode=0755
 Accept=yes
-MaxConnections=8
+MaxConnections=16
 
 [Install]
 WantedBy=sockets.target

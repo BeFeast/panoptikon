@@ -5,9 +5,9 @@
 //! live data itself and sends every privileged operation to the root
 //! helper ([`crate::privileged`]) over a Unix socket.
 
-pub mod edit;
 pub mod live;
 pub mod tls;
+pub mod views;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -148,19 +148,134 @@ fn parse<T: DeserializeOwned>(b: &Bytes) -> ApiResult<T> {
 
 // ---------------------------------------------------------------- helper client
 
-/// How the server reaches the privileged helper.
+/// Where the privileged helper runs.
 #[derive(Clone, Debug)]
-pub enum Priv {
+pub enum PrivTarget {
     /// The systemd socket of `panoptikon-gw _priv` (production).
     Socket(PathBuf),
     /// Call the helper code in-process against a scratch root (tests).
     InProcess(PathBuf),
 }
 
+/// Most helper calls that may wait for a free helper connection. Beyond
+/// this the API answers 503 `unavailable` (retryable) instead of queueing.
+/// The TLS layer admits at most [`tls::MAX_CONNECTIONS`] HTTP connections,
+/// so this only bites when detached submits and audit writes pile up.
+pub const MAX_QUEUED_HELPER_CALLS: usize = tls::MAX_CONNECTIONS;
+
+/// How long a helper call waits for a free connection before 503.
+pub const HELPER_QUEUE_WAIT: Duration = Duration::from_secs(30);
+
+/// Bounded admission to the helper: at most `slots` calls run at once
+/// (below the socket's `MaxConnections=`); at most `max_queued` more wait,
+/// each for at most `wait`.
+#[derive(Debug)]
+pub struct HelperSlots {
+    running: tokio::sync::Semaphore,
+    queued: std::sync::atomic::AtomicUsize,
+    max_queued: usize,
+    wait: Duration,
+}
+
+/// A running helper call; frees its slot when dropped.
+pub struct HelperPermit<'a>(#[allow(dead_code)] tokio::sync::SemaphorePermit<'a>);
+
+impl HelperSlots {
+    pub fn new(slots: usize, max_queued: usize, wait: Duration) -> Self {
+        HelperSlots {
+            running: tokio::sync::Semaphore::new(slots),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            max_queued,
+            wait,
+        }
+    }
+
+    /// Calls waiting for a slot right now.
+    pub fn queued(&self) -> usize {
+        self.queued.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub async fn admit(&self) -> Result<HelperPermit<'_>, StoreError> {
+        use std::sync::atomic::Ordering;
+        if let Ok(permit) = self.running.try_acquire() {
+            return Ok(HelperPermit(permit));
+        }
+        let busy = || {
+            StoreError::new(
+                503,
+                "unavailable",
+                "The gateway is busy with other requests; retry shortly.",
+            )
+        };
+        if self
+            .queued
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.max_queued).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(busy());
+        }
+        struct Leave<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _leave = Leave(&self.queued);
+        match tokio::time::timeout(self.wait, self.running.acquire()).await {
+            Ok(Ok(permit)) => Ok(HelperPermit(permit)),
+            _ => Err(busy()),
+        }
+    }
+}
+
+/// How the server reaches the privileged helper. Clones share one
+/// [`HelperSlots`], so the whole process stays within the socket's limit.
+#[derive(Clone, Debug)]
+pub struct Priv {
+    target: PrivTarget,
+    slots: Arc<HelperSlots>,
+}
+
 impl Priv {
+    pub fn new(target: PrivTarget, slots: HelperSlots) -> Self {
+        Priv {
+            target,
+            slots: Arc::new(slots),
+        }
+    }
+
+    fn with_default_slots(target: PrivTarget) -> Self {
+        Self::new(
+            target,
+            HelperSlots::new(
+                privileged::API_CONCURRENCY,
+                MAX_QUEUED_HELPER_CALLS,
+                HELPER_QUEUE_WAIT,
+            ),
+        )
+    }
+
+    /// The systemd socket of `panoptikon-gw _priv` (production).
+    pub fn socket(path: PathBuf) -> Self {
+        Self::with_default_slots(PrivTarget::Socket(path))
+    }
+
+    /// The helper code in-process against a scratch root (tests). Bounded
+    /// like the socket so tests exercise the same admission.
+    pub fn in_process(root: PathBuf) -> Self {
+        Self::with_default_slots(PrivTarget::InProcess(root))
+    }
+
+    pub fn slots(&self) -> &HelperSlots {
+        &self.slots
+    }
+
     pub async fn call(&self, req: Request) -> Result<Value, StoreError> {
-        let resp: privileged::Response = match self {
-            Priv::Socket(path) => {
+        let _permit = self.slots.admit().await?;
+        let resp: privileged::Response = match &self.target {
+            PrivTarget::Socket(path) => {
                 let fail = |e: std::io::Error| {
                     StoreError::new(502, "helper_failed", format!("privileged helper: {e}"))
                 };
@@ -183,7 +298,7 @@ impl Priv {
                     StoreError::new(502, "helper_failed", format!("helper answer: {e}"))
                 })?
             }
-            Priv::InProcess(root) => {
+            PrivTarget::InProcess(root) => {
                 // JSON round trip, as over the socket.
                 let req: Request = serde_json::from_value(
                     serde_json::to_value(&req).map_err(|e| StoreError::internal(e.into()))?,
@@ -212,6 +327,30 @@ pub struct AppState {
     pub root: PathBuf,
     pub helper: Priv,
     pub allowed_cns: BTreeSet<String>,
+    /// Last live observation for `GET /status` (see [`AppState::observation`]).
+    observed: tokio::sync::Mutex<Option<Observation>>,
+}
+
+/// How long `GET /status` reuses a live observation. Several UI tabs poll
+/// status; each observation runs the root helper (`nft -j list ruleset`,
+/// generation hashes, unit states).
+pub const OBSERVATION_TTL: Duration = Duration::from_secs(2);
+
+/// Everything an observation is linked to. A different engine state,
+/// applied generation, firewall baseline or registered generation makes the
+/// cached observation unusable at once, whatever its age.
+#[derive(Debug, Clone, PartialEq)]
+struct ObservationKey {
+    engine: crate::apply::State,
+    applied: Option<u64>,
+    current: Option<u64>,
+    firewall_baseline: Option<String>,
+}
+
+struct Observation {
+    key: ObservationKey,
+    taken: std::time::Instant,
+    value: Value,
 }
 
 impl AppState {
@@ -220,7 +359,42 @@ impl AppState {
             root,
             helper,
             allowed_cns,
+            observed: tokio::sync::Mutex::new(None),
         })
+    }
+
+    fn observation_key(&self) -> Result<ObservationKey, StoreError> {
+        let store = self.store();
+        let applied = crate::apply::active_gen(&self.root);
+        Ok(ObservationKey {
+            engine: crate::apply::read_state(&self.root)?,
+            applied,
+            current: store.current_generation(),
+            firewall_baseline: applied.and_then(|n| store.firewall_observation(n)),
+        })
+    }
+
+    /// The live observation of the applied generation, shared by concurrent
+    /// and closely spaced status reads: callers queue on one in-flight
+    /// helper call and reuse its answer for [`OBSERVATION_TTL`] while
+    /// nothing it is linked to changed. The answer keeps its own
+    /// `generation` and `checked_at`, so a reused observation never claims
+    /// to be newer than it is.
+    async fn observation(&self) -> Result<Value, StoreError> {
+        let mut cached = self.observed.lock().await;
+        let key = self.observation_key()?;
+        if let Some(o) = cached.as_ref() {
+            if o.key == key && o.taken.elapsed() < OBSERVATION_TTL {
+                return Ok(o.value.clone());
+            }
+        }
+        let value = self.helper.call(Request::Observe).await?;
+        *cached = Some(Observation {
+            key,
+            taken: std::time::Instant::now(),
+            value: value.clone(),
+        });
+        Ok(value)
     }
 
     fn store(&self) -> Store {
@@ -443,7 +617,7 @@ async fn status(State(st): S) -> ApiResult {
     let store = st.store();
     let cur = store.current()?;
     let pending_id = changes::visible_pending(&store).map(|p| changes::pending_id(&store, &p));
-    let mut observed = st.helper.call(Request::Observe).await?;
+    let mut observed = st.observation().await?;
     let root = st.root.clone();
     let state = cur.as_ref().map(|(_, s)| s.clone());
     let body = blocking(move || {
@@ -785,7 +959,7 @@ async fn domains_list(State(st): S) -> ApiResult {
 async fn dns_settings_get(State(st): S) -> ApiResult {
     let (n, s) = shown(&st).await?;
     Ok(mark(
-        Json(edit::dns_settings(&s.dns)).into_response(),
+        Json(views::dns_settings(&s.dns)).into_response(),
         n,
         &st.store(),
     ))
@@ -800,7 +974,7 @@ async fn scope_get(State(st): S) -> ApiResult {
         .as_ref()
         .ok_or_else(|| StoreError::not_found("DHCP is not enabled on this gateway"))?;
     Ok(mark(
-        Json(edit::dhcp_scope(d)).into_response(),
+        Json(views::dhcp_scope(d)).into_response(),
         n,
         &st.store(),
     ))
@@ -833,13 +1007,12 @@ async fn fwd_list(State(st): S) -> ApiResult {
 
 async fn out_get(State(st): S) -> ApiResult {
     let (n, s) = shown(&st).await?;
-    // The ETag of the very snapshot the mappings come from: positional
-    // edits send it back as If-Match. While a transaction is pending that
-    // is the pending generation (writes are refused until it is decided;
-    // after a rollback the tag no longer matches and the client reloads).
+    // The ETag of the very snapshot the mappings come from. While a
+    // transaction is pending that is the pending generation; writes still
+    // take If-Match from `GET /desired-state` (the confirmed state).
     let headers = [header("etag", &store::etag(&s))];
     Ok(mark(
-        (headers, Json(edit::outbound(&s.nat))).into_response(),
+        (headers, Json(views::outbound(&s.nat))).into_response(),
         n,
         &st.store(),
     ))
@@ -962,4 +1135,111 @@ async fn diag_dns(b: Bytes) -> ApiResult {
         .await?
         .map_err(|e| StoreError::new(504, "timeout", format!("{e:#}")))?;
     Ok(Json(ans).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Counters {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        refused: AtomicUsize,
+        served: AtomicUsize,
+    }
+
+    /// A helper socket that behaves like systemd with `Accept=yes`: a
+    /// connection above `limit` is closed at once, and a connection still
+    /// counts for a moment after the answer was sent (instance exiting).
+    fn fake_helper(path: &std::path::Path, limit: usize) -> Arc<Counters> {
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let c = Arc::new(Counters::default());
+        let counters = c.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let n = c.active.fetch_add(1, Ordering::SeqCst) + 1;
+                if n > limit {
+                    c.active.fetch_sub(1, Ordering::SeqCst);
+                    c.refused.fetch_add(1, Ordering::SeqCst);
+                    drop(s);
+                    continue;
+                }
+                c.peak.fetch_max(n, Ordering::SeqCst);
+                let c = c.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let _ = s.read_to_end(&mut req).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = s.write_all(br#"{"ok":true,"result":"served"}"#).await;
+                    drop(s);
+                    c.served.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    c.active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        counters
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_helper_calls_stay_within_the_socket_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv.sock");
+        let counters = fake_helper(&path, privileged::MAX_CONNECTIONS);
+        let helper = Priv::socket(path);
+        // As many calls at once as the TLS layer admits connections.
+        let calls: Vec<_> = (0..tls::MAX_CONNECTIONS)
+            .map(|_| {
+                let helper = helper.clone();
+                tokio::spawn(async move { helper.call(Request::Observe).await })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.unwrap().unwrap(), json!("served"));
+        }
+        assert_eq!(counters.refused.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.served.load(Ordering::SeqCst), tls::MAX_CONNECTIONS);
+        let peak = counters.peak.load(Ordering::SeqCst);
+        assert!(
+            peak <= privileged::API_CONCURRENCY,
+            "{peak} helper connections at once"
+        );
+        assert_eq!(helper.slots().queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn helper_queue_is_bounded() {
+        let slots = Arc::new(HelperSlots::new(1, 1, Duration::from_secs(30)));
+        let running = slots.admit().await.unwrap();
+        let waiter = {
+            let slots = slots.clone();
+            tokio::spawn(async move { slots.admit().await.map(|_| ()) })
+        };
+        while slots.queued() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // One running, one queued: the next caller is turned away.
+        let refused = slots.admit().await.err().unwrap();
+        assert_eq!(
+            (refused.status, refused.error.as_str()),
+            (503, "unavailable")
+        );
+        assert_eq!(changes::error_body(&refused)["retryable"], true);
+        drop(running);
+        waiter.await.unwrap().unwrap();
+        assert_eq!(slots.queued(), 0);
+        slots.admit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_helper_calls_give_up_after_the_wait() {
+        let slots = HelperSlots::new(1, 4, Duration::from_millis(50));
+        let _running = slots.admit().await.unwrap();
+        let e = slots.admit().await.err().unwrap();
+        assert_eq!(e.status, 503);
+        assert_eq!(slots.queued(), 0);
+    }
 }

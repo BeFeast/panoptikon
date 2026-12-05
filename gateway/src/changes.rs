@@ -18,6 +18,16 @@ use crate::store::{
 
 const CONTRACT_VERSION: &str = "1.1.0";
 
+/// Seconds a write stays replayable after its receipt was last written
+/// (advertised as `idempotency_retention_seconds`). Receipts and the change
+/// records they point at are pruned only after this.
+pub const IDEMPOTENCY_RETENTION_SECS: u64 = 86_400;
+
+/// Change records kept past the retention window, newest first. Older
+/// finished records are pruned; generations, their metadata and the
+/// confirmed export queue are never touched.
+pub const RETAINED_CHANGES: usize = 500;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChangeRequest {
@@ -80,7 +90,7 @@ pub fn capabilities() -> Value {
                 "getDdns", "getLogs", "diagPing", "diagTraceroute", "diagDns",
                 "apply_desired_state", "restore_generation", "restart_service", "update_ddns"],
             "limits": {
-                "idempotency_retention_seconds": 86400,
+                "idempotency_retention_seconds": IDEMPOTENCY_RETENTION_SECS,
                 "confirm_timeout_min_seconds": store::MIN_CONFIRM_TIMEOUT,
                 "confirm_timeout_max_seconds": store::MAX_CONFIRM_TIMEOUT,
                 "confirm_timeout_default_seconds": store::DEFAULT_CONFIRM_TIMEOUT,
@@ -341,33 +351,117 @@ pub fn get(store: &Store, id: &str) -> SResult<Value> {
     Err(StoreError::not_found("Unknown change"))
 }
 
+/// Stored record files in `dir` named `<valid id>.json`: (id, path, seconds
+/// since the last write).
+fn records(dir: PathBuf) -> SResult<Vec<(String, PathBuf, u64)>> {
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::internal(e.into())),
+    };
+    let now = std::time::SystemTime::now();
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| StoreError::internal(e.into()))?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".json"))
+            .filter(|s| valid_id(s))
+        else {
+            continue;
+        };
+        let age = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| now.duration_since(m).ok())
+            .map_or(0, |d| d.as_secs());
+        out.push((id.to_string(), entry.path(), age));
+    }
+    Ok(out)
+}
+
+/// Creation time of a stored change record, without resolving its status.
+fn created_at(path: &std::path::Path) -> SResult<u64> {
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(default)]
+        created_at: u64,
+    }
+    let raw = std::fs::read(path).map_err(|e| StoreError::internal(e.into()))?;
+    let head: Head = serde_json::from_slice(&raw).map_err(|e| StoreError::internal(e.into()))?;
+    Ok(head.created_at)
+}
+
+/// Newest first. Only the returned page is resolved against the generation
+/// metadata; the rest is ordered by `created_at` alone. Pruning keeps the
+/// directory near [`RETAINED_CHANGES`] records plus the retention window.
 pub fn list(store: &Store, limit: usize) -> SResult<Value> {
-    let mut changes = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(store.dir().join("changes")) {
-        for entry in entries {
-            let entry = entry.map_err(|e| StoreError::internal(e.into()))?;
-            let name = entry.file_name();
-            if let Some(id) = name
-                .to_str()
-                .and_then(|s| s.strip_suffix(".json"))
-                .filter(|s| valid_id(s))
-            {
-                changes.push(get(store, id)?);
-            }
-        }
+    let mut heads = Vec::new();
+    for (id, path, _) in records(store.dir().join("changes"))? {
+        heads.push((created_at(&path)?, id, None));
     }
     let pending = visible_pending(store).map(|p| pending_id(store, &p));
     if let Some(id) = pending.as_deref().filter(|s| s.starts_with("local-")) {
-        changes.push(get(store, id)?);
+        let change = get(store, id)?;
+        heads.push((
+            change["created_at"].as_u64().unwrap_or(0),
+            id.to_string(),
+            Some(change),
+        ));
     }
-    changes.sort_by_key(|entry| {
-        (
-            std::cmp::Reverse(entry["created_at"].as_u64().unwrap_or(0)),
-            entry["id"].as_str().unwrap_or("").to_string(),
-        )
-    });
-    changes.truncate(limit);
+    heads.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    heads.truncate(limit);
+    let changes = heads
+        .into_iter()
+        .map(|(_, id, change)| change.map_or_else(|| get(store, &id), Ok))
+        .collect::<SResult<Vec<_>>>()?;
     Ok(json!({"changes": changes, "pending_change_id": pending}))
+}
+
+fn in_flight(store: &Store, id: &str) -> bool {
+    get(store, id).is_ok_and(|change| {
+        matches!(
+            change["status"].as_str(),
+            Some("validating" | "applying" | "pending")
+        )
+    })
+}
+
+/// Drop receipts and change records nobody can need any more. Callers hold
+/// the protocol lock. A receipt goes once its last write is older than
+/// [`IDEMPOTENCY_RETENTION_SECS`] and its change is no longer in flight. A
+/// change record goes once it is outside the newest [`RETAINED_CHANGES`],
+/// older than the retention window, finished, and without a receipt.
+/// Returns the number of removed files.
+pub fn prune(store: &Store) -> SResult<usize> {
+    let mut removed = 0;
+    let gone = |path: &std::path::Path| match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StoreError::internal(e.into())),
+    };
+    for (id, path, age) in records(store.dir().join("receipts"))? {
+        if age > IDEMPOTENCY_RETENTION_SECS && !in_flight(store, &id) && gone(&path)? {
+            removed += 1;
+        }
+    }
+    let mut changes = Vec::new();
+    for (id, path, age) in records(store.dir().join("changes"))? {
+        changes.push((created_at(&path).unwrap_or(0), id, path, age));
+    }
+    changes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, id, path, age) in changes.into_iter().skip(RETAINED_CHANGES) {
+        if age > IDEMPOTENCY_RETENTION_SECS
+            && !receipt_path(store, &id).exists()
+            && !in_flight(store, &id)
+            && gone(&path)?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn step(store: &Store, caller: &store::Caller, name: &str, started: Instant) -> SResult<()> {
@@ -434,6 +528,10 @@ fn once(
         }
     }
     let _lock = lock(store)?;
+    // Housekeeping under the lock; it never blocks the write itself.
+    if let Err(error) = prune(store) {
+        eprintln!("panoptikon-gw: pruning change receipts failed: {error}");
+    }
     let replay = if let Some(value) = read(path.clone())? {
         let previous: Receipt =
             serde_json::from_value(value).map_err(|e| StoreError::internal(e.into()))?;
@@ -698,4 +796,115 @@ pub fn decide(
             accepted(id, change)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn chg(n: usize) -> String {
+        format!("chg-{n:064x}")
+    }
+
+    fn age(path: &std::path::Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn put_change(store: &Store, n: usize, created: u64, status: &str, old: bool) {
+        let path = change_file(store, &chg(n));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({"id": chg(n), "operation": "restart_service", "status": status,
+                "generation": null, "created_at": created, "steps": []})
+            .to_string(),
+        )
+        .unwrap();
+        if old {
+            age(&path, IDEMPOTENCY_RETENTION_SECS + 60);
+        }
+    }
+
+    fn put_receipt(store: &Store, id: &str, old: bool) {
+        let path = receipt_path(store, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"fingerprint":"x","reply":null}"#).unwrap();
+        if old {
+            age(&path, IDEMPOTENCY_RETENTION_SECS + 60);
+        }
+    }
+
+    #[test]
+    fn prune_keeps_the_replay_window_and_open_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let extra = 10;
+        // Finished records older than the window, oldest = smallest created_at.
+        for n in 0..RETAINED_CHANGES + extra {
+            put_change(&store, n, 1_000 + n as u64, "confirmed", true);
+        }
+        // Beyond the cap but kept: recent, in flight, or with a receipt.
+        put_change(&store, 9_001, 1, "confirmed", false);
+        put_change(&store, 9_002, 2, "pending", true);
+        put_change(&store, 9_003, 3, "applying", true);
+        put_change(&store, 9_004, 4, "confirmed", true);
+        put_receipt(&store, &chg(9_004), false);
+        // Receipts: an expired one goes, a recent one and one of an open
+        // change stay. A decision receipt has no change record of its own.
+        put_receipt(&store, &chg(8_001), true);
+        put_receipt(&store, &chg(8_002), false);
+        put_receipt(&store, &chg(9_002), true);
+
+        let removed = prune(&store).unwrap();
+        assert_eq!(removed, extra + 1);
+        for n in 0..extra {
+            assert!(!change_file(&store, &chg(n)).exists(), "{n} kept");
+        }
+        for n in extra..RETAINED_CHANGES + extra {
+            assert!(change_file(&store, &chg(n)).exists(), "{n} pruned");
+        }
+        for n in [9_001, 9_002, 9_003, 9_004] {
+            assert!(change_file(&store, &chg(n)).exists(), "{n} pruned");
+        }
+        assert!(!receipt_path(&store, &chg(8_001)).exists());
+        assert!(receipt_path(&store, &chg(8_002)).exists());
+        assert!(receipt_path(&store, &chg(9_002)).exists());
+        assert!(receipt_path(&store, &chg(9_004)).exists());
+        // A second pass has nothing left to do.
+        assert_eq!(prune(&store).unwrap(), 0);
+    }
+
+    #[test]
+    fn list_returns_the_newest_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        for n in 0..25 {
+            put_change(&store, n, 100 + n as u64, "confirmed", false);
+        }
+        let page = list(&store, 3).unwrap();
+        let ids: Vec<_> = page["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec![chg(24), chg(23), chg(22)]);
+        assert!(
+            page["changes"][0]["server_time"].is_u64(),
+            "page is resolved"
+        );
+        assert_eq!(
+            list(&store, 500).unwrap()["changes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            25
+        );
+    }
 }

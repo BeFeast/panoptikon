@@ -1809,7 +1809,8 @@ fn api_service(s: &DesiredState, api: &ManagementApi) -> String {
 
 fn priv_socket() -> String {
     format!(
-        "# {HEADER}\n# Root helper of the gateway API: only the API user's group may connect.\n[Unit]\nDescription=Panoptikon gateway privileged helper socket\n\n[Socket]\nListenStream={PRIV_SOCKET}\nSocketUser=root\nSocketGroup={API_USER}\nSocketMode=0660\nDirectoryMode=0755\nAccept=yes\nMaxConnections=8\n\n[Install]\nWantedBy=sockets.target\n"
+        "# {HEADER}\n# Root helper of the gateway API: only the API user's group may connect.\n[Unit]\nDescription=Panoptikon gateway privileged helper socket\n\n[Socket]\nListenStream={PRIV_SOCKET}\nSocketUser=root\nSocketGroup={API_USER}\nSocketMode=0660\nDirectoryMode=0755\nAccept=yes\nMaxConnections={max}\n\n[Install]\nWantedBy=sockets.target\n",
+        max = crate::privileged::MAX_CONNECTIONS
     )
 }
 
