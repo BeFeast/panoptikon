@@ -391,12 +391,28 @@ impl LoginLedger {
         self.limit().saturating_sub(self.usage(node).attempts)
     }
 
+    /// Login POSTs of `node` in the rolling hour and the hourly cap.
+    pub async fn hourly_usage(&self, node: &str) -> Result<(u32, u32), sqlx::Error> {
+        let db = self.store.get().ok_or(sqlx::Error::PoolClosed)?;
+        let since = ts(Utc::now() - chrono::Duration::hours(1));
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mesh_login_events \
+             WHERE node_ip = ? AND at >= ? AND outcome != 'refused'",
+        )
+        .bind(node)
+        .bind(since)
+        .fetch_one(db)
+        .await?;
+        Ok((attempts.max(0) as u32, HOURLY_LOGIN_BUDGET))
+    }
+
     /// Is there room to log in after a reboot? Actual POSTs still need reservations.
     pub async fn has_hourly_capacity(&self, node: &str) -> Result<bool, sqlx::Error> {
         let db = self.store.get().ok_or(sqlx::Error::PoolClosed)?;
         let since = ts(Utc::now() - chrono::Duration::hours(1));
         let attempts: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM mesh_login_events +             WHERE node_ip = ? AND at >= ? AND outcome != 'refused'",
+            "SELECT COUNT(*) FROM mesh_login_events \
+             WHERE node_ip = ? AND at >= ? AND outcome != 'refused'",
         )
         .bind(node)
         .bind(since)

@@ -7,6 +7,12 @@
 //! - `GET  /mesh/manage/actions`            recent actions
 //! - `POST /mesh/manage/fix`                re-apply radio settings (drifted nodes only)
 //! - `POST /mesh/manage/nodes/{ip}/reboot`  guarded reboot of one node
+//! - `GET  /mesh/manage/labels`             operator place labels of the nodes
+//! - `PUT  /mesh/manage/nodes/{ip}/label`   save one place label
+//! - `GET  /mesh/manage/nodes/{ip}/clients` Wi-Fi clients of one node (on demand)
+//!
+//! A Fix opens a 5-minute confirm window in the shared change workflow
+//! (`/changes`): without Confirm the previous radio settings are written back.
 
 use axum::{
     extract::{Path, Query, State},
@@ -22,7 +28,7 @@ use super::{AppError, AppState};
 use crate::mesh_manage::{
     actions::{self, StartError},
     desired::DesiredState,
-    guards::{QuietWindow, Refusal, REBOOT_COOLDOWN},
+    guards::{QuietWindow, Refusal, FIX_LOGIN_RESERVE, REBOOT_COOLDOWN, REBOOT_LOGIN_RESERVE},
     store, MeshConfig, MeshSnapshot, NodeSnapshot, RunningAction, KEY_DESIRED_STATE,
     KEY_LOGIN_BUDGET, KEY_MANAGE_ENABLED, KEY_MONITOR_ENABLED, KEY_POLL_MINUTES, KEY_QUIET_WINDOW,
     MAX_LOGIN_BUDGET, MAX_POLL_MINUTES, MIN_LOGIN_BUDGET, MIN_POLL_MINUTES,
@@ -187,10 +193,14 @@ async fn save_config(
 
 #[derive(Debug, Serialize)]
 pub struct LoginBudgetView {
+    /// Login POSTs today (UTC day) and the daily limit.
     pub used: u32,
     pub limit: u32,
     pub remaining: u32,
     pub refused: u32,
+    /// Login POSTs in the rolling hour (`None`: store unreadable) and the cap.
+    pub hourly_used: Option<u32>,
+    pub hourly_limit: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -227,6 +237,13 @@ pub struct MeshManageState {
     pub fix: RebootGuardView,
     pub running_action: Option<RunningAction>,
     pub recent_actions: Vec<store::ActionRow>,
+    /// Logins of today's budget a Fix / a Reboot of one node needs.
+    pub fix_logins_needed: u32,
+    pub reboot_logins_needed: u32,
+    /// Seconds to confirm a Fix before the previous settings come back.
+    pub fix_confirm_secs: i64,
+    /// The change (any module) waiting for Confirm; actions wait for it.
+    pub pending_change: Option<super::changes::Change>,
 }
 
 fn guard_view(result: Result<(), Refusal>) -> RebootGuardView {
@@ -256,12 +273,19 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
     let ledger = state.xiaomi_clients.ledger();
     let snapshot: Option<MeshSnapshot> = manager.snapshot();
     let busy = manager.action_busy();
+    let pending_change = super::changes::pending_change(&state).await.ok().flatten();
+    let pending_refusal = pending_change.as_ref().map(|c| Refusal::ChangePending {
+        title: c.title.clone(),
+    });
 
     let mut nodes = Vec::new();
     let mut fixable_nodes = Vec::new();
     for n in snapshot.iter().flat_map(|s| s.nodes.iter()) {
         let usage = ledger.usage(&n.ip);
-        let guard = actions::reboot_guard(&state.db, manager, &cfg, &n.ip, busy).await;
+        let guard = match &pending_refusal {
+            Some(r) => Err(r.clone()),
+            None => actions::reboot_guard(&state.db, manager, &cfg, &n.ip, busy).await,
+        };
         let last_reboot_at = store::last_reboot_sent(&state.db, &n.ip)
             .await
             .ok()
@@ -276,6 +300,10 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
         if !n.ignored && n.api_ok && n.drift.iter().any(|d| d.fixable) {
             fixable_nodes.push(n.ip.clone());
         }
+        let (hourly_used, hourly_limit) = match ledger.hourly_usage(&n.ip).await {
+            Ok((used, cap)) => (Some(used), cap),
+            Err(_) => (None, 2),
+        };
         nodes.push(NodeView {
             node: n.clone(),
             login_budget: LoginBudgetView {
@@ -283,18 +311,23 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
                 limit: ledger.limit(),
                 remaining: ledger.limit().saturating_sub(usage.attempts),
                 refused: usage.refused,
+                hourly_used,
+                hourly_limit,
             },
             reboot: view,
             last_reboot_at,
         });
     }
 
-    let fix = guard_view(crate::mesh_manage::guards::check_fix(
-        Utc::now(),
-        cfg.manage_enabled,
-        busy,
-        cfg.quiet_window,
-    ));
+    let fix = guard_view(
+        crate::mesh_manage::guards::check_fix(
+            Utc::now(),
+            cfg.manage_enabled,
+            busy,
+            cfg.quiet_window,
+        )
+        .and_then(|()| pending_refusal.clone().map_or(Ok(()), Err)),
+    );
 
     Json(MeshManageState {
         configured: cfg.can_poll(),
@@ -317,6 +350,10 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
         fix,
         running_action: manager.running_action(),
         recent_actions: store::recent_actions(&state.db, 20).await,
+        fix_logins_needed: FIX_LOGIN_RESERVE,
+        reboot_logins_needed: REBOOT_LOGIN_RESERVE,
+        fix_confirm_secs: actions::FIX_CONFIRM_SECS,
+        pending_change,
     })
 }
 
@@ -477,5 +514,174 @@ pub async fn reboot(
         )
             .into_response(),
         Err(e) => start_error(e),
+    }
+}
+
+// ── Place labels ────────────────────────────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct LabelsResponse {
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// GET /api/v1/mesh/manage/labels
+pub async fn get_labels(State(state): State<AppState>) -> Json<LabelsResponse> {
+    Json(LabelsResponse {
+        labels: store::node_labels(&state.db).await.into_iter().collect(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LabelRequest {
+    pub place: String,
+}
+
+/// Trimmed place label, or a validation message.
+pub(crate) fn clean_place(place: &str) -> Result<String, String> {
+    let place = place.trim();
+    if place.chars().count() > store::MAX_PLACE_LEN {
+        return Err(format!(
+            "place must be at most {} characters",
+            store::MAX_PLACE_LEN
+        ));
+    }
+    if place.chars().any(char::is_control) {
+        return Err("place must not contain control characters".into());
+    }
+    Ok(place.to_string())
+}
+
+/// PUT /api/v1/mesh/manage/nodes/{ip}/label — an empty place removes it.
+pub async fn put_label(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ip): Path<IpAddr>,
+    Json(body): Json<LabelRequest>,
+) -> Response {
+    if let Err(resp) = require_role(&state, &headers, ACTION_ROLES).await {
+        return resp;
+    }
+    let place = match clean_place(&body.place) {
+        Ok(p) => p,
+        Err(e) => return AppError::Validation(e).into_response(),
+    };
+    let ip = ip.to_string();
+    if let Err(e) = store::set_node_label(&state.db, &ip, &place).await {
+        return AppError::Database(e).into_response();
+    }
+    Json(serde_json::json!({ "ip": ip, "place": place })).into_response()
+}
+
+// ── Clients (on demand) ─────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshClient {
+    pub mac: Option<String>,
+    pub ip: Option<String>,
+    pub name: Option<String>,
+    pub signal: Option<i32>,
+    pub band: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientsResponse {
+    pub node: String,
+    pub fetched_at: DateTime<Utc>,
+    pub cached: bool,
+    pub clients: Vec<MeshClient>,
+}
+
+/// Answers are reused for this long, so reloading the tab does not reach
+/// the node again.
+const CLIENTS_CACHE: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn clients_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (std::time::Instant, ClientsResponse)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ClientsResponse)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// GET /api/v1/mesh/manage/nodes/{ip}/clients — one read over the node's
+/// existing session (a login only when the session expired, and only within
+/// the login budget). Not while a mesh action runs.
+pub async fn node_clients(State(state): State<AppState>, Path(ip): Path<IpAddr>) -> Response {
+    let ip = ip.to_string();
+    if let Some((at, cached)) = clients_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&ip)
+        .cloned()
+    {
+        if at.elapsed() < CLIENTS_CACHE {
+            return Json(ClientsResponse {
+                cached: true,
+                ..cached
+            })
+            .into_response();
+        }
+    }
+    let known = state
+        .mesh_manager
+        .snapshot()
+        .and_then(|s| s.node(&ip).map(|n| n.api_ok && !n.ignored));
+    match known {
+        None => return AppError::NotFound.into_response(),
+        Some(false) => {
+            return AppError::Conflict("The node did not answer the last poll.".into())
+                .into_response()
+        }
+        Some(true) => {}
+    }
+    if state.mesh_manager.action_busy() {
+        return AppError::Conflict("A mesh action is running; try again when it is done.".into())
+            .into_response();
+    }
+    let cfg = MeshConfig::load(&state.db).await;
+    let Some(client) = state.mesh_manager.client_for(&cfg, &ip) else {
+        return AppError::Conflict("No router password configured.".into()).into_response();
+    };
+    match client.wifi_devices().await {
+        Ok(list) => {
+            let resp = ClientsResponse {
+                node: ip.clone(),
+                fetched_at: Utc::now(),
+                cached: false,
+                clients: list
+                    .into_iter()
+                    .map(|d| MeshClient {
+                        mac: d.mac,
+                        ip: d.ip,
+                        name: d.name,
+                        signal: d.signal,
+                        band: d.band,
+                    })
+                    .collect(),
+            };
+            clients_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ip, (std::time::Instant::now(), resp.clone()));
+            Json(resp).into_response()
+        }
+        Err(e) => AppError::BadGateway(crate::mesh_manage::redact(&format!(
+            "Reading the clients failed: {e}"
+        )))
+        .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_place;
+
+    #[test]
+    fn place_labels_are_trimmed_and_bounded() {
+        assert_eq!(clean_place("  Salon  ").unwrap(), "Salon");
+        assert_eq!(clean_place("").unwrap(), "");
+        assert!(clean_place(&"x".repeat(81)).is_err());
+        assert!(clean_place("a\nb").is_err());
     }
 }

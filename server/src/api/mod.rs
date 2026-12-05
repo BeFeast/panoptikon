@@ -265,6 +265,12 @@ pub fn router(state: AppState) -> Router {
         .route("/mesh/manage/actions", get(mesh_manage::list_actions))
         .route("/mesh/manage/fix", post(mesh_manage::fix))
         .route("/mesh/manage/nodes/{ip}/reboot", post(mesh_manage::reboot))
+        .route("/mesh/manage/labels", get(mesh_manage::get_labels))
+        .route("/mesh/manage/nodes/{ip}/label", put(mesh_manage::put_label))
+        .route(
+            "/mesh/manage/nodes/{ip}/clients",
+            get(mesh_manage::node_clients),
+        )
         // Topology
         .route("/topology/graph", get(topology::graph))
         .route("/topology/positions", get(topology::get_positions))

@@ -6,10 +6,13 @@ Status: **planned until this PR is merged**, then **current, off by default**
 
 ## Goal
 
-Two operator actions on the house mesh, from `/mesh/health`:
+Two operator actions on the house mesh, from the Wi-Fi pages (`/wifi`,
+`/wifi/node`) and `/mesh/health`:
 
-- **Fix**: reapply the desired radio settings on one selected drifted node.
-- **Reboot**: reboot one node, guarded, with verification.
+- **Fix**: reapply the desired radio settings on one selected drifted node,
+  under a 5-minute confirm window (see invariant 12).
+- **Reboot**: reboot one node, guarded, with verification. Direct action, no
+  window.
 
 The operator selects a node and explicitly confirms each action.
 
@@ -81,3 +84,24 @@ actions while `manage_enabled` is true.
 
 Automatic healing, MLO and backhaul changes (no verified write API), and
 rebooting nodes that are not verified members of the mesh.
+12. **Fix is confirmed or restored.** Before a band is written, its current
+    on/off, channel, width and TX power are read; a band whose settings
+    cannot be read completely is not touched. Anything sent opens a pending
+    change in the shared change workflow (`changes`, module `mesh`, 300 s),
+    verified or not. The stored before-state holds no SSID, password or
+    encryption: they are read from the node again when the settings are
+    written back. Without Confirm the server writes the snapshot back at the
+    deadline, also when the page is closed; a controller restart writes it
+    back at startup. The restore takes the action lock, passes the write gate,
+    management switch and quiet window like every write, checks that the node
+    is still the one written to (satellite MAC), and reads the result back. A
+    refused or failed restore is recorded on the change and raises an alert.
+13. **A pending change blocks every mesh action.** While any change waits for
+    Confirm, Fix and Reboot are refused (`change_pending`), so the restore at
+    the deadline never meets a running action.
+14. **The login budget gates the UI and the server alike.** The daily budget
+    (default 60 per node) and the rolling hourly cap (2 per node) are shown
+    per node; Fix needs 2 logins of today's budget, Reboot 6. With less, the
+    action is blocked in the dialog and refused by the server. Fix, restore
+    and reads reuse the node's session.
+

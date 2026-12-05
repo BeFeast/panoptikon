@@ -126,6 +126,7 @@ export const CONFIRM_WINDOW_SECS: Record<string, number> = {
   ingress: 120,
   dns: 300,
   gateway: 300,
+  mesh: 300,
 };
 
 export const MODULE_LABELS: Record<string, string> = {
@@ -133,6 +134,7 @@ export const MODULE_LABELS: Record<string, string> = {
   cutover: "LAN cutover",
   gateway: "Gateway",
   dns: "DNS",
+  mesh: "Wi-Fi mesh",
 };
 
 export function fetchPendingChange(): Promise<PendingResponse> {

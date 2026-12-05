@@ -15,7 +15,7 @@ use axum::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{Row, SqlitePool};
 use tracing::{error, info, warn};
 
 use super::{AppError, AppState};
@@ -164,9 +164,13 @@ fn db_err(e: sqlx::Error) -> AppError {
 }
 
 pub async fn load(state: &AppState, id: &str) -> Result<Option<Change>, AppError> {
+    load_db(&state.db, id).await
+}
+
+pub async fn load_db(db: &SqlitePool, id: &str) -> Result<Option<Change>, AppError> {
     let row = sqlx::query(&format!("SELECT {COLUMNS} FROM changes WHERE id = ?"))
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(db)
         .await
         .map_err(db_err)?;
     Ok(row.map(|r| from_row(&r, Utc::now())))
@@ -174,13 +178,30 @@ pub async fn load(state: &AppState, id: &str) -> Result<Option<Change>, AppError
 
 /// The pending change of any module, if there is one.
 pub async fn pending_change(state: &AppState) -> Result<Option<Change>, AppError> {
+    pending_change_db(&state.db).await
+}
+
+/// [`pending_change`] for callers that only hold the database pool.
+pub async fn pending_change_db(db: &SqlitePool) -> Result<Option<Change>, AppError> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM changes WHERE status = 'pending' ORDER BY created_at LIMIT 1"
     ))
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await
     .map_err(db_err)?;
     Ok(row.map(|r| from_row(&r, Utc::now())))
+}
+
+/// The stored before-state of a change (`Null` when missing).
+pub async fn load_before_db(db: &SqlitePool, id: &str) -> Value {
+    sqlx::query_scalar::<_, String>("SELECT before FROM changes WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// The stored before-state of a change.
@@ -197,6 +218,11 @@ pub async fn load_before(state: &AppState, id: &str) -> Result<Value, AppError> 
 /// Insert a change. A `pending` change gets `deadline = now + timeout`;
 /// the partial unique index refuses a second pending change.
 pub async fn insert(state: &AppState, c: NewChange) -> Result<Change, AppError> {
+    insert_db(&state.db, c).await
+}
+
+/// [`insert`] for callers that only hold the database pool.
+pub async fn insert_db(db: &SqlitePool, c: NewChange) -> Result<Change, AppError> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
     let pending = c.status == STATUS_PENDING;
@@ -225,7 +251,7 @@ pub async fn insert(state: &AppState, c: NewChange) -> Result<Change, AppError> 
     .bind(ts(now))
     .bind(deadline)
     .bind(resolved_at)
-    .execute(&state.db)
+    .execute(db)
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(ref d) if d.message().contains("UNIQUE") => {
@@ -233,7 +259,7 @@ pub async fn insert(state: &AppState, c: NewChange) -> Result<Change, AppError> 
         }
         e => db_err(e),
     })?;
-    load(state, &id).await?.ok_or(AppError::NotFound)
+    load_db(db, &id).await?.ok_or(AppError::NotFound)
 }
 
 /// Record the outcome of a pending change.
@@ -328,6 +354,10 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
     let restore = match c.module.as_str() {
         "ingress" => super::ingress::restore(state, &before, by).await,
         "cutover" => super::cutover::restore(&before),
+        "mesh" => {
+            crate::mesh_manage::actions::restore_fix(&state.db, &state.mesh_manager, &before, by)
+                .await
+        }
         other => Err(format!("no rollback handler for module {other}")),
     };
     let (step, mut result) = match restore {

@@ -193,7 +193,8 @@ pub async fn unverified_reboot_in_progress(
     since: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM mesh_actions WHERE kind = 'reboot' AND reboot_sent = 1 +         AND state != 'ok' AND COALESCE(reboot_sent_at, requested_at) >= ?)",
+        "SELECT EXISTS(SELECT 1 FROM mesh_actions WHERE kind = 'reboot' AND reboot_sent = 1 \
+         AND state != 'ok' AND COALESCE(reboot_sent_at, requested_at) >= ?)",
     )
     .bind(ts(since))
     .fetch_one(db)
@@ -287,6 +288,40 @@ pub async fn latency_history(
 }
 
 /// Raise an alert row (shown on the Alerts page).
+/// Longest place label accepted.
+pub const MAX_PLACE_LEN: usize = 80;
+
+/// Operator place labels of the nodes, by address.
+pub async fn node_labels(db: &SqlitePool) -> std::collections::HashMap<String, String> {
+    sqlx::query_as::<_, (String, String)>("SELECT node_ip, place FROM mesh_node_labels")
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Save (or, when empty, remove) the place label of one node.
+pub async fn set_node_label(db: &SqlitePool, ip: &str, place: &str) -> Result<(), sqlx::Error> {
+    if place.is_empty() {
+        sqlx::query("DELETE FROM mesh_node_labels WHERE node_ip = ?")
+            .bind(ip)
+            .execute(db)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO mesh_node_labels (node_ip, place, updated_at) VALUES (?, ?, ?) \
+         ON CONFLICT(node_ip) DO UPDATE SET place = excluded.place, updated_at = excluded.updated_at",
+    )
+    .bind(ip)
+    .bind(place)
+    .bind(ts(Utc::now()))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn insert_alert(
     db: &SqlitePool,
     alert_type: &str,

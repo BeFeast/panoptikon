@@ -154,24 +154,50 @@ impl std::fmt::Display for QuietWindow {
 pub enum Refusal {
     ManagementDisabled,
     ActionInProgress,
-    QuietWindow { window: String },
-    Cooldown { until: DateTime<Utc> },
-    FixCooldown { until: DateTime<Utc> },
-    MultiDegraded { nodes: Vec<String> },
-    OtherNodeDegraded { nodes: Vec<String> },
+    QuietWindow {
+        window: String,
+    },
+    Cooldown {
+        until: DateTime<Utc>,
+    },
+    FixCooldown {
+        until: DateTime<Utc>,
+    },
+    MultiDegraded {
+        nodes: Vec<String>,
+    },
+    OtherNodeDegraded {
+        nodes: Vec<String>,
+    },
     NodeBooting,
-    RecentlyBooted { uptime_s: f64 },
+    RecentlyBooted {
+        uptime_s: f64,
+    },
     NodeUnreachable,
     NotObserved,
-    StaleObservation { age_min: i64 },
-    PeerHealthUnknown { nodes: Vec<String> },
-    PeersMissing { details: Vec<String> },
+    StaleObservation {
+        age_min: i64,
+    },
+    PeerHealthUnknown {
+        nodes: Vec<String>,
+    },
+    PeersMissing {
+        details: Vec<String>,
+    },
     UnknownNode,
     UptimeUnknown,
     StateUnavailable,
     TargetChanged,
     RebootLoginCapacity,
-    LoginBudgetLow { remaining: u32, needed: u32 },
+    LoginBudgetLow {
+        remaining: u32,
+        needed: u32,
+    },
+    /// A change (any module) waits for Confirm; its automatic restore may
+    /// still write to a node.
+    ChangePending {
+        title: String,
+    },
 }
 
 impl Refusal {
@@ -197,6 +223,7 @@ impl Refusal {
             Self::TargetChanged => "target_changed",
             Self::RebootLoginCapacity => "reboot_login_capacity",
             Self::LoginBudgetLow { .. } => "login_budget_low",
+            Self::ChangePending { .. } => "change_pending",
         }
     }
 }
@@ -273,6 +300,10 @@ impl std::fmt::Display for Refusal {
             Self::LoginBudgetLow { remaining, needed } => write!(
                 f,
                 "Only {remaining} login(s) left in today's budget for this node; the action needs {needed}."
+            ),
+            Self::ChangePending { title } => write!(
+                f,
+                "A change is waiting for Confirm ({title}). Confirm it or roll it back first."
             ),
         }
     }

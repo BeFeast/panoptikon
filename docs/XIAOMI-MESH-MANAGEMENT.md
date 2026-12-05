@@ -6,10 +6,13 @@ default** (`xiaomi_mesh_manage_enabled=0`); see
 [design/mesh-write-actions.md](design/mesh-write-actions.md) for their
 guards.
 
-Page: `/mesh/health` (linked from the Mesh topology toolbar). API:
-`GET /api/v1/mesh/manage/state`, `/config`, `/latency`, `/actions`;
-`PUT /config` (admin); `POST /fix`, `POST /nodes/{ip}/reboot` (admin or
-operator).
+Pages: `/wifi` (mesh overview), `/wifi/node?ip=` (node page with tabs),
+`/wifi/topology`, and `/mesh/health` (settings, desired state, guards). API:
+`GET /api/v1/mesh/manage/state`, `/config`, `/latency`, `/actions`,
+`/labels`, `/nodes/{ip}/clients` (on request, cached 60 s);
+`PUT /config` (admin); `POST /fix`, `POST /nodes/{ip}/reboot`,
+`PUT /nodes/{ip}/label` (admin or operator). A Fix is confirmed or rolled
+back through `/api/v1/changes` (module `mesh`).
 
 ## What is polled
 

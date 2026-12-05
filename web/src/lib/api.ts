@@ -2172,6 +2172,25 @@ export function rebootMeshNode(
   );
 }
 
+export function fetchMeshLabels(): Promise<{ labels: Record<string, string> }> {
+  return apiGet<{ labels: Record<string, string> }>("/api/v1/mesh/manage/labels");
+}
+
+export function saveMeshLabel(ip: string, place: string): Promise<{ ip: string; place: string }> {
+  return apiPut<{ ip: string; place: string }>(
+    `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/label`,
+    { place }
+  );
+}
+
+export function fetchMeshClients(
+  ip: string
+): Promise<import("./types").MeshClientsResponse> {
+  return apiGet<import("./types").MeshClientsResponse>(
+    `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/clients`
+  );
+}
+
 // ─── Xiaomi MiWiFi ───────────────────────────────────────
 
 export function fetchXiaomiStatus(): Promise<

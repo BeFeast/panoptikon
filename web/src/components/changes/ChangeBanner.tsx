@@ -92,7 +92,7 @@ export function ChangeDiffDialog({
           <ChangeFieldsTable fields={change.fields} />
         </section>
         <section className="grid gap-2">
-          <h3 className="text-sm font-semibold text-mesh-text">{change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : "Config"}</h3>
+          <h3 className="text-sm font-semibold text-mesh-text">{change.module === "ingress" ? "Caddy JSON" : change.module === "cutover" ? "DNS records" : change.module === "mesh" ? "Radio settings" : "Config"}</h3>
           <ChangeJsonDiff diff={change.diff} />
         </section>
         {change.result && <p className="text-sm text-mesh-text-dim">{change.result}</p>}
@@ -178,7 +178,9 @@ export function ChangeBanner() {
               <p data-testid="change-note" className="mt-1 text-xs text-mesh-text-mute">
                 {change.module === "cutover"
                   ? `${change.summary} Confirm or Roll back only closes the simulation.`
-                  : "Rolls back automatically unless confirmed. Check the service in another tab."}
+                  : change.module === "mesh"
+                    ? "Check a 5 GHz client on this node (e.g. a speed test). Unless confirmed, the node's previous radio settings are written back automatically."
+                    : "Rolls back automatically unless confirmed. Check the service in another tab."}
               </p>
             </>
           ) : (

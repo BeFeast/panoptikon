@@ -3105,9 +3105,20 @@ export interface MeshManagedNode {
   last_login_s: number | null;
   last_login_at: string | null;
   error: string | null;
-  login_budget: { used: number; limit: number; remaining: number; refused: number };
+  login_budget: MeshLoginBudget;
   reboot: MeshGuardView;
   last_reboot_at: string | null;
+}
+
+export interface MeshLoginBudget {
+  /** Login POSTs today (UTC day) and the daily limit. */
+  used: number;
+  limit: number;
+  remaining: number;
+  refused: number;
+  /** Login POSTs in the rolling hour (null: unknown) and the hourly cap. */
+  hourly_used?: number | null;
+  hourly_limit?: number;
 }
 
 export interface MeshAction {
@@ -3137,6 +3148,28 @@ export interface MeshManageState {
   fix: MeshGuardView;
   running_action: { kind: string; nodes: string[]; started_at: string } | null;
   recent_actions: MeshAction[];
+  /** Logins of today's budget a Fix / Reboot of one node needs. */
+  fix_logins_needed?: number;
+  reboot_logins_needed?: number;
+  /** Seconds to confirm a Fix before the previous radio settings return. */
+  fix_confirm_secs?: number;
+  /** The change (any module) waiting for Confirm; actions wait for it. */
+  pending_change?: import("./changes").Change | null;
+}
+
+export interface MeshClient {
+  mac: string | null;
+  ip: string | null;
+  name: string | null;
+  signal: number | null;
+  band: string | null;
+}
+
+export interface MeshClientsResponse {
+  node: string;
+  fetched_at: string;
+  cached: boolean;
+  clients: MeshClient[];
 }
 
 export interface MeshLoginSample {

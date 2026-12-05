@@ -574,7 +574,11 @@ pub(crate) async fn session_role(db: &sqlx::SqlitePool, headers: &HeaderMap) -> 
     {
         return None;
     }
-    session_user(db, headers).await.ok().flatten().map(|u| u.role)
+    session_user(db, headers)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| u.role)
 }
 
 /// Server-side role check: `Ok` for a session whose role is in `allowed`,

@@ -20,6 +20,15 @@
   least 30 min, verification by login latency and uptime reset). Enabled with
   `xiaomi_mesh_manage_enabled=1` by an admin. See
   [docs/design/mesh-write-actions.md](docs/design/mesh-write-actions.md).
+- **Wi-Fi pages** (`/wifi`, `/wifi/node`, `/wifi/topology`) — mesh overview
+  with every node's role, place, backhaul, radio and login budget; a node page
+  with Overview, Radio (desired vs observed, drift), Clients (on request),
+  Login budget and History tabs; a topology view from the primary's graph.
+  Operator place labels are stored in SQLite (migration 039). Fix opens a
+  5-minute confirm window in the shared change workflow: without Confirm the
+  node's previous radio settings are written back by the server, also after a
+  page close or a restart. Fix and Reboot are blocked while any change is
+  pending and when the node's login budget is too low.
 - **User administration is admin-only** — creating, changing or deleting
   users now needs the `admin` role; before, any signed-in account could change
   roles, including its own.
