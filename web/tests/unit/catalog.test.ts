@@ -6,6 +6,7 @@ import {
   filterCatalog,
   hostLabel,
   isMac,
+  networkAddressChoices,
   normMac,
   splitTags,
 } from "@/lib/catalog";
@@ -66,6 +67,50 @@ describe("catalog merge", () => {
     expect(catalogConflicts(printer)[0]).toContain(PRINTER.client);
     expect(list[2].key).toBe("ip:192.0.2.77");
     expect(list[2].sources).toEqual(["mesh"]);
+  });
+
+  it("merges stored MAC aliases and marks ambiguous IPs without linking services", () => {
+    const gw = gatewayData(DEV);
+    const list = buildCatalog({
+      devices: [
+        device({ id: "legacy", mac: "02-00-5E-00-00-0A" }),
+        device({ mac: DEV.mac }),
+        device({ id: "other", mac: PRINTER.mac }),
+      ],
+      hosts: gw.hosts,
+      forwards: gw.forwards as never,
+    });
+
+    expect(list).toHaveLength(2);
+    expect(list.find((d) => d.mac === DEV.mac)).toMatchObject({ key: "dev-1", deviceIds: ["dev-1", "legacy"] });
+    for (const d of list) {
+      expect(d.ipConflicts).toEqual([DEV.ip]);
+      expect(catalogConflicts(d)).toContain(`IP address ${DEV.ip} is reported for multiple devices.`);
+      expect(d.dns).toEqual([]);
+      expect(d.forwards).toEqual([]);
+    }
+    expect(buildServices(list, gw.forwards as never, [])[0].deviceKey).toBeNull();
+  });
+
+  it("chooses only active lease addresses and recently observed scanner IPs", () => {
+    const now = Date.parse("2026-12-05T00:00:00Z");
+    const staleIp = "192.0.2.20";
+    const expiredIp = "192.0.2.30";
+    const liveIp = "192.0.2.40";
+    const lease = gatewayData(DEV).leases[0];
+    const [d] = buildCatalog({
+      devices: [device({
+        ips: [DEV.ip, staleIp],
+        last_seen_at: new Date(now).toISOString(),
+        ip_seen_at: { [DEV.ip]: new Date(now).toISOString(), [staleIp]: "2026-12-04T23:40:00Z" },
+      })],
+      leases: [
+        { ...lease, ip: expiredIp, expires: now / 1000 },
+        { ...lease, ip: liveIp, expires: now / 1000 + 5 },
+      ],
+    }, now);
+    expect(networkAddressChoices(d, now)).toEqual([DEV.ip, liveIp]);
+    expect(networkAddressChoices(d, now + 6000)).toEqual([DEV.ip]);
   });
 
   it("filters by quick filter, owner, tag, source and text", () => {
