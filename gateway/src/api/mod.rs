@@ -566,7 +566,7 @@ impl AppState {
     async fn synced(&self) -> Result<(), StoreError> {
         if let Some(pending) = self.store().pending() {
             let engine = crate::apply::read_state(&self.root)?;
-            let now = (crate::apply::boot_id(), crate::apply::uptime());
+            let now = (crate::apply::boot_id(), crate::apply::read_uptime());
             if needs_sync(&engine, pending.generation, now) {
                 self.helper.call(Request::Sync).await?;
             }
@@ -582,12 +582,19 @@ impl AppState {
 fn needs_sync(
     engine: &crate::apply::State,
     pending: u64,
-    (boot_id, uptime): (Option<String>, f64),
+    (boot_id, uptime): (Option<String>, Option<f64>),
 ) -> bool {
     let other_boot = engine.boot_id.is_some() && engine.boot_id != boot_id;
-    engine.pending != Some(pending)
-        || other_boot
-        || engine.deadline.is_some_and(|deadline| uptime >= deadline)
+    let expired = match (engine.deadline, uptime) {
+        (Some(deadline), Some(uptime)) => uptime >= deadline,
+        (Some(_), None) => {
+            // Never call a deadline expired without a monotonic reading.
+            eprintln!("panoptikon-gw serve: /proc/uptime unreadable; not syncing on the deadline");
+            false
+        }
+        (None, _) => false,
+    };
+    engine.pending != Some(pending) || other_boot || expired
 }
 
 /// Client certificate subject CN of the connection.
@@ -1025,14 +1032,21 @@ async fn decide_change(
     } else {
         "rollbackChange"
     };
+    let key = idempotency_key(&headers);
+    let caller = caller(&peer, &headers, op, Some(id.clone()));
+    // A replay of a finished decision is answered from its receipt, with
+    // no helper slot and no cutoff.
+    if let Some(reply) = changes::decided(&st.store(), &id, &key, keep, &caller)? {
+        return send_change_reply(&st, reply);
+    }
     let reply = st
         .helper
         .call_until(
             Request::DecideChange {
                 id: id.clone(),
-                key: idempotency_key(&headers),
+                key,
                 keep,
-                caller: caller(&peer, &headers, op, Some(id)),
+                caller,
             },
             Lane::Decision,
             decision_deadline(&st.store(), &id),
@@ -1052,7 +1066,10 @@ fn decision_deadline(store: &Store, id: &str) -> Option<tokio::time::Instant> {
         return None;
     }
     let engine = crate::apply::read_state(store.root()).ok()?;
-    let left = decision_cutoff(&engine, (crate::apply::boot_id(), crate::apply::uptime()))?;
+    let left = decision_cutoff(
+        &engine,
+        (crate::apply::boot_id(), crate::apply::read_uptime()),
+    )?;
     Some(tokio::time::Instant::now() + left)
 }
 
@@ -1064,13 +1081,14 @@ fn decision_deadline(store: &Store, id: &str) -> Option<tokio::time::Instant> {
 /// 503. Between the cutoff and the deadline the cutoff is already zero.
 fn decision_cutoff(
     engine: &crate::apply::State,
-    (boot_id, uptime): (Option<String>, f64),
+    (boot_id, uptime): (Option<String>, Option<f64>),
 ) -> Option<Duration> {
     engine.pending?;
     if engine.boot_id.is_some() && engine.boot_id != boot_id {
         return None;
     }
-    let left = engine.deadline? - uptime;
+    // No monotonic reading: no cutoff (the engine still decides).
+    let left = engine.deadline? - uptime?;
     (left > 0.0).then(|| Duration::from_secs_f64(left).saturating_sub(DECISION_MARGIN))
 }
 
@@ -1786,10 +1804,12 @@ mod tests {
         };
         // Wall clock far past the epoch deadline, uptime before the
         // deadline: no sync.
-        assert!(!needs_sync(&engine, 5, (boot.clone(), 900.0)));
-        assert!(needs_sync(&engine, 5, (boot.clone(), 1_000.0)));
-        assert!(needs_sync(&engine, 4, (boot.clone(), 900.0)));
-        assert!(needs_sync(&engine, 5, (Some("boot-b".into()), 900.0)));
+        assert!(!needs_sync(&engine, 5, (boot.clone(), Some(900.0))));
+        assert!(needs_sync(&engine, 5, (boot.clone(), Some(1_000.0))));
+        assert!(needs_sync(&engine, 4, (boot.clone(), Some(900.0))));
+        assert!(needs_sync(&engine, 5, (Some("boot-b".into()), Some(900.0))));
+        // No monotonic reading: the deadline is never called expired.
+        assert!(!needs_sync(&engine, 5, (boot.clone(), None)));
         assert_eq!(Lane::of(&Request::Sync), Lane::Shared);
         assert_eq!(Lane::of(&Request::Observe), Lane::Shared);
         assert_eq!(Lane::of(&decide_request()), Lane::Decision);
@@ -1868,18 +1888,20 @@ mod tests {
             boot_id: boot.clone(),
             ..Default::default()
         };
-        let cutoff = |uptime| decision_cutoff(&engine, (boot.clone(), uptime));
+        let cutoff = |uptime| decision_cutoff(&engine, (boot.clone(), Some(uptime)));
         assert_eq!(cutoff(90.0), Some(Duration::from_secs(8)));
         // Inside the margin: no time left, the decision is refused (503).
         assert_eq!(cutoff(99.0), Some(Duration::ZERO));
         // Past the deadline: no cutoff, the helper answers definitively.
         assert_eq!(cutoff(100.0), None);
         assert_eq!(
-            decision_cutoff(&engine, (Some("boot-b".into()), 90.0)),
+            decision_cutoff(&engine, (Some("boot-b".into()), Some(90.0))),
             None
         );
         let idle = crate::apply::State::default();
-        assert_eq!(decision_cutoff(&idle, (boot.clone(), 90.0)), None);
+        assert_eq!(decision_cutoff(&idle, (boot.clone(), Some(90.0))), None);
+        // No monotonic reading: no cutoff, the engine decides.
+        assert_eq!(decision_cutoff(&engine, (boot.clone(), None)), None);
     }
 
     /// Review #963 (round 3): a rollback that finishes while `/status`

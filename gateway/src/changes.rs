@@ -19,28 +19,9 @@ use crate::store::{
 const CONTRACT_VERSION: &str = "1.1.0";
 
 /// Seconds a write stays replayable after its original response
-/// (advertised as `idempotency_retention_seconds`). See [`prune`] for how
-/// receipts are kept at least this long.
+/// (advertised as `idempotency_retention_seconds`, a minimum). Receipts and
+/// change records are not pruned yet; bounded retention is a follow-up.
 pub const IDEMPOTENCY_RETENTION_SECS: u64 = 86_400;
-
-/// Receipts always kept, newest first by creation order, whatever their
-/// age. Far above a day of realistic writes on one gateway, so the count
-/// alone keeps the replay window; the boot-clock floor in [`prune`] is a
-/// second guard.
-pub const RETAINED_RECEIPTS: usize = 2_000;
-
-/// Hard cap on stored receipts. Beyond it the oldest finished receipts go
-/// even when their age cannot be proven (stamp from an earlier boot, or
-/// none), so the directory stays bounded across reboots.
-pub const MAX_RECEIPTS: usize = 4 * RETAINED_RECEIPTS;
-
-/// Files one [`prune`] pass removes at most.
-pub const PRUNE_BATCH: usize = 64;
-
-/// Change records kept past the retention window, newest first. Older
-/// finished records are pruned; generations, their metadata and the
-/// confirmed export queue are never touched.
-pub const RETAINED_CHANGES: usize = 500;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -95,39 +76,6 @@ struct Receipt {
     /// was then the receipt id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_id: Option<String>,
-    /// Creation order ([`next_sequence`]); 0 in receipts of older versions.
-    #[serde(default)]
-    seq: u64,
-    /// Boot clock at the last write; `None` if it could not be read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    written: Option<BootStamp>,
-}
-
-/// A point on the boot clock: `CLOCK_BOOTTIME` seconds (`/proc/uptime`,
-/// counts suspend, unaffected by wall-clock changes) within one boot.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct BootStamp {
-    boot_id: String,
-    uptime: f64,
-}
-
-/// The boot clock now, or `None` when it cannot be read. Read strictly:
-/// no fallback to the wall clock.
-fn boot_clock() -> Option<BootStamp> {
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
-    let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
-    let boot_id = boot_id.trim().to_string();
-    (!boot_id.is_empty() && uptime.is_finite() && uptime >= 0.0)
-        .then_some(BootStamp { boot_id, uptime })
-}
-
-/// Whether a receipt last written at `written` is provably older than the
-/// retention window: only within the same boot. Anything else is doubt.
-fn provably_expired(written: Option<&BootStamp>, now: &BootStamp) -> bool {
-    written.is_some_and(|w| {
-        w.boot_id == now.boot_id && now.uptime - w.uptime >= IDEMPOTENCY_RETENTION_SECS as f64
-    })
 }
 
 pub fn capabilities() -> Value {
@@ -349,8 +297,11 @@ pub fn stage(store: &Store, caller: &store::Caller, pending: &store::Pending) ->
             // Called under both apply locks, after rollback has been armed
             // and before the generation can become active. Only this
             // submit's own receipt is read (by its path, never a scan), so
-            // other receipts cannot fail the apply. An unreadable receipt
-            // is quarantined: the apply goes on, only its replay is lost.
+            // other receipts cannot fail the apply. An unreadable receipt is
+            // left in place: a replay of its key then answers
+            // `reconciliation_required` and never runs the request again.
+            // A failed write returns an error: the apply engine then rolls
+            // the installed generation back, so no 202 is stored for it.
             if let Some(receipt_id) = caller.receipt.as_deref() {
                 match load_receipt(store, receipt_id) {
                     Ok(Some(mut receipt)) if receipt.change_id.as_deref() == Some(id) => {
@@ -358,30 +309,15 @@ pub fn stage(store: &Store, caller: &store::Caller, pending: &store::Pending) ->
                         save_receipt(store, receipt_id, receipt)?;
                     }
                     Ok(_) => {}
-                    Err(error) => quarantine(store, receipt_id, &error),
+                    Err(error) => eprintln!(
+                        "panoptikon-gw: receipt {receipt_id} unreadable: {}",
+                        error.message
+                    ),
                 }
             }
         }
     }
     Ok(())
-}
-
-/// Move an unreadable receipt aside (`<id>.json.corrupt`, ignored by every
-/// directory walk) and warn.
-fn quarantine(store: &Store, id: &str, error: &StoreError) {
-    let path = receipt_path(store, id);
-    let aside = path.with_extension("json.corrupt");
-    match std::fs::rename(&path, &aside) {
-        Ok(()) => eprintln!(
-            "panoptikon-gw: unreadable receipt moved to {}: {}",
-            aside.display(),
-            error.message
-        ),
-        Err(e) => eprintln!(
-            "panoptikon-gw: unreadable receipt {} could not be moved aside: {e}",
-            path.display()
-        ),
-    }
 }
 
 fn receipt_path(store: &Store, id: &str) -> PathBuf {
@@ -394,10 +330,7 @@ fn load_receipt(store: &Store, id: &str) -> SResult<Option<Receipt>> {
         .transpose()
 }
 
-/// Write a receipt stamped with the boot clock (no stamp if it cannot be
-/// read: such a receipt is only pruned past [`MAX_RECEIPTS`]).
-fn save_receipt(store: &Store, id: &str, mut receipt: Receipt) -> SResult<()> {
-    receipt.written = boot_clock();
+fn save_receipt(store: &Store, id: &str, receipt: Receipt) -> SResult<()> {
     write(store, receipt_path(store, id), &receipt)
 }
 
@@ -456,6 +389,38 @@ pub fn accepted_submission(
         .and_then(|entry| entry.reply))
 }
 
+/// The stored reply of a finished decision (`keep`: confirm, else
+/// rollback) about change `id` under this key, if any. The API answers such
+/// a replay itself, without a helper slot or a deadline cutoff. Anything
+/// else (no receipt, an interrupted attempt, an unreadable receipt, an
+/// invalid key) goes to the helper.
+pub fn decided(
+    store: &Store,
+    id: &str,
+    key: &str,
+    keep: bool,
+    caller: &store::Caller,
+) -> SResult<Option<Reply>> {
+    let Ok(receipt_id) = key_id(caller, key) else {
+        return Ok(None);
+    };
+    let fingerprint = sha256_hex(decision_fingerprint(id, keep).to_string().as_bytes());
+    Ok(load_receipt(store, &receipt_id)
+        .ok()
+        .flatten()
+        .filter(|entry| entry.fingerprint == fingerprint)
+        .and_then(|entry| entry.reply))
+}
+
+fn decision_fingerprint(id: &str, keep: bool) -> Value {
+    let op = if keep {
+        "confirmChange"
+    } else {
+        "rollbackChange"
+    };
+    json!([op, id])
+}
+
 pub fn get(store: &Store, id: &str) -> SResult<Value> {
     if !valid_id(id) {
         return Err(StoreError::not_found("Unknown change"));
@@ -502,8 +467,8 @@ fn records(dir: PathBuf) -> SResult<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-/// Next value of the store sequence (`sequence` of a change record, `seq`
-/// of a receipt): strictly increasing on this gateway, so records created
+/// Next value of the change sequence (`sequence` of a change record):
+/// strictly increasing on this gateway, so records created
 /// in the same second keep their order. Callers hold the protocol lock. A
 /// missing or unreadable counter never blocks a write: it is rebuilt from
 /// the highest value in the stored records.
@@ -524,18 +489,16 @@ fn next_sequence(store: &Store) -> SResult<u64> {
     Ok(next)
 }
 
-/// Highest sequence in the stored receipts and change records; unreadable
-/// records count as 0.
+/// Highest sequence in the stored change records; unreadable records
+/// count as 0. Only used when the counter is missing or unreadable.
 fn highest_sequence(store: &Store) -> u64 {
-    let mut highest = 0;
-    for (kind, field) in [("receipts", "seq"), ("changes", "sequence")] {
-        for (_, path) in records(store.dir().join(kind)).unwrap_or_default() {
-            if let Ok(Some(value)) = read(path) {
-                highest = highest.max(value[field].as_u64().unwrap_or(0));
-            }
-        }
-    }
-    highest
+    records(store.dir().join("changes"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, path)| read(path).ok().flatten())
+        .filter_map(|value| value["sequence"].as_u64())
+        .max()
+        .unwrap_or(0)
 }
 
 /// Position of a change in the history, newest first: by `created_at`,
@@ -618,7 +581,7 @@ impl Cursor {
 }
 
 /// Where a stored change record sits in the history, without resolving its
-/// status. `None` when the record was pruned since the directory was read.
+/// status. `None` when the record was deleted since the directory was read.
 fn head(path: &std::path::Path, id: &str) -> SResult<Option<Cursor>> {
     #[derive(Deserialize)]
     struct Head {
@@ -638,9 +601,7 @@ fn head(path: &std::path::Path, id: &str) -> SResult<Option<Cursor>> {
 
 /// Newest first, after `cursor` when given. Only the returned page is
 /// resolved against the generation metadata; the rest is ordered by
-/// `created_at` alone. Records pruned while the page is read are skipped.
-/// Pruning keeps the directory near [`RETAINED_CHANGES`] records plus the
-/// retention window.
+/// `created_at` alone. Records deleted while the page is read are skipped.
 pub fn list(store: &Store, limit: usize, cursor: Option<&Cursor>) -> SResult<Value> {
     let mut heads = Vec::new();
     for (id, path) in records(store.dir().join("changes"))? {
@@ -677,185 +638,6 @@ pub fn list(store: &Store, limit: usize, cursor: Option<&Cursor>) -> SResult<Val
     }
     let next = last.filter(|_| heads.next().is_some()).map(|c| c.encode());
     Ok(json!({"changes": changes, "pending_change_id": pending, "next_cursor": next}))
-}
-
-fn in_flight(store: &Store, id: &str) -> bool {
-    get(store, id).is_ok_and(|change| {
-        matches!(
-            change["status"].as_str(),
-            Some("validating" | "applying" | "pending")
-        )
-    })
-}
-
-/// Limits of one [`prune`] pass (tests use small ones).
-#[derive(Clone, Copy, Debug)]
-struct Limits {
-    receipts: usize,
-    max_receipts: usize,
-    changes: usize,
-    batch: usize,
-}
-
-const LIMITS: Limits = Limits {
-    receipts: RETAINED_RECEIPTS,
-    max_receipts: MAX_RECEIPTS,
-    changes: RETAINED_CHANGES,
-    batch: PRUNE_BATCH,
-};
-
-/// Drop receipts and change records nobody can need any more. Runs on
-/// submits only (never on confirm, rollback or the automatic rollback) and
-/// removes at most [`PRUNE_BATCH`] files. It never fails a write: problems
-/// are logged and pruning is skipped. The directory scan ([`prune_plan`])
-/// runs before the protocol lock is taken; under the lock
-/// ([`prune_apply`]) each candidate is only re-checked by its own path.
-///
-/// A receipt is a candidate only outside the newest [`RETAINED_RECEIPTS`]
-/// (creation order) and when its change is not in flight. It goes when the
-/// boot clock proves it older than [`IDEMPOTENCY_RETENTION_SECS`] (same
-/// boot), or when it is outside the newest [`MAX_RECEIPTS`]. If the boot
-/// clock cannot be read, nothing is pruned. A change record goes once it
-/// is outside the newest [`RETAINED_CHANGES`], finished, and no remaining
-/// receipt (submit or decision) refers to it. Change ids are never reused
-/// ([`fresh_change_id`]). Returns the number of removed files.
-pub fn prune(store: &Store) -> usize {
-    prune_with(store, boot_clock(), LIMITS)
-}
-
-fn prune_with(store: &Store, now: Option<BootStamp>, limits: Limits) -> usize {
-    prune_plan_with(store, now, limits).map_or(0, |plan| prune_apply(store, plan))
-}
-
-/// Pruning candidates found without the protocol lock.
-#[derive(Debug, Default)]
-pub struct PrunePlan {
-    now: Option<BootStamp>,
-    /// Receipt id, its change, and whether it is beyond the hard cap.
-    receipts: Vec<(String, String, bool)>,
-    /// Change id and the candidate receipts that still refer to it.
-    changes: Vec<(String, Vec<String>)>,
-    /// The store sequence when the plan was made: a write since then may
-    /// have added a reference, so change records are then left alone.
-    sequence: Option<u64>,
-}
-
-fn stored_sequence(store: &Store) -> Option<u64> {
-    read(store.dir().join("sequence.json"))
-        .ok()
-        .flatten()
-        .and_then(|v| v["next"].as_u64())
-}
-
-/// Find pruning candidates. Reads and sorts the directories; call it
-/// before taking the protocol lock.
-pub fn prune_plan(store: &Store) -> Option<PrunePlan> {
-    prune_plan_with(store, boot_clock(), LIMITS)
-}
-
-fn prune_plan_with(store: &Store, now: Option<BootStamp>, limits: Limits) -> Option<PrunePlan> {
-    let Some(now) = now else {
-        eprintln!("panoptikon-gw: boot clock unreadable; not pruning receipts");
-        return None;
-    };
-    let walk = |kind: &str| {
-        records(store.dir().join(kind)).unwrap_or_else(|error| {
-            eprintln!("panoptikon-gw: listing {kind} failed: {}", error.message);
-            Vec::new()
-        })
-    };
-    let sequence = stored_sequence(store);
-    // Receipts per change; unreadable receipts are skipped (kept).
-    let mut references: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    let mut receipts = Vec::new();
-    for (id, _) in walk("receipts") {
-        if let Ok(Some(receipt)) = load_receipt(store, &id) {
-            let change = receipt_change(&id, &receipt);
-            references
-                .entry(change.clone())
-                .or_default()
-                .push(id.clone());
-            receipts.push((receipt.seq, id, change, receipt.written));
-        }
-    }
-    receipts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut plan = PrunePlan {
-        sequence,
-        ..Default::default()
-    };
-    let mut gone = std::collections::BTreeSet::new();
-    for (n, (_, id, change, written)) in receipts.iter().enumerate().skip(limits.receipts) {
-        if plan.receipts.len() >= limits.batch {
-            break;
-        }
-        let capped = n >= limits.max_receipts;
-        if capped || provably_expired(written.as_ref(), &now) {
-            plan.receipts.push((id.clone(), change.clone(), capped));
-            gone.insert(id.clone());
-        }
-    }
-    let mut changes = Vec::new();
-    for (id, path) in walk("changes") {
-        // Unreadable records sort as oldest; they are pruned like others.
-        if let Some(at) = head(&path, &id).unwrap_or_else(|_| Some(Cursor::of(0, 0, &id))) {
-            changes.push((at, id));
-        }
-    }
-    changes.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, id) in changes.into_iter().skip(limits.changes) {
-        if plan.receipts.len() + plan.changes.len() >= limits.batch {
-            break;
-        }
-        let refs = references.get(&id).cloned().unwrap_or_default();
-        if refs.iter().all(|r| gone.contains(r)) {
-            plan.changes.push((id, refs));
-        }
-    }
-    plan.now = Some(now);
-    Some(plan)
-}
-
-/// Delete the planned candidates that still qualify. Callers hold the
-/// protocol lock. Only per-file reads; no directory is listed.
-pub fn prune_apply(store: &Store, plan: PrunePlan) -> usize {
-    let Some(now) = plan.now else {
-        return 0;
-    };
-    let gone = |path: &std::path::Path| match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            eprintln!("panoptikon-gw: pruning {} failed: {e}", path.display());
-            false
-        }
-    };
-    let mut removed = 0;
-    let mut deleted = std::collections::BTreeSet::new();
-    for (id, change, capped) in &plan.receipts {
-        let Ok(Some(receipt)) = load_receipt(store, id) else {
-            continue;
-        };
-        // Rewritten since the plan (a replay finished): not old any more.
-        let expired = *capped || provably_expired(receipt.written.as_ref(), &now);
-        if expired && !in_flight(store, change) && gone(&receipt_path(store, id)) {
-            removed += 1;
-            deleted.insert(id.clone());
-        }
-    }
-    if stored_sequence(store) != plan.sequence {
-        // A receipt was written since the plan; it may refer to a planned
-        // change record. Leave change records for the next pass.
-        return removed;
-    }
-    for (id, refs) in &plan.changes {
-        let unreferenced = refs
-            .iter()
-            .all(|r| deleted.contains(r) || !receipt_path(store, r).exists());
-        if unreferenced && !in_flight(store, id) && gone(&change_file(store, id)) {
-            removed += 1;
-        }
-    }
-    removed
 }
 
 pub fn step(store: &Store, caller: &store::Caller, name: &str, started: Instant) -> SResult<()> {
@@ -902,8 +684,7 @@ enum Target<'a> {
 
 /// Run `execute` at most once per idempotency key and replay its reply.
 /// `execute` gets the change id, the receipt id and whether this is the
-/// replay of an interrupted attempt. Only submits prune (decisions never
-/// wait for housekeeping).
+/// replay of an interrupted attempt.
 fn once(
     store: &Store,
     caller: &store::Caller,
@@ -933,16 +714,7 @@ fn once(
             return serde_json::to_value(reply).map_err(|e| StoreError::internal(e.into()));
         }
     }
-    // Housekeeping (submits only): the directory scan runs before the lock,
-    // so a decision waiting for the lock never waits for it.
-    let plan = matches!(target, Target::NewChange)
-        .then(|| prune_plan(store))
-        .flatten();
     let _lock = lock(store)?;
-    if let Some(plan) = plan {
-        // Bounded, per-file re-checks; it never fails the write.
-        prune_apply(store, plan);
-    }
     // The receipt of this key cannot be read: its request may have run.
     // Never run it again; the client has to look at the outcome.
     let previous = load_receipt(store, &id).map_err(|error| {
@@ -982,8 +754,6 @@ fn once(
                 fingerprint: fingerprint.clone(),
                 reply: None,
                 change_id: Some(change_id.clone()),
-                seq: next_sequence(store)?,
-                written: None,
             },
         )?;
         (false, change_id)
@@ -1004,8 +774,7 @@ fn once(
         .as_ref()
         .and_then(|entry| entry.reply.clone())
         .unwrap_or(result);
-    let (change_id, seq) =
-        stored.map_or((Some(change_id), 0), |entry| (entry.change_id, entry.seq));
+    let change_id = stored.map_or(Some(change_id), |entry| entry.change_id);
     save_receipt(
         store,
         &id,
@@ -1013,8 +782,6 @@ fn once(
             fingerprint,
             reply: Some(reply.clone()),
             change_id,
-            seq,
-            written: None,
         },
     )?;
     serde_json::to_value(reply).map_err(|e| StoreError::internal(e.into()))
@@ -1183,16 +950,11 @@ pub fn decide(
     decision: Decision,
     caller: &store::Caller,
 ) -> SResult<Value> {
-    let op = if decision == Decision::Confirm {
-        "confirmChange"
-    } else {
-        "rollbackChange"
-    };
     once(
         store,
         caller,
         key,
-        json!([op, id]),
+        decision_fingerprint(id, decision == Decision::Confirm),
         true,
         Target::Change(id),
         |_, _, replay| {
@@ -1260,22 +1022,10 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
 
     /// Distinct in the first 32 hex digits, as random ids are.
     fn chg(n: usize) -> String {
         format!("chg-{n:032x}{n:032x}")
-    }
-
-    /// Move the file's mtime into the past, as a wall-clock jump forward
-    /// would make it look.
-    fn age(path: &std::path::Path, secs: u64) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(secs))
-            .unwrap();
     }
 
     fn put_change(store: &Store, n: usize, created: u64, status: &str) {
@@ -1288,205 +1038,17 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        age(&path, 10 * IDEMPOTENCY_RETENTION_SECS);
     }
 
-    const NOW: f64 = 1_000_000.0;
-
-    fn now() -> BootStamp {
-        BootStamp {
-            boot_id: "boot-a".into(),
-            uptime: NOW,
-        }
-    }
-
-    /// Written `ago` seconds before [`now`], in the same boot.
-    fn ago(secs: f64) -> Option<BootStamp> {
-        Some(BootStamp {
-            boot_id: "boot-a".into(),
-            uptime: NOW - secs,
-        })
-    }
-
-    /// Written in an earlier boot: its age cannot be proven.
-    fn earlier_boot() -> Option<BootStamp> {
-        Some(BootStamp {
-            boot_id: "boot-0".into(),
-            uptime: 5.0,
-        })
-    }
-
-    const OLD: f64 = IDEMPOTENCY_RETENTION_SECS as f64 + 60.0;
-
-    fn put_receipt(
-        store: &Store,
-        id: &str,
-        change: Option<&str>,
-        seq: u64,
-        written: Option<BootStamp>,
-    ) {
+    fn put_receipt(store: &Store, id: &str, change: &str) {
         let path = receipt_path(store, id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let receipt = Receipt {
             fingerprint: "x".into(),
             reply: None,
-            change_id: change.map(str::to_string),
-            seq,
-            written,
+            change_id: Some(change.into()),
         };
         std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-        // Make every file look ten days old, as a wall-clock jump would.
-        age(&path, 10 * IDEMPOTENCY_RETENTION_SECS);
-    }
-
-    const SMALL: Limits = Limits {
-        receipts: 3,
-        max_receipts: 8,
-        changes: 2,
-        batch: 100,
-    };
-
-    #[test]
-    fn prune_keeps_the_replay_window_and_open_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::new(tmp.path());
-        put_change(&store, 1, 100, "confirmed");
-        put_change(&store, 2, 1, "confirmed"); // kept: a decision receipt refers to it
-        put_change(&store, 3, 2, "confirmed"); // no receipt: pruned
-        put_change(&store, 4, 3, "pending"); // in flight: kept
-        put_change(&store, 5, 4, "confirmed"); // only an expired receipt: pruned
-        put_change(&store, 6, 200, "confirmed");
-        // Newest three by creation order stay whatever their age.
-        put_receipt(&store, &chg(110), None, 10, ago(10.0));
-        put_receipt(&store, &chg(109), None, 9, ago(OLD));
-        put_receipt(&store, &chg(108), None, 8, earlier_boot());
-        // Provably expired, change finished: pruned.
-        put_receipt(&store, &chg(107), Some(&chg(5)), 7, ago(OLD));
-        // Young (a decision of change 2): kept, and keeps change 2.
-        put_receipt(&store, &chg(106), Some(&chg(2)), 6, ago(10.0));
-        // Expired but its change is open: kept.
-        put_receipt(&store, &chg(105), Some(&chg(4)), 5, ago(OLD));
-        // Age unknown (earlier boot, no stamp): kept below the hard cap.
-        put_receipt(&store, &chg(104), None, 4, earlier_boot());
-        put_receipt(&store, &chg(103), None, 3, None);
-        // Beyond the hard cap: pruned even without a provable age.
-        put_receipt(&store, &chg(102), None, 2, earlier_boot());
-
-        let removed = prune_with(&store, Some(now()), SMALL);
-        assert_eq!(removed, 4);
-        for n in [107, 102] {
-            assert!(!receipt_path(&store, &chg(n)).exists(), "{n} kept");
-        }
-        for n in [110, 109, 108, 106, 105, 104, 103] {
-            assert!(receipt_path(&store, &chg(n)).exists(), "{n} pruned");
-        }
-        for n in [3, 5] {
-            assert!(!change_file(&store, &chg(n)).exists(), "change {n} kept");
-        }
-        for n in [1, 2, 4, 6] {
-            assert!(change_file(&store, &chg(n)).exists(), "change {n} pruned");
-        }
-        assert_eq!(prune_with(&store, Some(now()), SMALL), 0);
-    }
-
-    #[test]
-    fn prune_removes_a_bounded_batch() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::new(tmp.path());
-        for n in 0..20 {
-            put_receipt(&store, &chg(n), None, n as u64 + 1, ago(OLD));
-        }
-        let limits = Limits { batch: 5, ..SMALL };
-        assert_eq!(prune_with(&store, Some(now()), limits), 5);
-        assert_eq!(prune_with(&store, Some(now()), limits), 5);
-    }
-
-    /// Review #963: a wall-clock jump forward made every receipt look a day
-    /// old (mtime) and pruned it. Age now comes from the boot clock only.
-    #[test]
-    fn a_wall_clock_jump_does_not_shorten_the_replay_window() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::new(tmp.path());
-        // A minute old on the boot clock; mtime ten days back; all outside
-        // the retained count.
-        for n in 0..6 {
-            put_receipt(&store, &chg(n), None, n as u64 + 1, ago(60.0));
-        }
-        let limits = Limits {
-            receipts: 0,
-            ..SMALL
-        };
-        assert_eq!(prune_with(&store, Some(now()), limits), 0);
-        assert!(!provably_expired(ago(60.0).as_ref(), &now()));
-        assert!(provably_expired(ago(OLD).as_ref(), &now()));
-        assert!(!provably_expired(earlier_boot().as_ref(), &now()));
-        assert!(!provably_expired(None, &now()));
-    }
-
-    /// Review #963: an unreadable boot clock or corrupt records never make
-    /// pruning delete early, and never fail a write.
-    #[test]
-    fn prune_is_safe_without_a_clock_and_with_corrupt_records() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::new(tmp.path());
-        for n in 0..20 {
-            put_receipt(&store, &chg(n), None, n as u64 + 1, ago(OLD));
-        }
-        put_receipt(&store, &chg(50), None, 50, ago(OLD));
-        // The boot clock could not be read: nothing goes.
-        assert_eq!(prune_with(&store, None, SMALL), 0);
-        assert_eq!(records(store.dir().join("receipts")).unwrap().len(), 21);
-        // Corrupt receipt, change record and sequence counter.
-        std::fs::write(receipt_path(&store, &chg(60)), b"{not json").unwrap();
-        std::fs::create_dir_all(store.dir().join("changes")).unwrap();
-        std::fs::write(change_file(&store, &chg(61)), b"\x00\x01").unwrap();
-        std::fs::write(store.dir().join("sequence.json"), b"{\"next\":").unwrap();
-        let removed = prune_with(&store, Some(now()), SMALL);
-        assert!(removed > 0);
-        assert!(
-            receipt_path(&store, &chg(60)).exists(),
-            "corrupt receipt kept"
-        );
-        assert!(receipt_path(&store, &chg(50)).exists(), "newest kept");
-        // The counter is rebuilt from the records instead of failing.
-        assert_eq!(next_sequence(&store).unwrap(), 51);
-        assert_eq!(next_sequence(&store).unwrap(), 52);
-    }
-
-    /// Review #963 (round 3): the protocol lock (which confirm needs) is
-    /// never held for a directory scan. The plan is made first; applying it
-    /// works with directories that cannot even be listed any more.
-    #[test]
-    fn pruning_under_the_lock_lists_no_directory() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::new(tmp.path());
-        for n in 0..30 {
-            put_receipt(&store, &chg(n), None, n as u64 + 1, ago(OLD));
-        }
-        for n in 100..110 {
-            put_change(&store, n, n as u64, "confirmed");
-        }
-        let started = std::time::Instant::now();
-        let plan = prune_plan_with(&store, Some(now()), SMALL).unwrap();
-        let planned = started.elapsed();
-        let dirs = [store.dir().join("receipts"), store.dir().join("changes")];
-        let mode = |m| std::fs::Permissions::from_mode(m);
-        for dir in &dirs {
-            std::fs::set_permissions(dir, mode(0o300)).unwrap();
-            assert!(std::fs::read_dir(dir).is_err(), "directory still listable");
-        }
-        let started = std::time::Instant::now();
-        let removed = prune_apply(&store, plan);
-        let applied = started.elapsed();
-        for dir in &dirs {
-            std::fs::set_permissions(dir, mode(0o755)).unwrap();
-        }
-        // 27 receipts beyond the newest 3, 8 changes beyond the newest 2.
-        assert_eq!(removed, 35);
-        assert_eq!(records(dirs[0].clone()).unwrap().len(), 3);
-        assert_eq!(records(dirs[1].clone()).unwrap().len(), 2);
-        eprintln!("plan {planned:?}, apply under the lock {applied:?}");
     }
 
     /// Review #963 (round 3): an unreadable receipt of a request that may
@@ -1548,13 +1110,14 @@ mod tests {
 
     /// Review #963: `stage` runs after the rollback guard is armed. A
     /// corrupt receipt of another request must not fail it, and its own
-    /// unreadable receipt is moved aside instead of failing the apply.
+    /// unreadable receipt is left in place (its key then needs
+    /// reconciliation) instead of failing the apply.
     #[test]
-    fn stage_ignores_foreign_receipts_and_quarantines_its_own() {
+    fn stage_ignores_foreign_receipts_and_keeps_an_unreadable_own_one() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(tmp.path());
         put_change(&store, 1, 100, "applying");
-        put_receipt(&store, &chg(201), Some(&chg(1)), 1, ago(1.0));
+        put_receipt(&store, &chg(201), &chg(1));
         std::fs::write(receipt_path(&store, &chg(999)), b"{broken").unwrap();
         stage(&store, &submit_caller(&chg(1), &chg(201)), &pending(7)).unwrap();
         let own = load_receipt(&store, &chg(201)).unwrap().unwrap();
@@ -1567,14 +1130,71 @@ mod tests {
         put_change(&store, 2, 101, "applying");
         std::fs::write(receipt_path(&store, &chg(202)), b"{broken").unwrap();
         stage(&store, &submit_caller(&chg(2), &chg(202)), &pending(8)).unwrap();
-        assert!(!receipt_path(&store, &chg(202)).exists());
-        assert!(receipt_path(&store, &chg(202))
-            .with_extension("json.corrupt")
-            .exists());
+        assert_eq!(
+            std::fs::read(receipt_path(&store, &chg(202))).unwrap(),
+            b"{broken"
+        );
         assert_eq!(
             read(change_file(&store, &chg(2))).unwrap().unwrap()["generation"],
             8
         );
+    }
+
+    /// Review #963 (round 4): the API answers the replay of a finished
+    /// decision from its receipt; anything else goes to the helper.
+    #[test]
+    fn finished_decisions_replay_from_their_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let caller = store::Caller {
+            by: "client-cn".into(),
+            ..Default::default()
+        };
+        let key = "decision-replay-0001";
+        let receipt_id = key_id(&caller, key).unwrap();
+        let reply = Reply {
+            status: 200,
+            body: json!({"id": chg(1), "status": "confirmed"}),
+            location: None,
+        };
+        let path = receipt_path(&store, &receipt_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let receipt = Receipt {
+            fingerprint: sha256_hex(decision_fingerprint(&chg(1), true).to_string().as_bytes()),
+            reply: Some(reply),
+            change_id: Some(chg(1)),
+        };
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let replay = decided(&store, &chg(1), key, true, &caller)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (replay.status, replay.body["status"].as_str()),
+            (200, Some("confirmed"))
+        );
+        // Another verb, another change or another key is not a replay.
+        assert!(decided(&store, &chg(1), key, false, &caller)
+            .unwrap()
+            .is_none());
+        assert!(decided(&store, &chg(2), key, true, &caller)
+            .unwrap()
+            .is_none());
+        assert!(
+            decided(&store, &chg(1), "other-decision-key", true, &caller)
+                .unwrap()
+                .is_none()
+        );
+        assert!(decided(&store, &chg(1), "bad key", true, &caller)
+            .unwrap()
+            .is_none());
+        // A receipt of an older head (numeric `written`, `seq`) still replays.
+        let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old["written"] = json!(12345.5);
+        old["seq"] = json!(7);
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert!(decided(&store, &chg(1), key, true, &caller)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

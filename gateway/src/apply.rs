@@ -119,22 +119,34 @@ pub fn arms_guards(opts: &ApplyOptions) -> bool {
 }
 
 /// Seconds since boot, monotonic across wall-clock steps.
-/// `PANOPTIKON_GW_UPTIME_OFFSET` adds seconds (tests only).
+/// `PANOPTIKON_GW_UPTIME_OFFSET` adds seconds (tests only). Falls back to
+/// the wall clock when `/proc/uptime` cannot be read (unchanged engine
+/// behaviour); code that only judges whether a deadline has passed uses
+/// [`read_uptime`] instead and treats a failed read as "not expired".
 pub fn uptime() -> f64 {
+    read_uptime().unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+            + uptime_offset()
+    })
+}
+
+/// [`uptime`] without the wall-clock fallback: `None` when `/proc/uptime`
+/// cannot be read.
+pub fn read_uptime() -> Option<f64> {
     let base = std::fs::read_to_string("/proc/uptime")
         .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0)
-        });
-    let off = std::env::var("PANOPTIKON_GW_UPTIME_OFFSET")
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())?;
+    Some(base + uptime_offset())
+}
+
+fn uptime_offset() -> f64 {
+    std::env::var("PANOPTIKON_GW_UPTIME_OFFSET")
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    base + off
+        .unwrap_or(0.0)
 }
 
 /// Current kernel boot id (`PANOPTIKON_GW_BOOT_ID` overrides it for tests).

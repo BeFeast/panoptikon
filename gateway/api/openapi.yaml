@@ -126,11 +126,9 @@ paths:
         Newest first (by `created_at`, then `sequence`), at most `limit`
         entries. Pass `next_cursor` back as `cursor` for the next page; it
         is null on the last page. Change records stay readable for at least
-        `idempotency_retention_seconds` and while a receipt or an open
-        decision refers to them. Beyond that the Gateway keeps the newest
-        500 finished records and may prune older ones; a record pruned while
-        a client pages is skipped. Generations, their history and the
-        confirmed export queue are never pruned.
+        `idempotency_retention_seconds`; a record removed while a client
+        pages is skipped. Generations, their history and the confirmed
+        export queue are never removed.
       parameters:
         - $ref: '#/components/parameters/Limit'
         - name: cursor
@@ -979,7 +977,7 @@ components:
                   idempotency_retention_seconds:
                     type: integer
                     minimum: 1
-                    description: Minimum time after the original response during which its result can be replayed with the same key. Receipts are pruned only after this window and never while their change is still open. The Gateway keeps the newest 2000 receipts whatever their age and prunes an older one only when the boot clock proves it older than this window (wall-clock changes cannot shorten it), or when more than 8000 receipts are stored.
+                    description: Minimum time after the original response during which its result can be replayed with the same key.
                   confirm_timeout_min_seconds: { type: integer, minimum: 1 }
                   confirm_timeout_max_seconds: { type: integer, minimum: 1 }
                   confirm_timeout_default_seconds: { type: integer, minimum: 1 }
@@ -993,7 +991,7 @@ components:
     ChangeId:
       type: string
       pattern: '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
-      description: Opaque identifier scoped to the Gateway. It never names a filesystem path, and the Gateway never assigns it to another change, also not after the Idempotency-Key that created it was pruned and is used again.
+      description: Opaque identifier scoped to the Gateway. It never names a filesystem path, and the Gateway never assigns it to another change, also not when the Idempotency-Key that created it is used again after its receipt is gone.
     ConfirmTimeout:
       type: integer
       minimum: 10

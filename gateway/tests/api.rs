@@ -1074,98 +1074,6 @@ async fn status_reuses_observations_only_for_the_same_generation() {
     assert_eq!(fresh["observed"]["generation"], n);
 }
 
-/// #960: expired receipts are pruned on the next write; replays inside the
-/// window, change records and the confirmed export queue survive.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn expired_receipts_are_pruned_without_losing_exports() {
-    let dir = tempfile::tempdir().unwrap();
-    let pki = make_pki(dir.path());
-    let root = dir.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    bootstrap(&root);
-    let old = Store::new(&root).current_generation().unwrap();
-    let s = start(&root, &pki.server).await;
-    let c = client(&pki.server, Some(&pki.client));
-
-    let first = submit_configuration(&c, &s, "prune-test-change-0001").await;
-    let first_id = first["id"].as_str().unwrap().to_string();
-    let first_gen = first["generation"].as_u64().unwrap();
-    let (http, _) = decision(&c, &s, &first_id, "confirm", "prune-test-confirm-001").await;
-    assert_eq!(http, 200);
-    let receipts = root.join(store::STORE_REL).join("receipts");
-    let expired: Vec<PathBuf> = std::fs::read_dir(&receipts)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(expired.len(), 2, "submit and confirm receipts");
-    expire_receipts(&root, &expired);
-
-    let second = submit_configuration(&c, &s, "prune-test-change-0002").await;
-    for path in &expired {
-        assert!(!path.exists(), "{} survived", path.display());
-    }
-    // The open change keeps its receipt and replays as before.
-    let (code, replay) = decision(
-        &c,
-        &s,
-        second["id"].as_str().unwrap(),
-        "confirm",
-        "prune-test-confirm-002",
-    )
-    .await;
-    assert_eq!(code, 200, "{replay}");
-    let (code, again) = decision(
-        &c,
-        &s,
-        second["id"].as_str().unwrap(),
-        "confirm",
-        "prune-test-confirm-002",
-    )
-    .await;
-    assert_eq!((code, &again), (200, &replay));
-    // History is kept (far below the retained count).
-    let (code, record) = json_of(
-        c.get(format!("{}/changes/{first_id}", s.base))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 200, "{record}");
-    assert_eq!(record["status"], "confirmed");
-    let newest = second["generation"].as_u64().unwrap();
-    assert_eq!(
-        export_ids(&c, &s, 0, 10).await,
-        vec![old, first_gen, newest]
-    );
-}
-
-/// Make `receipts` prunable: two days old on the boot clock (same boot),
-/// and outside the newest `RETAINED_RECEIPTS` (filler receipts created
-/// after them).
-fn expire_receipts(root: &Path, receipts: &[PathBuf]) {
-    for path in receipts {
-        let mut receipt: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let uptime = receipt["written"]["uptime"].as_f64().unwrap();
-        receipt["written"]["uptime"] = json!(uptime - 2.0 * 86_400.0);
-        std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-    }
-    let dir = root.join(store::STORE_REL);
-    let counter = dir.join("sequence.json");
-    let counted: Value = serde_json::from_slice(&std::fs::read(&counter).unwrap()).unwrap();
-    let mut next = counted["next"].as_u64().unwrap();
-    for n in 0..panoptikon_gw::changes::RETAINED_RECEIPTS {
-        let filler = json!({"fingerprint": "filler", "reply": null, "seq": next});
-        std::fs::write(
-            dir.join("receipts").join(format!("chg-{n:064x}.json")),
-            filler.to_string(),
-        )
-        .unwrap();
-        next += 1;
-    }
-    std::fs::write(&counter, json!({ "next": next }).to_string()).unwrap();
-}
-
 fn receipt_file(root: &Path, key: &str) -> PathBuf {
     let principal = serde_json::to_vec(&(CN, None::<&str>, key)).unwrap();
     root.join(store::STORE_REL).join("receipts").join(format!(
@@ -1193,8 +1101,8 @@ async fn a_reused_key_never_reuses_a_change_id() {
     let (http, _) = decision(&c, &s, &first_id, "confirm", "reused-confirm-key-01").await;
     assert_eq!(http, 200);
 
-    // The retention window has passed and the submit receipt was pruned
-    // (pruning itself is covered by `expired_receipts_are_pruned_...`).
+    // Simulate a future retention pass that removed the submit receipt
+    // (this PR prunes nothing).
     std::fs::remove_file(receipt_file(&root, key)).unwrap();
     let (http, refused) = decision(&c, &s, &first_id, "confirm", "reused-confirm-key-02").await;
     assert_eq!(http, 409, "{refused}");
