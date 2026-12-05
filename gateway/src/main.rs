@@ -147,14 +147,6 @@ enum Cmd {
         #[arg(long, default_value = "/")]
         root: PathBuf,
     },
-    /// Is a change waiting for confirm, or is work still running? Prints JSON;
-    /// exit 0 = idle, 3 = a generation is pending (apply engine), 4 = a helper
-    /// request, store writer or apply engine still holds its lock. Read-only
-    /// (for runbooks on the gateway console).
-    Pending {
-        #[arg(long, default_value = "/")]
-        root: PathBuf,
-    },
     /// Privileged helper: one request on stdin, answer on stdout (systemd socket unit).
     #[command(name = "_priv", hide = true)]
     Priv {
@@ -300,22 +292,6 @@ enum PkiCmd {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
     },
-}
-
-/// Is someone holding this lock file? (Non-blocking; a missing file is free.)
-fn lock_busy(path: &Path) -> Result<bool> {
-    let f = match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
-    };
-    match f.try_lock() {
-        Ok(()) => Ok(false),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-        Err(std::fs::TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("locking {}", path.display()))
-        }
-    }
 }
 
 fn epoch() -> u64 {
@@ -678,50 +654,6 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 api::tls::serve(listener, cfg, api::router(st), shutdown).await
             })?;
             Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Pending { root } => {
-            // The apply engine decides whether a transaction is open; the
-            // store record is metadata, shown only when it names that
-            // generation (an automatic rollback clears state.json first and
-            // leaves pending.json until the next reconcile).
-            let pending_gen = apply::read_state(&root)?.pending;
-            let record = store::Store::new(&root).pending();
-            let (meta, stale) = match &record {
-                Some(p) if Some(p.generation) == pending_gen => (Some(p), None),
-                Some(p) => (None, Some(p.id.clone())),
-                None => (None, None),
-            };
-            let mut busy = Vec::new();
-            for (what, path) in [
-                (
-                    "helper request in flight",
-                    root.join(privileged::IN_FLIGHT_LOCK),
-                ),
-                ("store writer", root.join(store::STORE_REL).join("lock")),
-                ("apply engine", root.join(apply::LOCK)),
-            ] {
-                if lock_busy(&path)? {
-                    busy.push(what);
-                }
-            }
-            println!(
-                "{}",
-                serde_json::json!({
-                    "pending": pending_gen.is_some(),
-                    "pending_generation": pending_gen,
-                    "pending_change_id": meta.map(|p| p.id.clone()),
-                    "deadline": meta.map(|p| p.deadline),
-                    "busy": busy,
-                    "stale_store_record": stale,
-                })
-            );
-            Ok(if pending_gen.is_some() {
-                ExitCode::from(3)
-            } else if !busy.is_empty() {
-                ExitCode::from(4)
-            } else {
-                ExitCode::SUCCESS
-            })
         }
         Cmd::Priv { root } => {
             privileged::serve_stdio(root)?;

@@ -6,6 +6,12 @@ Revocation and rotation were checked against the API over real mTLS on loopback
 steps still have to be run on the isolated Gateway VM (see
 [Verification](#verification)). Never rehearse them on a production router.
 
+The procedures below are **manual**. A scripted, verified CA-compromise
+cutover is **planned** in [#977](https://git.oklabs.uk/BeFeast/panoptikon/issues/977).
+
+Shell blocks start with variable assignments marked `# set this`. Replace
+those values, and only those, before running a block.
+
 ## Trust model
 
 A request to the Gateway API is accepted only when all of these hold:
@@ -114,320 +120,311 @@ Between the two commands the running API refuses every client. Removing
 | Certificate | Default | Why |
 |---|---|---|
 | CA (`pki init`) | 3650 days | rotated by the procedures below; the key stays offline |
-| Server (`pki issue-server`) | 825 days | the Controller trusts the CA, not the server key (see [Known limitation](#known-limitation-the-controller-trusts-the-ca-not-the-server-key)) |
+| Server (`pki issue-server`) | 825 days | the Controller can also pin the server key (`gateway_api_server_pins`, see [Server key pins on the Controller](#server-key-pins-on-the-controller)) |
 | Client (`pki issue-client`) | **365 days** (was 825 before #959) | the pin is the revocation mechanism; expiry still bounds a forgotten key, so renewal is a yearly runbook step |
 
 Check an expiry date with `openssl x509 -in client.crt -noout -enddate`. Pass
 `--days` to override a default (1..3650).
 
+## Server key pins on the Controller
+
+The Controller verifies the Gateway server certificate against
+`gateway_api_ca_cert_path` and the name in `gateway_api_url`. With
+`gateway_api_server_pins` set (Settings → Gateway API, `sha256/<base64>` pins
+separated by whitespace), it also requires one of the pinned server keys. See
+[Rotate the Gateway API server key](../gateway/README.md#rotate-the-gateway-api-server-key).
+
+Every procedure below that changes the Gateway server key keeps this list
+overlapping:
+
+1. **Before** the new server key is installed, set `gateway_api_server_pins` to
+   the old and the new pin together.
+2. Install the new server identity and check that the Controller reads Gateway
+   status.
+3. **After** that check, remove the old pin.
+
+If `gateway_api_server_pins` is empty, the Controller checks CA and hostname
+only, and these pin steps are skipped. Print the pin of a server certificate
+on the CA host:
+
+```sh
+CRT=server-dir/server.crt   # set this: the server certificate
+openssl x509 -in "$CRT" -pubkey -noout \
+  | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 -A
+echo
+```
+
+Prefix the output with `sha256/`.
+
 ## Migration from v1.1 (CA + CN only)
 
 Do this once, before any other procedure in this runbook.
 
-1. Deploy the `panoptikon-gw` build that understands pins. With neither file
-   present, nothing changes.
-2. On the CA host, print the pin of **every** client certificate in use, at
-   least the current Controller's: `panoptikon-gw pki pin --cert <dir>/client.crt`.
-   Collect the lines in `clients.pins`.
-3. Install them on the gateway: `sudo panoptikon-gw pki pins-install --from clients.pins`.
-4. Make one Controller request, for example open the Gateway page. Check that
-   the journal reports the expected number of pinned keys and that the
-   Controller still gets `200`.
-5. If the Controller gets `403 client_key_not_pinned`, compare the pin printed
-   in step 2 with the certificate the Controller actually uses (its
-   `gateway_api_client_cert_path` setting). Fix the list and install it again.
+1. Deploy the `panoptikon-gw` build that understands pins. With neither pin
+   file present, nothing changes.
+2. On the CA host, print the pin line of **every** client certificate in use,
+   at least the current Controller's (`panoptikon-gw pki pin --cert
+   client.crt`). Collect the lines in a file, then copy it to the gateway.
+3. On the gateway:
+
+   ```sh
+   PINS=/root/clients.pins   # set this: the collected pin list
+   sudo panoptikon-gw pki pins-install --from "$PINS"
+   ```
+
+4. Open a Gateway page in the Controller. It must load, and the journal
+   (`sudo journalctl -u panoptikon-gw-api -n 5`) must report the expected
+   number of pinned keys. If the Controller gets `403 client_key_not_pinned`,
+   compare the pins with the certificate the Controller uses
+   (`gateway_api_client_cert_path`), fix the list and install it again.
 
 ## Enrollment of a new client
 
-**Precondition:** the migration is done. The current Controller's pin must
-already be installed. If you install a first pin file that holds only the new
-client, the existing Controller is locked out.
+**Precondition:** the migration is done and the current Controller's pin is
+installed. A first pin file holding only the new client would lock the
+Controller out.
 
-1. Issue the certificate into an empty directory on the CA host:
+1. On the CA host, issue the certificate into an empty directory. Every issue
+   creates a new key.
 
    ```sh
-   panoptikon-gw pki issue-client --ca-dir <ca-dir> --out-dir <new-dir> --cn <cn>
+   CA_DIR=/srv/gw-ca        # set this: the CA directory
+   OUT=/srv/gw-new-client   # set this: an empty output directory
+   CN=panoptikon-backup     # set this: the client CN
+   panoptikon-gw pki issue-client --ca-dir "$CA_DIR" --out-dir "$OUT" --cn "$CN"
    ```
 
-   Every issue generates a new key. The command refuses to overwrite files.
-2. Desired state, if needed. Change it on the gateway with `panoptikon-gw
-   apply-state`, then confirm. `management` is a protected section and the API
-   refuses to change it.
-   - A new CN goes into `management.api.allowed_client_cns`.
-   - A client on a new host needs that host's LAN address in
-     `management.api.controller_ips`. nftables drops every other source.
-3. Add the printed pin line to the master `clients.pins` and run
-   `pki pins-install`.
-4. Copy `client.crt`, `client.key` (mode `0600`) and `ca.crt` to the client.
-   On the Controller, point the settings `gateway_api_client_cert_path`,
-   `gateway_api_client_key_path` and `gateway_api_ca_cert_path` (Controller
-   settings API) at them. The Controller reloads the files when their
-   modification time changes.
+2. If the CN is new, add it to `management.api.allowed_client_cns`. If the
+   client runs on a new host, add that host's LAN address to
+   `management.api.controller_ips`. nftables drops every other source. Apply
+   with `panoptikon-gw apply-state` on the gateway and confirm. `management`
+   is a protected section, and the API refuses to change it.
+3. Add the printed pin line to the master pin list and install it with
+   `pki pins-install` (see [Migration](#migration-from-v11-ca--cn-only), step 3).
+4. Copy `client.crt`, `client.key` (`0600`) and `ca.crt` to the client. For
+   the Controller, set `gateway_api_client_cert_path`,
+   `gateway_api_client_key_path` and `gateway_api_ca_cert_path` in one
+   settings update.
 
 ## Planned renewal or key rotation of a client
 
-This keeps the Controller connected throughout.
-
-1. Issue a new certificate for the **same CN** into a new directory (see
-   Enrollment, step 1).
+1. Issue a new certificate for the **same CN** (Enrollment, step 1).
 2. **Overlap:** add the new pin, keep the old one, and run `pki pins-install`.
-3. Switch the client to the new files. On the Controller, change the three
-   `gateway_api_*_path` settings to the new directory in one settings update,
-   rather than overwriting the old files one by one: a certificate and key that
-   do not match fail.
-4. Confirm that the client works with the new key, for example a Gateway page
-   loads and `journalctl -u panoptikon-gw-api` shows no `refused CN … not
-   pinned` lines.
-5. Remove the old pin and run `pki pins-install`. From the next request on, the
-   old key is refused, including on connections that are already open.
+3. Point the client at the new files. For the Controller, change the three
+   `gateway_api_*_path` settings in one update, because a certificate and key
+   that do not match fail.
+4. Check that a Gateway page loads and that the journal shows no
+   `refused CN … not pinned` line for the new key.
+5. Remove the old pin and run `pki pins-install`. The old key is refused from
+   the next request on, including on open connections.
 6. Destroy the old `client.key`.
 
 ## Emergency revocation of one client key
 
-Removing a key's pin cuts it off. This needs root on the gateway, but not the CA
-key and not a working API session.
+This needs root on the gateway, but not the CA key and not the API.
 
-1. On the gateway console (or SSH from a trusted host), remove the line of the
-   compromised key from the pin list and run `pki pins-install`. If pinning was
-   never enabled, install a list with the pins of every **other** key that must
-   keep working.
-
-   If the compromised key is the **only** key, or no other key must keep
-   working, cut everyone off at once without waiting for a replacement:
+1. Remove the compromised key's line from the pin list and run
+   `pki pins-install`. If pinning was never enabled, install a list with the
+   pins of every **other** key that must keep working.
+2. If the compromised key is the only key, or nobody may keep access, cut
+   everyone off at once:
 
    ```sh
    sudo panoptikon-gw pki pins-revoke-all
    ```
 
-   This installs a valid empty pin set and the marker. Every client is refused
-   from the next request on, open connections included, and after restarts.
-   `serve` still starts. When the replacement exists, `pins-install` its pin
-   (step 3) and access returns without a restart.
-2. Check that the next request from the revoked key gets
-   `403 client_key_not_pinned` (the journal logs `refused CN "<cn>" key
-   sha256/…: not pinned`) and that other clients still get `200`.
-3. If the revoked key belonged to the Controller, the Controller now gets
-   `403` until it has a new key (Gateway pages show the error). Enroll a replacement (new key, same CN) and
-   add its pin. If a replacement can be issued at once, install its pin *before*
-   you remove the compromised one: the overlap window is then seconds long.
-4. If the CN itself must go (a decommissioned client), also remove it from
-   `management.api.allowed_client_cns` (and its address from
-   `controller_ips`, if no other client uses it) with `panoptikon-gw
-   apply-state` on the gateway.
-5. Record what happened. If the CA key may be exposed too, continue with
-   [CA compromise](#ca-compromise). The pins keep refusing certificates
-   minted with the stolen CA key for keys you never pinned.
+   This installs a valid empty pin set and the marker. Every client is
+   refused, including on open connections and after restarts. `serve` still
+   starts. A later `pins-install` of the replacement pin restores access
+   without a restart.
+3. Check that the revoked key gets `403 client_key_not_pinned`. The journal
+   logs `refused CN "<cn>" key sha256/…: not pinned`. Other clients still get
+   `200`.
+4. Enroll a replacement key for the same CN and install its pin. If you can
+   issue it at once, install its pin *before* removing the compromised one.
+5. For a decommissioned client, also remove its CN from
+   `allowed_client_cns`, and its address from `controller_ips` if no other
+   client uses it (`apply-state` on the gateway).
+6. If the CA key may be exposed too, continue with
+   [CA compromise](#ca-compromise).
 
 ## Local recovery
 
-Local recovery needs only root on the gateway. The API itself is not involved.
-None of these steps turns pinning off. Only
-[Leaving pinning](#leaving-pinning) does that.
+Local recovery needs only root on the gateway. None of these steps turns
+pinning off. Only [Leaving pinning](#leaving-pinning) does that.
 
-- **Every client gets `403` and the journal shows `refusing every client`.**
-  The reason follows in the same line:
-  - pin file missing, unreadable, malformed, not a regular file or too big;
-  - removed while pinning was in force.
+- **Every client gets `403`, and the journal shows `refusing every client: <reason>`.**
+  The pin file is missing, unreadable, malformed, not a regular file or too
+  big, or it was removed while pinning was in force. Install the master pin
+  list again with `pki pins-install`. Requests work at once. Without a copy,
+  rebuild the list from the client certificates (`pki pin --cert`).
+- **`panoptikon-gw-api` does not start.** `sudo journalctl -u panoptikon-gw-api`
+  names the cause:
+  - a pin problem as above, or `clients.pins` without the marker: run
+    `pki pins-install`;
+  - a missing or mismatched server identity, or a key the API user cannot
+    read: run `pki install-server`;
+  - a `ca.crt` without certificates: install the CA file again.
 
-  Install the master pin list again with `sudo panoptikon-gw pki pins-install
-  --from clients.pins`. Requests work again at once. If no copy is at hand,
-  rebuild the list from the client certificates (`pki pin --cert`, or the
-  `openssl` pipeline above), for example on the Controller host.
-- **`panoptikon-gw-api` does not start.** `journalctl -u panoptikon-gw-api`
-  names the problem:
-  - one of the pin states above;
-  - `clients.pins` without the marker;
-  - a missing server identity (`server.pem`, or the legacy `server.crt` +
-    `server.key`), one whose certificate and key do not match, or a key the
-    API user cannot read (a root-only `0600` key makes the service
-    restart-loop);
-  - a `ca.crt` without certificates.
+  Then run `sudo systemctl restart panoptikon-gw-api`.
+- **The Controller cannot connect at all (TLS error, no HTTP status).** Check:
+  - whether its client certificate chains to the gateway's `ca.crt`
+    (`openssl verify -CAfile /etc/panoptikon-gw/api/ca.crt client.crt`) and
+    has not expired;
+  - whether the gateway's server key matches one of the Controller's
+    `gateway_api_server_pins`.
 
-  Fix it, then run `sudo systemctl restart panoptikon-gw-api`:
-  - pin cases: `pki pins-install`;
-  - server key: `pki install-server`, then check
-    `sudo -u panoptikon-gw-api test -r /etc/panoptikon-gw/api/server.pem`.
-- **The Controller cannot connect at all (TLS error, no HTTP status).** Its
-  certificate is not signed by a CA in the gateway's `ca.crt` or has expired.
-  Check with `openssl verify -CAfile /etc/panoptikon-gw/api/ca.crt client.crt`.
-  A connection from an address outside `controller_ips` times out instead.
-- Router configuration changes stay possible from the console with the local
-  CLI (`panoptikon-gw apply-state`, `confirm`, `rollback`) while the API is
-  down. The API service only manages configuration. It does not forward
-  traffic, and restarting it does not touch the data plane.
+  A source address outside `controller_ips` times out instead.
+- The API service only manages configuration. It does not forward traffic,
+  and stopping or restarting it does not touch the data plane. Router changes
+  stay possible from the console (`panoptikon-gw apply-state`, `confirm`,
+  `rollback`).
+
+## Installing a server identity
+
+`pki install-server` reads `server.crt` and `server.key` from a directory
+once. It checks that they match, rebuilds the PEM from the parsed chain and
+the checked key, and loads the result back with the API's own loader. It then
+writes everything to `server.pem` (`root:panoptikon-gw-api 0640`) with a
+single rename. A crash leaves the old or the new identity, never a mix.
+`issue-server` writes the key as `0600` for the CA host. Never copy key files
+into place by hand: a root-only key makes the API restart-loop.
+
+```sh
+SRV=/root/gw-server-new   # set this: directory with server.crt and server.key
+sudo panoptikon-gw pki install-server --from "$SRV"
+sudo runuser -u panoptikon-gw-api -- test -r /etc/panoptikon-gw/api/server.pem
+sudo systemctl restart panoptikon-gw-api
+sudo systemctl is-active panoptikon-gw-api
+```
+
+Run the commands one at a time. Do not restart if `install-server` or the
+read check fails.
+
+## Server certificate renewal
+
+1. On the CA host, run `pki issue-server` into a new directory and print the
+   new server pin ([Server key pins on the Controller](#server-key-pins-on-the-controller)).
+2. In the Controller, set `gateway_api_server_pins` to the old and the new pin.
+3. Copy the directory to the gateway and
+   [install the server identity](#installing-a-server-identity).
+4. Check that a Gateway page loads, then remove the old pin from
+   `gateway_api_server_pins`.
 
 ## Planned CA rotation
 
 Use this only when the old CA key is **not** suspected. Both the gateway
-(`ca.crt`) and the Controller (`gateway_api_ca_cert_path`) accept a PEM bundle
-with several CAs, so the old and new CA overlap and nothing goes down. During
-the overlap the Controller accepts a Gateway server certificate signed by
-either CA.
+`ca.crt` and the Controller's `gateway_api_ca_cert_path` accept a PEM bundle,
+so the old and the new CA overlap and nothing goes down.
 
-1. Create the new CA with a **distinct CN** in a new directory:
-
-   ```sh
-   panoptikon-gw pki init --dir <new-ca-dir> --cn "Panoptikon Gateway API CA <year>"
-   ```
-
-2. Build a bundle: `cat <old-ca-dir>/ca.crt <new-ca-dir>/ca.crt > ca-bundle.crt`.
-3. Trust both CAs on both sides:
-   - Gateway: install `ca-bundle.crt` as `/etc/panoptikon-gw/api/ca.crt`, then
-     run `sudo systemctl restart panoptikon-gw-api`. `ca.crt` is only read at
-     start.
-   - Controller: point `gateway_api_ca_cert_path` at a copy of `ca-bundle.crt`.
-4. New server certificate: run `pki issue-server` with the new CA into a new
-   directory on the CA host and copy that directory to the gateway. Install it
-   and restart the API. The Controller trusts it through the bundle:
-
-   ```sh
-   sudo sh -ec '
-     panoptikon-gw pki install-server --from <copied-dir>
-     runuser -u panoptikon-gw-api -- test -r /etc/panoptikon-gw/api/server.pem
-     systemctl restart panoptikon-gw-api
-   '
-   ```
-
-   `issue-server` writes the key as `0600` for the CA host. `install-server`
-   reads each source file once and checks that certificate and key match on
-   exactly those bytes. It rebuilds the PEM from the parsed chain and the
-   checked key only (an old key block left in `server.crt` is dropped), loads
-   the result back with the API's own loader, and writes it into one file,
-   `server.pem`
-   (`root:panoptikon-gw-api 0640`, because the unprivileged API service must
-   read it), and switches it in with a single rename. A crash leaves the old
-   or the new identity, never a mixed pair. The API prefers `server.pem` over
-   the legacy `server.crt` + `server.key`, which `install-server` removes.
-   Do not copy key files into place by hand. With `sh -e`, a failed step stops
-   before the restart.
-   (`issue-server` and `issue-client` put the new CA's `ca.crt` into their
-   output directory. Use that file only on clients that no longer need the old
-   CA.)
-5. New client certificates: rotate every client as in
-   [Planned renewal](#planned-renewal-or-key-rotation-of-a-client), issuing
-   from the new CA. The pins overlap as usual.
-6. Retire the old CA. Install the new CA alone as the gateway's `ca.crt` and
-   restart the API. Point the Controller's CA path at the new `ca.crt` alone.
-   Remove any remaining old pins.
-7. Destroy the old CA key.
+1. On the CA host, create the new CA with a **distinct CN**
+   (`pki init --dir <new dir> --cn "Panoptikon Gateway API CA 2027"`). Build a
+   bundle: the old `ca.crt` followed by the new one.
+2. Trust both CAs:
+   - On the gateway, install the bundle as `/etc/panoptikon-gw/api/ca.crt`
+     (`sudo install -o root -g root -m 0644 ca-bundle.crt /etc/panoptikon-gw/api/ca.crt`),
+     then run `sudo systemctl restart panoptikon-gw-api`.
+   - In the Controller, point `gateway_api_ca_cert_path` at a copy of the
+     bundle.
+3. Renew the server certificate from the new CA, as in
+   [Server certificate renewal](#server-certificate-renewal), including the
+   server-pin overlap.
+4. Rotate every client with a certificate from the new CA, as in
+   [Planned renewal](#planned-renewal-or-key-rotation-of-a-client).
+5. Retire the old CA:
+   - install the new `ca.crt` alone on the gateway and restart the API;
+   - point the Controller's CA path at the new `ca.crt` alone;
+   - remove any old client pins and the old server pin.
+6. Destroy the old CA key.
 
 ## CA compromise
 
-Use this when the CA key may be exposed. Do **not** use the overlapping
-procedure above. While the Controller trusts the old CA, anyone holding that key
-can mint a Gateway server certificate and impersonate the Gateway to the
-Controller (the Controller does not pin the server key, see
-[Known limitation](#known-limitation-the-controller-trusts-the-ca-not-the-server-key)).
-So the Controller stops calling the Gateway first, and resumes only once it
-trusts the new CA alone. The Gateway UI and API proxy on the Controller are
-unavailable for the whole procedure.
+Use this when the CA key may be exposed. The old CA leaves both trust stores
+in one manual cutover. The Gateway pages in the Controller are unavailable
+from step 4 to step 7.
 
-1. **Suspend Controller → Gateway calls**, from a shell with an admin session
-   cookie for the Controller. Run it as one block. Every response is saved
-   to a file before `jq` reads it, so with `set -e` an HTTP error (an expired
-   session gives `401`) or a failed check stops the block.
+**Before you start**, while the Controller still reaches the Gateway:
 
-   ```sh
-   set -eu
-   C=https://<controller>; J='<admin session cookie jar>'; T=$(mktemp -d)
-   # a. Live status, not the Controller's cached copy, and no change waiting
-   #    for confirm (confirm or roll it back in the UI first).
-   curl --fail-with-body -sS -b "$J" "$C/api/v1/gateway/status" -o "$T/status.json"
-   jq -e '.stale_since == null and .pending_change_id == null' "$T/status.json"
-   # b. Note the URL to restore in step 8.
-   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" -o "$T/before.json"
-   jq -r .gateway_api_url "$T/before.json"
-   # c. Clear it.
-   curl --fail-with-body -sS -b "$J" -X PATCH "$C/api/v1/settings" \
-     -H 'Content-Type: application/json' -d '{"gateway_api_url": ""}' -o "$T/patch.json"
-   # d. Check that it is really empty.
-   curl --fail-with-body -sS -b "$J" "$C/api/v1/settings" -o "$T/after.json"
-   jq -e '.gateway_api_url == null' "$T/after.json"
-   ```
+1. In the Gateway pages of the Controller, make sure no change waits for
+   confirmation. Confirm it or roll it back. Check that pinning is enabled
+   (`clients.pins.required` exists on the gateway). If it is not, do the
+   [Migration](#migration-from-v11-ca--cn-only) first.
+2. On a clean machine, create a new CA with a distinct CN. From it, issue:
+   - a new server certificate, and print its server pin;
+   - a new client certificate for every client, collected in a new pin list
+     that holds **only** the new keys.
 
-   With no URL the Controller opens no new Gateway connection, and every
-   Gateway route answers "not configured". When the Controller cannot reach
-   the Gateway, it serves its last status with `stale_since` set and
-   `pending_change_id` forced to `null`. Check a only trusts a live answer.
+   Copy the server directory, the new `ca.crt` and the pin list to the
+   gateway. Copy the Controller's new `client.crt`, `client.key` and the new
+   `ca.crt` (alone, no bundle) to a new directory on the Controller host.
+3. In the Controller, set `gateway_api_server_pins` to the old and the new
+   server pin. This only adds the new key and changes nothing yet.
 
-   Then, **on the gateway** (console or SSH from a trusted host), stop the
-   API listener and let the privileged helper finish before you check
-   anything:
+**Cutover**
+
+4. **Suspend the Controller.** In Settings → Gateway API, note the URL, clear
+   `gateway_api_url` and save. Reload the settings and check that the URL is
+   empty. From now on the Controller makes no Gateway call. Do not use its
+   Gateway pages until step 7.
+5. **On the gateway**, keep a copy of the current API directory, stop the API
+   and install the new material:
 
    ```sh
-   set -eu
-   # e. No new request can reach the helper. The helper socket only accepts
-   #    the API user, so stopping the API closes the last way in. The API
-   #    stays down until the cutover restarts it in step 6.
+   NEW_CA=/root/new-ca.crt         # set this: the new CA certificate alone
+   NEW_SRV=/root/gw-server-new     # set this: directory with the new server.crt and server.key
+   NEW_PINS=/root/new-clients.pins # set this: pin list of the new client keys only
+   BACKUP=/root/gw-api-backup-$(date +%Y%m%d%H%M%S)
+   sudo cp -a /etc/panoptikon-gw/api "$BACKUP"
    sudo systemctl stop panoptikon-gw-api
-   # f. Drain: wait until no helper instance runs. A request whose HTTPS
-   #    connection is already gone can still be rendering or waiting for the
-   #    store lock.
-   while systemctl list-units --no-legend --state=active,activating,deactivating \
-       'panoptikon-gw-priv@*' | grep -q .; do sleep 2; done
-   # g. Nothing pending and nothing running, from the gateway's own state:
-   #    exit 0 = idle, 3 = a generation waits for confirm, 4 = a helper
-   #    request, the store writer or the apply engine still holds its lock.
-   sudo panoptikon-gw pending
+   sudo install -o root -g root -m 0644 "$NEW_CA" /etc/panoptikon-gw/api/ca.crt
+   sudo panoptikon-gw pki install-server --from "$NEW_SRV"
+   sudo panoptikon-gw pki pins-install --from "$NEW_PINS"
+   sudo runuser -u panoptikon-gw-api -- test -r /etc/panoptikon-gw/api/server.pem
+   sudo systemctl start panoptikon-gw-api
+   sudo systemctl is-active panoptikon-gw-api
+   echo "backup: $BACKUP"
    ```
 
-   If g exits with `4`, wait a few seconds and run it again. If it exits with
-   `3`, a change is waiting for confirm. Confirm or roll it back on the
-   console (`sudo panoptikon-gw confirm --gen <pending_generation>` or
-   `sudo panoptikon-gw rollback`), or let its deadline roll it back. Run g
-   again before you continue. `pending` reads the transaction from the apply
-   engine, so a change that was already rolled back automatically counts as
-   done even before the store reconciles (`stale_store_record` names it).
-   The certificate path settings stay as they are.
-2. **Confirm that pinning is enabled** on the gateway (`clients.pins.required`
-   exists and the journal shows pinned keys). If it is not, enable it first
-   ([Migration](#migration-from-v11-ca--cn-only)). Pins refuse client
-   certificates minted with the stolen CA for keys you never pinned.
-3. On a clean operator machine, create a new CA with a distinct CN (see
-   [Planned CA rotation](#planned-ca-rotation), step 1).
-4. From the new CA, issue a new gateway server certificate (`pki issue-server`)
-   and a new client certificate for every client (`pki issue-client`). Collect
-   the new clients' pin lines into a new pin list that holds **only** the new
-   keys.
-5. On the Controller host, copy the new `client.crt`, `client.key` (`0600`) and
-   the new CA's `ca.crt` (new CA only, no bundle) to a new directory.
-6. **Gateway cutover**, on the console or over SSH from a trusted host. Copy
-   the new CA's `ca.crt`, the server directory from step 4 and the new pin list
-   to the gateway, then run the whole cutover as one chain. The API is still
-   stopped from step 1. Any failed step stops the chain before the API starts
-   again:
+   Run the lines one at a time and check each result. If any line fails, go
+   to [If any step fails](#if-any-step-fails).
+6. **Re-point the Controller.** In one settings update, set
+   `gateway_api_client_cert_path`, `gateway_api_client_key_path` and
+   `gateway_api_ca_cert_path` to the new directory from step 2, and restore
+   `gateway_api_url`. From now on the Controller trusts only the new CA.
+7. Open a Gateway page. It must load. The gateway journal must show no
+   refusal of the new keys. Then remove the old server pin from
+   `gateway_api_server_pins`.
+8. Delete the old CA file, the old client keys, every bundle containing the
+   old CA, and the backup from step 5. Destroy the old CA key.
 
-   ```sh
-   sudo sh -ec '
-     install -o root -g root -m 0644 <new-ca.crt> /etc/panoptikon-gw/api/ca.crt
-     panoptikon-gw pki install-server --from <server-dir>
-     panoptikon-gw pki pins-install --from <new-pins>
-     runuser -u panoptikon-gw-api -- test -r /etc/panoptikon-gw/api/server.pem
-     systemctl start panoptikon-gw-api
-     systemctl is-active panoptikon-gw-api
-   '
-   ```
+### If any step fails
 
-   Old client keys are now refused twice: by the CA and by the pins. If the
-   chain stops, fix the failing step and run the chain again. Every step is
-   safe to repeat.
-7. **Controller trust switch** (calls still suspended): in one settings update,
-   point `gateway_api_client_cert_path`, `gateway_api_client_key_path` and
-   `gateway_api_ca_cert_path` at the directory from step 5. From now on the
-   Controller trusts only the new CA.
-8. **Resume:** set `gateway_api_url` back to the URL noted in step 1. Check that
-   a Gateway page loads and that the journal shows no refusals of the new keys.
-9. Delete the old CA file, the old client keys and any bundle that contains the
-   old CA from every host. Destroy the old CA key.
+The goal is a known state: the API runs with the complete old material, or
+with the complete new material, never a mix.
 
-### Known limitation: the Controller trusts the CA, not the server key
+- **Step 5 failed** (install, read check or start): restore the copy and start
+  the API with the old material.
 
-The Controller authenticates the Gateway by the API CA only. It does not pin
-the Gateway server key. During a planned CA rotation, any holder of a trusted
-CA key could impersonate the Gateway to the Controller. That is why the
-CA-compromise procedure suspends Controller → Gateway calls until the old CA
-is gone from the Controller. Pinning the Gateway server SPKI on the Controller side is
-tracked in [#967](https://git.oklabs.uk/BeFeast/panoptikon/issues/967).
+  ```sh
+  BACKUP=/root/gw-api-backup-20270101120000   # set this: the path printed or created in step 5
+  sudo systemctl stop panoptikon-gw-api
+  sudo rm -rf /etc/panoptikon-gw/api
+  sudo cp -a "$BACKUP" /etc/panoptikon-gw/api
+  sudo systemctl start panoptikon-gw-api
+  sudo systemctl is-active panoptikon-gw-api
+  ```
+
+  Then restore `gateway_api_url` in the Controller, without changing the
+  paths. The Controller is back on the old CA, with both server pins listed.
+  Fix the cause and start again at step 4. The old CA is still trusted
+  until the cutover succeeds.
+- **Step 6 or 7 failed** (the Controller cannot read status with the new
+  files): the gateway already runs the new material. Check the three paths
+  and `gateway_api_server_pins` against the files from step 2, and the
+  journal on the gateway (`sudo journalctl -u panoptikon-gw-api -n 20`).
+  Do not restore the old gateway material unless you also put the Controller
+  back on its old paths.
+- **The API does not start at all:** see [Local recovery](#local-recovery).
 
 ## Verification
 
@@ -440,12 +437,7 @@ tracked in [#967](https://git.oklabs.uk/BeFeast/panoptikon/issues/967).
 | Pin file removed after pinning took effect: every client refused, also after a restart; reinstall recovers; only `pins-disable` + restart returns to CA + CN | same test, `marker_keeps_pinning_across_restarts_until_disabled`, `pins_follow_the_file_and_never_fall_back` | automated |
 | FIFO or oversized pin file fails closed without blocking | `special_and_oversized_files_fail_closed` | automated |
 | Deny-all: the last key is refused on its open connection and after a restart, startup succeeds, the replacement pin restores access without a restart | `revoke_all_cuts_off_the_last_key_until_a_replacement_is_pinned`, `revoke_all_is_a_valid_deny_all_state` | automated |
-| `install-server`: one `server.pem` (`0640`, API group), mismatched pair refused, legacy `server.crt` + `server.key` still load | `install_server_switches_one_file_readable_by_the_api_user` | automated |
-| Interrupted install leaves the previous pair; `server.pem` beats stale legacy files; a mixed legacy pair is refused at startup | `interrupted_install_leaves_a_consistent_pair` | automated |
+| `install-server`: one `server.pem` (`0640`, API group), mismatched pair refused, legacy files still load, stale key block dropped, interrupted install leaves the old pair | `install_server_switches_one_file_readable_by_the_api_user`, `install_server_ignores_a_stale_key_in_the_certificate_file`, `interrupted_install_leaves_a_consistent_pair` | automated |
 | Refusal journal lines are rate-limited per CN + key and globally; inactive pairs are evicted first; a dropped line is retried and new pairs have priority | `refusal_log_is_rate_limited`, `refusal_log_has_a_global_limit_and_evicts_inactive_pairs`, `refusal_dropped_by_the_budget_is_retried_and_firsts_have_priority` | automated |
-| `install-server` rebuilds `server.pem` from the parsed chain and the checked key (a stale key block in `server.crt` is dropped) | `install_server_ignores_a_stale_key_in_the_certificate_file` | automated |
-| `panoptikon-gw pending` reports an unconfirmed change (exit 3) and nothing pending (exit 0) | `pending_cli_reports_an_unconfirmed_change` | automated |
-| `pending` follows the apply engine after an automatic rollback that ran before the store reconciled | `pending_cli_follows_the_apply_engine_after_an_automatic_rollback` | automated |
-| `pending` exits 4 while a helper request, the store writer or the apply engine holds its lock | `pending_cli_reports_work_in_flight` | automated |
-| Same steps against `panoptikon-gw-api` on the isolated Gateway VM, Controller UI connected during the planned rotation | isolated Gateway VM | **pending** (not run by #959) |
-| CA-compromise cutover on the isolated Gateway VM | isolated Gateway VM | **pending** |
+| The procedures above on the isolated Gateway VM, with the Controller connected | isolated Gateway VM | **pending** |
+| Scripted, verified CA-compromise cutover | [#977](https://git.oklabs.uk/BeFeast/panoptikon/issues/977) | **planned** |
