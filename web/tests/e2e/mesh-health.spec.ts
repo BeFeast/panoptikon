@@ -249,7 +249,10 @@ test.describe("Mesh health page", () => {
     await page.getByTestId("fix-drift").click();
     await dialog.getByRole("button", { name: "Reapply settings" }).click();
     await expect(page.getByTestId("mesh-health-notice")).toContainText("Fix started for 192.0.2.52");
-    expect(requests).toEqual([{ node: "192.0.2.52", confirmed: true, observed_at: expect.any(String) }]);
+    // The request carries the radio target the page showed for the node.
+    expect(requests).toEqual([
+      { node: "192.0.2.52", confirmed: true, observed_at: expect.any(String), expected_target: RADIO_TARGET },
+    ]);
     await page.screenshot({ path: "tests/screenshots/mesh-health-fix-requested.png" });
   });
 
