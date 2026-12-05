@@ -66,7 +66,20 @@ export function isGatewayUnavailable(e: unknown): boolean {
   );
 }
 
-export const fetchGwLeases = () => gatewayGet<{ leases: GwLease[] }>("/dhcp/leases").then((r) => r?.leases ?? []);
+export const fetchGwLeases = () => gatewayGet<{ leases: GwLease[] }>("/dhcp/leases").then((r) => {
+  // An empty body is "unknown", not "no leases": callers must not read it as a clean check.
+  if (!Array.isArray(r?.leases)) throw new GatewayApiError(502, "leases_unreadable", "The Gateway returned no lease list.");
+  return r.leases;
+});
+
+/** Leases for a conflict check; null when they could not be read (the check is then skipped, with a warning). */
+export async function readGwLeasesForReview(): Promise<GwLease[] | null> {
+  try {
+    return await fetchGwLeases();
+  } catch {
+    return null;
+  }
+}
 export const fetchGwReservations = () => gatewayGet<GwReservation[]>("/dhcp/reservations").then((r) => r ?? []);
 export const fetchGwHosts = () => gatewayGet<GwHostOverride[]>("/dns/hosts").then((r) => r ?? []);
 export const fetchGwForwards = () => gatewayGet<GwPortForward[]>("/nat/forwards").then((r) => r ?? []);
@@ -89,6 +102,8 @@ export interface GatewayLeaseReview {
   addresses: string[];
   mac: string | null;
   warnings: string[];
+  /** The lease list could not be read, so conflicts are unknown. A UI warning only, never a block. */
+  leasesUnreadable?: boolean;
 }
 
 export interface GatewayPlan {

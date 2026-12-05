@@ -37,6 +37,27 @@ async function isolate(page: Page, dev: CatalogDeviceRef) {
   );
 }
 
+/** Serve the Controller device list with `edit` applied to the spec's device. */
+async function patchDeviceList(page: Page, id: string, edit: (d: Device) => Partial<Device>) {
+  await page.route("**/api/v1/devices", async (r) => {
+    if (r.request().method() !== "GET") return r.fallback();
+    const response = await r.fetch();
+    const devices: Device[] = await response.json();
+    await r.fulfill({ response, json: devices.map((d) => (d.id === id ? { ...d, ...edit(d) } : d)) });
+  });
+}
+
+/** The scanner last saw the device on its IP at `seen`. */
+function seenAt(dev: CatalogDeviceRef, seen: string) {
+  return (d: Device): Partial<Device> => ({ last_seen_at: seen, is_online: false, ip_seen_at: { ...d.ip_seen_at, [dev.ip]: seen } });
+}
+
+/** Gateway leases: only the given ones plus the printer's. */
+async function routeLeases(page: Page, dev: CatalogDeviceRef, leases: () => object[]) {
+  const printer = gatewayData(dev).leases[1];
+  await page.route("**/api/v1/gateway/dhcp/leases", (r) => r.fulfill({ json: { leases: [...leases(), printer] } }));
+}
+
 async function setTheme(page: Page, theme: "dark" | "light") {
   await page.evaluate((t) => {
     localStorage.setItem("panoptikon-theme", t);
@@ -275,6 +296,174 @@ test.describe("Network catalog", () => {
     await expect(diff).toBeHidden();
     expect(firstKey).toBeTruthy();
     expect(gw.submits.map((request) => request.headers["idempotency-key"])).toEqual([firstKey]);
+  });
+
+  test("scanner addresses stay current for three scan intervals", async ({ page }) => {
+    const dev = await createDevice(page);
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    await routeLeases(page, dev, () => []);
+    // Scan interval 1 h: an IP seen 40 min ago is current (window = max(15 min, 3 × interval)).
+    await page.route("**/api/v1/settings", async (r) => {
+      if (r.request().method() !== "GET") return r.fallback();
+      const response = await r.fetch();
+      await r.fulfill({ response, json: { ...(await response.json()), scan_interval_seconds: 3600 } });
+    });
+    await patchDeviceList(page, dev.id, seenAt(dev, new Date(Date.now() - 40 * 60_000).toISOString()));
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
+    await expect(page.getByTestId("add-dns")).toBeEnabled();
+    await expect(page.getByTestId("device-dns")).toContainText(`to ${dev.ip}`);
+    await expect(page.getByLabel("DNS address")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-scan-interval-fresh.png", fullPage: true });
+  });
+
+  test("Add DNS name takes a typed address when none is current, behind the lease warning", async ({ page }) => {
+    const dev = await createDevice(page);
+    const other = { ip: "198.51.100.50", mac: randomDocMac() };
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    await routeLeases(page, dev, () => [{ ...lease, ip: other.ip, mac: other.mac, hostname: "other-box" }]);
+    await patchDeviceList(page, dev.id, seenAt(dev, "2000-01-01T00:00:00Z"));
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+
+    const address = page.getByLabel("DNS address");
+    await expect(address).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId("device-dns")).toContainText("No current IPv4 address: enter the address to point at.");
+    await expect(page.getByTestId("add-dns")).toBeDisabled();
+    await address.fill(other.ip);
+    await expect(page.getByTestId("add-dns")).toBeEnabled();
+    await page.getByTestId("add-dns").click();
+
+    const diff = page.getByTestId("gateway-apply-dialog");
+    await expect(diff).toContainText(`A ${other.ip}`);
+    const warning = diff.getByTestId("gateway-lease-warning");
+    await expect(warning).toContainText(`${other.ip} is currently leased to MAC ${other.mac}`);
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeDisabled();
+    await page.screenshot({ path: "tests/screenshots/catalog-dns-custom-address.png" });
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
+    await expect(apply).toBeEnabled();
+  });
+
+  test("a stale scanner IP gives way to the current lease holder without a conflict", async ({ page }) => {
+    const dev = await createDevice(page);
+    const holder = randomDocMac();
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    // DHCP gave the offline device's address to another client.
+    await routeLeases(page, dev, () => [{ ...lease, mac: holder, hostname: "new-holder" }]);
+    await patchDeviceList(page, dev.id, seenAt(dev, "2000-01-01T00:00:00Z"));
+    await page.goto("/network/devices/");
+
+    const holderRow = page.getByTestId("catalog-row").filter({ hasText: "new-holder" });
+    await expect(holderRow).toHaveCount(1, { timeout: 15000 });
+    // The holder keeps the DNS name pointing at its address.
+    await expect(holderRow.getByTestId("device-sources")).toContainText("DNS");
+    await expect(page.getByTestId("catalog-row").filter({ hasText: dev.name })).toHaveCount(1);
+    await page.getByTestId("chip-conflict").click();
+    await expect(page.getByTestId("catalog-row").filter({ hasText: PRINTER.reserved })).toHaveCount(1);
+    await expect(page.getByTestId("catalog-row").filter({ hasText: "new-holder" })).toHaveCount(0);
+    await expect(page.getByTestId("catalog-row").filter({ hasText: dev.name })).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-stale-ip-no-conflict.png", fullPage: true });
+
+    await page.getByTestId("chip-all").click();
+    await holderRow.getByTestId("catalog-name").click();
+    await expect(page.getByTestId("device-identity")).toContainText("catalog-nas.home.test", { timeout: 15000 });
+    await expect(page.getByTestId("device-conflicts")).toHaveCount(0);
+  });
+
+  test("Apply drops a plan-time lease warning that no longer holds", async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    await isolate(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    const stranger = randomDocMac();
+    let strangerOnce = false;
+    await routeLeases(page, dev, () => {
+      // One read (the plan) sees another holder; the next ones see the device again.
+      const mac = strangerOnce ? stranger : dev.mac;
+      strangerOnce = false;
+      return [{ ...lease, mac, online: false }];
+    });
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
+    strangerOnce = true;
+    await page.getByTestId("reserve-ip").click();
+
+    const diff = page.getByTestId("gateway-apply-dialog");
+    await expect(diff).toBeVisible();
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeEnabled();
+    await expect(diff.getByTestId("gateway-lease-warning")).toHaveCount(0);
+    await expect(diff.getByRole("checkbox", { name: "Apply anyway" })).toHaveCount(0);
+    expect(strangerOnce).toBe(false);
+    await page.screenshot({ path: "tests/screenshots/catalog-lease-warning-cleared.png" });
+    await apply.click();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+  });
+
+  test("Apply warns when the leases cannot be read and does not block", async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    await isolate(page, dev);
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) =>
+      r.fulfill({ status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } }),
+    );
+    await patchDeviceList(page, dev.id, seenAt(dev, new Date().toISOString()));
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
+    await page.getByTestId("reserve-ip").click();
+
+    const diff = page.getByTestId("gateway-apply-dialog");
+    await expect(diff.getByTestId("gateway-lease-unreadable")).toContainText("DHCP leases could not be read");
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeEnabled();
+    await page.screenshot({ path: "tests/screenshots/catalog-leases-unreadable.png" });
+    await apply.click();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+  });
+
+  test("detail tags edit keeps a tag added concurrently; read-only cannot edit", async ({ page, browser }) => {
+    const dev = await createDevice(page);
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    await page.goto(`/network/devices/detail/?id=${dev.id}`);
+    await expect(page.locator("#dev-tags")).toHaveValue("", { timeout: 15000 });
+    await page.locator("#dev-tags").fill("server, media");
+    // A bulk Add tag from another tab lands before Save.
+    expect((await page.request.post(`/api/v1/devices/${dev.id}/tags`, { data: { tag: "iot" } })).ok()).toBeTruthy();
+    await page.getByTestId("save-owner-tags").click();
+    await expect(page.getByText("Saved to the Controller")).toBeVisible();
+    await page.reload();
+    await expect(page.locator("#dev-tags")).toHaveValue("iot, server, media", { timeout: 15000 });
+    await page.screenshot({ path: "tests/screenshots/catalog-tags-diff.png", fullPage: true });
+
+    // Removing a tag sends only that removal.
+    await page.locator("#dev-tags").fill("iot, server");
+    await page.getByTestId("save-owner-tags").click();
+    await expect(page.getByText("Saved to the Controller").first()).toBeVisible();
+    await page.reload();
+    await expect(page.locator("#dev-tags")).toHaveValue("iot, server", { timeout: 15000 });
+
+    // The read-only role is refused by the global write guard.
+    const username = `ro-tags-${Date.now() % 100000}`;
+    const created = await page.request.post("/api/v1/users", { data: { username, password: "readonly-pass1", role: "read-only" } });
+    expect(created.status(), await created.text()).toBe(201);
+    const user = await created.json();
+    const ro = await browser.newContext({ baseURL: test.info().project.use.baseURL });
+    try {
+      expect((await ro.request.post("/api/v1/auth/login", { data: { username, password: "readonly-pass1" } })).ok()).toBeTruthy();
+      const refused = await ro.request.patch(`/api/v1/devices/${dev.id}/tags`, { data: { add: ["x"], remove: [] } });
+      expect(refused.status()).toBe(403);
+    } finally {
+      await ro.close();
+      await page.request.delete(`/api/v1/users/${user.id}`);
+    }
   });
 
   test("bulk tag continues after a failed row and keeps that row selected", async ({ page }) => {

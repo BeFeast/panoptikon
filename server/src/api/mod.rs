@@ -200,6 +200,7 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/{id}", get(devices::get_one))
         .route("/devices/{id}", patch(devices::update))
         .route("/devices/{id}/tags", post(devices::add_tag))
+        .route("/devices/{id}/tags", patch(devices::edit_tags))
         .route("/devices/{id}/events", get(devices::events))
         .route("/devices/{id}/uptime", get(devices::uptime))
         .route("/devices/{id}/wake", post(devices::wake))

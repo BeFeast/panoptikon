@@ -8,6 +8,7 @@ import {
   isMac,
   networkAddressChoices,
   normMac,
+  scannerFreshMs,
   splitTags,
 } from "@/lib/catalog";
 import type { CaddyProxyHost, Device } from "@/lib/types";
@@ -111,6 +112,60 @@ describe("catalog merge", () => {
     }, now);
     expect(networkAddressChoices(d, now)).toEqual([DEV.ip, liveIp]);
     expect(networkAddressChoices(d, now + 6000)).toEqual([DEV.ip]);
+  });
+
+  it("keeps scanner IPs current for three scan intervals, at least 15 minutes", () => {
+    expect(scannerFreshMs()).toBe(15 * 60_000);
+    expect(scannerFreshMs(60)).toBe(15 * 60_000);
+    expect(scannerFreshMs(3600)).toBe(3 * 3600_000);
+    const now = Date.parse("2026-12-05T00:00:00Z");
+    const seen = new Date(now - 40 * 60_000).toISOString();
+    const [d] = buildCatalog({ devices: [device({ last_seen_at: seen, ip_seen_at: { [DEV.ip]: seen } })], scanIntervalSeconds: 3600 }, now);
+    expect(networkAddressChoices(d, now)).toEqual([]);
+    expect(networkAddressChoices(d, now, scannerFreshMs(3600))).toEqual([DEV.ip]);
+    expect(d.staleIps).toEqual([]);
+  });
+
+  it("lets a current lease or reservation win over a stale scanner IP", () => {
+    const now = Date.parse("2026-12-05T00:00:00Z");
+    const gw = gatewayData(DEV);
+    const holder = "02:00:5e:00:00:0b";
+    const old = device({ last_seen_at: "2026-12-01T00:00:00Z" });
+    const list = buildCatalog({
+      devices: [old],
+      leases: [{ ...gw.leases[0], mac: holder, hostname: "new-holder" }],
+      hosts: gw.hosts,
+      forwards: gw.forwards as never,
+    }, now);
+    const nas = list.find((d) => d.key === "dev-1")!;
+    const lessee = list.find((d) => d.mac === holder)!;
+    for (const d of [nas, lessee]) {
+      expect(d.ipConflicts).toEqual([]);
+      expect(catalogConflicts(d)).toEqual([]);
+    }
+    expect(nas.staleIps).toEqual([DEV.ip]);
+    expect(nas.dns).toEqual([]);
+    expect(nas.forwards).toEqual([]);
+    expect(lessee.dns).toEqual(["catalog-nas.home.test"]);
+    expect(lessee.forwards).toHaveLength(1);
+    expect(buildServices(list, gw.forwards as never, [])[0].deviceKey).toBe(lessee.key);
+
+    // A reservation for another MAC wins the same way.
+    const reserved = buildCatalog({ devices: [old], reservations: [{ ...gw.reservations[0], ip: DEV.ip }] }, now);
+    expect(reserved.flatMap((d) => d.ipConflicts)).toEqual([]);
+
+    // A fresh scan still conflicts with a lease held by another MAC.
+    const fresh = new Date(now).toISOString();
+    const both = buildCatalog({
+      devices: [device({ last_seen_at: fresh, ip_seen_at: { [DEV.ip]: fresh } })],
+      leases: [{ ...gw.leases[0], mac: holder }],
+    }, now);
+    expect(both.map((d) => d.ipConflicts)).toEqual([[DEV.ip], [DEV.ip]]);
+
+    // An offline device alone on its last address keeps it (and its DNS name).
+    const [alone] = buildCatalog({ devices: [old], hosts: gw.hosts }, now);
+    expect(alone.staleIps).toEqual([]);
+    expect(alone.dns).toEqual(["catalog-nas.home.test"]);
   });
 
   it("filters by quick filter, owner, tag, source and text", () => {

@@ -35,6 +35,8 @@ export interface CatalogDevice {
   ips: string[];
   scannedIps: Record<string, string>;
   ipConflicts: string[];
+  /** Scanner IPs not observed recently that another device holds now (lease, reservation or a fresh scan). */
+  staleIps: string[];
   ip: string | null;
   name: string;
   names: {
@@ -73,6 +75,8 @@ export interface CatalogInput {
   forwards?: GwPortForward[];
   mesh?: XiaomiWifiDevice[];
   ingress?: CaddyProxyHost[];
+  /** The Controller's scan interval (`scan_interval_seconds`); sets how long a scanner IP counts as current. */
+  scanIntervalSeconds?: number | null;
 }
 
 export function normMac(mac: string | null | undefined): string | null {
@@ -109,6 +113,7 @@ function blank(key: string): CatalogDevice {
     ips: [],
     scannedIps: {},
     ipConflicts: [],
+    staleIps: [],
     ip: null,
     name: "",
     names: { custom: null, scan: null, lease: null, reservation: null, mesh: null },
@@ -157,13 +162,24 @@ export function leaseConflictWarnings(leases: GwLease[], addresses: string[], ma
 }
 
 // A device may have a fresh observation on one IP and stale observations on others.
-const SCANNER_IP_MAX_AGE_MS = 15 * 60_000;
+const SCANNER_IP_MIN_AGE_MS = 15 * 60_000;
 
-export function networkAddressChoices(d: CatalogDevice, now = Date.now()): string[] {
-  const scanned = Object.keys(d.scannedIps).filter((ip) => {
-    const seen = Date.parse(d.scannedIps[ip]);
-    return seen >= now - SCANNER_IP_MAX_AGE_MS;
-  });
+/**
+ * How long a scanner observation counts as current: three scan cycles, at
+ * least 15 minutes, so a slow scan interval does not make every IP stale.
+ */
+export function scannerFreshMs(scanIntervalSeconds?: number | null): number {
+  const interval = scanIntervalSeconds && scanIntervalSeconds > 0 ? scanIntervalSeconds * 1000 : 0;
+  return Math.max(SCANNER_IP_MIN_AGE_MS, 3 * interval);
+}
+
+function isFreshScan(seen: string | undefined, now: number, maxAgeMs: number): boolean {
+  const t = seen ? Date.parse(seen) : NaN;
+  return Number.isFinite(t) && t >= now - maxAgeMs;
+}
+
+export function networkAddressChoices(d: CatalogDevice, now = Date.now(), maxAgeMs = scannerFreshMs()): string[] {
+  const scanned = Object.keys(d.scannedIps).filter((ip) => isFreshScan(d.scannedIps[ip], now, maxAgeMs));
   return [...new Set([
     ...(d.reservation ? [d.reservation.ip] : []),
     ...d.leases.filter((lease) => isCurrentLease(lease, now)).map((lease) => lease.ip),
@@ -175,17 +191,29 @@ export function networkAddressChoices(d: CatalogDevice, now = Date.now()): strin
 export function buildCatalog(input: CatalogInput, now = Date.now()): CatalogDevice[] {
   const all: CatalogDevice[] = [];
   const byMac = new Map<string, CatalogDevice>();
+  // Current holders of an IP (leases, reservations, mesh, DNS, fresh scans) and
+  // devices the scanner saw on it earlier. A stale scan counts only while no
+  // current holder exists: DHCP may have given the address to another device.
   const byIp = new Map<string, Set<CatalogDevice>>();
-  const index = (d: CatalogDevice, ip: string | null | undefined) => {
+  const staleByIp = new Map<string, Set<CatalogDevice>>();
+  const maxAgeMs = scannerFreshMs(input.scanIntervalSeconds);
+  const put = (map: Map<string, Set<CatalogDevice>>, d: CatalogDevice, ip: string) => {
+    const matches = map.get(ip) ?? new Set<CatalogDevice>();
+    matches.add(d);
+    map.set(ip, matches);
+  };
+  const index = (d: CatalogDevice, ip: string | null | undefined, stale = false) => {
     if (!ip) return;
     addIp(d, ip);
-    const matches = byIp.get(ip) ?? new Set<CatalogDevice>();
-    matches.add(d);
-    byIp.set(ip, matches);
+    put(stale ? staleByIp : byIp, d, ip);
+  };
+  const holders = (ip: string): Set<CatalogDevice> => {
+    const current = byIp.get(ip);
+    return current?.size ? current : staleByIp.get(ip) ?? new Set();
   };
   const uniqueIp = (ip: string) => {
-    const matches = byIp.get(ip);
-    return matches?.size === 1 ? [...matches][0] : undefined;
+    const matches = holders(ip);
+    return matches.size === 1 ? [...matches][0] : undefined;
   };
   const forMac = (mac: string | null, ip: string | null): CatalogDevice => {
     const found = mac ? byMac.get(mac) : ip ? uniqueIp(ip) : undefined;
@@ -206,8 +234,8 @@ export function buildCatalog(input: CatalogInput, now = Date.now()): CatalogDevi
     const d = (mac && byMac.get(mac)) || blank(dev.id);
     d.deviceIds.push(dev.id);
     for (const ip of dev.ips) {
-      index(d, ip);
       const seen = dev.ip_seen_at?.[ip] ?? dev.last_seen_at;
+      index(d, ip, !isFreshScan(seen, now, maxAgeMs));
       if (!d.scannedIps[ip] || Date.parse(seen) > Date.parse(d.scannedIps[ip])) d.scannedIps[ip] = seen;
     }
     d.online ||= dev.is_online;
@@ -258,7 +286,7 @@ export function buildCatalog(input: CatalogInput, now = Date.now()): CatalogDevi
   for (const m of input.mesh ?? []) {
     const mac = normMac(m.mac);
     if (!mac && !m.ip) continue;
-    if (!mac && m.ip && (byIp.get(m.ip)?.size ?? 0) > 1) continue;
+    if (!mac && m.ip && holders(m.ip).size > 1) continue;
     const d = forMac(mac, m.ip);
     d.mesh = m;
     d.names.mesh = m.name || null;
@@ -269,7 +297,7 @@ export function buildCatalog(input: CatalogInput, now = Date.now()): CatalogDevi
 
   for (const h of input.hosts ?? []) {
     for (const ip of h.ips) {
-      if ((byIp.get(ip)?.size ?? 0) > 1) continue;
+      if (holders(ip).size > 1) continue;
       const d = uniqueIp(ip) ?? forMac(null, ip);
       index(d, ip);
       const fqdn = fqdnOf(h);
@@ -279,9 +307,10 @@ export function buildCatalog(input: CatalogInput, now = Date.now()): CatalogDevi
   }
 
   for (const d of all) {
-    d.ipConflicts = d.ips.filter((ip) => (byIp.get(ip)?.size ?? 0) > 1);
+    d.staleIps = d.ips.filter((ip) => !holders(ip).has(d));
+    d.ipConflicts = d.ips.filter((ip) => holders(ip).size > 1 && holders(ip).has(d));
     d.randomizedMac = d.randomizedMac || isRandomizedMac(d.mac);
-    d.ip = d.reservation?.ip ?? d.lease?.ip ?? d.ips[0] ?? null;
+    d.ip = d.reservation?.ip ?? d.lease?.ip ?? d.ips.find((ip) => !d.staleIps.includes(ip)) ?? d.ips[0] ?? null;
     d.name =
       d.names.custom ||
       d.names.reservation ||
@@ -291,7 +320,7 @@ export function buildCatalog(input: CatalogInput, now = Date.now()): CatalogDevi
       d.names.mesh ||
       (d.ip ? `unnamed ${d.ip}` : "unnamed");
     d.sources.sort((a, b) => SOURCE_ORDER.indexOf(a) - SOURCE_ORDER.indexOf(b));
-    const uniqueIps = d.ips.filter((ip) => !d.ipConflicts.includes(ip));
+    const uniqueIps = d.ips.filter((ip) => !d.ipConflicts.includes(ip) && !d.staleIps.includes(ip));
     const names = new Set([...uniqueIps, ...d.dns, d.names.scan, d.names.reservation].filter(Boolean).map((x) => x!.toLowerCase()));
     d.forwards = (input.forwards ?? []).filter((f) => uniqueIps.includes(f.target));
     d.ingress = (input.ingress ?? []).filter((h) => h.kind !== "redirect" && names.has((h.forward_host ?? "").toLowerCase()));
@@ -454,7 +483,8 @@ export function mdnsServiceName(type: string): string {
 
 export function buildServices(catalog: CatalogDevice[], forwards: GwPortForward[], ingress: CaddyProxyHost[]): CatalogService[] {
   const byIp = new Map<string, CatalogDevice>();
-  for (const d of catalog) for (const ip of d.ips) if (!d.ipConflicts.includes(ip)) byIp.set(ip, d);
+  for (const d of catalog)
+    for (const ip of d.ips) if (!d.ipConflicts.includes(ip) && !d.staleIps.includes(ip)) byIp.set(ip, d);
   const byIngress = new Map<string, CatalogDevice>();
   for (const d of catalog) for (const h of d.ingress) byIngress.set(h.id, d);
   const out: CatalogService[] = [];

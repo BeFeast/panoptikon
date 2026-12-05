@@ -674,13 +674,62 @@ pub async fn add_tag(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct EditDeviceTags {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+fn clean_tags(tags: &[String]) -> Result<Vec<String>, AppError> {
+    tags.iter()
+        .map(|t| {
+            let t = t.trim().to_lowercase();
+            if t.is_empty() || t.contains(',') {
+                Err(AppError::Validation("Enter one tag without commas.".into()))
+            } else {
+                Ok(t)
+            }
+        })
+        .collect()
+}
+
+/// PATCH /api/v1/devices/:id/tags — add and remove tags in one transaction.
+///
+/// The detail page sends what the operator changed instead of the whole
+/// list, so a tag another client added meanwhile (bulk Add tag) is kept.
+pub async fn edit_tags(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<EditDeviceTags>,
+) -> Result<StatusCode, AppError> {
+    let add = clean_tags(&body.add)?;
+    let remove = clean_tags(&body.remove)?;
+    if !edit_device_tags(&state.db, &id, &add, &remove).await? {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn append_device_tag(
     db: &sqlx::SqlitePool,
     id: &str,
     tag: &str,
 ) -> Result<bool, sqlx::Error> {
+    edit_device_tags(db, id, &[tag.to_string()], &[]).await
+}
+
+/// Apply a tag diff to the stored comma-separated value; `add` and `remove`
+/// hold lower-case tags. Returns false when the device does not exist.
+async fn edit_device_tags(
+    db: &sqlx::SqlitePool,
+    id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<bool, sqlx::Error> {
     // Read under the write lock so another writer cannot update the tags
-    // between this query and the append.
+    // between this query and the write.
     let mut tx = db.begin().await?;
     let Some(tags) = sqlx::query_scalar::<_, Option<String>>(
         "UPDATE devices SET tags = tags WHERE id = ? RETURNING tags",
@@ -693,16 +742,25 @@ async fn append_device_tag(
         return Ok(false);
     };
     let tags = tags.unwrap_or_default();
-    if !tags
+    let mut kept: Vec<String> = tags
         .split(',')
-        .any(|existing| existing.trim().to_lowercase() == tag)
-    {
-        let updated = if tags.trim().is_empty() {
-            tag.to_string()
-        } else {
-            format!("{tags},{tag}")
-        };
-        sqlx::query("UPDATE devices SET tags = ?, updated_at = ? WHERE id = ?")
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !remove.contains(&t.to_lowercase()))
+        .map(str::to_string)
+        .collect();
+    for tag in add {
+        if !remove.contains(tag) && !kept.iter().any(|t| t.to_lowercase() == *tag) {
+            kept.push(tag.clone());
+        }
+    }
+    let updated = kept.join(",");
+    let before: Vec<&str> = tags
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if kept != before {
+        sqlx::query("UPDATE devices SET tags = NULLIF(?, ''), updated_at = ? WHERE id = ?")
             .bind(updated)
             .bind(chrono::Utc::now().to_rfc3339())
             .bind(id)
@@ -1600,6 +1658,40 @@ mod tests {
         tags.sort_unstable();
         assert_eq!(tags, ["Server", "iot", "media", "office printer"]);
         assert!(!append_device_tag(&pool, "missing", "media").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn tag_diff_keeps_a_concurrent_bulk_tag() {
+        let pool = test_db().await;
+        let id = insert_test_device(&pool, "02:00:5e:00:00:73").await;
+        let changed = UpdateDevice {
+            tags: Some("Server,media".into()),
+            ..Default::default()
+        };
+        update_device_row(&pool, &id, &changed).await.unwrap();
+
+        // The detail form loaded "server, media"; a bulk Add tag lands before Save.
+        assert!(append_device_tag(&pool, &id, "iot").await.unwrap());
+        let (add, remove) = (vec!["office".to_string()], vec!["media".to_string()]);
+        assert!(edit_device_tags(&pool, &id, &add, &remove).await.unwrap());
+        let tags: String = sqlx::query_scalar("SELECT tags FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tags, "Server,iot,office");
+
+        let all = vec!["server".into(), "iot".into(), "office".into()];
+        assert!(edit_device_tags(&pool, &id, &[], &all).await.unwrap());
+        let tags: Option<String> = sqlx::query_scalar("SELECT tags FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tags, None);
+        assert!(!edit_device_tags(&pool, "missing", &add, &[]).await.unwrap());
+        assert!(clean_tags(&["a,b".to_string()]).is_err());
+        assert_eq!(clean_tags(&[" IoT ".to_string()]).unwrap(), ["iot"]);
     }
 
     /// Helper: insert a test agent linked to a device and return its id.

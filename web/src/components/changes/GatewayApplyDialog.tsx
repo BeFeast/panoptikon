@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { CONFIRM_WINDOW_SECS } from "@/lib/changes";
 import { leaseConflictWarnings } from "@/lib/catalog";
-import { fetchGwLeases, type GatewayPlan } from "@/lib/gateway-client";
+import { readGwLeasesForReview, type GatewayPlan } from "@/lib/gateway-client";
 import { gatewayErrorText, submitGatewayChange, type DesiredState } from "@/lib/gateway-ops";
 import { useChange } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
@@ -22,6 +22,10 @@ import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
  * Apply modal for a Gateway change planned with `planGatewayChange`: the
  * fields, the dry-run result (desired-state diff and rendered files) and
  * the 5-minute confirm window. After Apply the shared banner takes over.
+ *
+ * Lease conflicts are warnings, never Gateway blocks: the dialog re-reads
+ * the leases when it opens and again on Apply, and asks for "Apply anyway"
+ * only while a conflict is still current.
  */
 export function GatewayApplyDialog({
   plan,
@@ -36,9 +40,11 @@ export function GatewayApplyDialog({
   const { track, pending, busy } = useChange();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[] } | null>(null);
+  const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[]; unreadable: boolean } | null>(null);
   const [acknowledgment, setAcknowledgment] = useState<string | null>(null);
-  const warnings = (leaseReview?.plan === plan ? leaseReview?.warnings : plan?.leaseReview?.warnings) ?? [];
+  const review = leaseReview?.plan === plan ? leaseReview : null;
+  const warnings = (review ? review.warnings : plan?.leaseReview?.warnings) ?? [];
+  const leasesUnreadable = review ? review.unreadable : !!plan?.leaseReview?.leasesUnreadable;
   const warningKey = JSON.stringify([plan?.idempotencyKey, warnings]);
   const acknowledged = acknowledgment === warningKey;
   const blocked = pending !== null;
@@ -46,15 +52,29 @@ export function GatewayApplyDialog({
   const invalid = !!dry && (!dry.valid || dry.protected_fields.length > 0);
   const mins = CONFIRM_WINDOW_SECS.gateway / 60;
 
+  /** Re-read the leases for this plan; null when the plan has no lease review. */
+  const recheck = useCallback(async (p: GatewayPlan) => {
+    if (!p.leaseReview) return null;
+    const { addresses, mac } = p.leaseReview;
+    const leases = await readGwLeasesForReview();
+    const next = { plan: p, warnings: leases ? leaseConflictWarnings(leases, addresses, mac) : [], unreadable: !leases };
+    setLeaseReview(next);
+    return next;
+  }, []);
+
+  // A plan-time warning (or an unreadable lease list) may be stale by the time the dialog opens.
+  useEffect(() => {
+    if (plan?.leaseReview && (plan.leaseReview.warnings.length || plan.leaseReview.leasesUnreadable)) void recheck(plan);
+  }, [plan, recheck]);
+
   const run = async () => {
-    if (!plan || (warnings.length > 0 && !acknowledged)) return;
+    if (!plan) return;
     setError(null);
     setSubmitting(true);
     try {
-      if (plan.leaseReview) {
-        const { addresses, mac } = plan.leaseReview;
-        const currentWarnings = leaseConflictWarnings(await fetchGwLeases(), addresses, mac);
-        setLeaseReview({ plan, warnings: currentWarnings });
+      const current = await recheck(plan);
+      if (current) {
+        const currentWarnings = current.warnings;
         if (currentWarnings.length && JSON.stringify([plan.idempotencyKey, currentWarnings]) !== acknowledgment) {
           setAcknowledgment(null);
           return;
@@ -119,6 +139,11 @@ export function GatewayApplyDialog({
           )}
           <ChangeJsonDiff diff={[dry?.state_diff, dry?.rendered_diff].filter(Boolean).join("\n")} maxHeight="18rem" />
         </section>
+        {leasesUnreadable && warnings.length === 0 && (
+          <p role="alert" data-testid="gateway-lease-unreadable" className="rounded-md border border-status-warning/40 p-3 text-sm text-status-warning">
+            Warning: DHCP leases could not be read, so lease conflicts were not checked.
+          </p>
+        )}
         {warnings.length > 0 && (
           <div className="grid gap-2 rounded-md border border-status-warning/40 p-3 text-sm text-status-warning">
             <div role="alert" data-testid="gateway-lease-warning">

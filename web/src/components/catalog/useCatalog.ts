@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useMemo } from "react";
 import useSWR from "swr";
 import { useOptionalChange } from "@/components/changes";
-import { fetchCaddyProxyHosts, fetchDevices, fetchXiaomiWifiDevices } from "@/lib/api";
-import { buildCatalog, type CatalogDevice } from "@/lib/catalog";
+import { fetchCaddyProxyHosts, fetchDevices, fetchSettings, fetchXiaomiWifiDevices } from "@/lib/api";
+import { buildCatalog, scannerFreshMs, type CatalogDevice } from "@/lib/catalog";
 import {
   fetchGwForwards,
   fetchGwHosts,
@@ -24,6 +24,7 @@ export const CATALOG_KEYS = {
   forwards: "/api/v1/gateway/nat/forwards",
   mesh: "/api/v1/xiaomi/wifi-devices",
   ingress: "/api/v1/caddy/proxy-hosts",
+  settings: "/api/v1/settings",
 } as const;
 
 /** Optional sources: a missing integration is not an error for the catalog. */
@@ -42,6 +43,8 @@ export interface CatalogData {
   /** The Controller may submit Gateway changes (capability `gateway:write`). */
   gatewayWritable: boolean;
   meshAvailable: boolean;
+  /** How long a scanner IP counts as current (from the scan interval setting). */
+  scanFreshMs: number;
   reload: () => Promise<void>;
 }
 
@@ -53,6 +56,8 @@ export function useCatalog(): CatalogData {
   const forwards = useSWR(CATALOG_KEYS.forwards, fetchGwForwards, OPTIONAL);
   const mesh = useSWR(CATALOG_KEYS.mesh, fetchXiaomiWifiDevices, OPTIONAL);
   const ingress = useSWR(CATALOG_KEYS.ingress, fetchCaddyProxyHosts, OPTIONAL);
+  const settings = useSWR(CATALOG_KEYS.settings, fetchSettings, OPTIONAL);
+  const scanIntervalSeconds = settings.data?.scan_interval_seconds ?? null;
   const { data: modules } = useModuleConfiguration();
 
   const reload = useCallback(async () => {
@@ -78,9 +83,10 @@ export function useCatalog(): CatalogData {
             forwards: forwards.data,
             mesh: mesh.data,
             ingress: ingress.data,
+            scanIntervalSeconds,
           })
         : [],
-    [devices.data, leases.data, reservations.data, hosts.data, forwards.data, mesh.data, ingress.data],
+    [devices.data, leases.data, reservations.data, hosts.data, forwards.data, mesh.data, ingress.data, scanIntervalSeconds],
   );
 
   const gwSources = [leases, reservations, hosts, forwards];
@@ -103,6 +109,7 @@ export function useCatalog(): CatalogData {
     gatewayError: gwError instanceof Error ? gwError.message : null,
     gatewayWritable: gateway === "ok" && (modules?.capabilities.includes("gateway:write") ?? false),
     meshAvailable: mesh.data !== undefined,
+    scanFreshMs: scannerFreshMs(scanIntervalSeconds),
     reload,
   };
 }

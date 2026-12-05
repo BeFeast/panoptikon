@@ -9,7 +9,7 @@
  */
 import { apiPatch, apiPost } from "@/lib/api";
 import { hostLabel, leaseConflictWarnings, normMac, type CatalogDevice } from "@/lib/catalog";
-import { fetchGwLeases, fqdnOf, planGatewayChange, type GatewayPlan } from "@/lib/gateway-client";
+import { fqdnOf, planGatewayChange, readGwLeasesForReview, type GatewayPlan } from "@/lib/gateway-client";
 import type { Device } from "@/lib/types";
 
 export interface CatalogFields {
@@ -56,6 +56,20 @@ export async function patchCatalogFields(id: string, fields: CatalogFields): Pro
 
 export async function addCatalogTag(id: string, tag: string): Promise<void> {
   await apiPost<void>(`/api/v1/devices/${encodeURIComponent(id)}/tags`, { tag });
+}
+
+/** The tags added and removed relative to what the form started from. */
+export function tagDiff(before: string[], after: string[]): { add: string[]; remove: string[] } {
+  return { add: after.filter((t) => !before.includes(t)), remove: before.filter((t) => !after.includes(t)) };
+}
+
+/**
+ * Apply a tag diff in one server transaction, so a tag another client added
+ * meanwhile (bulk Add tag) survives the edit.
+ */
+export async function editCatalogTags(id: string, diff: { add: string[]; remove: string[] }): Promise<void> {
+  if (!diff.add.length && !diff.remove.length) return;
+  await apiPatch<void>(`/api/v1/devices/${encodeURIComponent(id)}/tags`, diff);
 }
 
 export interface NewDevice {
@@ -138,6 +152,7 @@ export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPla
   plan.meta.summary = [req.reserve && "DHCP reservation (dnsmasq)", req.dns && "host override (unbound)"].filter(Boolean).join(" + ");
   const addresses = [...new Set([req.reserve?.ip, req.dns?.ip].filter((ip): ip is string => !!ip))];
   const mac = normMac(req.reserve?.mac ?? req.dns?.mac);
-  const warnings = leaseConflictWarnings(await fetchGwLeases(), addresses, mac);
-  return { ...plan, leaseReview: { addresses, mac, warnings } };
+  const leases = await readGwLeasesForReview();
+  const warnings = leases ? leaseConflictWarnings(leases, addresses, mac) : [];
+  return { ...plan, leaseReview: { addresses, mac, warnings, leasesUnreadable: !leases } };
 }
