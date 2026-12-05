@@ -16,8 +16,8 @@ export interface CatalogFields {
   name?: string;
   owner?: string;
   tags?: string[];
-  /** Tags to add and remove, applied to the stored value (keeps tags others added meanwhile). */
-  tagDiff?: { add: string[]; remove: string[] };
+  /** Tags to add, remove and their order, applied to the stored value (keeps tags others added meanwhile). */
+  tagDiff?: TagDiff;
   notes?: string;
   known?: boolean;
   location?: string;
@@ -30,6 +30,7 @@ function patchBody(f: CatalogFields): Record<string, unknown> {
   if (f.tags !== undefined) body.tags = f.tags.join(",");
   if (f.tagDiff?.add.length) body.tags_add = f.tagDiff.add;
   if (f.tagDiff?.remove.length) body.tags_remove = f.tagDiff.remove;
+  if (f.tagDiff?.order.length) body.tags_order = f.tagDiff.order;
   if (f.notes !== undefined) body.notes = f.notes.trim();
   if (f.location !== undefined) body.location = f.location.trim();
   if (f.known !== undefined) body.is_known = f.known;
@@ -62,9 +63,21 @@ export async function addCatalogTag(id: string, tag: string): Promise<void> {
   await apiPost<void>(`/api/v1/devices/${encodeURIComponent(id)}/tags`, { tag });
 }
 
-/** The tags added and removed relative to what the form started from. */
-export function tagDiff(before: string[], after: string[]): { add: string[]; remove: string[] } {
-  return { add: after.filter((t) => !before.includes(t)), remove: before.filter((t) => !after.includes(t)) };
+export interface TagDiff {
+  add: string[];
+  remove: string[];
+  /** The full edited list when anything changed (a reorder included), so the order is kept. */
+  order: string[];
+}
+
+/** The tags added, removed and reordered relative to what the form started from. */
+export function tagDiff(before: string[], after: string[]): TagDiff {
+  const changed = before.join(",") !== after.join(",");
+  return {
+    add: after.filter((t) => !before.includes(t)),
+    remove: before.filter((t) => !after.includes(t)),
+    order: changed ? after : [],
+  };
 }
 
 export interface NewDevice {

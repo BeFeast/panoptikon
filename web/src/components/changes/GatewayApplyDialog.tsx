@@ -25,8 +25,9 @@ import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
  *
  * Lease conflicts are warnings, never Gateway blocks: the dialog re-reads
  * the leases when it opens and again on every Apply click. Apply stays
- * clickable; it submits when no conflict remains or when "Apply anyway"
- * covers exactly the current warnings, and otherwise shows the fresh ones.
+ * clickable; it submits when a successful read finds no conflict, or when
+ * "Apply anyway" covers exactly the current state (conflicts, or leases that
+ * could not be read), and otherwise shows the fresh state.
  */
 export function GatewayApplyDialog({
   plan,
@@ -46,7 +47,10 @@ export function GatewayApplyDialog({
   const review = leaseReview?.plan === plan ? leaseReview : null;
   const warnings = (review ? review.warnings : plan?.leaseReview?.warnings) ?? [];
   const leasesUnreadable = review ? review.unreadable : !!plan?.leaseReview?.leasesUnreadable;
-  const warningKey = JSON.stringify([plan?.idempotencyKey, warnings]);
+  // Unknown leases need the same explicit "Apply anyway" as a known conflict.
+  const ackKey = (p: GatewayPlan | null, w: string[], unreadable: boolean) => JSON.stringify([p?.idempotencyKey, w, unreadable]);
+  const needsAck = warnings.length > 0 || leasesUnreadable;
+  const warningKey = ackKey(plan, warnings, leasesUnreadable);
   const acknowledged = acknowledgment === warningKey;
   const blocked = pending !== null;
   const dry = plan?.dryRun;
@@ -88,13 +92,14 @@ export function GatewayApplyDialog({
     try {
       const current = await recheck(plan, warnings);
       if (current) {
-        const currentWarnings = current.warnings;
-        // A new or changed conflict needs a fresh "Apply anyway" for exactly these warnings.
-        if (currentWarnings.length && JSON.stringify([plan.idempotencyKey, currentWarnings]) !== acknowledgment) {
+        // A new or changed conflict, or leases that could not be re-checked,
+        // need a fresh "Apply anyway" for exactly this state.
+        const unclear = current.warnings.length > 0 || current.unreadable;
+        if (unclear && ackKey(plan, current.warnings, current.unreadable) !== acknowledgment) {
           setAcknowledgment(null);
           return;
         }
-        if (!currentWarnings.length) setAcknowledgment(null);
+        if (!unclear) setAcknowledgment(null);
       }
       const c = await submitGatewayChange(
         { operation: "apply_desired_state", state: plan.state as DesiredState },
@@ -155,21 +160,23 @@ export function GatewayApplyDialog({
           )}
           <ChangeJsonDiff diff={[dry?.state_diff, dry?.rendered_diff].filter(Boolean).join("\n")} maxHeight="18rem" />
         </section>
-        {leasesUnreadable && (
-          <p role="alert" data-testid="gateway-lease-unreadable" className="rounded-md border border-status-warning/40 p-3 text-sm text-status-warning">
-            {warnings.length
-              ? "Warning: DHCP leases could not be re-read. The conflicts below are the last known ones."
-              : "Warning: DHCP leases could not be read, so lease conflicts were not checked."}
-          </p>
-        )}
-        {warnings.length > 0 && (
+        {needsAck && (
           <div className="grid gap-2 rounded-md border border-status-warning/40 p-3 text-sm text-status-warning">
-            <div role="alert" data-testid="gateway-lease-warning">
-              <p className="font-semibold">Warning: DHCP lease conflict</p>
-              <ul className="list-disc pl-5">
-                {warnings.map((warning) => <li key={warning}>{warning}</li>)}
-              </ul>
-            </div>
+            {leasesUnreadable && (
+              <p role="alert" data-testid="gateway-lease-unreadable">
+                {warnings.length
+                  ? "Warning: could not re-check the DHCP leases. The conflicts below are the last known ones."
+                  : "Warning: could not re-check the DHCP leases, so lease conflicts are unknown."}
+              </p>
+            )}
+            {warnings.length > 0 && (
+              <div role="alert" data-testid="gateway-lease-warning">
+                <p className="font-semibold">Warning: DHCP lease conflict</p>
+                <ul className="list-disc pl-5">
+                  {warnings.map((warning) => <li key={warning}>{warning}</li>)}
+                </ul>
+              </div>
+            )}
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"

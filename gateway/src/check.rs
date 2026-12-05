@@ -575,7 +575,10 @@ pub fn non_host_address(ip: IpAddr, lan: &crate::model::Lan) -> Option<&'static 
             }
         }
         IpAddr::V6(v6) => {
-            if v6.is_unspecified() {
+            // `::ffff:a.b.c.d` would bypass the IPv4 rules and render as AAAA.
+            if v6.to_ipv4_mapped().is_some() {
+                Some("an IPv4-mapped IPv6 address (use the IPv4 address)")
+            } else if v6.is_unspecified() {
                 Some("the unspecified address")
             } else if v6.is_loopback() {
                 Some("a loopback address")
@@ -829,6 +832,10 @@ mod tests {
             ("10.99.0.255", "LAN broadcast"),
             ("::1", "loopback"),
             ("ff02::1", "multicast"),
+            ("::ffff:127.0.0.1", "IPv4-mapped"),
+            ("::ffff:10.99.0.255", "IPv4-mapped"),
+            ("::ffff:0.0.0.0", "IPv4-mapped"),
+            ("::ffff:198.51.100.7", "IPv4-mapped"),
         ] {
             let mut s = golden();
             s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];

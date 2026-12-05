@@ -592,7 +592,7 @@ test.describe("Network catalog", () => {
     await expect(page.getByText("Saved to the Controller")).toBeVisible();
     // Owner and tags go in one PATCH (one server transaction).
     expect(writes).toEqual([
-      { url: expect.stringMatching(new RegExp(`/api/v1/devices/${dev.id}$`)), method: "PATCH", body: { owner: "Tag Owner", tags_add: ["server", "media"] } },
+      { url: expect.stringMatching(new RegExp(`/api/v1/devices/${dev.id}$`)), method: "PATCH", body: { owner: "Tag Owner", tags_add: ["server", "media"], tags_order: ["server", "media"] } },
     ]);
     await page.reload();
     await expect(page.locator("#dev-tags")).toHaveValue("iot, server, media", { timeout: 15000 });
@@ -605,6 +605,13 @@ test.describe("Network catalog", () => {
     await expect(page.getByText("Saved to the Controller").first()).toBeVisible();
     await page.reload();
     await expect(page.locator("#dev-tags")).toHaveValue("iot, server", { timeout: 15000 });
+
+    // A reorder alone is saved too (as on a full replace).
+    await page.locator("#dev-tags").fill("server, iot");
+    await page.getByTestId("save-owner-tags").click();
+    await expect(page.getByText("Saved to the Controller").first()).toBeVisible();
+    await page.reload();
+    await expect(page.locator("#dev-tags")).toHaveValue("server, iot", { timeout: 15000 });
 
     // The read-only role is refused by the global write guard.
     const username = `ro-tags-${Date.now() % 100000}`;

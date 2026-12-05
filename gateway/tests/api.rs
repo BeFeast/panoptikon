@@ -322,6 +322,16 @@ async fn read_only_endpoints_and_strict_arguments() {
     assert_eq!(code, 200);
     assert_eq!(v["leases"][0]["online"], true);
     assert_eq!(v["leases"][0]["hostname"], "phone");
+    // An unreadable lease file is 503, not an empty list.
+    let lease_file = root.join("var/lib/misc/dnsmasq.leases");
+    let saved = std::fs::read(&lease_file).unwrap();
+    std::fs::remove_file(&lease_file).unwrap();
+    std::fs::create_dir(&lease_file).unwrap();
+    let (code, v) = json_of(c.get(format!("{b}/dhcp/leases")).send().await.unwrap()).await;
+    assert_eq!(code, 503, "{v}");
+    assert_eq!(v["code"], "leases_unreadable");
+    std::fs::remove_dir(&lease_file).unwrap();
+    std::fs::write(&lease_file, saved).unwrap();
     let (_, v) = json_of(c.get(format!("{b}/arp")).send().await.unwrap()).await;
     assert_eq!(v["entries"][0]["complete"], true);
 
