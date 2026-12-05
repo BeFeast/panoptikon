@@ -1,5 +1,6 @@
 import { test, expect, login } from "../../e2e/fixtures";
-import { PRINTER, ingressHosts, mockGateway, randomDocMac, type CatalogDeviceRef } from "../../e2e/catalog-fixture";
+import { PRINTER, gatewayData, ingressHosts, mockGateway, randomDocMac, type CatalogDeviceRef } from "../../e2e/catalog-fixture";
+import type { Device } from "../../src/lib/types";
 import type { Page, Route } from "@playwright/test";
 
 /**
@@ -13,9 +14,12 @@ interface Created extends CatalogDeviceRef {
   name: string;
 }
 
-async function createDevice(page: Page): Promise<Created> {
+async function createDevice(page: Page, address?: string): Promise<Created> {
   const mac = randomDocMac();
-  const ip = `192.0.2.${30 + Math.floor(Math.random() * 60)}`;
+  const existing = await page.request.get("/api/v1/devices");
+  const used = new Set((await existing.json() as Device[]).flatMap((d) => d.ips));
+  const ip = address ?? Array.from({ length: 175 }, (_, i) => `192.0.2.${30 + i}`).find((candidate) => !used.has(candidate) && candidate !== PRINTER.ip);
+  if (!ip) throw new Error("No free address for catalog fixture.");
   const name = `catalog-${mac.slice(-2)}-${Date.now() % 100000}`;
   const r = await page.request.post("/api/v1/devices", { data: { mac, ip, name, hostname: name } });
   expect(r.status(), await r.text()).toBe(201);
@@ -187,6 +191,118 @@ test.describe("Network catalog", () => {
     expect(gw.decisions).toEqual([expect.objectContaining({ id: "gwc-e2e-1", decision: "confirm" })]);
     // The confirmed reservation shows up on the device.
     await expect(page.getByTestId("device-reservation")).toContainText("catalog-box", { timeout: 15000 });
+  });
+
+  test("address choice excludes expired leases and stale scans for both actions", async ({ page }) => {
+    const dev = await createDevice(page);
+    const current = "198.51.100.21";
+    const expired = "198.51.100.22";
+    const stale = "198.51.100.23";
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) => r.fulfill({
+      json: { leases: [lease, { ...lease, ip: current }, { ...lease, ip: expired, expires: 1 }] },
+    }));
+    await page.route("**/api/v1/devices", async (r) => {
+      const response = await r.fetch();
+      const devices: Device[] = await response.json();
+      await r.fulfill({ response, json: devices.map((d) => d.id === dev.id ? {
+        ...d, ips: [...d.ips, stale],
+        ip_seen_at: { ...d.ip_seen_at, [stale]: "2000-01-01T00:00:00Z" },
+      } : d) });
+    });
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    const choice = page.getByTestId("catalog-address-dialog");
+    const diff = page.getByTestId("gateway-apply-dialog");
+    for (const action of ["reserve-ip", "add-dns"]) {
+      // Wait for both lease candidates to reach the tab before opening the form.
+      await expect(page.getByTestId(action)).toBeEnabled();
+      await expect(page.locator("#res-ip")).toHaveCount(0);
+      await page.getByTestId(action).click();
+      const addresses = choice.getByLabel("IP address");
+      await expect(addresses).toHaveValue("");
+      await expect(addresses.locator("option")).toHaveText([
+        "Select an address", dev.ip, current, ...(action === "reserve-ip" ? ["Enter another address"] : []),
+      ]);
+      const review = choice.getByRole("button", { name: "Review change" });
+      await expect(review).toBeDisabled();
+      await page.screenshot({ path: `tests/screenshots/catalog-address-${action}.png` });
+      await addresses.selectOption(current);
+      await review.click();
+      await expect(diff).toContainText(current);
+      await diff.getByRole("button", { name: "Cancel" }).click();
+    }
+  });
+
+  test("Apply rechecks lease ownership, requires acknowledgment and reuses the plan key", async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    let holder = dev.mac;
+    let firstKey = "";
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) =>
+      r.fulfill({ json: { leases: [{ ...lease, mac: holder, online: false }] } }),
+    );
+    await page.route("**/api/v1/gateway/changes", (r) => {
+      if (r.request().method() !== "POST" || firstKey) return r.fallback();
+      firstKey = r.request().headers()["idempotency-key"];
+      return r.fulfill({ status: 504, json: { code: "timeout", message: "Gateway submission timed out." } });
+    });
+
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await page.getByTestId("reserve-ip").click();
+    const diff = page.getByTestId("gateway-apply-dialog");
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeEnabled();
+    holder = randomDocMac();
+    await apply.click();
+    const warning = diff.getByTestId("gateway-lease-warning");
+    await expect(warning).toContainText(`${dev.ip} is currently leased to MAC ${holder}`);
+    await expect(apply).toBeDisabled();
+    expect(firstKey).toBe("");
+    expect(gw.submits).toHaveLength(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-lease-warning.png" });
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
+    holder = randomDocMac();
+    await apply.click();
+    await expect(warning).toContainText(holder);
+    await expect(apply).toBeDisabled();
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
+    await apply.click();
+    await expect(diff.getByText("Gateway submission timed out.")).toBeVisible();
+    await apply.click();
+    await expect(diff).toBeHidden();
+    expect(firstKey).toBeTruthy();
+    expect(gw.submits.map((request) => request.headers["idempotency-key"])).toEqual([firstKey]);
+  });
+
+  test("bulk tag continues after a failed row and keeps that row selected", async ({ page }) => {
+    const failed = await createDevice(page, "203.0.113.11");
+    const saved = await createDevice(page, "203.0.113.12");
+    await mockGateway(page, saved);
+    await page.route(`**/api/v1/devices/${failed.id}/tags`, (r) =>
+      r.fulfill({ status: 409, json: { message: "The tag could not be saved." } }),
+    );
+    await page.goto("/network/devices/");
+    const failedCheck = page.getByRole("checkbox", { name: `Select ${failed.name}` });
+    const savedCheck = page.getByRole("checkbox", { name: `Select ${saved.name}` });
+    await failedCheck.check();
+    await savedCheck.check();
+    await page.getByLabel("Tag for selected").fill("media");
+    // The list still holds the old tags when another client edits the device.
+    expect((await page.request.patch(`/api/v1/devices/${saved.id}`, { data: { tags: "office" } })).ok()).toBeTruthy();
+    await page.getByRole("button", { name: "Add tag", exact: true }).click();
+
+    const results = page.getByTestId("catalog-bulk-results");
+    await expect(results.getByRole("listitem").filter({ hasText: failed.name })).toContainText("Failed. The tag could not be saved.");
+    await expect(results.getByRole("listitem").filter({ hasText: saved.name })).toContainText("Saved");
+    await expect(failedCheck).toBeChecked();
+    await expect(savedCheck).not.toBeChecked();
+    const tags = page.getByTestId("catalog-row").filter({ has: savedCheck }).getByTestId("catalog-tags");
+    await expect(tags).toContainText("office");
+    await expect(tags).toContainText("media");
+    await page.screenshot({ path: "tests/screenshots/catalog-bulk-results.png", fullPage: true });
   });
 
   test("services catalog groups by exposure and links Ingress hosts", async ({ page }) => {

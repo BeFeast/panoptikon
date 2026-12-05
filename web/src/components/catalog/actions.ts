@@ -8,8 +8,8 @@
  *   in the shared banner (5 min).
  */
 import { apiPatch, apiPost } from "@/lib/api";
-import { hostLabel, normMac, type CatalogDevice } from "@/lib/catalog";
-import { fqdnOf, planGatewayChange, type GatewayPlan } from "@/lib/gateway-client";
+import { hostLabel, leaseConflictWarnings, normMac, type CatalogDevice } from "@/lib/catalog";
+import { fetchGwLeases, fqdnOf, planGatewayChange, type GatewayPlan } from "@/lib/gateway-client";
 import type { Device } from "@/lib/types";
 
 export interface CatalogFields {
@@ -46,8 +46,16 @@ export async function ensureDevice(d: CatalogDevice): Promise<string> {
 
 export async function saveCatalogFields(d: CatalogDevice, fields: CatalogFields): Promise<string> {
   const id = await ensureDevice(d);
-  await apiPatch<void>(`/api/v1/devices/${encodeURIComponent(id)}`, patchBody(fields));
+  await patchCatalogFields(id, fields);
   return id;
+}
+
+export async function patchCatalogFields(id: string, fields: CatalogFields): Promise<void> {
+  await apiPatch<void>(`/api/v1/devices/${encodeURIComponent(id)}`, patchBody(fields));
+}
+
+export async function addCatalogTag(id: string, tag: string): Promise<void> {
+  await apiPost<void>(`/api/v1/devices/${encodeURIComponent(id)}/tags`, { tag });
 }
 
 export interface NewDevice {
@@ -79,7 +87,7 @@ export interface NetworkRequest {
   /** DHCP reservation MAC → IP with this hostname. */
   reserve?: { mac: string; ip: string; hostname: string };
   /** DNS host override `label.domain` → ip. `domain` empty = the Gateway's system domain. */
-  dns?: { label: string; domain: string; ip: string };
+  dns?: { label: string; domain: string; ip: string; mac: string | null };
   /** Catalog key(s) and a display name for the banner. */
   key: string;
   deviceName: string;
@@ -128,5 +136,8 @@ export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPla
   const parts = [req.reserve && `Reserve ${req.reserve.ip}`, req.dns && `DNS name ${fqdn}`].filter(Boolean) as string[];
   plan.meta.title = `${parts.join(" + ")} for ${req.deviceName}`;
   plan.meta.summary = [req.reserve && "DHCP reservation (dnsmasq)", req.dns && "host override (unbound)"].filter(Boolean).join(" + ");
-  return plan;
+  const addresses = [...new Set([req.reserve?.ip, req.dns?.ip].filter((ip): ip is string => !!ip))];
+  const mac = normMac(req.reserve?.mac ?? req.dns?.mac);
+  const warnings = leaseConflictWarnings(await fetchGwLeases(), addresses, mac);
+  return { ...plan, leaseReview: { addresses, mac, warnings } };
 }

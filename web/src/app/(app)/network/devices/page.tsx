@@ -4,12 +4,11 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Box, Plus, Search } from "lucide-react";
-import { toast } from "sonner";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { ErrorState } from "@/components/ErrorState";
 import { Badge, GatewayNotice, PageHead, SeenCell, SourceBadges, Tags, cx, deviceHref } from "@/components/catalog/Bits";
-import { saveCatalogFields } from "@/components/catalog/actions";
+import { addCatalogTag, ensureDevice, patchCatalogFields } from "@/components/catalog/actions";
 import { useCatalog } from "@/components/catalog/useCatalog";
 import s from "@/components/catalog/catalog.module.css";
 import {
@@ -19,10 +18,15 @@ import {
   catalogTags,
   filterCatalog,
   matchesFilter,
-  type CatalogDevice,
   type CatalogFilter,
   type CatalogSource,
 } from "@/lib/catalog";
+
+interface BulkResult {
+  key: string;
+  name: string;
+  error: string | null;
+}
 
 const FILTERS = Object.keys(FILTER_LABELS) as CatalogFilter[];
 
@@ -43,6 +47,7 @@ function DevicesCatalog() {
   const [bulkOwner, setBulkOwner] = useState("");
   const [bulkTag, setBulkTag] = useState("");
   const [saving, setSaving] = useState(false);
+  const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
 
   // Filters live in state (fast consecutive edits never read a stale URL);
   // the URL mirrors them for shareable links and reloads.
@@ -83,17 +88,26 @@ function DevicesCatalog() {
       return next;
     });
 
-  async function bulk(fields: (d: CatalogDevice) => Parameters<typeof saveCatalogFields>[1], label: string) {
+  async function bulk(write: (id: string) => Promise<void>) {
     const rows = catalog.filter((d) => selected.has(d.key));
-    if (!rows.length) return;
+    if (!rows.length || saving) return;
     setSaving(true);
+    setBulkResults([]);
+    const results: BulkResult[] = [];
     try {
-      for (const d of rows) await saveCatalogFields(d, fields(d));
-      toast.success(`${label}: ${rows.length} device${rows.length > 1 ? "s" : ""}`);
-      setSelected(new Set());
+      for (const d of rows) {
+        let key = d.key;
+        try {
+          key = await ensureDevice(d);
+          await write(key);
+          results.push({ key, name: d.name, error: null });
+        } catch (e) {
+          results.push({ key, name: d.name, error: e instanceof Error ? e.message : String(e) });
+        }
+      }
+      setBulkResults(results);
+      setSelected(new Set(results.filter((r) => r.error !== null).map((r) => r.key)));
       await reload();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
@@ -261,7 +275,7 @@ function DevicesCatalog() {
                           <input
                             type="checkbox"
                             checked={selected.has(d.key)}
-                            disabled={!d.deviceId && !d.mac}
+                            disabled={saving || (!d.deviceId && !d.mac)}
                             onChange={() => toggle(d.key)}
                             aria-label={`Select ${d.name}`}
                           />
@@ -276,6 +290,7 @@ function DevicesCatalog() {
                         <td className={s.mono}>
                           {d.ip ?? "—"}
                           {d.ips.length > 1 && <div className={s.alias}>+{d.ips.length - 1} more</div>}
+                          {d.ipConflicts.length > 0 && <Badge tone="b-warn">IP conflict</Badge>}
                         </td>
                         <td className={cx(s.mono, s.hideSm)}>{d.mac ?? "—"}</td>
                         <td className={s.hideSm}>
@@ -297,6 +312,22 @@ function DevicesCatalog() {
           </div>
         )}
 
+        {bulkResults.length > 0 && (
+          <section className={s.card} aria-label="Bulk action results" data-testid="catalog-bulk-results">
+            <div className={s.hd}><h3>Bulk action results</h3></div>
+            <div className={s.bd}>
+              <ul>
+                {bulkResults.map((result) => (
+                  <li key={result.key}>
+                    <b>{result.name}</b>{" "}
+                    {result.error !== null ? <span className={s.err}>Failed. {result.error}</span> : "Saved"}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </section>
+        )}
+
         {selected.size > 0 && (
           <div className={s.bulk} data-testid="catalog-bulk">
             <b>{selected.size}</b> <span className={s.dim}>selected</span>
@@ -308,7 +339,7 @@ function DevicesCatalog() {
                 <option key={o} value={o} />
               ))}
             </datalist>
-            <button type="button" className={cx(s.btn, s.sm)} disabled={saving || !bulkOwner.trim()} onClick={() => bulk(() => ({ owner: bulkOwner }), "Owner set")}>
+            <button type="button" className={cx(s.btn, s.sm)} disabled={saving || !bulkOwner.trim()} onClick={() => void bulk((id) => patchCatalogFields(id, { owner: bulkOwner }))}>
               Set owner
             </button>
             <label className={s.input} style={{ width: 120 }}>
@@ -318,14 +349,14 @@ function DevicesCatalog() {
               type="button"
               className={cx(s.btn, s.sm)}
               disabled={saving || !bulkTag.trim()}
-              onClick={() => bulk((d) => ({ tags: [...new Set([...d.tags, bulkTag.trim().toLowerCase()])] }), "Tag added")}
+              onClick={() => void bulk((id) => addCatalogTag(id, bulkTag))}
             >
               Add tag
             </button>
-            <button type="button" className={cx(s.btn, s.sm)} disabled={saving} onClick={() => bulk(() => ({ known: true }), "Marked known")}>
+            <button type="button" className={cx(s.btn, s.sm)} disabled={saving} onClick={() => void bulk((id) => patchCatalogFields(id, { known: true }))}>
               Mark known
             </button>
-            <button type="button" className={cx(s.btn, s.sm)} onClick={() => setSelected(new Set())}>
+            <button type="button" className={cx(s.btn, s.sm)} disabled={saving} onClick={() => setSelected(new Set())}>
               Clear
             </button>
           </div>
