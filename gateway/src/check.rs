@@ -801,13 +801,19 @@ mod tests {
             s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];
             let issues = validate_state(&s);
             assert!(
-                issues.errors.iter().any(|e| e.contains(ip) && e.contains(why)),
+                issues
+                    .errors
+                    .iter()
+                    .any(|e| e.contains(ip) && e.contains(why)),
                 "{ip}: {:?}",
                 issues.errors
             );
         }
         let mut s = golden();
-        s.dns.host_overrides[0].ips = vec!["10.99.0.254".parse().unwrap(), "198.51.100.7".parse().unwrap()];
+        s.dns.host_overrides[0].ips = vec![
+            "10.99.0.254".parse().unwrap(),
+            "198.51.100.7".parse().unwrap(),
+        ];
         assert!(!validate_state(&s).has_errors());
     }
 
