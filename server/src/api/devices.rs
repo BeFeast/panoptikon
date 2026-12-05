@@ -676,9 +676,9 @@ async fn update_device(
     remove: &[String],
 ) -> Result<u64, sqlx::Error> {
     let mut tx = db.begin().await?;
-    let affected = update_device_row_in(&mut *tx, id, body).await?;
+    let affected = update_device_row_in(&mut tx, id, body).await?;
     if affected > 0 && !(add.is_empty() && remove.is_empty()) {
-        edit_device_tags_in(&mut *tx, id, add, remove).await?;
+        edit_device_tags_in(&mut tx, id, add, remove).await?;
     }
     tx.commit().await?;
     Ok(affected)
@@ -735,7 +735,7 @@ async fn edit_device_tags(
     remove: &[String],
 ) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
-    let found = edit_device_tags_in(&mut *tx, id, add, remove).await?;
+    let found = edit_device_tags_in(&mut tx, id, add, remove).await?;
     tx.commit().await?;
     Ok(found)
 }
@@ -789,6 +789,7 @@ async fn edit_device_tags_in(
 
 /// Apply an [`UpdateDevice`] to one row; returns the number of rows changed.
 /// `tags_add` / `tags_remove` are not applied here (see [`update_device`]).
+#[cfg(test)]
 pub(crate) async fn update_device_row(
     db: &sqlx::SqlitePool,
     id: &str,
