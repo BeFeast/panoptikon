@@ -12,7 +12,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { CONFIRM_WINDOW_SECS } from "@/lib/changes";
-import type { GatewayPlan } from "@/lib/gateway-client";
+import { leaseConflictWarnings } from "@/lib/catalog";
+import { fetchGwLeases, type GatewayPlan } from "@/lib/gateway-client";
 import { gatewayErrorText, submitGatewayChange, type DesiredState } from "@/lib/gateway-ops";
 import { useChange } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
@@ -35,17 +36,37 @@ export function GatewayApplyDialog({
   const { track, pending, busy } = useChange();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[] } | null>(null);
+  const [acknowledgment, setAcknowledgment] = useState<string | null>(null);
+  const warnings = (leaseReview?.plan === plan ? leaseReview?.warnings : plan?.leaseReview?.warnings) ?? [];
+  const warningKey = JSON.stringify([plan?.idempotencyKey, warnings]);
+  const acknowledged = acknowledgment === warningKey;
   const blocked = pending !== null;
   const dry = plan?.dryRun;
   const invalid = !!dry && (!dry.valid || dry.protected_fields.length > 0);
   const mins = CONFIRM_WINDOW_SECS.gateway / 60;
 
   const run = async () => {
-    if (!plan) return;
+    if (!plan || (warnings.length > 0 && !acknowledged)) return;
     setError(null);
     setSubmitting(true);
     try {
-      const c = await submitGatewayChange({ operation: "apply_desired_state", state: plan.state as DesiredState }, plan.meta.title, plan.etag);
+      if (plan.leaseReview) {
+        const { addresses, mac } = plan.leaseReview;
+        const currentWarnings = leaseConflictWarnings(await fetchGwLeases(), addresses, mac);
+        setLeaseReview({ plan, warnings: currentWarnings });
+        if (currentWarnings.length && JSON.stringify([plan.idempotencyKey, currentWarnings]) !== acknowledgment) {
+          setAcknowledgment(null);
+          return;
+        }
+        if (!currentWarnings.length) setAcknowledgment(null);
+      }
+      const c = await submitGatewayChange(
+        { operation: "apply_desired_state", state: plan.state as DesiredState },
+        plan.meta.title,
+        plan.etag,
+        plan.idempotencyKey,
+      );
       // The Gateway stores no per-field view: keep the planned fields for the banner's Diff.
       track({ ...c, fields: plan.meta.fields, host_ids: plan.meta.keys });
       onOpenChange(false);
@@ -61,6 +82,7 @@ export function GatewayApplyDialog({
     <Dialog
       open={plan !== null}
       onOpenChange={(o) => {
+        if (!o && submitting) return;
         if (!o) setError(null);
         onOpenChange(o);
       }}
@@ -97,6 +119,25 @@ export function GatewayApplyDialog({
           )}
           <ChangeJsonDiff diff={[dry?.state_diff, dry?.rendered_diff].filter(Boolean).join("\n")} maxHeight="18rem" />
         </section>
+        {warnings.length > 0 && (
+          <div className="grid gap-2 rounded-md border border-status-warning/40 p-3 text-sm text-status-warning">
+            <div role="alert" data-testid="gateway-lease-warning">
+              <p className="font-semibold">Warning: DHCP lease conflict</p>
+              <ul className="list-disc pl-5">
+                {warnings.map((warning) => <li key={warning}>{warning}</li>)}
+              </ul>
+            </div>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={acknowledged}
+                disabled={submitting}
+                onChange={(e) => setAcknowledgment(e.target.checked ? warningKey : null)}
+              />
+              Apply anyway
+            </label>
+          </div>
+        )}
         <div className="flex gap-2.5 rounded-md border border-mesh-accent/40 bg-mesh-accent/10 p-3 text-sm text-mesh-text">
           <Info aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-mesh-accent" />
           <p>
@@ -115,10 +156,10 @@ export function GatewayApplyDialog({
           </p>
         )}
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" disabled={submitting} onClick={() => { setError(null); onOpenChange(false); }}>
             Cancel
           </Button>
-          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalid}>
+          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalid || (warnings.length > 0 && !acknowledged)}>
             Apply
           </Button>
         </DialogFooter>
