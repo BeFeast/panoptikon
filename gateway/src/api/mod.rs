@@ -213,6 +213,8 @@ pub struct AppState {
     pub root: PathBuf,
     pub helper: Priv,
     pub allowed_cns: BTreeSet<String>,
+    /// Audit records of key-pin refusals, written in the background.
+    pub refusal_audit: RefusalAudit,
 }
 
 impl AppState {
@@ -221,6 +223,7 @@ impl AppState {
             root,
             helper,
             allowed_cns,
+            refusal_audit: RefusalAudit::default(),
         })
     }
 
@@ -240,13 +243,149 @@ impl AppState {
     }
 }
 
-/// Client certificate of the request: subject CN, and whether its key
-/// passes the client pins (decided per request by the TLS layer; `false`
-/// when unknown, so a request without a verdict is refused).
+/// Client certificate of the request: subject CN, key pin, and whether the
+/// key passes the client pins (decided per request by the TLS layer;
+/// `false` when unknown, so a request without a verdict is refused).
 #[derive(Clone, Debug, Default)]
 pub struct Peer {
     pub cn: Option<String>,
+    pub key_pin: Option<String>,
     pub key_pinned: bool,
+}
+
+// ---------------------------------------------------------------- refusal audit
+
+/// Audit records of key-pin refusals.
+///
+/// A refused write is answered at once and never waits for, or takes a
+/// slot of, the privileged helper on the request path: a revoked client
+/// cannot starve the Controller's helper connections. The record goes into
+/// a bounded queue; one background task writes it through the helper (at
+/// most one helper connection at a time, retrying while the helper is
+/// unavailable, each failure logged as an error). Per key at most
+/// [`RefusalAudit::MAX_PER_KEY`] records wait in the queue; further
+/// refusals from that key are counted and written as one summary record
+/// with the count, so the audit log keeps the number of every refusal.
+#[derive(Default)]
+pub struct RefusalAudit {
+    queue: std::sync::Mutex<RefusalQueue>,
+    wake: tokio::sync::Notify,
+    started: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct RefusalQueue {
+    items: std::collections::VecDeque<(Caller, String)>,
+    /// Records waiting per key pin.
+    per_key: std::collections::HashMap<String, usize>,
+    /// Refusals beyond the per-key or total limit: (CN, pin) → count.
+    coalesced: std::collections::BTreeMap<(String, String), u64>,
+}
+
+impl RefusalAudit {
+    pub const MAX_PER_KEY: usize = 32;
+    pub const MAX_QUEUED: usize = 1024;
+
+    fn push(st: &Arc<AppState>, caller: Caller, pin: String) {
+        let ra = &st.refusal_audit;
+        {
+            let mut q = ra.queue.lock().unwrap_or_else(|p| p.into_inner());
+            let waiting = q.per_key.get(&pin).copied().unwrap_or(0);
+            if waiting >= Self::MAX_PER_KEY || q.items.len() >= Self::MAX_QUEUED {
+                *q.coalesced.entry((caller.by.clone(), pin)).or_insert(0) += 1;
+            } else {
+                *q.per_key.entry(pin.clone()).or_insert(0) += 1;
+                q.items.push_back((caller, pin));
+            }
+        }
+        if !ra.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            tokio::spawn(Self::flush(st.clone()));
+        }
+        ra.wake.notify_one();
+    }
+
+    /// Records not yet written (queued plus coalesced counts).
+    pub fn pending(&self) -> u64 {
+        let q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.items.len() as u64 + q.coalesced.values().sum::<u64>()
+    }
+
+    fn next(&self) -> Option<(Caller, String, Option<String>)> {
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((caller, pin)) = q.items.pop_front() {
+            return Some((caller, pin, None));
+        }
+        let ((by, pin), n) = q.coalesced.pop_first()?;
+        let caller = Caller {
+            by,
+            actor: None,
+            op: "refused requests (coalesced)".into(),
+            target: Some(pin.clone()),
+        };
+        Some((
+            caller,
+            pin.clone(),
+            Some(format!(
+                "{n} further refused request(s) from key {pin}, over the per-key audit queue limit, counted here"
+            )),
+        ))
+    }
+
+    fn requeue(&self, item: (Caller, String, Option<String>)) {
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        match item {
+            (caller, pin, None) => q.items.push_front((caller, pin)),
+            (caller, pin, Some(_)) => {
+                let n = q.coalesced.entry((caller.by, pin)).or_insert(0);
+                *n += 1;
+            }
+        }
+    }
+
+    fn done(&self, pin: &str, coalesced: bool) {
+        if coalesced {
+            return;
+        }
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = q.per_key.get_mut(pin) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                q.per_key.remove(pin);
+            }
+        }
+    }
+
+    async fn flush(st: Arc<AppState>) {
+        let ra = &st.refusal_audit;
+        loop {
+            let Some(item) = ra.next() else {
+                ra.wake.notified().await;
+                continue;
+            };
+            let (caller, pin, summary) = item.clone();
+            let message = summary
+                .clone()
+                .unwrap_or_else(|| "client certificate key is not pinned for its CN".into());
+            match st
+                .helper
+                .call(Request::Audit {
+                    caller,
+                    result: "client_key_not_pinned".into(),
+                    message,
+                })
+                .await
+            {
+                Ok(_) => ra.done(&pin, summary.is_some()),
+                Err(e) => {
+                    eprintln!(
+                        "panoptikon-gw serve: ERROR: audit of a refused request failed ({e}); retrying"
+                    );
+                    ra.requeue(item);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
 }
 
 async fn require_allowed_cn(
@@ -266,14 +405,32 @@ async fn require_allowed_cn(
             .into_response()
         }
     }
-    // Inside `audit_refusals`: a refused write is audited like a CN refusal.
+    // A refused write is audited through `RefusalAudit` (no helper call on
+    // the request path); the marker keeps `audit_refusals` from calling the
+    // helper for it.
     if !peer.key_pinned {
-        return ApiError(StoreError::new(
+        let mut e = StoreError::new(
             403,
             "client_key_not_pinned",
             "client certificate key is not pinned for its CN",
-        ))
-        .into_response();
+        );
+        if is_write(req.method(), req.uri().path()) {
+            let caller = Caller {
+                by: peer.cn.clone().unwrap_or_default(),
+                actor: actor(req.headers()),
+                op: format!("{} {}", req.method(), req.uri().path()),
+                target: None,
+            };
+            RefusalAudit::push(
+                &st,
+                caller,
+                peer.key_pin
+                    .clone()
+                    .unwrap_or_else(|| "(unreadable)".into()),
+            );
+            e.audited = true;
+        }
+        return ApiError(e).into_response();
     }
     next.run(req).await
 }

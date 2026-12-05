@@ -36,6 +36,8 @@ pub const CLIENT_KEY: &str = "client.key";
 pub const SERVER_PEM: &str = "server.pem";
 /// The identity `pki install-server` replaced (`--restore-previous`).
 pub const SERVER_PEM_PREV: &str = "server.pem.prev";
+/// The identity a restore replaced (`--undo-restore`).
+pub const SERVER_PEM_UNDO: &str = "server.pem.undo";
 /// Per-client key pins next to the server certificate on the gateway.
 pub const CLIENT_PINS: &str = "clients.pins";
 /// Marker that makes pinning durable (a missing or broken pin file then
@@ -209,9 +211,17 @@ pub fn issue(
     Ok(())
 }
 
+/// A DER certificate with nothing after it (trailing bytes are refused).
+fn parse_exact(der: &[u8]) -> Option<x509_parser::certificate::X509Certificate<'_>> {
+    match x509_parser::parse_x509_certificate(der) {
+        Ok((rest, cert)) if rest.is_empty() => Some(cert),
+        _ => None,
+    }
+}
+
 /// Subject CN of a DER certificate.
 pub fn common_name(der: &[u8]) -> Option<String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let cert = parse_exact(der)?;
     let cn = cert
         .subject()
         .iter_common_name()
@@ -227,7 +237,7 @@ pub fn common_name(der: &[u8]) -> Option<String> {
 /// der | openssl dgst -sha256 -binary | base64`).
 pub fn spki_pin(der: &[u8]) -> Option<String> {
     use sha2::Digest as _;
-    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let cert = parse_exact(der)?;
     let digest = sha2::Sha256::digest(cert.public_key().raw);
     Some(format!(
         "sha256/{}",
@@ -305,6 +315,11 @@ mod tests {
         issue(&ca, &cli2, Kind::Client, "controller", &[], &[], 30).unwrap();
         assert_ne!(pin_line(&cli2.join(CLIENT_CERT)).unwrap(), line);
         assert!(!is_spki_pin("sha256/AAAA"));
+        // Trailing bytes after the DER are refused.
+        let mut padded = der.as_ref().to_vec();
+        padded.push(0);
+        assert!(spki_pin(&padded).is_none());
+        assert!(common_name(&padded).is_none());
         assert!(!is_spki_pin(&pin.replace("sha256/", "sha1/")));
     }
 }

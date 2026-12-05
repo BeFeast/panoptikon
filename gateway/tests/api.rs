@@ -522,8 +522,88 @@ async fn revoke_all_cuts_off_the_last_key_until_a_replacement_is_pinned() {
     assert_eq!(status_code(&only, &srv).await.0, 403);
 }
 
-/// #959 review 6: a write refused because the key is not pinned is audited
-/// like a CN refusal, every time (only the journal line is rate-limited).
+/// A server with a given helper; returns the state too (to look at the
+/// refusal audit queue).
+async fn start_with_helper(
+    root: &Path,
+    tls_dir: &Path,
+    helper: Priv,
+) -> (Server, std::sync::Arc<AppState>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let st = AppState::new(
+        root.to_path_buf(),
+        helper,
+        [CN.to_string()].into_iter().collect(),
+    );
+    let tls = api::tls::server_config(tls_dir, root).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let app = api::router(st.clone());
+    tokio::spawn(async move {
+        api::tls::serve(listener, tls, app, async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    (
+        Server {
+            base: format!("https://127.0.0.1:{}/api/v1", addr.port()),
+            root: root.to_path_buf(),
+            _stop: tx,
+        },
+        st,
+    )
+}
+
+fn pin_refusal_records(root: &Path) -> Vec<Value> {
+    std::fs::read_to_string(root.join(store::AUDIT_REL))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &Value| v["result"] == "client_key_not_pinned")
+        .collect()
+}
+
+/// Refused writes counted by the audit log: one per record, plus the count
+/// carried by a coalesced summary record.
+fn refusals_counted(records: &[Value]) -> u64 {
+    records
+        .iter()
+        .map(|r| {
+            if r["op"] == "refused requests (coalesced)" {
+                // The message (`diff`) starts with the count.
+                let text = r.to_string();
+                let at = text.find("further refused").unwrap();
+                text[..at]
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .find(|t| !t.is_empty())
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+async fn refused_write(c: &reqwest::Client, srv: &Server, i: usize) -> (u16, Value) {
+    json_of(
+        c.post(format!("{}/changes", srv.base))
+            .header("Idempotency-Key", format!("unpinned-write-{i:03}"))
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({"operation": "dns_restart"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+/// #959 review 6/7: a write refused because the key is not pinned is
+/// audited (written in the background, never on the request path), and
+/// every refusal is counted in the audit log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unpinned_writes_are_audited_every_time() {
     let tmp = tempfile::tempdir().unwrap();
@@ -535,37 +615,30 @@ async fn unpinned_writes_are_audited_every_time() {
     std::fs::create_dir(&root).unwrap();
     bootstrap(&root);
     write_pins(&p.server, &[pin(&p.client)]);
-    let srv = start(&root, &p.server).await;
+    let (srv, st) = start_with_helper(&root, &p.server, Priv::InProcess(root.to_path_buf())).await;
     let unpinned = client(&p.server, Some(&other));
-    let audit = |root: &Path| -> Vec<Value> {
-        std::fs::read_to_string(root.join(store::AUDIT_REL))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .filter(|v: &Value| v["result"] == "client_key_not_pinned")
-            .collect()
-    };
-    const N: usize = 30;
+    const N: usize = 60; // over the per-key queue limit
     for i in 0..N {
-        let (code, v) = json_of(
-            unpinned
-                .post(format!("{}/changes", srv.base))
-                .header("Idempotency-Key", format!("unpinned-write-{i:02}"))
-                .header("X-Panoptikon-Actor", "alice")
-                .json(&json!({"operation": "dns_restart"}))
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
+        let (code, v) = refused_write(&unpinned, &srv, i).await;
         assert_eq!(code, 403, "{v}");
         assert_eq!(v["error"], "client_key_not_pinned");
     }
-    let records = audit(&root);
-    assert_eq!(records.len(), N, "one audit record per refused write");
-    assert_eq!(records[0]["by"], CN);
-    assert_eq!(records[0]["actor"], "alice");
-    assert_eq!(records[0]["op"], "POST /api/v1/changes");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while st.refusal_audit.pending() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "audit queue not drained"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let records = pin_refusal_records(&root);
+    assert_eq!(refusals_counted(&records), N as u64, "{records:?}");
+    let single = records
+        .iter()
+        .find(|r| r["op"] == "POST /api/v1/changes")
+        .unwrap();
+    assert_eq!(single["by"], CN);
+    assert_eq!(single["actor"], "alice");
     // A read is refused too, but reads are not audited (as for a CN refusal).
     let (code, _) = json_of(
         unpinned
@@ -576,7 +649,7 @@ async fn unpinned_writes_are_audited_every_time() {
     )
     .await;
     assert_eq!(code, 403);
-    assert_eq!(audit(&root).len(), N);
+    assert_eq!(st.refusal_audit.pending(), 0);
     // The pinned key still works.
     let (code, v) = json_of(
         client(&p.server, Some(&p.client))
@@ -587,6 +660,61 @@ async fn unpinned_writes_are_audited_every_time() {
     )
     .await;
     assert_eq!(code, 200, "{v}");
+}
+
+/// #959 review 7: a pin refusal never waits for the privileged helper. With
+/// a helper socket that accepts and never answers (at capacity, or hung),
+/// refused writes still get their 403 at once; the audit records wait in
+/// the bounded queue (per-key overflow counted, not dropped).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pin_refusals_do_not_wait_for_the_helper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let ca = tmp.path().join("ca");
+    let other = tmp.path().join("other-key");
+    pki::issue(&ca, &other, pki::Kind::Client, CN, &[], &[], 30).unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    write_pins(&p.server, &[pin(&p.client)]);
+    // A helper that accepts connections and never answers.
+    let sock = tmp.path().join("stuck-helper.sock");
+    let stuck = tokio::net::UnixListener::bind(&sock).unwrap();
+    let held = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    {
+        let held = held.clone();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = stuck.accept().await {
+                held.lock().await.push(conn);
+            }
+        });
+    }
+    let (srv, st) = start_with_helper(&root, &p.server, Priv::Socket(sock)).await;
+    let unpinned = client(&p.server, Some(&other));
+    const N: usize = 50;
+    let started = std::time::Instant::now();
+    for i in 0..N {
+        let (code, v) = refused_write(&unpinned, &srv, i).await;
+        assert_eq!(code, 403, "{v}");
+        assert_eq!(v["error"], "client_key_not_pinned");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "refusals waited for the helper: {:?}",
+        started.elapsed()
+    );
+    // Every refusal is accounted for; at most one helper connection is used
+    // (by the background writer), never one per request.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pending = st.refusal_audit.pending();
+    assert!(
+        pending == N as u64 || pending == N as u64 - 1,
+        "pending {pending}"
+    );
+    assert!(
+        held.lock().await.len() <= 1,
+        "helper connections per request"
+    );
 }
 
 /// #959 review 6: `pki pin` fails (non-zero, nothing on stdout) on anything

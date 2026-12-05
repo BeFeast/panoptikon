@@ -27,8 +27,11 @@ A request is accepted only when all of these hold:
    `/etc/panoptikon-gw/api/clients.pins`. Otherwise the API answers
    `403 client_key_not_pinned`.
 
-Each refused write is recorded in the audit log, every time, the same way as
-a CN refusal. Journal lines for refused requests are rate-limited.
+Each refused write is recorded in the audit log, the same way as a CN
+refusal. The record is written in the background, so a refused request never
+waits for, or occupies, the privileged helper. When one key sends more refused
+writes than the queue holds for it, the extra ones are counted in one summary
+record. Journal lines for refused requests are rate-limited.
 
 The marker `/var/lib/panoptikon-gw/pins-enforced` keeps pinning enforced. It
 lives outside the TLS directory, so replacing or restoring that directory
@@ -67,8 +70,10 @@ revoked key back.
    sudo panoptikon-gw pki pins-install --from "$PINS"
    ```
 
-   `pins-install` refuses an empty list and a key listed under two CNs. It
-   replaces `clients.pins` atomically and writes the enforcement marker.
+   `pins-install` refuses an empty list, a key listed under two CNs and a file
+   over 64 KiB. It replaces `clients.pins` atomically and writes the
+   enforcement marker. All commands that change pins take one lock, so
+   concurrent changes cannot overwrite each other.
 3. Check that a Gateway page in the Controller still loads.
 
 ## Add a client
@@ -100,8 +105,17 @@ sudo panoptikon-gw pki pins-revoke --spki "$SPKI"
 ```
 
 This removes every entry with that key, under any CN, effective from the next
-request, including on open connections. Then remove the same line from the
-master list (see [the rule](#the-master-pin-list)).
+request, including on open connections. Then, on the CA host, remove **every**
+line with that SPKI from the master list, under any CN (see
+[the rule](#the-master-pin-list)):
+
+```sh
+SPKI='sha256/q1Yk0o0Q5eMm0V0ar2c0Wq1oSx9aJ6cXyTnFq3n5c0E='   # set this: pin of the revoked key
+MASTER=/srv/gw-ca/clients.pins                             # set this: the master pin list
+grep -vF -e "$SPKI" "$MASTER" > "$MASTER.new" || true
+mv "$MASTER.new" "$MASTER"
+! grep -qF -e "$SPKI" "$MASTER" && echo "revoked key gone from the master list"
+```
 
 ## Revoke all
 
@@ -143,12 +157,31 @@ It writes `server.pem` (`root:panoptikon-gw-api 0640`) with a single rename,
 keeps the replaced identity as `server.pem.prev`, and leaves any legacy
 `server.crt` and `server.key` in place, so an older binary still starts.
 
-To go back to the previous identity:
+### Going back
 
-```sh
-sudo panoptikon-gw pki install-server --restore-previous
-sudo systemctl restart panoptikon-gw-api
-```
+Every command below keeps the identity it replaces as
+`server.pem.undo`, and each is followed by
+`sudo systemctl restart panoptikon-gw-api`.
+
+- Back to the identity the last install replaced (`server.pem.prev` only;
+  a second run fails instead of falling back to anything else):
+
+  ```sh
+  sudo panoptikon-gw pki install-server --restore-previous
+  ```
+
+- Undo the last restore (puts `server.pem.undo` back):
+
+  ```sh
+  sudo panoptikon-gw pki install-server --undo-restore
+  ```
+
+- Serve the legacy `server.crt` + `server.key` again (only on request; an
+  expired certificate is refused unless `--force` is added):
+
+  ```sh
+  sudo panoptikon-gw pki install-server --restore-legacy
+  ```
 
 ### Controller server-key pins
 
@@ -160,4 +193,4 @@ the pins overlapping on every server-key change:
    new key.
 
 See [Rotate the Gateway API server key](../gateway/README.md#rotate-the-gateway-api-server-key).
-Before `--restore-previous`, make sure the previous key's pin is still listed.
+Before any restore, make sure the pin of the key you go back to is still listed.

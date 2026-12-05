@@ -340,6 +340,26 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
+/// Exclusive lock held by every command that changes the pins (install,
+/// revoke, revoke-all, disable) for its whole read-modify-write, so two
+/// concurrent changes cannot overwrite each other.
+fn pins_write_lock(paths: &PinPaths) -> Result<std::fs::File> {
+    let dir = paths
+        .pins
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no directory", paths.pins.display()))?;
+    let path = dir.join(".clients.pins.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    f.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(f)
+}
+
 /// A key may be pinned under one CN only: revoking it by key must not leave
 /// it valid under another name.
 fn check_unique_keys(set: &BTreeSet<(String, String)>, what: &str) -> Result<()> {
@@ -370,6 +390,7 @@ pub fn install_pins(paths: &PinPaths, from: &Path) -> Result<usize> {
         );
     }
     check_unique_keys(&set, &from.display().to_string())?;
+    let _lock = pins_write_lock(paths)?;
     write_pins_file(paths, &bytes)?;
     Ok(set.len())
 }
@@ -382,6 +403,7 @@ pub fn revoke_pin(paths: &PinPaths, spki: &str) -> Result<Vec<String>> {
     if !pki::is_spki_pin(spki) {
         bail!("{spki:?} is not sha256/<base64 of 32 bytes>");
     }
+    let _lock = pins_write_lock(paths)?;
     let bytes = read_pin_file(&paths.pins)
         .map_err(|e| anyhow!(e))?
         .ok_or_else(|| {
@@ -408,10 +430,15 @@ pub fn revoke_pin(paths: &PinPaths, spki: &str) -> Result<Vec<String>> {
     if removed.is_empty() {
         bail!("{spki} is not pinned in {}", paths.pins.display());
     }
-    kept.push_str(&format!(
+    // A note about the revocation, only while it keeps the file within the
+    // size limit (removing lines never grows it).
+    let note = format!(
         "# {spki} revoked by `panoptikon-gw pki pins-revoke` (unix time {})\n",
         now_secs()
-    ));
+    );
+    if (kept.len() + note.len()) as u64 <= MAX_PIN_FILE {
+        kept.push_str(&note);
+    }
     write_pins_file(paths, kept.as_bytes())?;
     Ok(removed)
 }
@@ -425,12 +452,24 @@ pub fn revoke_all_pins(paths: &PinPaths) -> Result<()> {
         "# deny-all: every client key revoked by `panoptikon-gw pki pins-revoke-all` (unix time {}).\n# Restore access with `panoptikon-gw pki pins-install`.\n",
         now_secs()
     );
+    let _lock = pins_write_lock(paths)?;
     write_pins_file(paths, text.as_bytes())
 }
 
 /// Replace `clients.pins` atomically (rename), then make sure the marker
-/// exists.
+/// exists. The new content is checked first with the same parser and size
+/// limit the API uses, so a command never installs a file the API would
+/// refuse. Callers hold [`pins_write_lock`].
 fn write_pins_file(paths: &PinPaths, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 > MAX_PIN_FILE {
+        bail!(
+            "the new {} would be {} bytes, over the {MAX_PIN_FILE}-byte limit; nothing changed",
+            paths.pins.display(),
+            bytes.len()
+        );
+    }
+    parse_pin_bytes(&paths.pins, bytes)
+        .map_err(|e| anyhow!("the new pin file would not parse ({e}); nothing changed"))?;
     let dir = paths
         .pins
         .parent()
@@ -627,40 +666,95 @@ pub fn install_server(
     Ok(warnings)
 }
 
-/// `pki install-server --restore-previous`: go back to the identity the last
-/// install replaced. With `server.pem.prev` it is renamed over `server.pem`
-/// (after a load check); without it, the first install replaced the legacy
-/// pair, so `server.pem` is removed and `server.crt` + `server.key` (checked
-/// to load) serve again. Restart the API afterwards.
+/// Keep the current `server.pem` as `server.pem.undo` (hard link, same
+/// owner and mode) before a restore replaces or removes it.
+fn keep_undo(tls_dir: &Path) -> Result<()> {
+    let undo = tls_dir.join(pki::SERVER_PEM_UNDO);
+    match std::fs::remove_file(&undo) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("removing the old server.pem.undo"),
+    }
+    std::fs::hard_link(tls_dir.join(pki::SERVER_PEM), &undo)
+        .context("keeping server.pem as server.pem.undo")
+}
+
+/// `pki install-server --restore-previous`: put back the identity the last
+/// install replaced (`server.pem.prev`, load-checked). The replaced
+/// `server.pem` is kept as `server.pem.undo`. Only `server.pem.prev` is
+/// used: a second call fails instead of falling back to anything else.
 pub fn restore_previous_server(tls_dir: &Path) -> Result<String> {
     let prev = tls_dir.join(pki::SERVER_PEM_PREV);
-    let current = tls_dir.join(pki::SERVER_PEM);
-    match std::fs::read(&prev) {
-        Ok(pem) => {
-            identity_from_pem(&pem, &pem, &prev.display().to_string())?;
-            std::fs::rename(&prev, &current).context("restoring server.pem.prev")?;
-            sync_dir(tls_dir)?;
-            Ok("server.pem restored from server.pem.prev".into())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if !current.exists() {
-                bail!("nothing to restore: no server.pem.prev and no server.pem");
-            }
-            let (crt, key) = (
-                tls_dir.join(pki::SERVER_CERT),
-                tls_dir.join(pki::SERVER_KEY),
-            );
-            let cert_pem = std::fs::read(&crt)
-                .with_context(|| format!("no server.pem.prev, and reading {}", crt.display()))?;
-            let key_pem = std::fs::read(&key)
-                .with_context(|| format!("no server.pem.prev, and reading {}", key.display()))?;
-            identity_from_pem(&cert_pem, &key_pem, "legacy server.crt + server.key")?;
-            std::fs::remove_file(&current).context("removing server.pem")?;
-            sync_dir(tls_dir)?;
-            Ok("server.pem removed: the legacy server.crt + server.key serve again".into())
-        }
-        Err(e) => Err(e).with_context(|| format!("reading {}", prev.display())),
+    let pem = match std::fs::read(&prev) {
+        Ok(pem) => pem,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "no server.pem.prev in {}: nothing to restore (see --undo-restore and --restore-legacy)",
+            tls_dir.display()
+        ),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", prev.display())),
+    };
+    identity_from_pem(&pem, &pem, &prev.display().to_string())?;
+    if tls_dir.join(pki::SERVER_PEM).exists() {
+        keep_undo(tls_dir)?;
     }
+    std::fs::rename(&prev, tls_dir.join(pki::SERVER_PEM)).context("restoring server.pem.prev")?;
+    sync_dir(tls_dir)?;
+    Ok("server.pem restored from server.pem.prev (the replaced one is server.pem.undo)".into())
+}
+
+/// `pki install-server --undo-restore`: undo the last restore. The current
+/// `server.pem` becomes `server.pem.prev` again and `server.pem.undo` is
+/// put back.
+pub fn undo_restore_server(tls_dir: &Path) -> Result<String> {
+    let undo = tls_dir.join(pki::SERVER_PEM_UNDO);
+    let pem = std::fs::read(&undo)
+        .with_context(|| format!("reading {} (nothing to undo?)", undo.display()))?;
+    identity_from_pem(&pem, &pem, &undo.display().to_string())?;
+    let current = tls_dir.join(pki::SERVER_PEM);
+    if current.exists() {
+        let prev = tls_dir.join(pki::SERVER_PEM_PREV);
+        match std::fs::remove_file(&prev) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("removing server.pem.prev"),
+        }
+        std::fs::hard_link(&current, &prev).context("keeping server.pem as server.pem.prev")?;
+    }
+    std::fs::rename(&undo, &current).context("restoring server.pem.undo")?;
+    sync_dir(tls_dir)?;
+    Ok("server.pem.undo put back as server.pem".into())
+}
+
+/// `pki install-server --restore-legacy [--force]`: serve the legacy
+/// `server.crt` + `server.key` again by removing `server.pem` (kept as
+/// `server.pem.undo`). The pair must load, and an expired certificate is
+/// refused unless `force`.
+pub fn restore_legacy_server(tls_dir: &Path, force: bool) -> Result<String> {
+    let (crt, key) = (
+        tls_dir.join(pki::SERVER_CERT),
+        tls_dir.join(pki::SERVER_KEY),
+    );
+    let cert_pem = std::fs::read(&crt).with_context(|| format!("reading {}", crt.display()))?;
+    let key_pem = std::fs::read(&key).with_context(|| format!("reading {}", key.display()))?;
+    let (chain, _) = identity_from_pem(&cert_pem, &key_pem, "legacy server.crt + server.key")?;
+    let (_, leaf) = x509_parser::parse_x509_certificate(chain[0].as_ref())
+        .map_err(|e| anyhow!("parsing {}: {e}", crt.display()))?;
+    let not_after = leaf.validity().not_after.timestamp();
+    if not_after <= now_secs() && !force {
+        bail!(
+            "{} expired (not after {}); pass --force to serve it anyway",
+            crt.display(),
+            leaf.validity().not_after
+        );
+    }
+    let current = tls_dir.join(pki::SERVER_PEM);
+    if !current.exists() {
+        bail!("no server.pem: the legacy pair is already in use");
+    }
+    keep_undo(tls_dir)?;
+    std::fs::remove_file(&current).context("removing server.pem")?;
+    sync_dir(tls_dir)?;
+    Ok("server.pem removed (kept as server.pem.undo): the legacy server.crt + server.key serve again".into())
 }
 
 fn pem_block(out: &mut String, label: &str, der: &[u8]) {
@@ -724,6 +818,7 @@ fn stage_and_switch(
 /// `pki pins-disable`: remove the marker and the pin file. The running
 /// server keeps refusing every client until it is restarted.
 pub fn disable_pins(paths: &PinPaths) -> Result<()> {
+    let _lock = pins_write_lock(paths)?;
     for path in [&paths.marker, &paths.pins] {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -953,6 +1048,7 @@ pub async fn serve(
                 }
                 req.extensions_mut().insert(Peer {
                     cn: cn.clone(),
+                    key_pin: pin.clone(),
                     key_pinned,
                 });
                 next.run(req)
@@ -1460,19 +1556,161 @@ mod tests {
         install_server(&tls, &a, None, &["127.0.0.1".into()]).unwrap();
         assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
         assert!(tls.join(pki::SERVER_PEM_PREV).exists());
-        // Restore: back to b.
+        // Restore: back to b; a is kept as server.pem.undo.
         restore_previous_server(&tls).unwrap();
         assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
         assert!(!tls.join(pki::SERVER_PEM_PREV).exists());
+        assert!(tls.join(pki::SERVER_PEM_UNDO).exists());
         rustls_config_for_test(&tls, &b);
-        // Restore again: server.pem goes, the legacy pair (a) serves.
-        restore_previous_server(&tls).unwrap();
+        // A retry is refused and changes nothing (no fall-through to legacy).
+        assert!(restore_previous_server(&tls).is_err());
+        assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
+        // The restore can be undone: back to a, with b as server.pem.prev.
+        undo_restore_server(&tls).unwrap();
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+        assert!(tls.join(pki::SERVER_PEM_PREV).exists());
+        // Legacy only on request: the legacy pair (a, valid) serves again.
+        restore_legacy_server(&tls, false).unwrap();
         assert!(!tls.join(pki::SERVER_PEM).exists());
         assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
-        assert!(
-            restore_previous_server(&tls).is_err(),
-            "nothing left to restore"
+        undo_restore_server(&tls).unwrap();
+        assert!(tls.join(pki::SERVER_PEM).exists());
+    }
+
+    /// Write an expired server certificate signed by the test CA as the
+    /// legacy pair in `tls`.
+    fn expired_legacy_pair(ca_dir: &Path, tls: &Path) {
+        let ca_pem = std::fs::read_to_string(ca_dir.join(pki::CA_CERT)).unwrap();
+        let ca_key =
+            rcgen::KeyPair::from_pem(&std::fs::read_to_string(ca_dir.join(pki::CA_KEY)).unwrap())
+                .unwrap();
+        let ca = rcgen::CertificateParams::from_ca_cert_pem(&ca_pem)
+            .unwrap()
+            .self_signed(&ca_key)
+            .unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec!["gw.example.test".to_string()]).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        p.not_before = now - time::Duration::days(10);
+        p.not_after = now - time::Duration::days(1);
+        let cert = p.signed_by(&key, &ca, &ca_key).unwrap();
+        std::fs::write(tls.join(pki::SERVER_CERT), cert.pem()).unwrap();
+        std::fs::write(tls.join(pki::SERVER_KEY), key.serialize_pem()).unwrap();
+    }
+
+    #[test]
+    fn restore_legacy_refuses_an_expired_pair_unless_forced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = server_pair(tmp.path(), "a");
+        let tls = tmp.path().join("api");
+        std::fs::create_dir(&tls).unwrap();
+        expired_legacy_pair(&tmp.path().join("ca"), &tls);
+        install_server(&tls, &a, None, &["127.0.0.1".into()]).unwrap();
+        let err = restore_legacy_server(&tls, false).unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+        assert!(tls.join(pki::SERVER_PEM).exists(), "nothing changed");
+        restore_legacy_server(&tls, true).unwrap();
+        assert!(!tls.join(pki::SERVER_PEM).exists());
+        assert!(tls.join(pki::SERVER_PEM_UNDO).exists());
+        undo_restore_server(&tls).unwrap();
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+    }
+
+    /// `n` distinct valid pins.
+    fn many_pins(n: usize) -> Vec<String> {
+        use base64::Engine as _;
+        (0..n)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                format!(
+                    "sha256/{}",
+                    base64::engine::general_purpose::STANDARD.encode(b)
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_revokes_both_stick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("api");
+        std::fs::create_dir(&dir).unwrap();
+        let pins = many_pins(40);
+        for round in 0..10 {
+            let src = tmp.path().join("new.pins");
+            let mut text = String::new();
+            for (i, p) in pins.iter().enumerate() {
+                text.push_str(&format!("c{i} {p}\n"));
+            }
+            std::fs::write(&src, &text).unwrap();
+            install_pins(&paths_in(&dir), &src).unwrap();
+            let (x, y) = (pins[2 * round].clone(), pins[2 * round + 1].clone());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let spawn = |key: String| {
+                let barrier = barrier.clone();
+                let paths = paths_in(&dir);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    revoke_pin(&paths, &key).unwrap();
+                })
+            };
+            let (h1, h2) = (spawn(x.clone()), spawn(y.clone()));
+            h1.join().unwrap();
+            h2.join().unwrap();
+            let left = std::fs::read_to_string(dir.join(pki::CLIENT_PINS)).unwrap();
+            let set = parse_pins(&left).unwrap();
+            assert!(
+                !set.iter().any(|(_, p)| *p == x || *p == y),
+                "round {round}"
+            );
+            assert_eq!(set.len(), pins.len() - 2);
+        }
+    }
+
+    #[test]
+    fn pin_file_size_limit_holds_for_install_and_revoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("api");
+        std::fs::create_dir(&dir).unwrap();
+        // A pin file of exactly MAX_PIN_FILE bytes: pins, then padding.
+        let mut text = String::new();
+        for (i, p) in many_pins(1000).iter().enumerate() {
+            let line = format!("c{i} {p}\n");
+            if (text.len() + line.len() + 2) as u64 > MAX_PIN_FILE {
+                break;
+            }
+            text.push_str(&line);
+        }
+        let pad = MAX_PIN_FILE as usize - text.len() - 1;
+        text.push('#');
+        text.push_str(&"x".repeat(pad - 1));
+        text.push('\n');
+        assert_eq!(text.len() as u64, MAX_PIN_FILE);
+        let src = tmp.path().join("new.pins");
+        std::fs::write(&src, &text).unwrap();
+        install_pins(&paths_in(&dir), &src).unwrap();
+        // One byte more is refused before anything changes.
+        let mut over = text.clone();
+        over.insert(over.len() - 1, 'x');
+        std::fs::write(&src, &over).unwrap();
+        assert!(install_pins(&paths_in(&dir), &src).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(pki::CLIENT_PINS)).unwrap(),
+            text
         );
+        // A revoke at the limit keeps the file within it, and the API loads it.
+        let first = parse_pins(&text).unwrap().into_iter().next().unwrap().1;
+        revoke_pin(&paths_in(&dir), &first).unwrap();
+        let after = std::fs::read(dir.join(pki::CLIENT_PINS)).unwrap();
+        assert!(after.len() as u64 <= MAX_PIN_FILE);
+        let pins = pins_in(&dir);
+        assert!(pins.check().is_ok());
+        // The writer itself refuses oversized or unparsable content.
+        let _lock = pins_write_lock(&paths_in(&dir)).unwrap();
+        assert!(write_pins_file(&paths_in(&dir), over.as_bytes()).is_err());
+        assert!(write_pins_file(&paths_in(&dir), b"garbage\n").is_err());
+        assert_eq!(std::fs::read(dir.join(pki::CLIENT_PINS)).unwrap(), after);
     }
 
     #[test]

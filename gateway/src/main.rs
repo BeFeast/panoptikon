@@ -306,15 +306,26 @@ enum PkiCmd {
         /// is given.
         #[arg(long, default_value = "/")]
         root: PathBuf,
-        #[arg(long, required_unless_present = "restore_previous")]
+        #[arg(long, required_unless_present_any = ["restore_previous", "undo_restore", "restore_legacy"])]
         from: Option<PathBuf>,
         /// Name or address the certificate's SAN must cover. Repeatable.
         /// Default: the management API listen address of the active state.
         #[arg(long)]
         name: Vec<String>,
-        /// Put back the identity the last install replaced.
-        #[arg(long, conflicts_with_all = ["from", "name"])]
+        /// Put back the identity the last install replaced (server.pem.prev
+        /// only; the replaced server.pem is kept as server.pem.undo).
+        #[arg(long, conflicts_with_all = ["from", "name", "undo_restore", "restore_legacy"])]
         restore_previous: bool,
+        /// Undo the last restore (server.pem.undo back as server.pem).
+        #[arg(long, conflicts_with_all = ["from", "name", "restore_legacy"])]
+        undo_restore: bool,
+        /// Serve the legacy server.crt + server.key again (server.pem kept as
+        /// server.pem.undo). Refused for an expired certificate without --force.
+        #[arg(long, conflicts_with_all = ["from", "name"])]
+        restore_legacy: bool,
+        /// With --restore-legacy: accept an expired legacy certificate.
+        #[arg(long, requires = "restore_legacy")]
+        force: bool,
     },
     /// Leave pinning: remove the marker and clients.pins. The running API
     /// refuses every client until it is restarted.
@@ -780,10 +791,21 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     from,
                     name,
                     restore_previous,
+                    undo_restore,
+                    restore_legacy,
+                    force,
                 } => {
-                    if restore_previous {
-                        eprintln!("{}", api::tls::restore_previous_server(&tls_dir)?);
-                        eprintln!("restart panoptikon-gw-api");
+                    let restored = if restore_previous {
+                        Some(api::tls::restore_previous_server(&tls_dir)?)
+                    } else if undo_restore {
+                        Some(api::tls::undo_restore_server(&tls_dir)?)
+                    } else if restore_legacy {
+                        Some(api::tls::restore_legacy_server(&tls_dir, force)?)
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = restored {
+                        eprintln!("{msg}; restart panoptikon-gw-api");
                         return Ok(ExitCode::SUCCESS);
                     }
                     let from = from.context("--from is required")?;
