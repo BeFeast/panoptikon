@@ -773,6 +773,43 @@ test.describe("Network catalog", () => {
     await page.screenshot({ path: "tests/screenshots/catalog-services-light.png", fullPage: true });
   });
 
+  test("detail page: after a catalog refresh, saving one field keeps a concurrent owner and tag change", async ({ page }) => {
+    const dev = await createDevice(page);
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    expect((await page.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "Alex", tags: "server" } })).ok()).toBeTruthy();
+    await page.goto(`/network/devices/detail/?id=${dev.id}`);
+    await expect(page.locator("#dev-owner")).toHaveValue("Alex", { timeout: 15000 });
+    // Another client changes the owner and adds a tag; the catalog refreshes (window focus).
+    expect((await page.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "Sam" } })).ok()).toBeTruthy();
+    expect((await page.request.post(`/api/v1/devices/${dev.id}/tags`, { data: { tag: "iot" } })).ok()).toBeTruthy();
+    await expect
+      .poll(async () => {
+        await page.evaluate(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+          window.dispatchEvent(new Event("focus"));
+        });
+        return page.getByTestId("owner-tags").innerText();
+      }, { timeout: 30000, intervals: [1000] })
+      .toContain("iot");
+    const writes: unknown[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "PATCH" && r.url().endsWith(`/api/v1/devices/${dev.id}`)) writes.push(r.postDataJSON());
+    });
+    // Change only the tags: add one.
+    const tags = await page.locator("#dev-tags").inputValue();
+    await page.locator("#dev-tags").fill(`${tags}, media`);
+    await page.getByTestId("save-owner-tags").click();
+    await expect(page.getByText("Saved to the Controller")).toBeVisible();
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).not.toHaveProperty("owner");
+    expect(writes[0]).not.toHaveProperty("tags_remove");
+    const saved = (await (await page.request.get("/api/v1/devices")).json() as Device[]).find((d) => d.id === dev.id)!;
+    expect(saved.owner).toBe("Sam");
+    expect(splitTagsForTest(saved.tags)).toEqual(expect.arrayContaining(["server", "iot", "media"]));
+    await page.screenshot({ path: "tests/screenshots/catalog-detail-refresh-save.png", fullPage: true });
+  });
+
   test("edit page: a notes-only save keeps a concurrent owner and tag change", async ({ page }) => {
     const dev = await createDevice(page);
     await mockGateway(page, dev);
