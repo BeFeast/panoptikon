@@ -1,6 +1,6 @@
 import {
   Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive, Filter, Flame,
-  Gauge, GitBranch, Globe, History, KeyRound, Layers, LayoutDashboard, Lock, MonitorSmartphone, Network, Plus, Route, Router,
+  Gauge, GitBranch, Globe, History, KeyRound, Layers, LayoutDashboard, Lock, MonitorSmartphone, Network, Plus, Radar, Route, Router,
   ScrollText, Search, Server, Settings, Share2, Shield, Stethoscope, Wifi, Workflow,
   type LucideIcon,
 } from "lucide-react";
@@ -85,7 +85,12 @@ export const modules: readonly ModuleEntry[] = [
   { id: "mesh", title: "Mesh client map", route: "/mesh", icon: Network, group: "wifi", backend: "xiaomi", status: "current", exact: true, menu: false },
   { id: "xiaomi", title: "Xiaomi", route: "/router/xiaomi", icon: Router, group: "wifi", backend: "xiaomi", status: "current", menu: false },
 
-  { id: "devices", title: "Devices", route: "/devices", icon: MonitorSmartphone, group: "network", backend: "controller", status: "current", dashboardTile: "devices" },
+  { id: "network-devices", title: "Devices", route: "/network/devices", icon: MonitorSmartphone, group: "network", backend: "controller", status: "current" },
+  { id: "network-device", title: "Device", route: "/network/devices/detail", icon: MonitorSmartphone, group: "network", backend: "controller", status: "current", menu: false },
+  { id: "network-device-edit", title: "Edit device", route: "/network/devices/edit", icon: MonitorSmartphone, group: "network", backend: "controller", status: "current", menu: false },
+  { id: "network-services", title: "Services", route: "/network/services", icon: Share2, group: "network", backend: "controller", status: "current" },
+  // Scanner view of the same devices (cards, scans, wake): the catalog above is the list of record.
+  { id: "devices", title: "Scanner", route: "/devices", icon: Radar, group: "network", backend: "controller", status: "current", dashboardTile: "devices" },
   { id: "assets", title: "Assets", route: "/assets", icon: Box, group: "network", backend: "controller", status: "current" },
   { id: "topology", title: "Topology", route: "/topology", icon: Network, group: "network", backend: "controller", status: "current" },
   { id: "agents", title: "Agents", route: "/agents", icon: Cpu, group: "fleet", backend: "controller", status: "current", dashboardTile: "agents" },
