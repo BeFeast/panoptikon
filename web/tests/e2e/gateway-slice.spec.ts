@@ -640,3 +640,40 @@ test("Gateway reservation: a foreign pending change of the entry does not reset 
   await page.waitForTimeout(1_000);
   await expect(page.locator("#res-description")).toHaveValue("draft e2e");
 });
+
+test("Gateway outbound NAT: a Delete from a stale list is refused and never removes the last copy", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  const A = { source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "stale e2e" };
+  const B = { source: "10.99.0.32/27", protocol: null, static_port: false, description: "stale e2e broad" };
+  const base = (await outboundOf(page)).length;
+  await concurrentChange(page, (s) => {
+    s.nat.outbound_mode = "hybrid";
+    s.nat.outbound_mappings.push({ ...A }, { ...A }, { ...B });
+  });
+
+  // Operator 2 opens the list [A, A, B]; the banner does not refresh it.
+  const hidePending = (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changes: [], pending_change_id: null }) })
+      : route.continue();
+  await page.route("**/api/v1/gateway/changes?*", hidePending);
+  await page.goto("/gateway/port-forwards/?tab=outbound");
+  const row = (n: number) => page.getByTestId(`outbound-row-${n}`);
+  await expect(row(base + 3)).toHaveAttribute("data-mapping", "10.99.0.32/27");
+
+  // Operator 1 deletes row 1 of the three: the Gateway now has [A, B].
+  await concurrentChange(page, (s) => s.nat.outbound_mappings.splice(base, 1));
+
+  // Operator 2 deletes row 1 in the stale view: refused with 412.
+  await row(base + 1).getByRole("button", { name: /^Delete row / }).click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await dialog.getByTestId("gateway-apply-submit").click();
+  await expect(dialog).toContainText("The list changed on the Gateway since this page loaded. Reload and try again.");
+  await shoot(page, info, "outbound-stale-delete");
+  await page.keyboard.press("Escape");
+  const left = (await outboundOf(page)).slice(base);
+  expect(left.map((m) => m.description)).toEqual(["stale e2e", "stale e2e broad"]);
+
+  await page.unroute("**/api/v1/gateway/changes?*", hidePending);
+  await concurrentChange(page, (s) => (s.nat.outbound_mappings = s.nat.outbound_mappings.slice(0, base)));
+});

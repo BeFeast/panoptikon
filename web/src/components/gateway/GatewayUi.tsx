@@ -14,7 +14,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useChange } from "@/components/changes";
 import { TabBar, useGatewayStatus } from "@/components/gateway-ops/GatewayUi";
 import { useApiFetch } from "@/hooks/useApiFetch";
-import { gatewayErrorText, gatewayGet } from "@/lib/gateway-ops";
+import { gatewayCall, gatewayErrorText, gatewayGet } from "@/lib/gateway-ops";
 import { gwPaths } from "@/lib/gateway/labels";
 import type { DesiredState } from "@/lib/gateway/types";
 import { cn } from "@/lib/utils";
@@ -24,8 +24,12 @@ import { cn } from "@/lib/utils";
  * shared change workflow moves (apply, confirm, rollback, timer).
  */
 export function useGateway<T>(path: string | null) {
+  return useGatewayFetch<T>(path ? `/api/v1/gateway${path}` : null, () => gatewayGet<T>(path!));
+}
+
+function useGatewayFetch<T>(key: string | null, fetcher: () => Promise<T>) {
   const { revision } = useChange();
-  const r = useApiFetch<T>(path ? `/api/v1/gateway${path}` : null, () => gatewayGet<T>(path!), {
+  const r = useApiFetch<T>(key, fetcher, {
     revalidateOnFocus: true,
     shouldRetryOnError: false,
   });
@@ -39,6 +43,25 @@ export function useGateway<T>(path: string | null) {
     void mutate();
   }, [revision, mutate]);
   return r;
+}
+
+/** The confirmed desired state with its ETag: one snapshot a view renders. */
+export interface DesiredSnapshot {
+  state: DesiredState;
+  etag: string | null;
+}
+
+/**
+ * `GET /desired-state` with its ETag. A list view renders its rows from this
+ * snapshot and plans its edits on the snapshot's ETag (`basedOn`), so an edit
+ * made from a stale view is refused by the Gateway (412) instead of applying
+ * to a list the operator never saw.
+ */
+export function useDesiredSnapshot() {
+  return useGatewayFetch<DesiredSnapshot>("/api/v1/gateway/desired-state#snapshot", async () => {
+    const r = await gatewayCall<DesiredState>(gwPaths.desiredState);
+    return { state: r.data, etag: r.etag };
+  });
 }
 
 /**
@@ -76,16 +99,17 @@ export function useBaseline<T>(confirmed: T, current: T, same: (a: T, b: T) => b
 }
 
 /**
- * The entry an edit form starts from, read from `GET /desired-state` (the
- * confirmed state; never a pending generation). `undefined` while loading,
- * `fallback` when the entry is not in the confirmed state. Keying the form
+ * The entry an edit form, Delete or Restore starts from, read from the
+ * confirmed snapshot (`useDesiredSnapshot`; never a pending generation),
+ * with the snapshot's ETag for `basedOn`. `undefined` while loading; the
+ * entry is `fallback` when it is not in the confirmed state. Keying the form
  * on it means a focus refetch that only reflects a pending generation never
  * resets the draft.
  */
-export function useConfirmedEntry<T>(select: (s: DesiredState) => T | null, fallback: T | null): T | null | undefined {
-  const desired = useGateway<DesiredState>(gwPaths.desiredState).data;
-  if (!desired) return undefined;
-  return select(desired) ?? fallback;
+export function useConfirmedEntry<T>(select: (s: DesiredState) => T | null, fallback: T | null): { entry: T | null; etag: string | null } | undefined {
+  const snap = useDesiredSnapshot().data;
+  if (!snap) return undefined;
+  return { entry: select(snap.state) ?? fallback, etag: snap.etag };
 }
 
 export const STALE_TEXT = "Changed on the Gateway since this form loaded. Reload the current values before applying.";

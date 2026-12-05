@@ -6,6 +6,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
+import { basedOn } from "@/lib/gateway/changes";
 import { ForwardForm } from "@/components/gateway/ForwardForm";
 import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
 import { DesiredAppliedObserved, EntryValues, useConfirmedEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
@@ -43,7 +44,7 @@ function ForwardRule() {
         loading={!forwards.data && !forwards.error}
         missing={!f}
         cloneHref={f ? `/gateway/port-forwards/new/?${new URLSearchParams({ target: f.target, target_port: String(f.target_port), description: f.description ?? "" }).toString()}` : undefined}
-        deleteEdit={f ? forwardEdit("delete", f) : null}
+        deleteEdit={editable?.entry ? basedOn(forwardEdit("delete", editable.entry), editable.etag) : null}
         overview={
           f && (
             <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
@@ -95,8 +96,8 @@ function ForwardRule() {
             </div>
           )
         }
-        edit={editable && <ForwardForm key={JSON.stringify(editable)} original={editable} />}
-        history={<EntryHistory label={id} select={select} current={f} restore={(v, c, g) => restoreEdit(forwardEdit, v, c, g)} />}
+        edit={editable?.entry && <ForwardForm key={JSON.stringify(editable.entry)} original={editable.entry} baseEtag={editable.etag} />}
+        history={<EntryHistory label={id} select={select} current={editable?.entry ?? f} restore={(v, c, g) => basedOn(restoreEdit(forwardEdit, v, c, g), editable?.etag)} />}
       />
     </PageTransition>
   );

@@ -6,6 +6,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
+import { basedOn } from "@/lib/gateway/changes";
 import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
 import { DesiredAppliedObserved, EntryValues, useConfirmedEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { ReservationForm } from "@/components/gateway/ReservationForm";
@@ -45,7 +46,7 @@ function ReservationDetail() {
         subtitle={r ? `DHCP reservation · ${r.ip} · ${mac}${r.description ? ` · ${r.description}` : ""}` : undefined}
         loading={!reservations.data && !reservations.error}
         missing={!r}
-        deleteEdit={r ? reservationEdit("delete", r) : null}
+        deleteEdit={editable?.entry ? basedOn(reservationEdit("delete", editable.entry), editable.etag) : null}
         overview={
           r && (
             <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
@@ -108,8 +109,8 @@ function ReservationDetail() {
             </div>
           )
         }
-        edit={editable && <ReservationForm key={JSON.stringify(editable)} original={editable} />}
-        history={<EntryHistory label={mac} select={select} current={r} restore={(v, c, g) => restoreEdit(reservationEdit, v, c, g)} />}
+        edit={editable?.entry && <ReservationForm key={JSON.stringify(editable.entry)} original={editable.entry} baseEtag={editable.etag} />}
+        history={<EntryHistory label={mac} select={select} current={editable?.entry ?? r} restore={(v, c, g) => basedOn(restoreEdit(reservationEdit, v, c, g), editable?.etag)} />}
       />
     </PageTransition>
   );

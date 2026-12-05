@@ -44,12 +44,24 @@ export interface GatewayEdit {
   fields: FieldChange[];
   /** Edit the copy of the desired state; throw an Error to refuse. */
   mutate: (state: DesiredState) => void;
+  /**
+   * ETag of the snapshot the operator was looking at (a list or entry
+   * view). The plan submits with it as If-Match, so the Gateway refuses
+   * (412) when the state changed since the view loaded. Without it the
+   * ETag read at Check time is used (new entries, settings forms).
+   */
+  baseEtag?: string | null;
+}
+
+/** The edit, planned on the ETag of the view it was made from. */
+export function basedOn<E extends GatewayEdit | null>(edit: E, etag: string | null | undefined): E {
+  return edit && etag ? { ...edit, baseEtag: etag } : edit;
 }
 
 export interface GatewayPlan {
   edit: GatewayEdit;
   preview: DryRunResult;
-  /** ETag of the desired state the edit was made on (If-Match). */
+  /** If-Match: the edit's `baseEtag` when it has one, else the ETag read for the plan. */
   etag: string;
   generation: number | null;
   state: DesiredState;
@@ -69,7 +81,7 @@ export async function planGatewayChange(edit: GatewayEdit): Promise<GatewayPlan>
   const state = structuredClone(res.data);
   edit.mutate(state);
   const { data: preview } = await gatewayCall<DryRunResult>(gwPaths.dryRun, { method: "POST", body: state });
-  return { edit, preview, etag: res.etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow(), idempotencyKey: newGatewayIdempotencyKey() };
+  return { edit, preview, etag: edit.baseEtag ?? res.etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow(), idempotencyKey: newGatewayIdempotencyKey() };
 }
 
 /** Apply a reviewed plan; the returned change is pending until Confirm. */

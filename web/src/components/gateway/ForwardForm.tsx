@@ -10,6 +10,7 @@ import { useChange } from "@/components/changes";
 import { useGateway } from "./GatewayUi";
 import { Field, GatewayChangeForm, Segmented, type LocalCheck } from "./GatewayChangeForm";
 import { forwardEdit, outboundEdit, outboundId } from "@/lib/gateway/edits";
+import { basedOn } from "@/lib/gateway/changes";
 import { gwPaths } from "@/lib/gateway/labels";
 import type { DesiredState, ForwardProtocol, OutboundMapping, PortForward, Reservation } from "@/lib/gateway/types";
 import { forwardId, inSubnet, ipToInt, isIPv4, outboundShadowWarnings, validatePortForward } from "@/lib/gateway/validate";
@@ -34,7 +35,8 @@ const draftOf = (f: PortForward | null, prefill?: Partial<Draft>): Draft =>
     ? { protocol: f.protocol, external_port: String(f.external_port), target: f.target, target_port: String(f.target_port), description: f.description ?? "" }
     : { protocol: "tcp", external_port: "", target: "", target_port: "", description: "", ...prefill };
 
-export function ForwardForm({ original, prefill }: { original: PortForward | null; prefill?: Partial<Draft> }) {
+/** `baseEtag`: the snapshot `original` was read from (see `basedOn`). */
+export function ForwardForm({ original, prefill, baseEtag }: { original: PortForward | null; prefill?: Partial<Draft>; baseEtag?: string | null }) {
   const router = useRouter();
   const [d, setD] = useState<Draft>(() => draftOf(original, prefill));
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD((x) => ({ ...x, [k]: v }));
@@ -97,7 +99,7 @@ export function ForwardForm({ original, prefill }: { original: PortForward | nul
       formTitle={original ? "Edit forward" : "New forward"}
       formHint="one form, no tabs"
       checks={checks}
-      edit={edit}
+      edit={basedOn(edit, baseEtag)}
       incomplete={unchanged ? "No changes." : incomplete}
       diffHint="nftables"
       emptyDiff={original ? "Change a field to see the diff." : "Enter a WAN port and a target."}

@@ -312,10 +312,14 @@ export async function gatewayGet<T>(path: string): Promise<T> {
   return (await gatewayCall<T>(path)).data;
 }
 
+/** A 412 on a change: the state moved since the page read it. */
+export const STALE_VIEW_TEXT = "The list changed on the Gateway since this page loaded. Reload and try again.";
+
 export function gatewayErrorText(e: unknown): string {
   if (e instanceof GatewayApiError) {
     if (e.code === "gateway_not_configured") return "The Gateway API is not configured on this Controller.";
     if (e.code === "gateway_unreachable") return "The Controller cannot reach the Gateway.";
+    if (e.code === "etag_mismatch") return STALE_VIEW_TEXT;
     return e.message;
   }
   return e instanceof Error ? e.message : String(e);

@@ -8,9 +8,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { useChange } from "@/components/changes";
 import { GatewayHeader, GwCard, Pill, useCanWrite } from "@/components/gateway-ops/GatewayUi";
-import { DesiredAppliedObserved, EmptyRow, ErrorNote, LinkRow, QueryTabs, SkeletonRows, TableShell, Th, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
+import { DesiredAppliedObserved, EmptyRow, ErrorNote, LinkRow, QueryTabs, SkeletonRows, TableShell, Th, useDesiredSnapshot, useGateway, useGenerationInfo, useTab } from "@/components/gateway/GatewayUi";
 import { useGatewayAction } from "@/components/gateway/GatewayChangeForm";
 import { outboundEdit, outboundId } from "@/lib/gateway/edits";
+import { basedOn } from "@/lib/gateway/changes";
 import { forwardHref, gwPaths, protocolLabel } from "@/lib/gateway/labels";
 import type { OutboundMapping, PortForward, Reservation } from "@/lib/gateway/types";
 import { forwardId } from "@/lib/gateway/validate";
@@ -153,18 +154,24 @@ function PortForwardsPage() {
             </GwCard>
           </>
         ) : (
-          <OutboundTab outbound={outbound.data ?? null} error={outbound.error} />
+          <OutboundTab error={outbound.error} />
         )}
       </div>
     </PageTransition>
   );
 }
 
-function OutboundTab({ outbound, error }: { outbound: Outbound | null; error: unknown }) {
+function OutboundTab({ error: listError }: { error: unknown }) {
   const access = useCanWrite("apply_desired_state");
   const { pending } = useChange();
   const action = useGatewayAction();
+  // Rows and the ETag edits are planned on come from one confirmed snapshot:
+  // a Delete from a stale view is refused (412), never applied to rows the
+  // operator did not see.
+  const snap = useDesiredSnapshot();
+  const outbound: Outbound | null = snap.data ? { outbound_mode: snap.data.state.nat.outbound_mode, mappings: snap.data.state.nat.outbound_mappings } : null;
   const mappings = outbound?.mappings ?? [];
+  const error = listError ?? snap.error;
   return (
     <GwCard flush
       title="Outbound NAT"
@@ -201,7 +208,7 @@ function OutboundTab({ outbound, error }: { outbound: Outbound | null; error: un
                   variant="ghost"
                   aria-label={`Delete row ${i + 1}: ${outboundId(m)}`}
                   disabled={!access.allowed || !!pending || action.running}
-                  onClick={() => void action.run(outboundEdit("delete", m, undefined, i))}
+                  onClick={() => void action.run(basedOn(outboundEdit("delete", m, undefined, i), snap.data?.etag))}
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>
