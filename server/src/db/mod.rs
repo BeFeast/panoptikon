@@ -119,6 +119,10 @@ const MESH_NODE_LABELS_MIGRATION: &str = include_str!("migrations/039_mesh_node_
 const CHANGE_RESTORE_RETRY_MIGRATION: &str =
     include_str!("migrations/040_change_restore_retry.sql");
 
+/// Migration 041: restore login reservations and the login method per node.
+const MESH_LOGIN_RESERVATIONS_MIGRATION: &str =
+    include_str!("migrations/041_mesh_login_reservations.sql");
+
 /// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
 
@@ -889,6 +893,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     apply_versioned(pool, 38, CHANGES_MIGRATION).await?;
     apply_versioned(pool, 39, MESH_NODE_LABELS_MIGRATION).await?;
     apply_versioned(pool, 40, CHANGE_RESTORE_RETRY_MIGRATION).await?;
+    apply_versioned(pool, 41, MESH_LOGIN_RESERVATIONS_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")

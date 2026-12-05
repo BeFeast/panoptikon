@@ -357,6 +357,7 @@ pub async fn close_unapplied_db(
     .execute(db)
     .await
     .map_err(db_err)?;
+    release_login_reservation(db, id).await;
     Ok(())
 }
 
@@ -369,7 +370,8 @@ async fn mark_restore_failed(
     steps: &[ChangeStep],
 ) -> Result<Change, AppError> {
     let attempts = c.restore_attempts + 1;
-    // Counted from the deadline when the timer ran early (tests, clock skew).
+    // Counted from this attempt; from the deadline only when the attempt
+    // ran before it (an early timer in tests, clock skew).
     let now = Utc::now();
     let base = c
         .deadline
@@ -426,7 +428,23 @@ pub async fn resolve(
     .execute(&state.db)
     .await
     .map_err(db_err)?;
+    release_login_reservation(&state.db, id).await;
     load(state, id).await?.ok_or(AppError::NotFound)
+}
+
+/// A resolved mesh change no longer needs the login slot its Fix reserved
+/// for the restore.
+async fn release_login_reservation(db: &SqlitePool, id: &str) {
+    let res = sqlx::query(
+        "DELETE FROM mesh_login_reservations WHERE node_ip = \
+           (SELECT target FROM changes WHERE id = ? AND module = 'mesh' AND status != 'pending')",
+    )
+    .bind(id)
+    .execute(db)
+    .await;
+    if let Err(e) = res {
+        warn!(change = %id, "login reservation not released: {e}");
+    }
 }
 
 /// Mark the "awaiting confirm" step with its outcome.
@@ -450,13 +468,9 @@ pub async fn confirm_change(state: &AppState, id: &str) -> Result<Change, AppErr
             c.status.replace('_', " ")
         )));
     }
-    if still_applying(&c) {
-        return Err(AppError::Conflict(
-            "the change is still being applied; confirm once it is done".into(),
-        ));
-    }
     // The rollback failed and is being retried: Confirm stops the retries
-    // and keeps the settings the node has now.
+    // and keeps the settings the node has now. Always available, whatever
+    // the steps say (an apply interrupted by a restart never finishes).
     if c.restore_state.as_deref() == Some(RESTORE_FAILED) {
         let mut steps = c.steps.clone();
         if let Some(s) = steps.iter_mut().find(|s| s.key == "rollback") {
@@ -474,6 +488,11 @@ pub async fn confirm_change(state: &AppState, id: &str) -> Result<Change, AppErr
         .await?;
         info!(change = %id, title = %c.title, "Change confirmed after a failed restore");
         return Ok(out);
+    }
+    if still_applying(&c) {
+        return Err(AppError::Conflict(
+            "the change is still being applied; confirm once it is done".into(),
+        ));
     }
     if c.remaining_ms == Some(0) {
         drop(_guard);
@@ -509,6 +528,15 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
     }
     let before = load_before(state, id).await?;
     let mut steps = c.steps.clone();
+    // A rollback ends any apply still marked as running (e.g. one cut off
+    // by a restart): it never finishes now.
+    for s in steps
+        .iter_mut()
+        .filter(|s| s.state == "active" && s.key != "confirm")
+    {
+        s.state = "warn".into();
+        s.label = format!("{} (interrupted)", s.label);
+    }
     settle_confirm_step(
         &mut steps,
         "skipped",
@@ -624,12 +652,17 @@ pub async fn expire_due(state: &AppState, now: DateTime<Utc>) -> usize {
     n
 }
 
-/// Roll back every pending change (controller start).
+/// Roll back every pending change (controller start). A failed rollback
+/// keeps its retry time: the watchdog picks it up then, not right away.
 pub async fn rollback_all_pending(state: &AppState, by: &str) -> usize {
-    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM changes WHERE status = 'pending'")
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM changes WHERE status = 'pending' \
+           AND (next_restore_at IS NULL OR next_restore_at <= ?)",
+    )
+    .bind(ts(Utc::now()))
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
     let mut n = 0;
     for id in ids {
         if rollback_change(state, &id, by).await.is_ok() {

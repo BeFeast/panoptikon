@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use super::desired::{backhaul_drift, mlo_drift, radio_drift, DriftItem, RadioActual};
 use super::guards::{classify, degraded_twice, NodeClass};
-use super::{redact, store, MeshConfig, MeshManager, MeshSnapshot, NodeSnapshot, UntrustedNode};
+use super::{
+    normalize_mac, redact, store, MeshConfig, MeshManager, MeshSnapshot, NodeSnapshot,
+    UntrustedNode,
+};
 use crate::xiaomi::ledger::BudgetExhausted;
 
 /// First poll after startup (lets the rest of the server settle).
@@ -106,6 +109,8 @@ async fn observe(
         backhaul: node.backhaul.clone(),
         radio: None,
         target,
+        fix_plan: Vec::new(),
+        auth_mac: None,
         mlo: None,
         drift: Vec::new(),
         ignored,
@@ -124,8 +129,17 @@ async fn observe(
             snap.api_ok = true;
             snap.status_ms = Some(started.elapsed().as_millis() as u64);
             snap.uptime_s = st.uptime.as_deref().and_then(|u| u.trim().parse().ok());
+            snap.auth_mac = st
+                .hardware
+                .and_then(|h| h.mac)
+                .and_then(|m| normalize_mac(&m));
             match client.wifi_radios().await {
-                Ok(ifaces) => snap.radio = Some(RadioActual::from_ifaces(&ifaces)),
+                Ok(ifaces) => {
+                    snap.radio = Some(RadioActual::from_ifaces(&ifaces));
+                    if !ignored {
+                        snap.fix_plan = super::actions::fix_plan(&snap.target, &ifaces);
+                    }
+                }
                 Err(e) => snap.error = Some(redact(&format!("radio state: {e}"))),
             }
             if node.is_primary {

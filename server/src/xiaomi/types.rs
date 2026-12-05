@@ -201,6 +201,9 @@ pub struct SystemStatus {
         deserialize_with = "de_opt_string_from_any"
     )]
     pub uptime: Option<String>,
+    /// Router identity (`hardware.mac`), read over the authenticated session.
+    #[serde(default)]
+    pub hardware: Option<HardwareInfo>,
 }
 
 // ── Device list ─────────────────────────────────────────────

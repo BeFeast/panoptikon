@@ -3099,6 +3099,8 @@ export interface MeshManagedNode {
   backhaul: string | null;
   radio: MeshRadioActual | null;
   target: MeshRadioTarget;
+  /** Every field a Fix of this node writes (empty: nothing to fix). */
+  fix_plan?: MeshPlannedWrite[];
   mlo: string | null;
   drift: MeshDriftItem[];
   ignored: boolean;
@@ -3108,6 +3110,14 @@ export interface MeshManagedNode {
   login_budget: MeshLoginBudget;
   reboot: MeshGuardView;
   last_reboot_at: string | null;
+}
+
+/** One field a Fix writes to one band; the dialog lists and sends back all of them. */
+export interface MeshPlannedWrite {
+  band: "5g" | "24g";
+  field: "on" | "channel" | "bandwidth" | "txpwr";
+  before: string;
+  after: string;
 }
 
 export interface MeshLoginBudget {

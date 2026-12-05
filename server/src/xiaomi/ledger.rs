@@ -11,6 +11,12 @@
 //! check-and-insert. A crash right after the POST therefore still counts, a
 //! restart cannot reset the budget, and an unavailable store refuses the
 //! login (fail closed). Without a store (unit tests) the count is in memory.
+//!
+//! A mesh Fix holds a **restore reservation** (`mesh_login_reservations`):
+//! one login slot of the node, daily and hourly, that ordinary logins cannot
+//! take. Only a login made inside [`with_restore_reservation`] for that node
+//! uses it (and so consumes it); the reservation is released when the Fix's
+//! change is resolved.
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use sqlx::SqlitePool;
@@ -30,6 +36,21 @@ const HOURLY_LOGIN_BUDGET: u32 = 2;
 /// Setting that holds the daily limit; with a store attached it is read by
 /// every reservation, so a cached copy can never override it.
 pub const LIMIT_SETTING_KEY: &str = "xiaomi_mesh_login_budget_per_day";
+tokio::task_local! {
+    /// Node whose restore reservation logins in this task may use.
+    static RESTORE_NODE: String;
+}
+
+/// Run `fut` so that a login it needs for `node` may use the node's restore
+/// reservation (the automatic restore of a mesh Fix).
+pub async fn with_restore_reservation<F: std::future::Future>(node: &str, fut: F) -> F::Output {
+    RESTORE_NODE.scope(node.to_string(), fut).await
+}
+
+fn restore_scope_for(node: &str) -> bool {
+    RESTORE_NODE.try_with(|n| n == node).unwrap_or(false)
+}
+
 /// Bounds applied to the saved limit.
 pub const MIN_DAILY_LOGIN_BUDGET: u32 = 10;
 pub const MAX_DAILY_LOGIN_BUDGET: u32 = 500;
@@ -256,14 +277,20 @@ impl LoginLedger {
         };
         // One statement: count today's reservations and insert only below the
         // saved limit. SQLite serializes writers, so concurrent callers cannot
-        // both take the last slot, and a limit lowered meanwhile applies.
+        // both take the last slot, and a limit lowered meanwhile applies. A
+        // restore reservation of the node occupies one slot, except for the
+        // restore itself.
+        let use_reservation = i64::from(restore_scope_for(node));
+        let held = "(SELECT COUNT(*) FROM mesh_login_reservations WHERE node_ip = ?)";
         let res = sqlx::query(&format!(
             "INSERT INTO mesh_login_events (at, node_ip, outcome) \
              SELECT ?, ?, 'pending' WHERE \
                (SELECT COUNT(*) FROM mesh_login_events \
-                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < {} AND
-               (SELECT COUNT(*) FROM mesh_login_events
-                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') < {HOURLY_LOGIN_BUDGET}",
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') \
+                 + {held} - MIN(?, {held}) < {} AND \
+               (SELECT COUNT(*) FROM mesh_login_events \
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') \
+                 + {held} - MIN(?, {held}) < {HOURLY_LOGIN_BUDGET}",
             limit_sql()
         ))
         .bind(ts(now))
@@ -271,7 +298,13 @@ impl LoginLedger {
         .bind(node)
         .bind(&since)
         .bind(node)
+        .bind(use_reservation)
+        .bind(node)
+        .bind(node)
         .bind(&hour_start)
+        .bind(node)
+        .bind(use_reservation)
+        .bind(node)
         .execute(db)
         .await;
         let res = match res {
@@ -293,6 +326,13 @@ impl LoginLedger {
         let used = used.max(0) as u32;
 
         if res.rows_affected() == 1 {
+            if use_reservation == 1 {
+                // Consumed: the restore used its slot.
+                let _ = sqlx::query("DELETE FROM mesh_login_reservations WHERE node_ip = ?")
+                    .bind(node)
+                    .execute(db)
+                    .await;
+            }
             {
                 let mut inner = self.lock();
                 Self::roll_day(&mut inner, now);
@@ -348,6 +388,97 @@ impl LoginLedger {
             node: node.to_string(),
             row_id: None,
         })
+    }
+
+    /// Atomically reserve one login slot of `node` for the automatic restore
+    /// of a Fix, provided `extra` further logins (the Fix's own, when its
+    /// session expired) still fit in the rolling hour and the day beside it.
+    /// `Ok(false)`: no room (or a reservation is already held).
+    pub async fn reserve_restore_slot(&self, node: &str, extra: u32) -> Result<bool, sqlx::Error> {
+        let db = self.store.get().ok_or(sqlx::Error::PoolClosed)?;
+        let now = Utc::now();
+        let need = i64::from(extra) + 1;
+        let res = sqlx::query(&format!(
+            "INSERT INTO mesh_login_reservations (node_ip, created_at) \
+             SELECT ?, ? WHERE \
+               NOT EXISTS (SELECT 1 FROM mesh_login_reservations WHERE node_ip = ?) AND \
+               (SELECT COUNT(*) FROM mesh_login_events \
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') + ? <= {} AND \
+               (SELECT COUNT(*) FROM mesh_login_events \
+                WHERE node_ip = ? AND at >= ? AND outcome != 'refused') + ? <= {HOURLY_LOGIN_BUDGET}",
+            limit_sql()
+        ))
+        .bind(node)
+        .bind(ts(now))
+        .bind(node)
+        .bind(node)
+        .bind(day_start(now))
+        .bind(need)
+        .bind(node)
+        .bind(ts(now - chrono::Duration::hours(1)))
+        .bind(need)
+        .execute(db)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Release the restore reservation of `node` (change resolved, or the
+    /// Fix ended without a pending change).
+    pub async fn release_restore_slot(&self, node: &str) {
+        if let Some(db) = self.store.get() {
+            if let Err(e) = sqlx::query("DELETE FROM mesh_login_reservations WHERE node_ip = ?")
+                .bind(node)
+                .execute(db)
+                .await
+            {
+                tracing::warn!(node, "restore reservation not released: {e}");
+            }
+        }
+    }
+
+    /// Whether `node` holds a restore reservation.
+    pub async fn has_restore_slot(&self, node: &str) -> bool {
+        let Some(db) = self.store.get() else {
+            return false;
+        };
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM mesh_login_reservations WHERE node_ip = ?",
+        )
+        .bind(node)
+        .fetch_one(db)
+        .await
+        .is_ok_and(|n| n > 0)
+    }
+
+    /// Persisted login method of `node`: `Some(true)` = plain password.
+    pub async fn auth_mode_plain(&self, node: &str) -> Option<bool> {
+        let db = self.store.get()?;
+        sqlx::query_scalar::<_, String>("SELECT mode FROM mesh_node_auth WHERE node_ip = ?")
+            .bind(node)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| m == "plain")
+    }
+
+    /// Persist the login method of `node`.
+    pub async fn set_auth_mode(&self, node: &str, plain: bool) {
+        let Some(db) = self.store.get() else {
+            return;
+        };
+        let res = sqlx::query(
+            "INSERT INTO mesh_node_auth (node_ip, mode, updated_at) VALUES (?, ?, ?) \
+             ON CONFLICT(node_ip) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+        )
+        .bind(node)
+        .bind(if plain { "plain" } else { "sha256" })
+        .bind(ts(Utc::now()))
+        .execute(db)
+        .await;
+        if let Err(e) = res {
+            tracing::warn!(node, "login method not saved: {e}");
+        }
     }
 
     /// Record the result of a reserved login POST.

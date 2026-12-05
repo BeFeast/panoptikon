@@ -251,12 +251,14 @@ export function ChangeBanner() {
               </Button>
               <Button
                 size="sm"
-                disabled={busy || applying || (!failedRestore && (remaining === 0 || !change.deadline))}
+                // A failed restore can always be confirmed (keeps the current
+                // settings), even when its apply never finished.
+                disabled={busy || (!failedRestore && (applying || remaining === 0 || !change.deadline))}
                 title={
-                  applying || !change.deadline
-                    ? "Confirm opens once the apply finishes"
-                    : failedRestore
-                      ? "Keep the current settings and stop the restore retries"
+                  failedRestore
+                    ? "Keep the current settings and stop the restore retries"
+                    : applying || !change.deadline
+                      ? "Confirm opens once the apply finishes"
                       : undefined
                 }
                 onClick={confirm}

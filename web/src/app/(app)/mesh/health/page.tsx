@@ -1,5 +1,7 @@
 "use client";
 
+import { ChangeFieldsTable } from "@/components/changes";
+import { fixPlanRows } from "@/components/wifi/mesh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
@@ -250,13 +252,16 @@ export default function MeshHealthPage() {
   }, [latency]);
 
   async function handleFix() {
-    // The target shown for this node; the server refuses a changed one.
-    const target = data?.nodes.find((n) => n.ip === fixNode)?.target;
-    if (!fixNode || !target || !confirmationCurrent || !confirmationPoll) return;
+    // The target and every field shown for this node; the server writes
+    // exactly these or refuses.
+    const shown = data?.nodes.find((n) => n.ip === fixNode);
+    const target = shown?.target;
+    const writes = shown?.fix_plan ?? [];
+    if (!fixNode || !target || writes.length === 0 || !confirmationCurrent || !confirmationPoll) return;
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fixMeshDrift(fixNode, confirmationPoll, target);
+      const res = await fixMeshDrift(fixNode, confirmationPoll, target, writes);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {
@@ -912,13 +917,23 @@ export default function MeshHealthPage() {
               </SelectContent>
             </Select>
           </div>
+          {(() => {
+            const selected = fixableNodes.find((node) => node.ip === fixNode);
+            if (!selected) return null;
+            return (
+              <div className="space-y-1" data-testid="fix-plan">
+                <p className="t-small">Every field the Fix writes, unchanged ones included:</p>
+                <ChangeFieldsTable fields={fixPlanRows(selected, selected.name ?? selected.ip)} />
+              </div>
+            );
+          })()}
           <AlertDialogFooter>
             <AlertDialogCancel className="btn">Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="btn"
               disabled={
                 !confirmationCurrent || busy || actionRunning || !data.fix.allowed
-                || !fixableNodes.some((node) => node.ip === fixNode)
+                || !fixableNodes.some((node) => node.ip === fixNode && (node.fix_plan ?? []).length > 0)
               }
               onClick={handleFix}
             >

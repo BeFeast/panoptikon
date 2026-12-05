@@ -171,6 +171,14 @@ pub struct NodeSnapshot {
     pub backhaul: Option<String>,
     pub radio: Option<RadioActual>,
     pub target: RadioTarget,
+    /// Every field a Fix of this node would write (empty: nothing to fix).
+    /// The Fix dialog lists these rows and sends them back; the Fix writes
+    /// exactly these or nothing.
+    pub fix_plan: Vec<actions::PlannedWrite>,
+    /// The node's own MAC as reported over its authenticated session (not
+    /// sent to the browser); compared again before every write.
+    #[serde(skip)]
+    pub auth_mac: Option<String>,
     pub mlo: Option<String>,
     pub drift: Vec<DriftItem>,
     pub ignored: bool,

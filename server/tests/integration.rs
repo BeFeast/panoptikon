@@ -1355,7 +1355,8 @@ async fn test_mesh_management_writes_require_role() {
             .json(&serde_json::json!({
                 "node": "192.0.2.10", "confirmed": true, "observed_at":"2026-01-01T00:00:00Z",
                 "expected_target": {"band5_on": true, "band5_bandwidth": "160", "band5_channel": "40",
-                                    "band5_txpwr": "max", "band24_on": true}
+                                    "band5_txpwr": "max", "band24_on": true},
+                "expected_writes": []
             }))
             .send()
     };

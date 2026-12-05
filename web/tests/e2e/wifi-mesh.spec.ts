@@ -15,6 +15,13 @@ import type { Page, TestInfo } from "@playwright/test";
 
 const TARGET = { band5_on: true, band5_bandwidth: "160", band5_channel: "40", band5_txpwr: "max", band24_on: true };
 const ALLOWED = { allowed: true, code: null, reason: null, cooldown_until: null };
+/** Every field a Fix of the drifted node writes (5 GHz: all four). */
+const FIX_PLAN = [
+  { band: "5g", field: "on", before: "on", after: "on" },
+  { band: "5g", field: "channel", before: "40", after: "40" },
+  { band: "5g", field: "bandwidth", before: "80", after: "160" },
+  { band: "5g", field: "txpwr", before: "max", after: "max" },
+];
 const PRIMARY = "192.0.2.51";
 const DRIFTED = "192.0.2.53";
 const LABELLED = "192.0.2.54";
@@ -88,9 +95,15 @@ class MeshMock {
         restore_attempts: 1,
         next_restore_at: new Date(Date.now() + 60_000).toISOString(),
         result: `restore failed (attempt 1): ${error}.`,
+        // The apply step is left "active", as after an apply cut off by a
+        // restart: Confirm must still be available in restore_failed.
         steps: [
           ...(this.change.steps as Json[]).map((s) =>
-            s.key === "confirm" ? { ...s, state: "skipped", label: "Not confirmed in time" } : s,
+            s.key === "confirm"
+              ? { ...s, state: "skipped", label: "Not confirmed in time" }
+              : s.key === "apply"
+                ? { ...s, state: "active" }
+                : s,
           ),
           { key: "rollback", label: "Roll back failed, retrying", state: "failed", detail: error },
         ],
@@ -145,6 +158,7 @@ class MeshMock {
           name: "Floor 2",
           radio: { ...TARGET, band5_bandwidth: this.drifted ? "80" : "160" },
           drift: this.drifted ? [{ field: "band5_bandwidth", want: "160", got: "80", fixable: true }] : [],
+          fix_plan: this.drifted ? FIX_PLAN : [],
           login_budget: budget,
           reboot: refusal,
         }),
@@ -312,7 +326,12 @@ test.describe("Wi-Fi mesh pages", () => {
     await expect(page.locator('[data-testid="radio-table"] tr[data-field="band5_bandwidth"]')).toContainText("80 MHz");
 
     const dialog = await openFixDialog(page);
-    await expect(dialog).toContainText("5 GHz width");
+    // Every field the Fix sends is listed, not only the drifted one.
+    const plan = dialog.getByTestId("fix-plan");
+    await expect(plan).toContainText("5 GHz width");
+    await expect(plan).toContainText("5 GHz channel");
+    await expect(plan).toContainText("5 GHz TX power");
+    await expect(plan).toContainText("5 GHz radio");
     await expect(dialog.getByTestId("dialog-budget-need")).toContainText("up to 2 logins; 46 left after it");
     const submit = dialog.getByTestId("mesh-action-submit");
     await expect(submit).toBeDisabled();
@@ -321,8 +340,9 @@ test.describe("Wi-Fi mesh pages", () => {
     await submit.click();
     await expect(dialog).toBeHidden();
     expect(mock.fixPosts).toBe(1);
-    // The dialog sends the target it showed; the server refuses a changed one.
+    // The dialog sends the target and every field it showed.
     expect(mock.fixBody?.expected_target).toEqual(TARGET);
+    expect(mock.fixBody?.expected_writes).toEqual(FIX_PLAN);
 
     const banner = page.getByTestId("change-banner");
     await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 15_000 });

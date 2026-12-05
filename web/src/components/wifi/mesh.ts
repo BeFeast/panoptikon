@@ -60,6 +60,23 @@ export function fixableDrift(n: MeshManagedNode): MeshDriftItem[] {
   return n.ignored ? [] : n.drift.filter((d) => d.fixable);
 }
 
+const WRITE_BAND: Record<string, string> = { "5g": "5 GHz", "24g": "2.4 GHz" };
+const WRITE_FIELD: Record<string, string> = { on: "radio", channel: "channel", bandwidth: "width", txpwr: "TX power" };
+
+/** Every field a Fix of this node writes, as ChangeFieldsTable rows. */
+export function fixPlanRows(n: MeshManagedNode, host: string) {
+  return (n.fix_plan ?? []).map((w) => {
+    const value = (v: string) =>
+      w.field === "bandwidth" && /^\d+$/.test(v) ? `${v} MHz` : w.field === "channel" && v === "0" ? "auto" : v;
+    return {
+      host,
+      field: `${WRITE_BAND[w.band] ?? w.band} ${WRITE_FIELD[w.field] ?? w.field}`,
+      before: value(w.before),
+      after: value(w.after),
+    };
+  });
+}
+
 export type NodeHealth = "ok" | "drift" | "pending" | "down" | "unknown";
 
 export function nodeHealth(n: MeshManagedNode, pendingIps: string[]): NodeHealth {

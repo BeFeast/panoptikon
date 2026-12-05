@@ -9,7 +9,7 @@ import { ChangeFieldsTable, useOptionalChange } from "@/components/changes";
 import { fixMeshDrift, rebootMeshNode } from "@/lib/api";
 import type { MeshManageState, MeshManagedNode } from "@/lib/types";
 import { LoginBudget } from "./MeshParts";
-import { budgetCheck, confirmWord, driftLabel, fixableDrift, nodeTitle, radioValue, shortIp } from "./mesh";
+import { budgetCheck, confirmWord, fixPlanRows, fixableDrift, nodeTitle, shortIp } from "./mesh";
 
 export type MeshActionKind = "fix" | "reboot";
 
@@ -22,6 +22,7 @@ export function actionBlock(kind: MeshActionKind, node: MeshManagedNode, state: 
   if (state.running_action) return `A mesh ${state.running_action.kind} is running.`;
   if (kind === "fix") {
     if (fixableDrift(node).length === 0) return "No fixable drift on this node.";
+    if ((node.fix_plan ?? []).length === 0) return "The drifted band cannot be read completely; nothing can be written.";
     if (!state.fix.allowed) return state.fix.reason ?? "Fix is not allowed now.";
   } else if (!node.reboot.allowed) {
     return node.reboot.reason ?? "Reboot is not allowed now.";
@@ -63,7 +64,7 @@ export function MeshActionDialog({
   const need = kind === "fix" ? state.fix_logins_needed ?? 2 : state.reboot_logins_needed ?? 6;
   const blocked = actionBlock(kind, node, state);
   const matches = typed.trim().toLowerCase() === word.toLowerCase();
-  const drift = fixableDrift(node);
+  const plan = fixPlanRows(node, title);
   const minutes = Math.round((state.fix_confirm_secs ?? 300) / 60);
   const clients = state.nodes.length;
 
@@ -82,7 +83,7 @@ export function MeshActionDialog({
     try {
       const res =
         kind === "fix"
-          ? await fixMeshDrift(node.ip, state.polled_at, node.target)
+          ? await fixMeshDrift(node.ip, state.polled_at, node.target, node.fix_plan ?? [])
           : await rebootMeshNode(node.ip, state.polled_at);
       toast.success(res.message);
       onStarted?.(res.message);
@@ -106,7 +107,7 @@ export function MeshActionDialog({
           </DialogTitle>
           <DialogDescription>
             {kind === "fix"
-              ? `${drift.length} setting${drift.length === 1 ? "" : "s"} · up to ${need} logins · the radio restarts for about 40 s`
+              ? `${plan.length} field${plan.length === 1 ? "" : "s"} written · up to ${need} logins · the radio restarts for about 40 s`
               : `${node.is_primary ? "Primary" : "Satellite"} · up to ${need} logins · back in about ${node.is_primary ? "2–3 min" : "90 s"}`}
           </DialogDescription>
         </DialogHeader>
@@ -129,15 +130,13 @@ export function MeshActionDialog({
 
         {kind === "fix" && (
           <section className="grid gap-2">
-            <h3 className="text-sm font-semibold text-mesh-text">What changes</h3>
-            <ChangeFieldsTable
-              fields={drift.map((d) => ({
-                host: title,
-                field: driftLabel(d.field),
-                before: radioValue(d.field, d.got),
-                after: radioValue(d.field, d.want),
-              }))}
-            />
+            <h3 className="text-sm font-semibold text-mesh-text">What is written</h3>
+            <p className="text-xs text-mesh-text-mute">
+              Every field the Fix sends, unchanged ones included. It writes exactly these or nothing.
+            </p>
+            <div data-testid="fix-plan">
+              <ChangeFieldsTable fields={plan} />
+            </div>
           </section>
         )}
 

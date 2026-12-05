@@ -29,6 +29,8 @@ struct MockState {
     radios: Mutex<Vec<Value>>,
     mlo_enable: Mutex<String>,
     uptime_s: Mutex<f64>,
+    /// `hardware.mac` in the authenticated `misystem/status` (absent: none).
+    status_mac: Mutex<Option<String>>,
     /// `topo_graph` payload (`graph` object); `None` answers 404.
     topo: Mutex<Option<Value>>,
     /// Decoded forms of every `set_wifi` POST.
@@ -156,6 +158,11 @@ impl MockMiwifi {
 
     pub fn set_uptime(&self, seconds: f64) {
         *self.state.uptime_s.lock().unwrap() = seconds;
+    }
+
+    /// Report this MAC as `hardware.mac` in `misystem/status` (`None`: omit).
+    pub fn set_status_mac(&self, mac: Option<&str>) {
+        *self.state.status_mac.lock().unwrap() = mac.map(str::to_string);
     }
 
     /// Serve `topo_graph` with this `graph` object.
@@ -424,6 +431,9 @@ fn handle(state: &MockState, method: Method, uri: Uri, body: Bytes) -> Response 
                 let mut v = json!({"code": 0, "mem": {"usage": 0.5}, "cpu": {"load": 0.1}});
                 if !state.omit_uptime.load(Ordering::SeqCst) {
                     v["upTime"] = json!(format!("{up:.2}"));
+                }
+                if let Some(mac) = state.status_mac.lock().unwrap().clone() {
+                    v["hardware"] = json!({"mac": mac, "platform": "RD15"});
                 }
                 Json(v).into_response()
             }

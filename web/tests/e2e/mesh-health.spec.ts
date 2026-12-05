@@ -42,6 +42,14 @@ const DEFAULT_CONFIG = {
 
 const ALLOWED = { allowed: true, code: null, reason: null, cooldown_until: null };
 
+/** Every field a Fix of the drifted node writes, as the server plans it. */
+const FIX_PLAN = [
+  { band: "5g", field: "on", before: "on", after: "on" },
+  { band: "5g", field: "channel", before: "40", after: "40" },
+  { band: "5g", field: "bandwidth", before: "80", after: "160" },
+  { band: "5g", field: "txpwr", before: "max", after: "max" },
+];
+
 function node(overrides: Record<string, unknown>) {
   return {
     mac: null,
@@ -95,6 +103,7 @@ function mockState(manageEnabled: boolean) {
         name: "Sat Drifted",
         radio: { ...HEALTHY_RADIO, band5_bandwidth: "80" },
         drift: [{ field: "band5_bandwidth", want: "160", got: "80", fixable: true }],
+        fix_plan: FIX_PLAN,
         reboot: manageEnabled
           ? ALLOWED
           : { allowed: false, code: "management_disabled", reason: "Mesh management is disabled.", cooldown_until: null },
@@ -247,11 +256,20 @@ test.describe("Mesh health page", () => {
     await expect(dialog).toBeHidden();
     expect(requests).toEqual([]);
     await page.getByTestId("fix-drift").click();
+    // Every written field is listed, unchanged ones included.
+    await expect(dialog.getByTestId("fix-plan")).toContainText("5 GHz channel");
+    await expect(dialog.getByTestId("fix-plan")).toContainText("5 GHz TX power");
     await dialog.getByRole("button", { name: "Reapply settings" }).click();
     await expect(page.getByTestId("mesh-health-notice")).toContainText("Fix started for 192.0.2.52");
     // The request carries the radio target the page showed for the node.
     expect(requests).toEqual([
-      { node: "192.0.2.52", confirmed: true, observed_at: expect.any(String), expected_target: RADIO_TARGET },
+      {
+        node: "192.0.2.52",
+        confirmed: true,
+        observed_at: expect.any(String),
+        expected_target: RADIO_TARGET,
+        expected_writes: FIX_PLAN,
+      },
     ]);
     await page.screenshot({ path: "tests/screenshots/mesh-health-fix-requested.png" });
   });

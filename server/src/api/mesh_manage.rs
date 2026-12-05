@@ -426,6 +426,10 @@ pub struct FixRequest {
     /// refused with 409 `desired_changed` when the desired settings differ.
     #[serde(default)]
     pub expected_target: Option<crate::mesh_manage::desired::RadioTarget>,
+    /// Every field the dialog listed (the node's `fix_plan`). Required: the
+    /// Fix writes exactly these fields or nothing.
+    #[serde(default)]
+    pub expected_writes: Option<Vec<actions::ExpectedWrite>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -452,9 +456,12 @@ pub async fn fix(
     if !body.confirmed {
         return AppError::Validation("Explicit confirmation is required.".into()).into_response();
     }
-    let Some(expected) = body.expected_target.as_ref() else {
+    let (Some(expected), Some(writes)) = (
+        body.expected_target.as_ref(),
+        body.expected_writes.as_deref(),
+    ) else {
         return AppError::Validation(
-            "expected_target (the radio target shown in the dialog) is required.".into(),
+            "expected_target and expected_writes (what the dialog showed) are required.".into(),
         )
         .into_response();
     };
@@ -464,6 +471,7 @@ pub async fn fix(
         &body.node.to_string(),
         body.observed_at,
         expected,
+        writes,
     )
     .await
     {
@@ -671,10 +679,13 @@ pub async fn node_clients(State(state): State<AppState>, Path(ip): Path<IpAddr>)
                     })
                     .collect(),
             };
-            clients_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(ip, (std::time::Instant::now(), resp.clone()));
+            {
+                let mut cache = clients_cache().lock().unwrap_or_else(|e| e.into_inner());
+                // Only fresh entries are ever read: drop the rest, so the map
+                // never holds more than the nodes asked for in the last minute.
+                cache.retain(|_, (at, _)| at.elapsed() < CLIENTS_CACHE);
+                cache.insert(ip, (std::time::Instant::now(), resp.clone()));
+            }
             Json(resp).into_response()
         }
         Err(e) => AppError::BadGateway(crate::mesh_manage::redact(&format!(

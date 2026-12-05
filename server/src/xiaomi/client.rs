@@ -106,6 +106,33 @@ impl std::fmt::Display for DispatchRefused {
 
 impl std::error::Error for DispatchRefused {}
 
+/// The request never reached the router (no session, refused before the
+/// send, connection not established, or the router rejected the session):
+/// nothing it asked for can have been applied. Attached as context, so the
+/// cause stays readable and `downcast_ref::<NotSent>()` finds it.
+#[derive(Debug)]
+pub struct NotSent;
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not sent")
+    }
+}
+
+impl std::error::Error for NotSent {}
+
+/// Whether a write request certainly did not reach the router.
+pub fn not_sent(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NotSent>().is_some() || e.downcast_ref::<DispatchRefused>().is_some()
+}
+
+/// Decode a router answer. A shape mismatch is reported without the
+/// payload: serde messages quote values, and answers carry Wi-Fi secrets.
+fn decode<T: serde::de::DeserializeOwned>(val: Value, what: &str) -> Result<T> {
+    serde_json::from_value(val)
+        .map_err(|_| anyhow::anyhow!("MiWiFi {what}: unexpected response format"))
+}
+
 /// Result of one authenticated request.
 enum Sent {
     Answer(Value),
@@ -182,6 +209,8 @@ pub struct XiaomiClient {
     /// Set once plain-password login worked, so later logins skip the SHA256
     /// attempt that this router rejects anyway (one POST per login, not two).
     prefer_plain: Arc<AtomicBool>,
+    /// The persisted login method was read from the ledger store.
+    auth_mode_loaded: Arc<AtomicBool>,
     /// Endpoints that rejected a fresh token, with when: they may not force a
     /// re-login (bounds login churn from one broken endpoint).
     rejecting_paths: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
@@ -215,6 +244,7 @@ impl XiaomiClient {
             login_gate: Arc::new(Mutex::new(LoginBackoff::default())),
             ledger: None,
             prefer_plain: Arc::new(AtomicBool::new(false)),
+            auth_mode_loaded: Arc::new(AtomicBool::new(false)),
             rejecting_paths: Arc::new(std::sync::Mutex::new(HashMap::new())),
             renewal_gate: Arc::new(Mutex::new(())),
         }
@@ -367,18 +397,37 @@ impl XiaomiClient {
     /// Tries SHA256 nonce-based auth first. If the router does not support it
     /// (returns code 401 — common on BE3600 and similar models), falls back
     /// to plain password auth.
+    /// Remember the login method, also across restarts (a router that
+    /// rejects SHA256 would otherwise get a wasted SHA256 POST after every
+    /// restart, from a budget of two logins per hour).
+    async fn set_prefer_plain(&self, plain: bool) {
+        self.prefer_plain.store(plain, Ordering::Relaxed);
+        if let Some(ledger) = &self.ledger {
+            ledger.set_auth_mode(&self.node_key, plain).await;
+        }
+    }
+
     async fn login(&self) -> Result<String> {
+        if !self.auth_mode_loaded.swap(true, Ordering::Relaxed) {
+            if let Some(ledger) = &self.ledger {
+                if ledger.auth_mode_plain(&self.node_key).await == Some(true) {
+                    self.prefer_plain.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         if self.prefer_plain.load(Ordering::Relaxed) {
             // One POST only. If the router rejected it, the next login (after
             // backoff) runs the full SHA256 + plain sequence again; a network
             // error says nothing about the method, so the preference stays.
-            return self.login_plain().await.inspect_err(|e| {
+            let res = self.login_plain().await;
+            if let Err(e) = &res {
                 let network = e.chain().any(|c| c.is::<reqwest::Error>());
                 let refused = e.downcast_ref::<BudgetExhausted>().is_some();
                 if !network && !refused {
-                    self.prefer_plain.store(false, Ordering::Relaxed);
+                    self.set_prefer_plain(false).await;
                 }
-            });
+            }
+            return res;
         }
         match self.login_sha256().await {
             Ok(token) => {
@@ -403,7 +452,7 @@ impl XiaomiClient {
                 match self.login_plain().await {
                     Ok(token) => {
                         tracing::debug!("MiWiFi plain password login succeeded");
-                        self.prefer_plain.store(true, Ordering::Relaxed);
+                        self.set_prefer_plain(true).await;
                         Ok(token)
                     }
                     Err(plain_err) if plain_err.downcast_ref::<BudgetExhausted>().is_some() => {
@@ -570,8 +619,8 @@ impl XiaomiClient {
             anyhow::bail!("MiWiFi {api_path}: HTTP {}", status.as_u16());
         }
 
-        let parsed: Value =
-            serde_json::from_str(&body).context("failed to parse MiWiFi API response JSON")?;
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|_| anyhow::anyhow!("MiWiFi {api_path}: response is not JSON"))?;
 
         Ok(parsed)
     }
@@ -608,7 +657,16 @@ impl XiaomiClient {
         form: Option<&[(&str, &str)]>,
         check: Option<DispatchCheck<'_>>,
     ) -> Result<Value> {
-        let stok = self.get_stok().await?;
+        // Writes (they carry a dispatch check) mark failures that prove the
+        // request never reached the router; reads keep their plain errors.
+        let mark = |e: anyhow::Error| {
+            if check.is_some() {
+                e.context(NotSent)
+            } else {
+                e
+            }
+        };
+        let stok = self.get_stok().await.map_err(mark)?;
         if let Some(check) = check {
             check().await?;
         }
@@ -622,16 +680,17 @@ impl XiaomiClient {
         // handles a rejection, retry included: the others then see either a
         // renewed token or an endpoint marked as refusing sessions, so a burst
         // on a broken endpoint costs one renewal.
+        // A rejected session means the router did not act on the request.
         let _gate = self.renewal_gate.lock().await;
         if self.path_rejects_tokens(api_path) {
-            anyhow::bail!("MiWiFi {api_path}: session rejected");
+            return Err(mark(anyhow::anyhow!("MiWiFi {api_path}: session rejected")));
         }
         // Renew only if nobody did since this token was used.
         if self.cached_stok().await.as_deref() == Some(stok.as_str()) {
             tracing::warn!(path = api_path, "MiWiFi token rejected, refreshing token");
             self.invalidate_stok(&stok).await;
         }
-        let fresh = self.get_stok().await?;
+        let fresh = self.get_stok().await.map_err(mark)?;
         if let Some(check) = check {
             check().await?;
         }
@@ -642,7 +701,7 @@ impl XiaomiClient {
             }
             Sent::Rejected => {
                 self.set_path_rejects_tokens(api_path, true);
-                anyhow::bail!("MiWiFi {api_path}: session rejected")
+                Err(mark(anyhow::anyhow!("MiWiFi {api_path}: session rejected")))
             }
         }
     }
@@ -666,7 +725,16 @@ impl XiaomiClient {
         if let Some(form) = form {
             req = req.form(form);
         }
-        let resp = req.send().await.map_err(|e| transport_err(e, api_path))?;
+        let resp = req.send().await.map_err(|e| {
+            // No connection: the request never left.
+            let connect = e.is_connect() && form.is_some();
+            let err = transport_err(e, api_path);
+            if connect {
+                err.context(NotSent)
+            } else {
+                err
+            }
+        })?;
 
         let status = resp.status();
         let body = resp.text().await.map_err(|e| transport_err(e, api_path))?;
@@ -702,8 +770,7 @@ impl XiaomiClient {
     /// Fetch mesh topology graph (no auth required).
     pub async fn topo_graph(&self) -> Result<TopoGraph> {
         let val = self.get_no_auth("misystem/topo_graph").await?;
-        let res: MiWiFiResponse<TopoGraph> =
-            serde_json::from_value(val).context("failed to parse topo_graph")?;
+        let res: MiWiFiResponse<TopoGraph> = decode(val, "topo_graph")?;
         Ok(res.data)
     }
 
@@ -711,62 +778,56 @@ impl XiaomiClient {
     pub async fn system_status(&self) -> Result<SystemStatus> {
         let val = self.get_authed("misystem/status").await?;
         ensure_app_ok(&val, "misystem/status")?;
-        let res: SystemStatus =
-            serde_json::from_value(val).context("failed to parse system status")?;
+        let res: SystemStatus = decode(val, "system status")?;
         Ok(res)
     }
 
     /// Fetch all connected devices.
     pub async fn device_list(&self) -> Result<Vec<MiWiFiDevice>> {
         let val = self.get_authed("misystem/devicelist").await?;
-        let res: DeviceListResponse =
-            serde_json::from_value(val).context("failed to parse device list")?;
+        let res: DeviceListResponse = decode(val, "device list")?;
         Ok(res.list)
     }
 
     /// Fetch new status (hardware info, connected count, WiFi SSIDs).
     pub async fn new_status(&self) -> Result<NewStatus> {
         let val = self.get_authed("misystem/newstatus").await?;
-        let res: NewStatus = serde_json::from_value(val).context("failed to parse new status")?;
+        let res: NewStatus = decode(val, "new status")?;
         Ok(res)
     }
 
     /// Fetch WiFi connected devices with signal strength and band.
     pub async fn wifi_devices(&self) -> Result<Vec<WifiDevice>> {
         let val = self.get_authed("xqnetwork/wifi_connect_devices").await?;
-        let res: WifiDevicesResponse =
-            serde_json::from_value(val).context("failed to parse wifi devices")?;
+        let res: WifiDevicesResponse = decode(val, "wifi devices")?;
         Ok(res.list)
     }
 
     /// Fetch WAN info (type, gateway, DNS, IPv6).
     pub async fn wan_info(&self) -> Result<WanInfo> {
         let val = self.get_authed("xqnetwork/wan_info").await?;
-        let res: WanInfoResponse =
-            serde_json::from_value(val).context("failed to parse WAN info")?;
+        let res: WanInfoResponse = decode(val, "WAN info")?;
         res.info.context("WAN info field missing from response")
     }
 
     /// Fetch LAN info (IP, subnet, link status per port).
     pub async fn lan_info(&self) -> Result<LanInfo> {
         let val = self.get_authed("xqnetwork/lan_info").await?;
-        let res: LanInfoResponse =
-            serde_json::from_value(val).context("failed to parse LAN info")?;
+        let res: LanInfoResponse = decode(val, "LAN info")?;
         res.info.context("LAN info field missing from response")
     }
 
     /// Fetch per-band WiFi details (SSID, channel, bandwidth, band steering).
     pub async fn wifi_detail_all(&self) -> Result<Vec<WifiBandDetail>> {
         let val = self.get_authed("xqnetwork/wifi_detail_all").await?;
-        let res: WifiDetailAllResponse =
-            serde_json::from_value(val).context("failed to parse wifi detail all")?;
+        let res: WifiDetailAllResponse = decode(val, "wifi detail all")?;
         Ok(res.info)
     }
 
     /// Fetch init info (firmware version, hardware model, router name).
     pub async fn init_info(&self) -> Result<InitInfo> {
         let val = self.get_authed("xqsystem/init_info").await?;
-        let res: InitInfo = serde_json::from_value(val).context("failed to parse init info")?;
+        let res: InitInfo = decode(val, "init info")?;
         Ok(res)
     }
 
@@ -776,7 +837,7 @@ impl XiaomiClient {
     /// a stok token, so this can succeed even when login/auth is broken.
     pub async fn init_info_no_auth(&self) -> Result<InitInfo> {
         let val = self.get_no_auth("xqsystem/init_info").await?;
-        let res: InitInfo = serde_json::from_value(val).context("failed to parse init info")?;
+        let res: InitInfo = decode(val, "init info")?;
         Ok(res)
     }
 
@@ -791,7 +852,7 @@ impl XiaomiClient {
     /// Fetch system uptime.
     pub async fn uptime(&self) -> Result<Option<String>> {
         let val = self.get_authed("misystem/status").await?;
-        let res: UptimeResponse = serde_json::from_value(val).context("failed to parse uptime")?;
+        let res: UptimeResponse = decode(val, "uptime")?;
         Ok(res.uptime)
     }
 
@@ -802,8 +863,7 @@ impl XiaomiClient {
     pub async fn wifi_radios(&self) -> Result<Vec<WifiRadioIface>> {
         let val = self.get_authed("xqnetwork/wifi_detail_all").await?;
         ensure_app_ok(&val, "xqnetwork/wifi_detail_all")?;
-        let res: WifiRadiosResponse =
-            serde_json::from_value(val).context("failed to parse wifi_detail_all")?;
+        let res: WifiRadiosResponse = decode(val, "wifi_detail_all")?;
         Ok(res.info)
     }
 
@@ -811,8 +871,7 @@ impl XiaomiClient {
     pub async fn hostap_mlo(&self) -> Result<Option<String>> {
         let val = self.get_authed("xqnetwork/get_hostap_mlo").await?;
         ensure_app_ok(&val, "xqnetwork/get_hostap_mlo")?;
-        let res: HostapMloResponse =
-            serde_json::from_value(val).context("failed to parse get_hostap_mlo")?;
+        let res: HostapMloResponse = decode(val, "get_hostap_mlo")?;
         Ok(res.mlo_enable)
     }
 
@@ -956,6 +1015,17 @@ fn extract_js_var(html: &str, var_name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #954 r5 #11: a router answer of the wrong shape is reported
+    /// without quoting it (answers carry the Wi-Fi password).
+    #[test]
+    fn decode_errors_do_not_quote_the_payload() {
+        let err = decode::<Vec<u32>>(serde_json::json!({"pwd": "SECRET-PSK"}), "wifi_detail_all")
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(!text.contains("SECRET-PSK"), "{text}");
+        assert!(text.contains("unexpected response format"), "{text}");
+    }
 
     use crate::xiaomi::ledger::BudgetExhausted;
     use crate::xiaomi::mock::MockMiwifi;
