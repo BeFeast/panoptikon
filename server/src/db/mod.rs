@@ -112,16 +112,17 @@ const CADDY_UPSTREAM_TIMEOUTS_MIGRATION: &str =
     include_str!("migrations/037_caddy_upstream_timeouts.sql");
 /// Migration 038: change workflow (pending change, confirm, auto-rollback).
 const CHANGES_MIGRATION: &str = include_str!("migrations/038_changes.sql");
-/// Migration 039: place labels of Xiaomi mesh nodes.
-const MESH_NODE_LABELS_MIGRATION: &str = include_str!("migrations/039_mesh_node_labels.sql");
+const CATALOG_INTEGRITY_MIGRATION: &str = include_str!("migrations/039_catalog_integrity.sql");
+/// Migration 040: place labels of Xiaomi mesh nodes.
+const MESH_NODE_LABELS_MIGRATION: &str = include_str!("migrations/040_mesh_node_labels.sql");
 
-/// Migration 040: retry state of a failed change rollback.
+/// Migration 041: retry state of a failed change rollback.
 const CHANGE_RESTORE_RETRY_MIGRATION: &str =
-    include_str!("migrations/040_change_restore_retry.sql");
+    include_str!("migrations/041_change_restore_retry.sql");
 
-/// Migration 041: restore login reservations and the login method per node.
+/// Migration 042: restore login reservations and the login method per node.
 const MESH_LOGIN_RESERVATIONS_MIGRATION: &str =
-    include_str!("migrations/041_mesh_login_reservations.sql");
+    include_str!("migrations/042_mesh_login_reservations.sql");
 
 /// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
@@ -891,9 +892,10 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     apply_versioned(pool, 36, MESH_ACTIONS_MIGRATION).await?;
     apply_versioned(pool, 37, CADDY_UPSTREAM_TIMEOUTS_MIGRATION).await?;
     apply_versioned(pool, 38, CHANGES_MIGRATION).await?;
-    apply_versioned(pool, 39, MESH_NODE_LABELS_MIGRATION).await?;
-    apply_versioned(pool, 40, CHANGE_RESTORE_RETRY_MIGRATION).await?;
-    apply_versioned(pool, 41, MESH_LOGIN_RESERVATIONS_MIGRATION).await?;
+    apply_versioned(pool, 39, CATALOG_INTEGRITY_MIGRATION).await?;
+    apply_versioned(pool, 40, MESH_NODE_LABELS_MIGRATION).await?;
+    apply_versioned(pool, 41, CHANGE_RESTORE_RETRY_MIGRATION).await?;
+    apply_versioned(pool, 42, MESH_LOGIN_RESERVATIONS_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
@@ -973,6 +975,44 @@ mod tests {
 
             assert_eq!(count, 1, "Table '{table}' should exist after migration");
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_migration_canonicalizes_legacy_macs_without_removing_ids() {
+        let pool = init(":memory:").await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at) VALUES
+                ('legacy', '02-00-5E-00-00-01', datetime('now'), datetime('now')),
+                ('existing', '02:00:5e:00:00:02', datetime('now'), datetime('now')),
+                ('alias', '02:00:5E:00:00:02', datetime('now'), datetime('now'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for _ in 0..2 {
+            // The fixture adds legacy rows after database initialization.
+            sqlx::query("DELETE FROM _migrations WHERE version = 39")
+                .execute(&pool)
+                .await
+                .unwrap();
+            apply_versioned(&pool, 39, CATALOG_INTEGRITY_MIGRATION)
+                .await
+                .unwrap();
+        }
+        let devices: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, mac FROM devices ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            devices,
+            [
+                ("alias".to_owned(), "02:00:5E:00:00:02".to_owned()),
+                ("existing".to_owned(), "02:00:5e:00:00:02".to_owned()),
+                ("legacy".to_owned(), "02:00:5e:00:00:01".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -123,7 +123,7 @@ function DeviceForm({ device }: { device: CatalogDevice | null }) {
               key: id,
               deviceName: label,
               reserve: reserve ? { mac: nmac!, ip, hostname: label } : undefined,
-              dns: dns ? { label, domain: "", ip } : undefined,
+              dns: dns ? { label, domain: "", ip, mac: nmac } : undefined,
             }),
           );
           toast.success(`Added ${name.trim()} to the Controller; review the Gateway change`);
