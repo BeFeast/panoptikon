@@ -445,8 +445,42 @@ fn ddns_update_inner(store: &Store, caller: &Caller) -> SResult<Value> {
     to_value(r)
 }
 
+/// Held (shared) by every helper process for its whole life, so the console
+/// can tell whether a request is still being handled (`panoptikon-gw
+/// pending` tries it exclusively).
+pub const IN_FLIGHT_LOCK: &str = "var/lib/panoptikon-gw/helper-inflight.lock";
+
+/// Take the shared in-flight lock. `None` (logged) if the lock file cannot
+/// be used; the request still runs.
+pub fn hold_in_flight(root: &Path) -> Option<std::fs::File> {
+    let path = root.join(IN_FLIGHT_LOCK);
+    let r = (|| -> std::io::Result<std::fs::File> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        f.lock_shared()?;
+        Ok(f)
+    })();
+    match r {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!(
+                "panoptikon-gw _priv: in-flight lock {}: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// `_priv`: one request on stdin (the accepted socket), one response on stdout.
 pub fn serve_stdio(root: PathBuf) -> anyhow::Result<()> {
+    let _in_flight = hold_in_flight(&root);
     let mut raw = Vec::new();
     std::io::stdin()
         .take(MAX_REQUEST + 1)

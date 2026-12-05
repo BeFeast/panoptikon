@@ -350,21 +350,35 @@ unavailable for the whole procedure.
    the Gateway, it serves its last status with `stale_since` set and
    `pending_change_id` forced to `null`. Check a only trusts a live answer.
 
-   Then, **on the gateway** (console or SSH from a trusted host):
+   Then, **on the gateway** (console or SSH from a trusted host), stop the
+   API listener and let the privileged helper finish before you check
+   anything:
 
    ```sh
-   # e. Drain: no Controller connection to the API port (default 8443) for a
-   #    minute. Requests in flight when the URL was cleared finish here.
-   sudo ss -Htn state established '( sport = :8443 )'     # must print nothing
-   # f. Nothing pending, read directly from the gateway's own state. This
-   #    also catches a change submitted between check a and the drain.
-   sudo panoptikon-gw pending     # exit 0 and "pending": false
+   set -eu
+   # e. No new request can reach the helper. The helper socket only accepts
+   #    the API user, so stopping the API closes the last way in. The API
+   #    stays down until the cutover restarts it in step 6.
+   sudo systemctl stop panoptikon-gw-api
+   # f. Drain: wait until no helper instance runs. A request whose HTTPS
+   #    connection is already gone can still be rendering or waiting for the
+   #    store lock.
+   while systemctl list-units --no-legend --state=active,activating,deactivating \
+       'panoptikon-gw-priv@*' | grep -q .; do sleep 2; done
+   # g. Nothing pending and nothing running, from the gateway's own state:
+   #    exit 0 = idle, 3 = a generation waits for confirm, 4 = a helper
+   #    request, the store writer or the apply engine still holds its lock.
+   sudo panoptikon-gw pending
    ```
 
-   If f exits with `3`, a change is waiting for confirm. Confirm or roll it
-   back on the console (`sudo panoptikon-gw confirm --gen <pending_generation>` or `sudo panoptikon-gw rollback`), or let its
-   deadline roll it back. Run f again before you continue. The certificate
-   path settings stay as they are.
+   If g exits with `4`, wait a few seconds and run it again. If it exits with
+   `3`, a change is waiting for confirm. Confirm or roll it back on the
+   console (`sudo panoptikon-gw confirm --gen <pending_generation>` or
+   `sudo panoptikon-gw rollback`), or let its deadline roll it back. Run g
+   again before you continue. `pending` reads the transaction from the apply
+   engine, so a change that was already rolled back automatically counts as
+   done even before the store reconciles (`stale_store_record` names it).
+   The certificate path settings stay as they are.
 2. **Confirm that pinning is enabled** on the gateway (`clients.pins.required`
    exists and the journal shows pinned keys). If it is not, enable it first
    ([Migration](#migration-from-v11-ca--cn-only)). Pins refuse client
@@ -379,9 +393,9 @@ unavailable for the whole procedure.
    the new CA's `ca.crt` (new CA only, no bundle) to a new directory.
 6. **Gateway cutover**, on the console or over SSH from a trusted host. Copy
    the new CA's `ca.crt`, the server directory from step 4 and the new pin list
-   to the gateway, then run the whole cutover as one chain. Any failed step
-   stops it before the restart, and the running API keeps its old in-memory
-   identity until the problem is fixed:
+   to the gateway, then run the whole cutover as one chain. The API is still
+   stopped from step 1. Any failed step stops the chain before the API starts
+   again:
 
    ```sh
    sudo sh -ec '
@@ -389,7 +403,7 @@ unavailable for the whole procedure.
      panoptikon-gw pki install-server --from <server-dir>
      panoptikon-gw pki pins-install --from <new-pins>
      runuser -u panoptikon-gw-api -- test -r /etc/panoptikon-gw/api/server.pem
-     systemctl restart panoptikon-gw-api
+     systemctl start panoptikon-gw-api
      systemctl is-active panoptikon-gw-api
    '
    ```
@@ -431,5 +445,7 @@ tracked in [#967](https://git.oklabs.uk/BeFeast/panoptikon/issues/967).
 | Refusal journal lines are rate-limited per CN + key and globally; inactive pairs are evicted first; a dropped line is retried and new pairs have priority | `refusal_log_is_rate_limited`, `refusal_log_has_a_global_limit_and_evicts_inactive_pairs`, `refusal_dropped_by_the_budget_is_retried_and_firsts_have_priority` | automated |
 | `install-server` rebuilds `server.pem` from the parsed chain and the checked key (a stale key block in `server.crt` is dropped) | `install_server_ignores_a_stale_key_in_the_certificate_file` | automated |
 | `panoptikon-gw pending` reports an unconfirmed change (exit 3) and nothing pending (exit 0) | `pending_cli_reports_an_unconfirmed_change` | automated |
+| `pending` follows the apply engine after an automatic rollback that ran before the store reconciled | `pending_cli_follows_the_apply_engine_after_an_automatic_rollback` | automated |
+| `pending` exits 4 while a helper request, the store writer or the apply engine holds its lock | `pending_cli_reports_work_in_flight` | automated |
 | Same steps against `panoptikon-gw-api` on the isolated Gateway VM, Controller UI connected during the planned rotation | isolated Gateway VM | **pending** (not run by #959) |
 | CA-compromise cutover on the isolated Gateway VM | isolated Gateway VM | **pending** |
