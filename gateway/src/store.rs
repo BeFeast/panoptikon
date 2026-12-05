@@ -155,6 +155,8 @@ pub struct ApplyRequest {
     pub state: DesiredState,
     #[serde(default)]
     pub if_match: Option<String>,
+    #[serde(default)]
+    pub plan_digest: Option<String>,
     pub confirm_timeout: u64,
     pub source: ChangeSource,
     #[serde(default)]
@@ -185,6 +187,8 @@ pub struct ApplyOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DryRun {
+    pub plan_digest: String,
+    pub base_etag: String,
     pub valid: bool,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
@@ -301,12 +305,39 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Strong ETag of a state: quoted sha256 of its canonical JSON.
-pub fn etag(state: &DesiredState) -> String {
+/// Strong ETag of the confirmed revision. Restoring identical content creates
+/// a new generation, so a preview against the old revision cannot be reused.
+pub fn etag(generation: u64, state: &DesiredState) -> String {
+    let content = content_etag(state);
+    format!("\"{generation}-{}", &content[1..])
+}
+
+/// Pre-binding clients may still send a content-only ETag for unbound writes.
+pub fn content_etag(state: &DesiredState) -> String {
     format!(
         "\"{}\"",
         crate::import::sha256_hex(render::canonical_json(state).as_bytes())
     )
+}
+
+fn plan_digest(state: &DesiredState, base_etag: &str) -> String {
+    crate::import::sha256_hex(format!("{}{base_etag}", render::canonical_json(state)).as_bytes())
+}
+
+pub(crate) fn require_strong_etag(tag: Option<&str>) -> SResult<&str> {
+    tag.filter(|s| {
+        s.len() > 2
+            && s.starts_with('"')
+            && s.ends_with('"')
+            && !s[1..s.len() - 1].contains(['"', ','])
+    })
+    .ok_or_else(|| {
+        StoreError::new(
+            428,
+            "if_match_required",
+            "Supply one strong ETag from GET /desired-state.",
+        )
+    })
 }
 
 /// Compare an `If-Match` header value with an ETag (`*` matches any
@@ -752,7 +783,7 @@ impl Store {
             }
         }
         let etag = match current {
-            Some(n) => Some(etag(&self.load_generation(n)?)),
+            Some(n) => Some(etag(n, &self.load_generation(n)?)),
             None => None,
         };
         Ok(TxList {
@@ -1174,36 +1205,57 @@ impl Store {
         out
     }
 
-    /// Validate and render `state` and compare with the current state and
-    /// the installed files. Nothing is written.
-    pub fn dry_run(&self, mut state: DesiredState, enforce_protected: bool) -> Result<DryRun> {
+    /// Evaluate the submitted state against a confirmed snapshot. Legacy
+    /// callers that omit If-Match use the current revision.
+    pub fn dry_run(
+        &self,
+        mut state: DesiredState,
+        if_match: Option<&str>,
+        enforce_protected: bool,
+    ) -> SResult<DryRun> {
+        let (base, base_etag) = {
+            let _lock = self.lock()?;
+            let (generation, base) = self
+                .current()?
+                .ok_or_else(|| StoreError::not_found("no desired state on this gateway yet"))?;
+            let base_etag = etag(generation, &base);
+            if let Some(tag) = if_match {
+                if require_strong_etag(Some(tag))? != base_etag {
+                    return Err(StoreError::new(
+                        412,
+                        "etag_mismatch",
+                        "The desired state changed since it was read.",
+                    ));
+                }
+            }
+            (base, base_etag)
+        };
+        let plan_digest = plan_digest(&state, &base_etag);
         normalize(&mut state);
-        let current = self.current()?;
-        if let (Some((_, c)), true) = (&current, enforce_protected) {
-            unredact(&mut state, c);
+        if enforce_protected {
+            unredact(&mut state, &base);
         }
         let mut issues = check::validate_state(&state);
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
         }
-        let confirm_warnings = self.confirm_warnings(current.as_ref().map(|(_, c)| c), &state);
+        let confirm_warnings = self.confirm_warnings(Some(&base), &state);
         for w in &confirm_warnings {
             issues.warn(w.message.clone());
         }
-        let protected_fields = match (&current, enforce_protected) {
-            (Some((_, c)), true) => protected_changes(c, &state),
-            _ => Vec::new(),
-        };
-        let state_diff = match &current {
-            Some((_, c)) => redacted_diff(c, &state),
-            None => String::new(),
+        let protected_fields = if enforce_protected {
+            protected_changes(&base, &state)
+        } else {
+            Vec::new()
         };
         let mut out = DryRun {
+            plan_digest,
+            base_etag,
             valid: !issues.has_errors() && protected_fields.is_empty(),
             errors: issues.errors.clone(),
             warnings: issues.warnings.clone(),
             protected_fields,
-            state_diff,
+            state_diff: redacted_diff(&base, &state),
             files_changed: Vec::new(),
             rendered_diff: String::new(),
             confirm_warnings,
@@ -1284,9 +1336,27 @@ impl Store {
                 StoreError::new(409, "state_out_of_sync", "the active configuration was changed locally; register it with apply-state on the gateway"),
             );
         }
-        let cur_etag = current.as_ref().map(|(_, s)| etag(s));
+        let cur_etag = current.as_ref().map(|(n, s)| etag(*n, s));
+        if let Some(digest) = &req.plan_digest {
+            if !cur_etag.as_deref().is_some_and(|tag| {
+                req.if_match.as_deref() == Some(tag) && *digest == plan_digest(&req.state, tag)
+            }) {
+                return self.refuse(
+                    caller,
+                    StoreError::new(
+                        409,
+                        "plan_changed",
+                        "The configuration changed. Run Check again.",
+                    ),
+                );
+            }
+        }
         if let Some(m) = &req.if_match {
-            if !if_match_ok(m, cur_etag.as_deref()) {
+            let legacy_match = req.plan_digest.is_none()
+                && current
+                    .as_ref()
+                    .is_some_and(|(_, s)| if_match_ok(m, Some(&content_etag(s))));
+            if !if_match_ok(m, cur_etag.as_deref()) && !legacy_match {
                 return self.refuse(
                     caller,
                     StoreError::new(
@@ -1339,7 +1409,6 @@ impl Store {
                     .with_details(issues.errors),
             );
         }
-        let new_etag = etag(&state);
         let state_diff = match &current {
             Some((_, c)) => redacted_diff(c, &state),
             None => String::new(),
@@ -1350,7 +1419,7 @@ impl Store {
                 return Ok(ApplyOutcome {
                     status: ApplyStatus::Unchanged,
                     generation: *n,
-                    etag: new_etag,
+                    etag: etag(*n, &state),
                     transaction: None,
                     state_diff,
                     files_changed: Vec::new(),
@@ -1418,7 +1487,7 @@ impl Store {
                 deadline: Some(deadline),
                 confirmed_at: None,
                 status: GenStatus::Pending,
-                etag: new_etag.clone(),
+                etag: etag(generation, &state),
                 summary: summarize(&state_diff),
                 reason: None,
             };
@@ -1454,7 +1523,7 @@ impl Store {
                 Ok(ApplyOutcome {
                     status: ApplyStatus::Pending,
                     generation,
-                    etag: new_etag,
+                    etag: etag(generation, &state),
                     transaction: Some(pending),
                     state_diff,
                     files_changed,
@@ -1657,6 +1726,7 @@ impl Store {
             ApplyRequest {
                 state,
                 if_match,
+                plan_digest: None,
                 confirm_timeout,
                 source: ChangeSource::Restore,
                 restored_from: Some(n),
@@ -1679,6 +1749,92 @@ mod tests {
         assert!(!if_match_ok("*", None));
         assert!(!if_match_ok("W/\"a\"", Some("\"a\"")));
         assert!(!if_match_ok("\"b\"", Some("\"a\"")));
+    }
+
+    #[test]
+    fn an_old_plan_is_rejected_after_confirm_and_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let caller = Caller::default();
+        let base: DesiredState =
+            serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap();
+        let local = ApplyRequest {
+            state: base,
+            if_match: None,
+            plan_digest: None,
+            confirm_timeout: 60,
+            source: ChangeSource::Cli,
+            restored_from: None,
+            enforce_protected: false,
+        };
+        let first = store.apply_state(local.clone(), &caller).unwrap();
+        store.confirm(&caller).unwrap();
+        let (_, base) = store.current().unwrap().unwrap();
+        let mut candidate = base.clone();
+        let reservation = &mut candidate.dhcp.as_mut().unwrap().reservations[0];
+        reservation.ip = "10.99.0.44".parse().unwrap();
+        let preview = store
+            .dry_run(candidate.clone(), Some(&first.etag), true)
+            .unwrap();
+        assert!(preview.valid, "{preview:?}");
+        assert!(preview.confirm_warnings.is_empty(), "{preview:?}");
+
+        let mut intermediate = local.clone();
+        intermediate
+            .state
+            .dhcp
+            .as_mut()
+            .unwrap()
+            .reservations
+            .remove(0);
+        let second = store.apply_state(intermediate, &caller).unwrap();
+        store.confirm(&caller).unwrap();
+        let stale = store
+            .dry_run(candidate.clone(), Some(&first.etag), true)
+            .unwrap_err();
+        assert_eq!((stale.status, stale.error.as_str()), (412, "etag_mismatch"));
+
+        let leases = root.path().join("var/lib/misc/dnsmasq.leases");
+        std::fs::create_dir_all(leases.parent().unwrap()).unwrap();
+        std::fs::write(
+            leases,
+            format!("{} 02:00:00:00:00:99 10.99.0.44 other *\n", now() + 3600),
+        )
+        .unwrap();
+        let restored = store
+            .restore(first.generation, Some(second.etag), 60, &caller)
+            .unwrap();
+        store.confirm(&caller).unwrap();
+        assert_eq!(store.current().unwrap().unwrap().1, base);
+        assert_ne!(first.etag, restored.etag);
+
+        let mut request = ApplyRequest {
+            state: candidate,
+            if_match: Some(first.etag),
+            plan_digest: Some(preview.plan_digest),
+            source: ChangeSource::Api,
+            enforce_protected: true,
+            ..local
+        };
+        let error = store.apply_state(request.clone(), &caller).unwrap_err();
+        assert_eq!((error.status, error.error.as_str()), (409, "plan_changed"));
+        assert!(store.pending().is_none());
+
+        // Changing only the submit header cannot reuse the old preview.
+        request.if_match = Some(restored.etag.clone());
+        let error = store.apply_state(request.clone(), &caller).unwrap_err();
+        assert_eq!((error.status, error.error.as_str()), (409, "plan_changed"));
+        let preview = store
+            .dry_run(request.state.clone(), Some(&restored.etag), true)
+            .unwrap();
+        assert!(preview
+            .confirm_warnings
+            .iter()
+            .any(|warning| warning.code == "lease_conflict"));
+        request.plan_digest = Some(preview.plan_digest);
+        store.apply_state(request, &caller).unwrap();
+        store.rollback(&caller).unwrap();
+        assert_eq!(store.current_generation(), Some(restored.generation));
     }
 
     #[test]

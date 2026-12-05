@@ -27,6 +27,7 @@ import {
   GATEWAY_CONFIRM_SECS,
   fmtEpoch,
   gatewayErrorText,
+  isPlanChanged,
   gatewayGet,
   operationsOf,
   type GatewayAccess,
@@ -417,6 +418,7 @@ export function GatewayApplyDialog({
   notes,
   direct,
   submit,
+  onPlanChanged,
   applyLabel = "Apply",
   disabled,
   children,
@@ -431,6 +433,7 @@ export function GatewayApplyDialog({
   /** A direct command: no generation, no confirm window. */
   direct?: boolean;
   submit: () => Promise<Change>;
+  onPlanChanged?: () => Promise<boolean>;
   applyLabel?: string;
   /** Keep Apply off (e.g. until a typed confirmation matches). */
   disabled?: boolean;
@@ -439,6 +442,7 @@ export function GatewayApplyDialog({
   const { track, pending } = useChange();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invalidated, setInvalidated] = useState(false);
   const blocked = pending !== null;
   const run = async () => {
     setBusy(true);
@@ -449,6 +453,17 @@ export function GatewayApplyDialog({
       onOpenChange(false);
     } catch (e) {
       setError(gatewayErrorText(e));
+      if (onPlanChanged && isPlanChanged(e)) {
+        setInvalidated(true);
+        try {
+          if (await onPlanChanged()) {
+            setError(null);
+            setInvalidated(false);
+          }
+        } catch (checkError) {
+          setError(`${gatewayErrorText(e)} ${gatewayErrorText(checkError)}`);
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -457,7 +472,11 @@ export function GatewayApplyDialog({
     <Dialog
       open={open}
       onOpenChange={(o) => {
-        if (!o) setError(null);
+        if (!o && busy) return;
+        if (!o) {
+          setError(null);
+          setInvalidated(false);
+        }
         onOpenChange(o);
       }}
     >
@@ -495,10 +514,14 @@ export function GatewayApplyDialog({
           </p>
         )}
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" disabled={busy} onClick={() => {
+            setError(null);
+            setInvalidated(false);
+            onOpenChange(false);
+          }}>
             Cancel
           </Button>
-          <Button data-testid="gateway-apply-submit" disabled={busy || blocked || diff === null || disabled} onClick={run}>
+          <Button data-testid="gateway-apply-submit" disabled={busy || blocked || invalidated || diff === null || disabled} onClick={run}>
             {busy ? "Submitting…" : applyLabel}
           </Button>
         </DialogFooter>

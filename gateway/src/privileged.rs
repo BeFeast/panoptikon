@@ -60,6 +60,7 @@ pub enum Request {
     },
     DryRun {
         state: Box<DesiredState>,
+        if_match: Option<String>,
     },
     Observe,
     Ruleset,
@@ -156,9 +157,8 @@ pub fn handle(root: &Path, req: Request) -> Response {
             };
             changes::decide(&store, &id, &key, what, &caller)
         }
-        Request::DryRun { state } => store
-            .dry_run(*state, true)
-            .map_err(StoreError::internal)
+        Request::DryRun { state, if_match } => store
+            .dry_run(*state, if_match.as_deref(), true)
             .and_then(to_value),
         Request::Observe => Ok(observe(&store)),
         Request::Ruleset => ruleset(root),

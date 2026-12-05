@@ -104,12 +104,12 @@ export function useBaseline<T>(confirmed: T, current: T, same: (a: T, b: T) => b
  */
 export function useSnapshotEntry<T>(select: (s: DesiredState) => T | null) {
   const snap = useDesiredSnapshot();
-  const view = snap.data ?? null;
+  const view = snap.error ? null : (snap.data ?? null);
   return {
     view,
     entry: view ? select(view.state) : null,
     loading: !snap.data && !snap.error,
-    error: snap.data ? null : (snap.error ?? null),
+    error: snap.error ?? null,
   };
 }
 
