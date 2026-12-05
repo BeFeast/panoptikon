@@ -35,3 +35,14 @@ export async function confirmFromBanner(page: Page) {
   await changeBanner(page).getByRole("button", { name: "Confirm", exact: true }).click();
   await expect(changeBanner(page)).toHaveAttribute("data-state", "confirmed", { timeout: 15_000 });
 }
+
+/**
+ * Fill the Hosts search once the list is hydrated (the static heading is
+ * there before React; a value typed earlier is reset on hydration).
+ */
+export async function searchHosts(page: Page, text: string) {
+  await expect(page.getByTestId("host-row").first()).toBeVisible({ timeout: 20_000 });
+  const search = page.getByPlaceholder("Domain, upstream, #id… ( / )");
+  await search.fill(text);
+  await expect(search).toHaveValue(text);
+}

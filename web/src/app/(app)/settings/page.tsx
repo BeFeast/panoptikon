@@ -90,7 +90,7 @@ const SETTINGS_GROUPS: TileGroup[] = [
     accent: "var(--accent-cyan)",
     items: [
       { id: "tunnel", icon: <Cable size={15} />, name: "Cloudflare tunnel", desc: "Configure tunnel credentials.", href: "/settings/cloudflare-tunnel", meta: "", status: "inactive" },
-      { id: "caddy", icon: <ServerCog size={15} />, name: "Caddy proxy", desc: "Manage reverse proxy hosts and the Caddy connection.", href: "/caddy", meta: "", status: "inactive" },
+      { id: "caddy", icon: <ServerCog size={15} />, name: "Caddy proxy", desc: "Caddy admin API, admin gate and TLS automation.", href: "/settings/caddy", meta: "", status: "inactive" },
     ],
   },
   {

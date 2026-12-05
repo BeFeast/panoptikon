@@ -859,6 +859,276 @@ pub async fn logs(
     }))
 }
 
+// ─── Pre-check (live, no network probes) ────────────────────
+
+/// How one name gets its certificate.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TlsPlan {
+    pub name: String,
+    /// `acme` (DNS-01 for `subject`) | `internal` (Caddy internal CA, private
+    /// TLD) | `http` (TLS off) | `uncovered` (zone not in the DNS token scope)
+    /// | `invalid` (no subject can be derived).
+    pub mode: String,
+    pub subject: Option<String>,
+    pub zone: Option<String>,
+    /// Other TLS hosts that already use `subject` (the certificate is shared).
+    pub subject_hosts: usize,
+}
+
+/// A name of the candidate that another host already serves.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NameClash {
+    pub name: String,
+    pub host_id: String,
+    pub host_domain: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PrecheckResponse {
+    /// Domain first, then aliases, normalised.
+    pub names: Vec<String>,
+    pub clashes: Vec<NameClash>,
+    pub tls: Vec<TlsPlan>,
+    pub lane_name: Option<String>,
+    /// First validation error that is not a name clash (shown next to the form).
+    pub error: Option<String>,
+}
+
+fn norm_name(n: &str) -> String {
+    n.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn split_zones(zones: &str) -> Vec<String> {
+    zones
+        .split([',', ' ', '\n'])
+        .map(norm_name)
+        .filter(|z| !z.is_empty())
+        .collect()
+}
+
+/// The certificate plan for each name, the way the generator will issue it.
+pub fn tls_plan(
+    names: &[String],
+    tls_enabled: bool,
+    zones: &[String],
+    others: &[CaddyProxyHost],
+) -> Vec<TlsPlan> {
+    use crate::caddy::config::{is_private_tld, tls_subjects};
+    let mut used: HashMap<String, usize> = HashMap::new();
+    for o in others.iter().filter(|o| o.enabled && o.tls_enabled) {
+        let mut subs: Vec<String> = std::iter::once(&o.domain)
+            .chain(o.aliases.iter())
+            .filter(|n| !is_private_tld(n))
+            .filter_map(|n| tls_subjects(std::slice::from_ref(n), &[]).ok())
+            .flatten()
+            .collect();
+        subs.sort();
+        subs.dedup();
+        for s in subs {
+            *used.entry(s).or_default() += 1;
+        }
+    }
+    names
+        .iter()
+        .map(|raw| {
+            let name = norm_name(raw);
+            let labels: Vec<&str> = name.split('.').collect();
+            let zone = (labels.len() >= 2).then(|| labels[labels.len() - 2..].join("."));
+            let (mode, subject) = if !tls_enabled {
+                ("http", None)
+            } else if is_private_tld(&name) {
+                ("internal", Some(name.clone()))
+            } else {
+                match tls_subjects(std::slice::from_ref(&name), zones) {
+                    Ok(s) => ("acme", s.into_iter().next()),
+                    Err(crate::caddy::config::ConfigError::ZoneNotAllowed(_)) => {
+                        ("uncovered", None)
+                    }
+                    Err(_) => ("invalid", None),
+                }
+            };
+            let subject_hosts = subject
+                .as_ref()
+                .filter(|_| mode == "acme")
+                .and_then(|s| used.get(s).copied())
+                .unwrap_or(0);
+            TlsPlan {
+                name,
+                mode: mode.into(),
+                subject,
+                zone,
+                subject_hosts,
+            }
+        })
+        .collect()
+}
+
+/// Names of the candidate already served by another host (domain or alias).
+pub fn name_clashes(
+    names: &[String],
+    others: &[CaddyProxyHost],
+    except_id: Option<&str>,
+) -> Vec<NameClash> {
+    let mut out = Vec::new();
+    for name in names {
+        let n = norm_name(name);
+        if let Some(o) = others
+            .iter()
+            .filter(|o| Some(o.id.as_str()) != except_id)
+            .find(|o| {
+                std::iter::once(&o.domain)
+                    .chain(o.aliases.iter())
+                    .any(|t| norm_name(t) == n)
+            })
+        {
+            out.push(NameClash {
+                name: n,
+                host_id: o.id.clone(),
+                host_domain: o.domain.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// POST /api/v1/caddy/precheck — the cheap live checks of the Add host page:
+/// name clashes, the certificate each name gets and the lane name. No
+/// network probes (those run in `POST /caddy/test`).
+pub async fn precheck(
+    State(state): State<AppState>,
+    Json(req): Json<TestRequest>,
+) -> Result<Json<PrecheckResponse>, AppError> {
+    let mut names: Vec<String> = Vec::new();
+    for n in std::iter::once(&req.host.domain).chain(req.host.aliases.iter()) {
+        let n = norm_name(n);
+        if !n.is_empty() && !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let others = load_hosts(&state, false)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let s = CaddySettings::load(&state).await;
+    let zones = split_zones(&s.acme_zones);
+    let error = if names.is_empty() {
+        None
+    } else {
+        match super::caddy::validate_request(&state, &req.host, req.id.as_deref()).await {
+            Ok(_) | Err(AppError::Conflict(_)) => None,
+            Err(e) => Some(error_text(e)),
+        }
+    };
+    Ok(Json(PrecheckResponse {
+        clashes: name_clashes(&names, &others, req.id.as_deref()),
+        tls: tls_plan(&names, req.host.tls_enabled, &zones, &others),
+        lane_name: names.first().and_then(|d| lane_alias(d, &s.lane_zone)),
+        names,
+        error,
+    }))
+}
+
+#[cfg(test)]
+mod precheck_tests {
+    use super::*;
+
+    fn host(id: &str, domain: &str, aliases: &[&str]) -> CaddyProxyHost {
+        CaddyProxyHost {
+            id: id.into(),
+            domain: domain.into(),
+            forward_host: "10.0.0.5".into(),
+            forward_port: 80,
+            forward_scheme: "http".into(),
+            enabled: true,
+            tls_enabled: true,
+            kind: "proxy".into(),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            path_routes: vec![],
+            force_https: true,
+            hsts: false,
+            hsts_subdomains: false,
+            upstream_tls_insecure: false,
+            upstream_sni: None,
+            upstream_host_header: None,
+            upstream_read_timeout_ms: None,
+            upstream_write_timeout_ms: None,
+            fallback_upstream: None,
+            fallback_host_header: None,
+            request_headers: Default::default(),
+            request_headers_delete: vec![],
+            extra_headers: Default::default(),
+            response_headers_delete: vec![],
+            max_body_bytes: None,
+            flush_immediately: false,
+            block_exploits: false,
+            access_list_id: None,
+            redirect_to: None,
+            redirect_code: 301,
+            redirect_preserve_path: true,
+            custom_routes: vec![],
+            tags: vec![],
+            notes: None,
+            source: "manual".into(),
+            npm_id: None,
+            npm_kind: None,
+            npm_advanced_config: None,
+            needs_review: false,
+            review_reasons: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn tls_plan_picks_wildcard_internal_http_and_uncovered() {
+        let zones = vec!["example.com".to_string()];
+        let others = vec![
+            host("1", "git.example.com", &[]),
+            host("2", "cv.example.com", &[]),
+        ];
+        let names: Vec<String> = ["app.example.com", "nas.lan", "app.other.org", "example.com"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = tls_plan(&names, true, &zones, &others);
+        assert_eq!(p[0].mode, "acme");
+        assert_eq!(p[0].subject.as_deref(), Some("*.example.com"));
+        assert_eq!(p[0].subject_hosts, 2);
+        assert_eq!(p[1].mode, "internal");
+        assert_eq!(p[1].subject.as_deref(), Some("nas.lan"));
+        assert_eq!(p[2].mode, "uncovered");
+        assert_eq!(p[2].zone.as_deref(), Some("other.org"));
+        assert_eq!(p[3].mode, "acme");
+        assert_eq!(p[3].subject.as_deref(), Some("example.com"));
+        assert_eq!(p[3].subject_hosts, 0);
+
+        let off = tls_plan(&names[..1], false, &zones, &others);
+        assert_eq!(off[0].mode, "http");
+        assert_eq!(off[0].subject, None);
+    }
+
+    #[test]
+    fn name_clashes_match_domains_and_aliases() {
+        let others = vec![host("1", "git.example.com", &["www.git.example.com"])];
+        let names = vec![
+            "new.example.com".to_string(),
+            "WWW.git.example.com.".to_string(),
+        ];
+        let c = name_clashes(&names, &others, None);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "www.git.example.com");
+        assert_eq!(c[0].host_domain, "git.example.com");
+        assert!(name_clashes(&names, &others, Some("1")).is_empty());
+    }
+
+    #[test]
+    fn zones_split_on_commas_spaces_and_newlines() {
+        assert_eq!(
+            split_zones("example.com, Other.org\nthird.net "),
+            vec!["example.com", "other.org", "third.net"]
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

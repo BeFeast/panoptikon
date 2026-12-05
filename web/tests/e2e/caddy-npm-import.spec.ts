@@ -90,9 +90,12 @@ function importedHost(needsReview: boolean) {
 
 async function openCaddy(page: import("@playwright/test").Page) {
   await page.goto("/caddy/");
-  await expect(
-    page.getByRole("heading", { name: "Caddy Reverse Proxy", level: 1 }),
-  ).toBeVisible({ timeout: 15000 });
+  await expect(page.getByRole("heading", { name: "Hosts", level: 1 })).toBeVisible({ timeout: 15000 });
+}
+
+async function openImport(page: import("@playwright/test").Page) {
+  await page.getByRole("button", { name: "More actions" }).click();
+  await page.getByRole("menuitem", { name: "Import from NPM…" }).click();
 }
 
 test.describe("Import from NPM", () => {
@@ -119,7 +122,7 @@ test.describe("Import from NPM", () => {
     });
     await openCaddy(page);
 
-    await page.getByRole("button", { name: "Import from NPM" }).click();
+    await openImport(page);
     const dialog = page.getByTestId("npm-import-dialog");
     await expect(dialog.getByTestId("npm-import-skeleton")).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Import 0 hosts" })).toBeDisabled();
@@ -149,7 +152,7 @@ test.describe("Import from NPM", () => {
       }),
     );
     await openCaddy(page);
-    await page.getByRole("button", { name: "Import from NPM" }).click();
+    await openImport(page);
     await expect(page.getByText("NPM is not configured")).toBeVisible({ timeout: 10000 });
   });
 
@@ -200,7 +203,7 @@ test.describe("Import from NPM", () => {
     await openCaddy(page);
     const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
     await expect(row.getByTestId("badge-needs-review")).toBeVisible({ timeout: 15000 });
-    await row.getByRole("button", { name: "Edit x.example.com" }).click();
+    await row.getByRole("link", { name: "x.example.com", exact: true }).click();
     await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.getByTestId("npm-advanced-config")).toContainText("proxy_read_timeout 3600s;", { timeout: 15000 });
     await page.locator("#needs-review").click();
@@ -229,7 +232,8 @@ test.describe("Import from NPM", () => {
         ? route.fulfill({ json: [importedHost(false)] })
         : route.fallback(),
     );
-    await page.route("**/api/v1/caddy/proxy-hosts/*/toggle", (route: Route) =>
+    // Enabling goes through the change workflow; the plan is refused.
+    await page.route("**/api/v1/ingress/changes", (route: Route) =>
       route.fulfill({
         status: 409,
         json: {
@@ -241,8 +245,10 @@ test.describe("Import from NPM", () => {
     );
     await openCaddy(page);
     const row = page.getByTestId("host-row").filter({ hasText: "x.example.com" });
-    await row.getByRole("switch").click();
+    await row.getByRole("checkbox", { name: "Select x.example.com" }).check();
+    await page.getByTestId("bulk-bar").getByRole("button", { name: "Enable" }).click();
     await expect(page.getByText(/cannot be enabled/)).toBeVisible({ timeout: 10000 });
-    await expect(row.getByRole("switch")).not.toBeChecked();
+    await expect(page.getByTestId("apply-change-dialog")).toHaveCount(0);
+    await expect(row.getByTestId("health-cell")).toHaveAttribute("data-state", "disabled");
   });
 });

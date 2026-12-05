@@ -1997,6 +1997,30 @@ export interface CaddyTestResult {
   route: CaddyRouteView | null;
 }
 
+/** How one name gets its certificate (`POST /caddy/precheck`). */
+export interface CaddyTlsPlan {
+  name: string;
+  mode: "acme" | "internal" | "http" | "uncovered" | "invalid";
+  subject: string | null;
+  zone: string | null;
+  /** Other TLS hosts already using `subject`. */
+  subject_hosts: number;
+}
+
+export interface CaddyNameClash {
+  name: string;
+  host_id: string;
+  host_domain: string;
+}
+
+export interface CaddyPrecheck {
+  names: string[];
+  clashes: CaddyNameClash[];
+  tls: CaddyTlsPlan[];
+  lane_name: string | null;
+  error: string | null;
+}
+
 export interface CaddyUpstreamCandidate {
   device_id: string;
   name: string;

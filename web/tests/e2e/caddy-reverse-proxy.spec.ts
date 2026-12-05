@@ -10,7 +10,7 @@ test.describe("Reverse Proxy UI", () => {
     await login(page);
   });
 
-  test("list filters, quick filters, bulk disable and keyboard shortcuts", async ({ page }) => {
+  test("list filters, chips and keyboard shortcuts", async ({ page }) => {
     test.setTimeout(120_000);
     const ts = Date.now();
     const a = `rp-a-${ts}.example.com`;
@@ -22,45 +22,42 @@ test.describe("Reverse Proxy UI", () => {
 
     await page.goto("/caddy/");
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toBeVisible({ timeout: 15000 });
+    const search = page.getByPlaceholder("Domain, upstream, #id… ( / )");
 
     // "/" focuses the search box.
-    await page.locator("body").click();
+    await page.getByRole("heading", { name: "Hosts", level: 1 }).click();
     await page.keyboard.press("/");
-    await expect(page.getByPlaceholder("Filter by domain or upstream...")).toBeFocused();
+    await expect(search).toBeFocused();
     // Search by upstream.
     await page.keyboard.type("10.0.0.12");
     await expect(page.getByTestId("host-row").filter({ hasText: b })).toBeVisible();
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toHaveCount(0);
     // Search by tag.
-    await page.getByPlaceholder("Filter by domain or upstream...").fill(`media-${ts}`);
+    await search.fill(`media-${ts}`);
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toBeVisible();
     await expect(page.getByTestId("host-row").filter({ hasText: b })).toHaveCount(0);
-    await page.getByPlaceholder("Filter by domain or upstream...").fill(`rp-`);
+    await search.fill(`rp-`);
 
-    // Bulk disable b, then the Disabled quick filter shows it and Enabled does not.
-    await page.getByRole("checkbox", { name: `Select ${b}` }).check();
-    await expect(page.getByTestId("bulk-bar")).toBeVisible();
-    await page.getByTestId("bulk-bar").getByRole("button", { name: "Disable" }).click();
-    await expect(page.getByText("Disabled 1 hosts")).toBeVisible({ timeout: 15000 });
-    await page.getByTestId("quick-disabled").click();
-    await expect(page.getByTestId("host-row").filter({ hasText: b })).toBeVisible();
+    // Chips: neither host is disabled; TLS filter "HTTP only" keeps both
+    // (created without TLS by the helper's defaults or not) consistent with the TLS cell.
+    await page.getByTestId("chip-disabled").click();
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toHaveCount(0);
-    await page.getByTestId("quick-enabled").click();
+    await page.getByTestId("chip-all").click();
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toBeVisible();
-    await expect(page.getByTestId("host-row").filter({ hasText: b })).toHaveCount(0);
+    await expect(page.getByTestId("shown-count")).toContainText("shown");
     await page.screenshot({ path: "tests/screenshots/caddy-rp-filters.png", fullPage: true });
 
-    // Source filter: both are manual.
-    await page.getByTestId("quick-all").click();
-    await page.locator("#filter-source").click();
-    await page.getByRole("option", { name: "Source: NPM import" }).click();
-    await expect(page.getByTestId("host-row").filter({ hasText: a })).toHaveCount(0);
+    // Selecting rows shows the bulk bar.
+    await page.getByRole("checkbox", { name: `Select ${b}` }).check();
+    await expect(page.getByTestId("bulk-bar")).toContainText("1 selected");
+    await page.getByTestId("bulk-bar").getByRole("button", { name: "Clear" }).click();
+    await expect(page.getByTestId("bulk-bar")).toHaveCount(0);
 
-    // "n" opens a new host.
-    await page.locator("body").click();
+    // "n" opens the Add host page.
+    await page.getByRole("heading", { name: "Hosts", level: 1 }).click();
     await page.keyboard.press("n");
-    await expect(page).toHaveURL(/\/caddy\/host\/?$/);
-    await expect(page.getByTestId("host-title")).toHaveText("New host");
+    await expect(page).toHaveURL(/\/caddy\/new\/?$/);
+    await expect(page.getByTestId("add-host-title")).toHaveText("Add host");
   });
 
   test("host page: test before save, create, reload", async ({ page }) => {

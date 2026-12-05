@@ -137,9 +137,12 @@ export function HostDetail({ id }: { id: string }) {
       try {
         const h = await fetchCaddyProxyHost(id);
         const f = formFromHost(h);
-        setHost(h);
-        setDraft((d) => (force || !d || JSON.stringify(d) === baseRef.current ? f : d));
+        // Compare against the base the draft started from: the updater runs
+        // later, after baseRef already points at the new definition.
+        const prevBase = baseRef.current;
         baseRef.current = JSON.stringify(f);
+        setHost(h);
+        setDraft((d) => (force || !d || JSON.stringify(d) === prevBase ? f : d));
       } catch {
         setMissing(true);
       }

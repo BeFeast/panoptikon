@@ -357,6 +357,7 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/overview", get(caddy_ops::overview))
         .route("/caddy/health/refresh", post(caddy_ops::refresh))
         .route("/caddy/test", post(caddy_ops::test))
+        .route("/caddy/precheck", post(caddy_ops::precheck))
         .route(
             "/caddy/upstream-candidates",
             get(caddy_ops::upstream_candidates),

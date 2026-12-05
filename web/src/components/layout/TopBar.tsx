@@ -14,6 +14,7 @@ import type { Alert } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
 import { PendingChangePill } from "@/components/changes";
 import { ThemeToggle } from "./ThemeToggle";
+import { modules } from "@/modules/registry";
 
 /**
  * Literal port of shell.jsx `function TopBar(...)` (lines 198-262).
@@ -478,6 +479,12 @@ const BREADCRUMB_LABELS: Record<string, string> = {
 
 function breadcrumbFromPath(pathname: string): string[] {
   const segments = pathname.split("/").filter(Boolean);
-  const trail = segments.map((seg) => BREADCRUMB_LABELS[seg] ?? seg);
+  // A registered module route wins (e.g. /caddy/new → "Add host").
+  const trail = segments.map(
+    (seg, i) =>
+      modules.find((m) => m.route === `/${segments.slice(0, i + 1).join("/")}` && m.menu === false)?.title ??
+      BREADCRUMB_LABELS[seg] ??
+      seg,
+  );
   return ["core.lan", ...trail];
 }
