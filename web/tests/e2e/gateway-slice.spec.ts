@@ -203,7 +203,7 @@ test("Gateway DNS: add, edit and delete a host override; split horizon carve-out
   test.setTimeout(180_000);
   await page.goto("/dashboard/");
   // The Gateway group of the menu appears once /api/v1/modules reports the capabilities.
-  await page.getByRole("link", { name: "DNS", exact: true }).click();
+  await page.getByLabel("Main navigation").getByRole("link", { name: "DNS", exact: true }).click();
   await expect(page.getByRole("heading", { name: "DNS", level: 1 })).toBeVisible();
   await expect(page.getByTestId("host-row-alpha.example.test")).toBeVisible();
   await shoot(page, info, "dns-list");
