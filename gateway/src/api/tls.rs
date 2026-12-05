@@ -120,6 +120,8 @@ struct PinState {
 pub struct PinPaths {
     pub pins: PathBuf,
     pub marker: PathBuf,
+    /// Revoked SPKI pins (`clients.pins.revoked`), refused by `pins-install`.
+    pub revoked: PathBuf,
 }
 
 impl PinPaths {
@@ -127,6 +129,7 @@ impl PinPaths {
         PinPaths {
             pins: tls_dir.join(pki::CLIENT_PINS),
             marker: root.join(pki::PINS_ENFORCED_REL),
+            revoked: tls_dir.join(pki::CLIENT_PINS_REVOKED),
         }
     }
 }
@@ -399,9 +402,11 @@ pub fn list_pins(paths: &PinPaths) -> Result<Option<String>> {
 /// the marker. It never replaces the list: a pin is only ever removed by
 /// `pins-revoke`/`pins-revoke-all`, so installing from an old copy cannot
 /// bring back a key revoked since. Adding a pin that is already there is a
-/// no-op. Everything runs under the pins lock; the result is validated
-/// (one CN per key, size limit) before the rename. Returns the number of
-/// pins added and the total.
+/// no-op. A key on the revoked list ([`PinPaths::revoked`]) is refused, and
+/// then nothing is added (all or nothing), so a batch file prepared before a
+/// revoke cannot bring the key back either. Everything runs under the pins
+/// lock; the result is validated (one CN per key, size limit) before the
+/// rename. Returns the number of pins added and the total.
 pub fn install_pins(
     paths: &PinPaths,
     from: Option<&Path>,
@@ -425,6 +430,18 @@ pub fn install_pins(
         bail!("no pins to add (give --pin \"<cn> sha256/<base64>\" or --from FILE)");
     }
     check_unique_keys(&adding, "the pins to add")?;
+    let (_, revoked) = read_revoked(paths)?;
+    let refused: Vec<String> = adding
+        .iter()
+        .filter(|(_, pin)| revoked.contains(pin))
+        .map(|(cn, pin)| format!("{pin} ({cn})"))
+        .collect();
+    if !refused.is_empty() {
+        bail!(
+            "revoked key(s) {}; nothing added. Re-enable a key deliberately with `pki pins-unrevoke --spki <pin>` first",
+            refused.join(", ")
+        );
+    }
     let current_text = match read_pin_file(&paths.pins).map_err(|e| anyhow!(e))? {
         Some(b) => String::from_utf8(b).context("clients.pins is not UTF-8")?,
         None => String::new(),
@@ -461,8 +478,9 @@ pub fn install_pins(
 
 /// `pki pins-revoke --spki PIN`: remove every entry of that key from the
 /// installed `clients.pins`, under any CN, and keep the rest of the file
-/// (comments included). Returns the CNs it was removed from. Refuses an
-/// unknown key, and a pin file that does not exist or does not parse.
+/// (comments included), and add it to the revoked list. Returns the CNs it
+/// was removed from. Refuses an unknown key, a pin file that does not exist
+/// or does not parse, and a revoked list it cannot extend.
 pub fn revoke_pin(paths: &PinPaths, spki: &str) -> Result<Vec<String>> {
     if !pki::is_spki_pin(spki) {
         bail!("{spki:?} is not sha256/<base64 of 32 bytes>");
@@ -494,6 +512,9 @@ pub fn revoke_pin(paths: &PinPaths, spki: &str) -> Result<Vec<String>> {
     if removed.is_empty() {
         bail!("{spki} is not pinned in {}", paths.pins.display());
     }
+    // On the revoked list first: if the pin file write then fails, the key
+    // is still pinned but can no longer be re-added, and a retry finishes.
+    add_revoked(paths, &[spki])?;
     // A note about the revocation, only while it keeps the file within the
     // size limit (removing lines never grows it).
     let note = format!(
@@ -510,14 +531,150 @@ pub fn revoke_pin(paths: &PinPaths, spki: &str) -> Result<Vec<String>> {
 /// `pki pins-revoke-all`: emergency deny-all. Installs a valid, empty pin
 /// set and the marker: every client key is refused from the next request on
 /// (open connections included) and after restarts, `serve` still starts,
-/// and a later `pins-install` restores access without a restart.
-pub fn revoke_all_pins(paths: &PinPaths) -> Result<()> {
+/// and a later `pins-install` of a new key restores access without a
+/// restart. The keys of a readable pin file go on the revoked list first.
+/// Deny-all always happens: a pin file that does not parse, or a revoked
+/// list that cannot be extended, only adds a warning to the result.
+/// Returns the number of keys put on the revoked list and the warning.
+pub fn revoke_all_pins(paths: &PinPaths) -> Result<(usize, Option<String>)> {
     let text = format!(
-        "# deny-all: every client key revoked by `panoptikon-gw pki pins-revoke-all` (unix time {}).\n# Restore access with `panoptikon-gw pki pins-install`.\n",
+        "# deny-all: every client key revoked by `panoptikon-gw pki pins-revoke-all` (unix time {}).\n# Restore access with `panoptikon-gw pki pins-install` of a new key.\n",
         now_secs()
     );
     let _lock = pins_write_lock(paths)?;
-    write_pins_file(paths, text.as_bytes())
+    let listed = read_pin_file(&paths.pins)
+        .and_then(|b| match b {
+            Some(b) => parse_pin_bytes(&paths.pins, &b),
+            None => Ok(BTreeSet::new()),
+        })
+        .map_err(|e| anyhow!(e))
+        .and_then(|set| {
+            let keys: BTreeSet<&str> = set.iter().map(|(_, p)| p.as_str()).collect();
+            add_revoked(paths, &keys.iter().copied().collect::<Vec<_>>())?;
+            Ok(keys.len())
+        });
+    write_pins_file(paths, text.as_bytes())?;
+    Ok(match listed {
+        Ok(n) => (n, None),
+        Err(e) => (
+            0,
+            Some(format!(
+                "the old keys are not on the revoked list ({e:#}); never add them back"
+            )),
+        ),
+    })
+}
+
+/// `pki pins-unrevoke --spki PIN`: take a key off the revoked list (the
+/// rare deliberate re-enable), under the pins lock. It does not pin the key;
+/// `pins-install` does that afterwards. Refuses a key that is not listed.
+pub fn unrevoke_pin(paths: &PinPaths, spki: &str) -> Result<()> {
+    if !pki::is_spki_pin(spki) {
+        bail!("{spki:?} is not sha256/<base64 of 32 bytes>");
+    }
+    let _lock = pins_write_lock(paths)?;
+    let (text, set) = read_revoked(paths)?;
+    if !set.contains(spki) {
+        bail!("{spki} is not on {}", paths.revoked.display());
+    }
+    let mut kept = String::new();
+    for line in text.lines() {
+        if line.split('#').next().unwrap_or_default().trim() != spki {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    replace_small_file(&paths.revoked, kept.as_bytes(), 0o600)
+}
+
+/// Parse the revoked list: one `sha256/<base64>` per line; blank lines and
+/// text after `#` are ignored.
+fn parse_revoked(text: &str) -> Result<BTreeSet<String>> {
+    let mut set = BTreeSet::new();
+    for (n, line) in text.lines().enumerate() {
+        let body = line.split('#').next().unwrap_or_default().trim();
+        if body.is_empty() {
+            continue;
+        }
+        if !pki::is_spki_pin(body) {
+            bail!(
+                "line {}: {body:?} is not sha256/<base64 of 32 bytes>",
+                n + 1
+            );
+        }
+        set.insert(body.to_string());
+    }
+    Ok(set)
+}
+
+/// The revoked list, read like `clients.pins` (regular file of at most
+/// [`MAX_PIN_FILE`] bytes, without blocking); empty when there is no file.
+/// A list that cannot be read or parsed is an error (fail closed). Callers
+/// hold [`pins_write_lock`].
+fn read_revoked(paths: &PinPaths) -> Result<(String, BTreeSet<String>)> {
+    let shown = paths.revoked.display();
+    let text = match read_pin_file(&paths.revoked).map_err(|e| anyhow!(e))? {
+        Some(b) => String::from_utf8(b).with_context(|| format!("{shown} is not UTF-8"))?,
+        None => String::new(),
+    };
+    let set = parse_revoked(&text).with_context(|| format!("{shown} does not parse"))?;
+    Ok((text, set))
+}
+
+/// Append keys to the revoked list (those already there are skipped), within
+/// [`MAX_PIN_FILE`]. Callers hold [`pins_write_lock`].
+fn add_revoked(paths: &PinPaths, spkis: &[&str]) -> Result<()> {
+    let (mut text, set) = read_revoked(paths)?;
+    let new: BTreeSet<&str> = spkis
+        .iter()
+        .copied()
+        .filter(|s| !set.contains(*s))
+        .collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    if text.is_empty() {
+        text.push_str("# Revoked client key pins: `pki pins-install` refuses them.\n# Re-enable one only deliberately: `panoptikon-gw pki pins-unrevoke --spki <pin>`.\n");
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for s in new {
+        text.push_str(s);
+        text.push('\n');
+    }
+    if text.len() as u64 > MAX_PIN_FILE {
+        bail!(
+            "{} would exceed {MAX_PIN_FILE} bytes; nothing changed (take keys that can never return off it with `pki pins-unrevoke`)",
+            paths.revoked.display()
+        );
+    }
+    replace_small_file(&paths.revoked, text.as_bytes(), 0o600)
+}
+
+/// Replace `path` with `bytes` in one rename (file and directory synced).
+fn replace_small_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no directory", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{}.", name.to_string_lossy()))
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    tmp.persist(path)
+        .with_context(|| format!("replacing {}", path.display()))?;
+    sync_dir(dir)
 }
 
 /// Replace `clients.pins` atomically (rename), then make sure the marker
@@ -534,25 +691,7 @@ fn write_pins_file(paths: &PinPaths, bytes: &[u8]) -> Result<()> {
     }
     parse_pin_bytes(&paths.pins, bytes)
         .map_err(|e| anyhow!("the new pin file would not parse ({e}); nothing changed"))?;
-    let dir = paths
-        .pins
-        .parent()
-        .ok_or_else(|| anyhow!("{} has no directory", paths.pins.display()))?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".clients.pins.")
-        .tempfile_in(dir)
-        .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::PermissionsExt;
-        tmp.write_all(bytes)?;
-        tmp.as_file().sync_all()?;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    }
-    tmp.persist(&paths.pins)
-        .with_context(|| format!("replacing {}", paths.pins.display()))?;
-    sync_dir(dir)?;
+    replace_small_file(&paths.pins, bytes, 0o644)?;
     if !paths.marker.exists() {
         let state_dir = paths
             .marker
@@ -1974,6 +2113,96 @@ mod tests {
         assert!(copy.contains(PIN_B), "the copy was stale");
     }
 
+    /// Review 11: a batch file prepared before a revoke (A and B, A revoked
+    /// meanwhile) cannot re-add A: `pins-install` refuses keys on the revoked
+    /// list, all or nothing. `pins-unrevoke` is the deliberate way back.
+    #[test]
+    fn a_stale_batch_file_cannot_readd_a_revoked_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("api");
+        std::fs::create_dir(&dir).unwrap();
+        let paths = paths_in(&dir);
+        let c_pin = "sha256/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=";
+        // The batch file, prepared and installed once.
+        let batch = tmp.path().join("batch.pins");
+        std::fs::write(&batch, format!("controller {PIN_A}\nbackup {PIN_B}\n")).unwrap();
+        assert_eq!(inst(&paths, &batch).unwrap(), 2);
+        // A is revoked; it goes on the revoked list, private to root.
+        revoke_pin(&paths, PIN_A).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&paths.revoked)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The whole stale file, plus a new client C: refused, naming A, and
+        // nothing is added (C neither).
+        std::fs::write(
+            &batch,
+            format!("controller {PIN_A}\nbackup {PIN_B}\nthird {c_pin}\n"),
+        )
+        .unwrap();
+        let before = std::fs::read(&paths.pins).unwrap();
+        let err = inst(&paths, &batch).unwrap_err();
+        assert!(err.to_string().contains(PIN_A), "{err}");
+        assert!(err.to_string().contains("pins-unrevoke"), "{err}");
+        assert_eq!(std::fs::read(&paths.pins).unwrap(), before);
+        // The same through --pin, also under another CN.
+        assert!(install_pins(&paths, None, &[format!("other {PIN_A}")]).is_err());
+        let pins = pins_in(&dir);
+        assert!(!pins.allows(Some("controller"), Some(PIN_A)));
+        assert!(pins.allows(Some("backup"), Some(PIN_B)));
+        assert!(!pins.allows(Some("third"), Some(c_pin)));
+        // Unrevoke: only a listed, well-formed key; then the install works.
+        assert!(unrevoke_pin(&paths, PIN_B).is_err(), "B was never revoked");
+        assert!(unrevoke_pin(&paths, "sha256/short").is_err());
+        unrevoke_pin(&paths, PIN_A).unwrap();
+        assert!(pins_in(&dir).allows(Some("backup"), Some(PIN_B)));
+        assert!(
+            !pins.allows(Some("controller"), Some(PIN_A)),
+            "unrevoke does not pin"
+        );
+        assert_eq!(inst(&paths, &batch).unwrap(), 2);
+        assert!(pins.allows(Some("controller"), Some(PIN_A)));
+        assert!(pins.allows(Some("third"), Some(c_pin)));
+        // Revoke-all lists every key it removes.
+        assert_eq!(revoke_all_pins(&paths).unwrap(), (3, None));
+        let err = inst(&paths, &batch).unwrap_err();
+        for pin in [PIN_A, PIN_B, c_pin] {
+            assert!(err.to_string().contains(pin), "{err}");
+        }
+        // A revoked list that cannot be read refuses every install (fail
+        // closed); revoke-all still denies all and only warns.
+        std::fs::write(&paths.revoked, "garbage\n").unwrap();
+        let fresh = tmp.path().join("fresh.pins");
+        std::fs::write(
+            &fresh,
+            "fourth sha256/DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=\n",
+        )
+        .unwrap();
+        assert!(inst(&paths, &fresh).is_err());
+        std::fs::remove_file(&paths.revoked).unwrap();
+        let c = std::ffi::CString::new(paths.revoked.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(
+            inst(&paths, &fresh).is_err(),
+            "FIFO refused without blocking"
+        );
+        std::fs::remove_file(&paths.revoked).unwrap();
+        assert_eq!(inst(&paths, &fresh).unwrap(), 1);
+        std::fs::write(&paths.revoked, "garbage\n").unwrap();
+        let (n, warning) = revoke_all_pins(&paths).unwrap();
+        assert_eq!(n, 0);
+        assert!(warning.is_some());
+        assert!(pins_in(&dir).check().is_ok());
+        assert!(!pins.allows(
+            Some("fourth"),
+            Some("sha256/DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=")
+        ));
+    }
+
     /// The pins lock file is created 0600 whatever the umask.
     #[test]
     fn pins_lock_file_is_private() {
@@ -2050,14 +2279,14 @@ mod tests {
         let dir = tmp.path().join("api");
         std::fs::create_dir(&dir).unwrap();
         let pins = many_pins(40);
+        let src = tmp.path().join("new.pins");
+        let mut text = String::new();
+        for (i, p) in pins.iter().enumerate() {
+            text.push_str(&format!("c{i} {p}\n"));
+        }
+        std::fs::write(&src, &text).unwrap();
+        inst(&paths_in(&dir), &src).unwrap();
         for round in 0..10 {
-            let src = tmp.path().join("new.pins");
-            let mut text = String::new();
-            for (i, p) in pins.iter().enumerate() {
-                text.push_str(&format!("c{i} {p}\n"));
-            }
-            std::fs::write(&src, &text).unwrap();
-            inst(&paths_in(&dir), &src).unwrap();
             let (x, y) = (pins[2 * round].clone(), pins[2 * round + 1].clone());
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let spawn = |key: String| {
@@ -2077,7 +2306,13 @@ mod tests {
                 !set.iter().any(|(_, p)| *p == x || *p == y),
                 "round {round}"
             );
-            assert_eq!(set.len(), pins.len() - 2);
+            assert_eq!(set.len(), pins.len() - 2 * (round + 1));
+            let (_, revoked) = read_revoked(&paths_in(&dir)).unwrap();
+            assert!(
+                revoked.contains(&x) && revoked.contains(&y),
+                "round {round}"
+            );
+            assert_eq!(revoked.len(), 2 * (round + 1));
         }
     }
 

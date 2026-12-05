@@ -56,8 +56,11 @@ There are only two ways to change the gateway's pins:
   **adds** pins;
 - `pki pins-revoke` and `pki pins-revoke-all` **remove** them.
 
-Nothing replaces the whole list, so installing from an old copy can never
-bring back a key that was revoked meanwhile. Adding a pin that is already
+Nothing replaces the whole list. Revoked keys also go on
+`clients.pins.revoked` next to `clients.pins`, and `pki pins-install` refuses
+any key on it, naming it, and then adds nothing at all. So neither an old copy
+of the list nor a batch file prepared before the revoke can bring a revoked
+key back. Adding a pin that is already
 there changes nothing. All of these commands take one lock and validate the
 result before it replaces `clients.pins` atomically: a key under one CN only,
 at most 64 KiB. `pki pins-list` prints the installed list.
@@ -113,7 +116,10 @@ sudo panoptikon-gw pki pins-revoke --spki "$SPKI"
 ```
 
 This removes every entry with that key, under any CN, effective from the next
-request, including on open connections. If you keep an operator record on the
+request, including on open connections, and puts the key on the revoked list.
+To re-enable a revoked key on purpose (rare), run
+`sudo panoptikon-gw pki pins-unrevoke --spki "$SPKI"` and then add its pin
+again with `pki pins-install`. If you keep an operator record on the
 CA host, mark the key as revoked there. That record is never installed, so it
 cannot bring the key back.
 
@@ -124,7 +130,9 @@ sudo panoptikon-gw pki pins-revoke-all
 ```
 
 Every client key is refused from the next request on, including after
-restarts. The API still starts. To recover, enroll a replacement key and add
+restarts. The API still starts. The old keys go on the revoked list (if the
+command prints a warning, they could not be listed: never add them back). To
+recover, enroll a replacement key and add
 its pin with `pki pins-install --pin`. Access returns without a restart.
 
 ## Disable enforcement

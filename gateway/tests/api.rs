@@ -374,6 +374,11 @@ fn revoke(tls_dir: &Path, line: &str) {
     api::tls::revoke_pin(&pin_paths(tls_dir), spki).unwrap();
 }
 
+/// `pki pins-unrevoke --spki` (deliberate re-enable of a revoked key).
+fn unrevoke(tls_dir: &Path, spki: &str) {
+    api::tls::unrevoke_pin(&pin_paths(tls_dir), spki).unwrap();
+}
+
 /// #959: a pinned client key can be revoked alone. Planned rotation keeps
 /// the Controller connected; a distinct client is untouched by both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -433,10 +438,15 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
     // A key pinned under another CN does not count for its own CN.
     let backup_pin = pin(&backup).split_once(' ').unwrap().1.to_string();
     revoke(&p.server, &pin(&backup));
+    // A revoked key comes back only after a deliberate unrevoke.
+    api::tls::install_pins(&pin_paths(&p.server), None, &[format!("{CN} {backup_pin}")])
+        .unwrap_err();
+    unrevoke(&p.server, &backup_pin);
     write_pins(&p.server, &[format!("{CN} {backup_pin}")]);
     assert_eq!(status_code(&other, &srv).await.0, 403);
     assert_eq!(status_code(&new, &srv).await.0, 200);
     revoke(&p.server, &format!("{CN} {backup_pin}"));
+    unrevoke(&p.server, &backup_pin);
     write_pins(&p.server, &[pin(&backup)]);
     assert_eq!(status_code(&other, &srv).await.0, 200);
 

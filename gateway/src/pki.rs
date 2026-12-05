@@ -41,6 +41,9 @@ pub const SERVER_PEM_PREV_PREFIX: &str = "server.pem.prev.";
 pub const SERVER_PEM_UNDO: &str = "server.pem.undo";
 /// Per-client key pins next to the server certificate on the gateway.
 pub const CLIENT_PINS: &str = "clients.pins";
+/// SPKI pins revoked by `pki pins-revoke`/`pins-revoke-all`, next to
+/// [`CLIENT_PINS`]: `pins-install` refuses them until `pki pins-unrevoke`.
+pub const CLIENT_PINS_REVOKED: &str = "clients.pins.revoked";
 /// Marker that makes pinning durable (a missing or broken pin file then
 /// refuses every client, also after a restart). Relative to the gateway
 /// root and outside the TLS directory, so replacing or restoring that

@@ -266,7 +266,8 @@ enum PkiCmd {
     /// Add pins to TLS_DIR/clients.pins (never replaces the list; a pin
     /// already there is a no-op) and write the marker
     /// ROOT/var/lib/panoptikon-gw/pins-enforced, which keeps pinning in force.
-    /// Refuses a key under two CNs and a result over 64 KiB.
+    /// Refuses a key under two CNs, a result over 64 KiB, and any key on
+    /// TLS_DIR/clients.pins.revoked (then nothing is added).
     PinsInstall {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
@@ -287,7 +288,8 @@ enum PkiCmd {
         root: PathBuf,
     },
     /// Revoke one key: remove every clients.pins entry with this SPKI pin,
-    /// under any CN. Update the master pin list on the CA host the same way.
+    /// under any CN, and add it to clients.pins.revoked so `pins-install`
+    /// refuses it. Update the master pin list on the CA host the same way.
     PinsRevoke {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
@@ -298,12 +300,24 @@ enum PkiCmd {
         spki: String,
     },
     /// Emergency deny-all: revoke every client key now (valid empty pin set
-    /// plus the marker). `serve` still starts; `pins-install` restores access.
+    /// plus the marker; the old keys go on clients.pins.revoked). `serve`
+    /// still starts; `pins-install` of a new key restores access.
     PinsRevokeAll {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
         #[arg(long, default_value = "/")]
         root: PathBuf,
+    },
+    /// Take a key off clients.pins.revoked (deliberate re-enable only). It is
+    /// not pinned until `pins-install` adds it.
+    PinsUnrevoke {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// `sha256/<base64>` as printed by `pki pin`.
+        #[arg(long)]
+        spki: String,
     },
     /// Install FROM/server.crt and FROM/server.key as TLS_DIR/server.pem in one
     /// rename (pair checked; 0640, group panoptikon-gw-api so the API user can
@@ -813,10 +827,23 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 }
                 PkiCmd::PinsRevokeAll { tls_dir, root } => {
                     let paths = PinPaths::new(&tls_dir, &root);
-                    api::tls::revoke_all_pins(&paths)?;
+                    let (listed, warning) = api::tls::revoke_all_pins(&paths)?;
                     eprintln!(
-                        "every client key is revoked in {} (deny-all); restore access with `pki pins-install`",
+                        "every client key is revoked in {} (deny-all, {listed} key(s) added to the revoked list); restore access with `pki pins-install` of a new key",
                         tls_dir.display()
+                    );
+                    if let Some(w) = warning {
+                        eprintln!("warning: {w}");
+                    }
+                }
+                PkiCmd::PinsUnrevoke {
+                    tls_dir,
+                    root,
+                    spki,
+                } => {
+                    api::tls::unrevoke_pin(&PinPaths::new(&tls_dir, &root), &spki)?;
+                    eprintln!(
+                        "{spki} is off the revoked list; `pki pins-install` can pin it again"
                     );
                 }
                 PkiCmd::InstallServer {

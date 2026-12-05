@@ -212,7 +212,9 @@ certificate. Pinning is off until enabled with `pki pins-install` (which only
 adds pins, never replaces the list), which also
 writes the enforcement marker `/var/lib/panoptikon-gw/pins-enforced`. Once it
 is enforced, only pinned keys are accepted, `pki pins-revoke --spki` revokes one
-key on its next request without a restart, and a missing or broken pin file
+key on its next request without a restart (and lists it in
+`clients.pins.revoked`, which `pins-install` refuses until `pki pins-unrevoke`),
+and a missing or broken pin file
 refuses every client. `pki pins-revoke-all` is the emergency deny-all, and
 leaving pinning takes `pki pins-disable` plus a restart. Refusals are answered
 without the privileged helper and logged to the journal (rate-limited).
