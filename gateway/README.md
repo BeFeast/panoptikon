@@ -208,7 +208,8 @@ address and depends on nftables. Its unprivileged process sends privileged work
 to a group-restricted systemd socket.
 
 Client keys can be pinned per CN in `clients.pins` next to the server
-certificate. Pinning is off until enabled with `pki pins-install`, which also
+certificate. Pinning is off until enabled with `pki pins-install` (which only
+adds pins, never replaces the list), which also
 writes the enforcement marker `/var/lib/panoptikon-gw/pins-enforced`. Once it
 is enforced, only pinned keys are accepted, `pki pins-revoke --spki` revokes one
 key on its next request without a restart, and a missing or broken pin file

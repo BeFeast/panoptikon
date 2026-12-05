@@ -48,37 +48,36 @@ panoptikon-gw pki pin --cert "$CERT"
 `pki pin` fails with a non-zero exit, and prints nothing, if the file cannot be
 read or holds no certificate.
 
-## The master pin list
+## Commands that change pins
 
-The CA host keeps the **master pin list**: one `<cn> sha256/<base64>` line per
-client key in use. **Rule: every change to the gateway's pins is made to the
-master list too, in the same session.** That covers `pins-install`,
-`pins-revoke` and `pins-revoke-all`. `pins-install` replaces the gateway's
-file with the list you give it, so it requires `--expect` with the SHA-256 of
-the file installed now. The commands that change pins print it as
-`sha256 <hex>`, and `pki pins-list` prints the installed list and its
-digest; `none` means no file. If the file changed since you took your copy,
-for example through a revoke meanwhile, the install is refused: fetch the
-current list, apply your change to it, and install again.
+There are only two ways to change the gateway's pins:
+
+- `pki pins-install --pin "<cn> sha256/…"` (repeatable) or `--from FILE`
+  **adds** pins;
+- `pki pins-revoke` and `pki pins-revoke-all` **remove** them.
+
+Nothing replaces the whole list, so installing from an old copy can never
+bring back a key that was revoked meanwhile. Adding a pin that is already
+there changes nothing. All of these commands take one lock and validate the
+result before it replaces `clients.pins` atomically: a key under one CN only,
+at most 64 KiB. `pki pins-list` prints the installed list.
+
+The CA host may keep a list of the pins it issued as an operator record. It is
+never installed as a whole: pass only the pins you add, with `--pin`.
 
 ## Enable pins (migration)
 
-1. On the CA host, put the pin line of **every** client key in use into the
-   master list, the Controller's first. A list without the Controller's key
-   locks the Controller out.
-2. Copy the list to the gateway and install it:
+On the gateway, add the pin of **every** client key in use, the Controller's
+first. A first pin set without the Controller's key locks the Controller out.
 
-   ```sh
-   PINS=/root/clients.pins   # set this: copy of the master pin list
-   sudo panoptikon-gw pki pins-list   # last line: sha256 none (no pins yet)
-   sudo panoptikon-gw pki pins-install --from "$PINS" --expect none
-   ```
+```sh
+CONTROLLER_PIN='panoptikon-controller sha256/q1Yk0o0Q5eMm0V0ar2c0Wq1oSx9aJ6cXyTnFq3n5c0E='   # set this: `pki pin` output for the Controller certificate
+sudo panoptikon-gw pki pins-install --pin "$CONTROLLER_PIN"
+sudo panoptikon-gw pki pins-list
+```
 
-   `pins-install` refuses an empty list, a key listed under two CNs and a file
-   over 64 KiB. It replaces `clients.pins` atomically and writes the
-   enforcement marker. All commands that change pins take one lock, so
-   concurrent changes cannot overwrite each other.
-3. Check that a Gateway page in the Controller still loads.
+Add any other client the same way. The first install writes the enforcement
+marker. Then check that a Gateway page in the Controller still loads.
 
 ## Add a client
 
@@ -91,17 +90,16 @@ current list, apply your change to it, and install again.
    panoptikon-gw pki issue-client --ca-dir "$CA_DIR" --out-dir "$OUT" --cn "$CN"
    ```
 
-   The command prints the pin line of the new key. Add it to the master list.
+   The command prints the pin line of the new key.
 2. If the CN is new, add it to `management.api.allowed_client_cns`. If the
    client is on a new host, add the host's address to
    `management.api.controller_ips`. Apply both with `panoptikon-gw apply-state`
    on the gateway.
-3. Install the updated master list:
+3. Add the pin on the gateway:
 
    ```sh
-   PINS=/root/clients.pins   # set this: the updated master pin list
-   EXPECT=0123abcd           # set this: the hex after "sha256" from `sudo panoptikon-gw pki pins-list`
-   sudo panoptikon-gw pki pins-install --from "$PINS" --expect "$EXPECT"
+   NEW_PIN='panoptikon-backup sha256/q1Yk0o0Q5eMm0V0ar2c0Wq1oSx9aJ6cXyTnFq3n5c0E='   # set this: the line printed in step 1
+   sudo panoptikon-gw pki pins-install --pin "$NEW_PIN"
    ```
 
 To rotate a client key, add the new key's pin first, switch the client to the
@@ -115,37 +113,9 @@ sudo panoptikon-gw pki pins-revoke --spki "$SPKI"
 ```
 
 This removes every entry with that key, under any CN, effective from the next
-request, including on open connections. Then bring the master list in line
-(see [the rule](#the-master-pin-list)). **Preferred:** copy the gateway's
-updated `/etc/panoptikon-gw/api/clients.pins`, which `pins-revoke` just
-wrote, back to the CA host as the new master list, so nobody edits it by hand.
-
-If you edit the master list on the CA host instead, remove **every** line with
-that SPKI, under any CN. The block below runs as one script. Any failure
-exits non-zero and leaves the master list unchanged. grep exits with 0 when it
-kept lines and 1 when it kept none; anything else is an error.
-
-```sh
-SPKI='sha256/q1Yk0o0Q5eMm0V0ar2c0Wq1oSx9aJ6cXyTnFq3n5c0E='   # set this: pin of the revoked key
-MASTER=/srv/gw-ca/clients.pins                             # set this: the master pin list
-SPKI="$SPKI" MASTER="$MASTER" sh -u <<'EOF'
-new=$(mktemp "$MASTER.XXXXXX") || { echo "mktemp failed" >&2; exit 2; }
-grep -vF -e "$SPKI" "$MASTER" > "$new"
-rc=$?
-if [ "$rc" -gt 1 ]; then rm -f "$new"; echo "grep failed ($rc): master list unchanged" >&2; exit 2; fi
-if ! mv "$new" "$MASTER"; then rm -f "$new"; echo "mv failed: master list unchanged" >&2; exit 2; fi
-grep -qF -e "$SPKI" "$MASTER"
-rc=$?
-case $rc in
-  1) echo "revoked key gone from the master list" ;;
-  0) echo "the key is STILL listed in $MASTER" >&2; exit 1 ;;
-  *) echo "grep failed ($rc)" >&2; exit 2 ;;
-esac
-EOF
-```
-
-`mktemp` creates the new list with mode `0600`, and that mode stays on the
-master list.
+request, including on open connections. If you keep an operator record on the
+CA host, mark the key as revoked there. That record is never installed, so it
+cannot bring the key back.
 
 ## Revoke all
 
@@ -154,10 +124,8 @@ sudo panoptikon-gw pki pins-revoke-all
 ```
 
 Every client key is refused from the next request on, including after
-restarts. The API still starts. To recover, enroll a replacement key, update
-the master list (drop every revoked key) and run `pki pins-install` with
-`--expect` set to the digest `pins-revoke-all` printed. Access returns
-without a restart.
+restarts. The API still starts. To recover, enroll a replacement key and add
+its pin with `pki pins-install --pin`. Access returns without a restart.
 
 ## Disable enforcement
 
@@ -185,11 +153,13 @@ sudo systemctl restart panoptikon-gw-api
   warning instead.
 
 It writes `server.pem` (`root:panoptikon-gw-api 0640`) with a single rename.
-Only after that rename succeeds, the `server.pem` it replaced is kept as a
-backup, `server.pem.prev.<UTC timestamp>`, and the command prints its name.
-An identical backup is reused instead of a new one. An existing backup is
-never overwritten. At most five are kept, and the newest one that loads is
-never deleted. An interrupted install leaves the backups untouched. Any legacy
+Before that rename, the identity in use is saved as a backup,
+`server.pem.prev.<UTC timestamp>`, synced to disk, and the command prints its
+name. An identical backup is reused instead of a new one, and an existing
+backup is never overwritten. Old backups are pruned only after the switch
+succeeds. At most five are kept, and the newest one that loads is never
+deleted. If the install is interrupted, the old identity is still a backup
+(`--restore-previous`). Any legacy
 `server.crt` and `server.key` stay in place, so an older binary still starts.
 
 ### Going back

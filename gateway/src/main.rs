@@ -263,24 +263,23 @@ enum PkiCmd {
         #[arg(long)]
         cert: PathBuf,
     },
-    /// Validate a pin file and install it as TLS_DIR/clients.pins (atomic
-    /// rename); also writes the marker ROOT/var/lib/panoptikon-gw/pins-enforced,
-    /// which keeps pinning in force (a missing pin file then refuses every
-    /// client). Refuses an empty set and a key pinned under two CNs.
+    /// Add pins to TLS_DIR/clients.pins (never replaces the list; a pin
+    /// already there is a no-op) and write the marker
+    /// ROOT/var/lib/panoptikon-gw/pins-enforced, which keeps pinning in force.
+    /// Refuses a key under two CNs and a result over 64 KiB.
     PinsInstall {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
         #[arg(long, default_value = "/")]
         root: PathBuf,
+        /// A pin line `<cn> sha256/<base64>` as printed by `pki pin`. Repeatable.
+        #[arg(long = "pin", value_name = "LINE")]
+        pins: Vec<String>,
+        /// A file of pin lines to add.
         #[arg(long)]
-        from: PathBuf,
-        /// SHA-256 of the installed clients.pins as printed by `pki
-        /// pins-list` (or `none` when there is none); refused if it changed.
-        #[arg(long)]
-        expect: String,
+        from: Option<PathBuf>,
     },
-    /// Print the installed clients.pins and its SHA-256 (the value for
-    /// `pins-install --expect`; `none` when there is no file).
+    /// Print the installed clients.pins.
     PinsList {
         #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
         tls_dir: PathBuf,
@@ -781,23 +780,24 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 PkiCmd::PinsInstall {
                     tls_dir,
                     root,
+                    pins,
                     from,
-                    expect,
                 } => {
-                    let (n, digest) =
-                        api::tls::install_pins(&PinPaths::new(&tls_dir, &root), &from, &expect)?;
+                    let (added, total) = api::tls::install_pins(
+                        &PinPaths::new(&tls_dir, &root),
+                        from.as_deref(),
+                        &pins,
+                    )?;
                     eprintln!(
-                        "{n} pin(s) installed in {}; pinning is enforced from now on",
+                        "{added} pin(s) added, {total} pinned in {}; pinning is enforced",
                         tls_dir.display()
                     );
-                    println!("sha256 {digest}");
                 }
                 PkiCmd::PinsList { tls_dir, root } => {
-                    let paths = PinPaths::new(&tls_dir, &root);
-                    if let Ok(text) = std::fs::read_to_string(&paths.pins) {
-                        eprint!("{text}");
+                    match api::tls::list_pins(&PinPaths::new(&tls_dir, &root))? {
+                        Some(text) => print!("{text}"),
+                        None => eprintln!("no clients.pins: pinning is not enabled"),
                     }
-                    println!("sha256 {}", api::tls::pins_digest(&paths)?);
                 }
                 PkiCmd::PinsRevoke {
                     tls_dir,
@@ -810,12 +810,10 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                         "{spki} revoked (was pinned under {}); remove it from the master pin list on the CA host too",
                         cns.join(", ")
                     );
-                    println!("sha256 {}", api::tls::pins_digest(&paths)?);
                 }
                 PkiCmd::PinsRevokeAll { tls_dir, root } => {
                     let paths = PinPaths::new(&tls_dir, &root);
                     api::tls::revoke_all_pins(&paths)?;
-                    println!("sha256 {}", api::tls::pins_digest(&paths)?);
                     eprintln!(
                         "every client key is revoked in {} (deny-all); restore access with `pki pins-install`",
                         tls_dir.display()

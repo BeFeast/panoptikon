@@ -362,19 +362,16 @@ fn pin_paths(tls_dir: &Path) -> api::tls::PinPaths {
     api::tls::PinPaths::new(tls_dir, &tls_dir.parent().unwrap().join("root"))
 }
 
-/// Install pins the documented way (`pki pins-install`: validated, atomic,
-/// with the marker that keeps pinning in force).
+/// Add pins the documented way (`pki pins-install --pin`: validated,
+/// atomic, with the marker that keeps pinning in force).
 fn write_pins(tls_dir: &Path, lines: &[String]) {
-    let mut text = "# test pins\n".to_string();
-    for l in lines {
-        text.push_str(l);
-        text.push('\n');
-    }
-    let src = tls_dir.parent().unwrap().join("new.pins");
-    std::fs::write(&src, text).unwrap();
-    let paths = pin_paths(tls_dir);
-    let expect = api::tls::pins_digest(&paths).unwrap();
-    api::tls::install_pins(&paths, &src, &expect).unwrap();
+    api::tls::install_pins(&pin_paths(tls_dir), None, lines).unwrap();
+}
+
+/// `pki pins-revoke --spki` for the key of a pin line.
+fn revoke(tls_dir: &Path, line: &str) {
+    let spki = line.split_once(' ').unwrap().1;
+    api::tls::revoke_pin(&pin_paths(tls_dir), spki).unwrap();
 }
 
 /// #959: a pinned client key can be revoked alone. Planned rotation keeps
@@ -415,14 +412,14 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
     assert_eq!(v["error"], "client_key_not_pinned");
 
     // Planned rotation, overlap: both Controller keys are pinned.
-    write_pins(&p.server, &[pin(&p.client), pin(&rotated), pin(&backup)]);
+    write_pins(&p.server, &[pin(&rotated)]);
     for (c, who) in all {
         assert_eq!(status_code(c, &srv).await.0, 200, "{who}");
     }
 
     // The old key is removed (planned retirement or emergency revocation):
     // it fails on its open connection and on a fresh one; the others work.
-    write_pins(&p.server, &[pin(&rotated), pin(&backup)]);
+    revoke(&p.server, &pin(&p.client));
     let (code, v) = status_code(&old, &srv).await;
     assert_eq!(code, 403, "{v}");
     assert_eq!(v["error"], "client_key_not_pinned");
@@ -435,9 +432,13 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
 
     // A key pinned under another CN does not count for its own CN.
     let backup_pin = pin(&backup).split_once(' ').unwrap().1.to_string();
-    write_pins(&p.server, &[pin(&rotated), format!("{CN} {backup_pin}")]);
+    revoke(&p.server, &pin(&backup));
+    write_pins(&p.server, &[format!("{CN} {backup_pin}")]);
     assert_eq!(status_code(&other, &srv).await.0, 403);
     assert_eq!(status_code(&new, &srv).await.0, 200);
+    revoke(&p.server, &format!("{CN} {backup_pin}"));
+    write_pins(&p.server, &[pin(&backup)]);
+    assert_eq!(status_code(&other, &srv).await.0, 200);
 
     // A broken pin file trusts nobody, and refuses to start a server.
     let pins_path = p.server.join(pki::CLIENT_PINS);
@@ -447,9 +448,11 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
     }
     assert!(api::tls::server_config(&p.server, &root).is_err());
 
+    // Recovery from a broken file: deny-all, then add the pins again.
+    api::tls::revoke_all_pins(&pin_paths(&p.server)).unwrap();
+    write_pins(&p.server, &[pin(&rotated), pin(&backup)]);
     // The file disappears while pinning is in force: every client is refused,
     // on open connections and new ones, and a restart does not reopen access.
-    write_pins(&p.server, &[pin(&rotated), pin(&backup)]);
     assert_eq!(status_code(&new, &srv).await.0, 200);
     std::fs::remove_file(&pins_path).unwrap();
     for (c, who) in all {
@@ -466,7 +469,7 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
         403
     );
 
-    // Recovery is a reinstall, effective at once without a restart.
+    // Recovery is adding the pins again, effective at once without a restart.
     write_pins(&p.server, &[pin(&rotated), pin(&backup)]);
     assert_eq!(status_code(&new, &srv).await.0, 200);
     assert_eq!(status_code(&old, &srv).await.0, 403);
