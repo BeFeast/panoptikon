@@ -104,7 +104,7 @@ async fn start(root: &Path, tls_dir: &Path) -> Server {
         Priv::InProcess(root.to_path_buf()),
         [CN.to_string()].into_iter().collect(),
     );
-    let cfg = api::tls::server_config(tls_dir).unwrap();
+    let cfg = api::tls::server_config(tls_dir, root).unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         api::tls::serve(listener, cfg, api::router(st), async {
@@ -299,7 +299,7 @@ async fn start_allowing(root: &Path, tls_dir: &Path, cns: &[&str]) -> Server {
         Priv::InProcess(root.to_path_buf()),
         cns.iter().map(|c| c.to_string()).collect(),
     );
-    let tls = api::tls::server_config(tls_dir).unwrap();
+    let tls = api::tls::server_config(tls_dir, root).unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         api::tls::serve(listener, tls, api::router(st), async {
@@ -326,7 +326,7 @@ async fn start_allowing_unchecked(root: &Path, tls_dir: &Path, cns: &[&str]) -> 
         Priv::InProcess(root.to_path_buf()),
         cns.iter().map(|c| c.to_string()).collect(),
     );
-    let tls = api::tls::server_config_unchecked(tls_dir).unwrap();
+    let tls = api::tls::server_config_unchecked(tls_dir, root).unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         api::tls::serve(listener, tls, api::router(st), async {
@@ -356,6 +356,12 @@ fn pin(dir: &Path) -> String {
     pki::pin_line(&dir.join(pki::CLIENT_CERT)).unwrap()
 }
 
+/// Pin file in the TLS dir, marker under the scratch root next to it (the
+/// layout of `make_pki` + `root`).
+fn pin_paths(tls_dir: &Path) -> api::tls::PinPaths {
+    api::tls::PinPaths::new(tls_dir, &tls_dir.parent().unwrap().join("root"))
+}
+
 /// Install pins the documented way (`pki pins-install`: validated, atomic,
 /// with the marker that keeps pinning in force).
 fn write_pins(tls_dir: &Path, lines: &[String]) {
@@ -366,7 +372,7 @@ fn write_pins(tls_dir: &Path, lines: &[String]) {
     }
     let src = tls_dir.parent().unwrap().join("new.pins");
     std::fs::write(&src, text).unwrap();
-    api::tls::install_pins(tls_dir, &src).unwrap();
+    api::tls::install_pins(&pin_paths(tls_dir), &src).unwrap();
 }
 
 /// #959: a pinned client key can be revoked alone. Planned rotation keeps
@@ -437,7 +443,7 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
     for (c, who) in all {
         assert_eq!(status_code(c, &srv).await.0, 403, "{who}");
     }
-    assert!(api::tls::server_config(&p.server).is_err());
+    assert!(api::tls::server_config(&p.server, &root).is_err());
 
     // The file disappears while pinning is in force: every client is refused,
     // on open connections and new ones, and a restart does not reopen access.
@@ -449,7 +455,7 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
     }
     let (code, _) = status_code(&client(&p.server, Some(&p.client)), &srv).await;
     assert_eq!(code, 403);
-    assert!(api::tls::server_config(&p.server).is_err());
+    assert!(api::tls::server_config(&p.server, &root).is_err());
     let restarted = start_allowing_unchecked(&root, &p.server, &[CN, BACKUP]).await;
     assert_eq!(
         status_code(&client(&p.server, Some(&rotated)), &restarted)
@@ -465,7 +471,7 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
 
     // Leaving pinning is explicit: disable, and only a restart returns to
     // CA + CN; the running server stays closed.
-    api::tls::disable_pins(&p.server).unwrap();
+    api::tls::disable_pins(&pin_paths(&p.server)).unwrap();
     assert_eq!(status_code(&new, &srv).await.0, 403);
     let fresh = start_allowing(&root, &p.server, &[CN, BACKUP]).await;
     assert_eq!(
@@ -492,7 +498,7 @@ async fn revoke_all_cuts_off_the_last_key_until_a_replacement_is_pinned() {
     let only = client(&p.server, Some(&p.client));
     assert_eq!(status_code(&only, &srv).await.0, 200);
 
-    api::tls::revoke_all_pins(&p.server).unwrap();
+    api::tls::revoke_all_pins(&pin_paths(&p.server)).unwrap();
     let (code, v) = status_code(&only, &srv).await;
     assert_eq!(code, 403, "{v}");
     assert_eq!(v["error"], "client_key_not_pinned");
@@ -514,6 +520,109 @@ async fn revoke_all_cuts_off_the_last_key_until_a_replacement_is_pinned() {
     assert_eq!(status_code(&new, &restarted).await.0, 200);
     assert_eq!(status_code(&new, &srv).await.0, 200);
     assert_eq!(status_code(&only, &srv).await.0, 403);
+}
+
+/// #959 review 6: a write refused because the key is not pinned is audited
+/// like a CN refusal, every time (only the journal line is rate-limited).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unpinned_writes_are_audited_every_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let ca = tmp.path().join("ca");
+    let other = tmp.path().join("other-key");
+    pki::issue(&ca, &other, pki::Kind::Client, CN, &[], &[], 30).unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    write_pins(&p.server, &[pin(&p.client)]);
+    let srv = start(&root, &p.server).await;
+    let unpinned = client(&p.server, Some(&other));
+    let audit = |root: &Path| -> Vec<Value> {
+        std::fs::read_to_string(root.join(store::AUDIT_REL))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|v: &Value| v["result"] == "client_key_not_pinned")
+            .collect()
+    };
+    const N: usize = 30;
+    for i in 0..N {
+        let (code, v) = json_of(
+            unpinned
+                .post(format!("{}/changes", srv.base))
+                .header("Idempotency-Key", format!("unpinned-write-{i:02}"))
+                .header("X-Panoptikon-Actor", "alice")
+                .json(&json!({"operation": "dns_restart"}))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 403, "{v}");
+        assert_eq!(v["error"], "client_key_not_pinned");
+    }
+    let records = audit(&root);
+    assert_eq!(records.len(), N, "one audit record per refused write");
+    assert_eq!(records[0]["by"], CN);
+    assert_eq!(records[0]["actor"], "alice");
+    assert_eq!(records[0]["op"], "POST /api/v1/changes");
+    // A read is refused too, but reads are not audited (as for a CN refusal).
+    let (code, _) = json_of(
+        unpinned
+            .get(format!("{}/status", srv.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 403);
+    assert_eq!(audit(&root).len(), N);
+    // The pinned key still works.
+    let (code, v) = json_of(
+        client(&p.server, Some(&p.client))
+            .get(format!("{}/status", srv.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// #959 review 6: `pki pin` fails (non-zero, nothing on stdout) on anything
+/// but a readable certificate; it never prints a hash of empty input.
+#[test]
+fn pki_pin_fails_without_a_certificate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let run = |path: &Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_panoptikon-gw"))
+            .args(["pki", "pin", "--cert"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let empty = tmp.path().join("empty.crt");
+    std::fs::write(&empty, "").unwrap();
+    let garbage = tmp.path().join("garbage.crt");
+    std::fs::write(&garbage, "not a certificate\n").unwrap();
+    for bad in [
+        tmp.path().join("missing.crt"),
+        empty,
+        garbage,
+        p.client.join("client.key"),
+        tmp.path().to_path_buf(),
+    ] {
+        let out = run(&bad);
+        assert!(!out.status.success(), "{}", bad.display());
+        assert!(out.stdout.is_empty(), "{}: {:?}", bad.display(), out.stdout);
+    }
+    let out = run(&p.client.join("client.crt"));
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        pin(&p.client)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

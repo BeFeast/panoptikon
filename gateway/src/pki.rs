@@ -34,11 +34,15 @@ pub const CLIENT_KEY: &str = "client.key";
 /// Server chain and key in one file on the gateway (`pki install-server`);
 /// preferred over the legacy `server.crt` + `server.key`.
 pub const SERVER_PEM: &str = "server.pem";
+/// The identity `pki install-server` replaced (`--restore-previous`).
+pub const SERVER_PEM_PREV: &str = "server.pem.prev";
 /// Per-client key pins next to the server certificate on the gateway.
 pub const CLIENT_PINS: &str = "clients.pins";
-/// Marker that makes pinning durable (a missing pin file then refuses
-/// every client, also after a restart).
-pub const CLIENT_PINS_REQUIRED: &str = "clients.pins.required";
+/// Marker that makes pinning durable (a missing or broken pin file then
+/// refuses every client, also after a restart). Relative to the gateway
+/// root and outside the TLS directory, so replacing or restoring that
+/// directory cannot turn enforcement off.
+pub const PINS_ENFORCED_REL: &str = "var/lib/panoptikon-gw/pins-enforced";
 /// Default client certificate lifetime. A client key is revoked through
 /// its pin, so the lifetime bounds an unpinned (legacy) or forgotten key,
 /// not the reaction to a compromise; renewal is a yearly runbook step.

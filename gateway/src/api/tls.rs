@@ -20,8 +20,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::Request;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::{Extension, Router};
+use axum::Router;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustls::server::WebPkiClientVerifier;
@@ -31,9 +30,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use super::{ApiError, Peer};
+use super::Peer;
 use crate::pki;
-use crate::store::StoreError;
 
 /// Most connections served at once (the Controller needs a handful).
 pub const MAX_CONNECTIONS: usize = 64;
@@ -113,8 +111,27 @@ struct PinState {
     logged: Option<String>,
 }
 
-/// The client pin file `clients.pins` and its marker
-/// `clients.pins.required`.
+/// Where the pins live: `clients.pins` in the API TLS directory, and the
+/// enforcement marker in the gateway's state directory
+/// (`var/lib/panoptikon-gw/pins-enforced` under the root), outside the TLS
+/// directory, so restoring or replacing that directory cannot silently turn
+/// enforcement off.
+#[derive(Debug, Clone)]
+pub struct PinPaths {
+    pub pins: PathBuf,
+    pub marker: PathBuf,
+}
+
+impl PinPaths {
+    pub fn new(tls_dir: &Path, root: &Path) -> Self {
+        PinPaths {
+            pins: tls_dir.join(pki::CLIENT_PINS),
+            marker: root.join(pki::PINS_ENFORCED_REL),
+        }
+    }
+}
+
+/// The client pin file and its enforcement marker ([`PinPaths`]).
 ///
 /// - The marker makes pinning durable: while it exists, a missing,
 ///   unreadable or malformed pin file refuses every client, also after a
@@ -178,12 +195,10 @@ fn parse_pin_bytes(
 }
 
 impl ClientPins {
-    pub fn new(path: PathBuf) -> Self {
-        let mut marker = path.clone().into_os_string();
-        marker.push(".required");
+    pub fn new(paths: PinPaths) -> Self {
         ClientPins {
-            path,
-            marker: PathBuf::from(marker),
+            path: paths.pins,
+            marker: paths.marker,
             state: Mutex::new(PinState::default()),
         }
     }
@@ -325,10 +340,25 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
-/// `pki pins-install`: validate `from`, replace `<dir>/clients.pins`
-/// atomically (rename) and make pinning durable with the marker. Refuses an
-/// empty pin set (it would lock every client out). Returns the pin count.
-pub fn install_pins(dir: &Path, from: &Path) -> Result<usize> {
+/// A key may be pinned under one CN only: revoking it by key must not leave
+/// it valid under another name.
+fn check_unique_keys(set: &BTreeSet<(String, String)>, what: &str) -> Result<()> {
+    let mut owner: std::collections::BTreeMap<&str, &str> = Default::default();
+    for (cn, pin) in set {
+        if let Some(other) = owner.insert(pin.as_str(), cn.as_str()) {
+            if other != cn {
+                bail!("{what}: key {pin} is pinned under both {other:?} and {cn:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `pki pins-install`: validate `from`, replace `clients.pins` atomically
+/// (rename) and make pinning durable with the marker. Refuses an empty pin
+/// set (it would lock every client out) and a key pinned under two CNs.
+/// Returns the pin count.
+pub fn install_pins(paths: &PinPaths, from: &Path) -> Result<usize> {
     let bytes = read_pin_file(from)
         .map_err(|e| anyhow!(e))?
         .ok_or_else(|| anyhow!("{} does not exist", from.display()))?;
@@ -339,25 +369,72 @@ pub fn install_pins(dir: &Path, from: &Path) -> Result<usize> {
             from.display()
         );
     }
-    write_pins_file(dir, &bytes)?;
+    check_unique_keys(&set, &from.display().to_string())?;
+    write_pins_file(paths, &bytes)?;
     Ok(set.len())
+}
+
+/// `pki pins-revoke --spki PIN`: remove every entry of that key from the
+/// installed `clients.pins`, under any CN, and keep the rest of the file
+/// (comments included). Returns the CNs it was removed from. Refuses an
+/// unknown key, and a pin file that does not exist or does not parse.
+pub fn revoke_pin(paths: &PinPaths, spki: &str) -> Result<Vec<String>> {
+    if !pki::is_spki_pin(spki) {
+        bail!("{spki:?} is not sha256/<base64 of 32 bytes>");
+    }
+    let bytes = read_pin_file(&paths.pins)
+        .map_err(|e| anyhow!(e))?
+        .ok_or_else(|| {
+            anyhow!(
+                "{} does not exist: pinning is not enabled (`pki pins-install` first)",
+                paths.pins.display()
+            )
+        })?;
+    parse_pin_bytes(&paths.pins, &bytes).map_err(|e| anyhow!(e))?;
+    let text = String::from_utf8(bytes)?;
+    let mut kept = String::new();
+    let mut removed = Vec::new();
+    for line in text.lines() {
+        let body = line.split('#').next().unwrap_or_default();
+        let mut f = body.split_whitespace();
+        match (f.next(), f.next()) {
+            (Some(cn), Some(pin)) if pin == spki => removed.push(cn.to_string()),
+            _ => {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+    }
+    if removed.is_empty() {
+        bail!("{spki} is not pinned in {}", paths.pins.display());
+    }
+    kept.push_str(&format!(
+        "# {spki} revoked by `panoptikon-gw pki pins-revoke` (unix time {})\n",
+        now_secs()
+    ));
+    write_pins_file(paths, kept.as_bytes())?;
+    Ok(removed)
 }
 
 /// `pki pins-revoke-all`: emergency deny-all. Installs a valid, empty pin
 /// set and the marker: every client key is refused from the next request on
 /// (open connections included) and after restarts, `serve` still starts,
 /// and a later `pins-install` restores access without a restart.
-pub fn revoke_all_pins(dir: &Path) -> Result<()> {
+pub fn revoke_all_pins(paths: &PinPaths) -> Result<()> {
     let text = format!(
         "# deny-all: every client key revoked by `panoptikon-gw pki pins-revoke-all` (unix time {}).\n# Restore access with `panoptikon-gw pki pins-install`.\n",
         now_secs()
     );
-    write_pins_file(dir, text.as_bytes())
+    write_pins_file(paths, text.as_bytes())
 }
 
-/// Replace `<dir>/clients.pins` atomically (rename), then make sure the
-/// marker exists.
-fn write_pins_file(dir: &Path, bytes: &[u8]) -> Result<()> {
+/// Replace `clients.pins` atomically (rename), then make sure the marker
+/// exists.
+fn write_pins_file(paths: &PinPaths, bytes: &[u8]) -> Result<()> {
+    let dir = paths
+        .pins
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no directory", paths.pins.display()))?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".clients.pins.")
         .tempfile_in(dir)
@@ -370,18 +447,22 @@ fn write_pins_file(dir: &Path, bytes: &[u8]) -> Result<()> {
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o644))?;
     }
-    let pins = dir.join(pki::CLIENT_PINS);
-    tmp.persist(&pins)
-        .with_context(|| format!("replacing {}", pins.display()))?;
+    tmp.persist(&paths.pins)
+        .with_context(|| format!("replacing {}", paths.pins.display()))?;
     sync_dir(dir)?;
-    let marker = dir.join(pki::CLIENT_PINS_REQUIRED);
-    if !marker.exists() {
+    if !paths.marker.exists() {
+        let state_dir = paths
+            .marker
+            .parent()
+            .ok_or_else(|| anyhow!("{} has no directory", paths.marker.display()))?;
+        std::fs::create_dir_all(state_dir)
+            .with_context(|| format!("creating {}", state_dir.display()))?;
         std::fs::write(
-            &marker,
-            "# panoptikon-gw: client key pinning is required; a missing clients.pins refuses every client.\n# Leave pinning only with `panoptikon-gw pki pins-disable` and a service restart.\n",
+            &paths.marker,
+            "# panoptikon-gw: client key pinning is enforced; a missing or broken clients.pins refuses every client.\n# Leave pinning only with `panoptikon-gw pki pins-disable` and a service restart.\n",
         )
-        .with_context(|| format!("writing {}", marker.display()))?;
-        sync_dir(dir)?;
+        .with_context(|| format!("writing {}", paths.marker.display()))?;
+        sync_dir(state_dir)?;
     }
     Ok(())
 }
@@ -431,18 +512,73 @@ fn server_identity(dir: &Path) -> Result<ServerIdentity> {
     }
 }
 
+/// Does the leaf certificate's SAN cover `name` (an IP address or a DNS
+/// name; `*.example` covers one label)?
+fn san_covers(leaf: &CertificateDer<'_>, name: &str) -> Result<bool> {
+    use x509_parser::extensions::GeneralName;
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|e| anyhow!("parsing the server certificate: {e}"))?;
+    let Some(san) = cert
+        .subject_alternative_name()
+        .map_err(|e| anyhow!("reading the SAN: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let want_ip: Option<std::net::IpAddr> = name.parse().ok();
+    let want = name.trim_end_matches('.').to_ascii_lowercase();
+    for g in &san.value.general_names {
+        match (g, want_ip) {
+            (GeneralName::IPAddress(b), Some(ip)) => {
+                let got = match b.len() {
+                    4 => <[u8; 4]>::try_from(*b).ok().map(std::net::IpAddr::from),
+                    16 => <[u8; 16]>::try_from(*b).ok().map(std::net::IpAddr::from),
+                    _ => None,
+                };
+                if got == Some(ip) {
+                    return Ok(true);
+                }
+            }
+            (GeneralName::DNSName(d), None) => {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                if d == want {
+                    return Ok(true);
+                }
+                if let Some(suffix) = d.strip_prefix("*.") {
+                    if want
+                        .split_once('.')
+                        .is_some_and(|(label, rest)| !label.is_empty() && rest == suffix)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// `pki install-server`: install `<from>/server.crt` and `<from>/server.key`
 /// as one file, `<tls_dir>/server.pem` (chain, then key).
 ///
-/// Each source is read once; the pair is checked on exactly those bytes,
-/// which are then written to a temporary file in `tls_dir` (mode `0640`,
-/// group `key_gid` set before any byte is written) and switched in with a
-/// single rename. A crash at any point leaves either the previous identity
-/// or the new one, never a mixed pair; `server_identity` prefers
-/// `server.pem` over the legacy `server.crt` + `server.key`, which are
-/// removed afterwards. The API user must be able to read the file: a
-/// root-only key makes the service restart-loop.
-pub fn install_server(tls_dir: &Path, from: &Path, key_gid: Option<u32>) -> Result<()> {
+/// - Each source is read once; the pair is checked on exactly those bytes,
+///   rebuilt from the parsed chain and key, loaded back with the API's own
+///   loader and written with a single rename (mode `0640`, group `key_gid`
+///   set before any byte is written). A crash leaves the old or the new
+///   identity, never a mix.
+/// - `expected_names` (the gateway's API address or name) must all be
+///   covered by the certificate's SAN. When none is given, the returned
+///   warnings say that the SAN was not checked.
+/// - The identity it replaces is kept as `server.pem.prev` for
+///   [`restore_previous_server`]. The legacy `server.crt` + `server.key` are
+///   left in place, so the previous binary (which reads only those) still
+///   starts after a rollback.
+pub fn install_server(
+    tls_dir: &Path,
+    from: &Path,
+    key_gid: Option<u32>,
+    expected_names: &[String],
+) -> Result<Vec<String>> {
     let cert_path = from.join(pki::SERVER_CERT);
     let key_path = from.join(pki::SERVER_KEY);
     let cert_pem =
@@ -450,6 +586,21 @@ pub fn install_server(tls_dir: &Path, from: &Path, key_gid: Option<u32>) -> Resu
     let key_pem =
         std::fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
     let (chain, key) = identity_from_pem(&cert_pem, &key_pem, &from.display().to_string())?;
+    let mut warnings = Vec::new();
+    if expected_names.is_empty() {
+        warnings.push(format!(
+            "the gateway API name is not configured: the SAN of {} was NOT checked",
+            cert_path.display()
+        ));
+    }
+    for name in expected_names {
+        if !san_covers(&chain[0], name)? {
+            bail!(
+                "{} does not cover {name:?} in its subject alternative names",
+                cert_path.display()
+            );
+        }
+    }
     // Rebuild the file from the parsed chain and the verified key only: any
     // other block in the inputs (an old key left in server.crt) is dropped,
     // so the loader cannot pick a different key than the one checked.
@@ -459,15 +610,57 @@ pub fn install_server(tls_dir: &Path, from: &Path, key_gid: Option<u32>) -> Resu
     if loaded_chain != chain || loaded_key.secret_der() != key.secret_der() {
         bail!("assembled server.pem does not load back as the checked pair");
     }
-    stage_and_switch(tls_dir, &combined, key_gid, |_| Ok(()))?;
-    for legacy in [pki::SERVER_CERT, pki::SERVER_KEY] {
-        match std::fs::remove_file(tls_dir.join(legacy)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing the legacy {legacy}")),
+    let current = tls_dir.join(pki::SERVER_PEM);
+    match std::fs::read(&current) {
+        Ok(old) => stage_and_switch(tls_dir, pki::SERVER_PEM_PREV, &old, key_gid, |_| Ok(()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // First switch from the legacy pair: "previous" is that pair.
+            match std::fs::remove_file(tls_dir.join(pki::SERVER_PEM_PREV)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("removing a stale server.pem.prev"),
+            }
         }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", current.display())),
     }
-    sync_dir(tls_dir)
+    stage_and_switch(tls_dir, pki::SERVER_PEM, &combined, key_gid, |_| Ok(()))?;
+    Ok(warnings)
+}
+
+/// `pki install-server --restore-previous`: go back to the identity the last
+/// install replaced. With `server.pem.prev` it is renamed over `server.pem`
+/// (after a load check); without it, the first install replaced the legacy
+/// pair, so `server.pem` is removed and `server.crt` + `server.key` (checked
+/// to load) serve again. Restart the API afterwards.
+pub fn restore_previous_server(tls_dir: &Path) -> Result<String> {
+    let prev = tls_dir.join(pki::SERVER_PEM_PREV);
+    let current = tls_dir.join(pki::SERVER_PEM);
+    match std::fs::read(&prev) {
+        Ok(pem) => {
+            identity_from_pem(&pem, &pem, &prev.display().to_string())?;
+            std::fs::rename(&prev, &current).context("restoring server.pem.prev")?;
+            sync_dir(tls_dir)?;
+            Ok("server.pem restored from server.pem.prev".into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !current.exists() {
+                bail!("nothing to restore: no server.pem.prev and no server.pem");
+            }
+            let (crt, key) = (
+                tls_dir.join(pki::SERVER_CERT),
+                tls_dir.join(pki::SERVER_KEY),
+            );
+            let cert_pem = std::fs::read(&crt)
+                .with_context(|| format!("no server.pem.prev, and reading {}", crt.display()))?;
+            let key_pem = std::fs::read(&key)
+                .with_context(|| format!("no server.pem.prev, and reading {}", key.display()))?;
+            identity_from_pem(&cert_pem, &key_pem, "legacy server.crt + server.key")?;
+            std::fs::remove_file(&current).context("removing server.pem")?;
+            sync_dir(tls_dir)?;
+            Ok("server.pem removed: the legacy server.crt + server.key serve again".into())
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", prev.display())),
+    }
 }
 
 fn pem_block(out: &mut String, label: &str, der: &[u8]) {
@@ -498,11 +691,12 @@ fn assemble_identity(chain: &[CertificateDer<'_>], key: &PrivateKeyDer<'_>) -> R
     Ok(out.into_bytes())
 }
 
-/// Write `bytes` to a temporary file in `tls_dir` and rename it to
-/// `server.pem`. `before_switch` runs between the two (tests use it to fail
-/// there, standing in for a crash).
+/// Write `bytes` to a temporary file in `tls_dir` and rename it to `name`.
+/// `before_switch` runs between the two (tests use it to fail there,
+/// standing in for a crash).
 fn stage_and_switch(
     tls_dir: &Path,
+    name: &str,
     bytes: &[u8],
     gid: Option<u32>,
     before_switch: impl FnOnce(&Path) -> Result<()>,
@@ -515,29 +709,34 @@ fn stage_and_switch(
         .with_context(|| format!("creating a temporary file in {}", tls_dir.display()))?;
     if let Some(gid) = gid {
         std::os::unix::fs::fchown(tmp.as_file(), None, Some(gid))
-            .with_context(|| format!("setting group {gid} on the new server.pem"))?;
+            .with_context(|| format!("setting group {gid} on the new {name}"))?;
     }
     tmp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o640))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     before_switch(tmp.path())?;
-    tmp.persist(tls_dir.join(pki::SERVER_PEM))
-        .context("replacing server.pem")?;
+    tmp.persist(tls_dir.join(name))
+        .with_context(|| format!("replacing {name}"))?;
     sync_dir(tls_dir)
 }
 
 /// `pki pins-disable`: remove the marker and the pin file. The running
 /// server keeps refusing every client until it is restarted.
-pub fn disable_pins(dir: &Path) -> Result<()> {
-    for name in [pki::CLIENT_PINS_REQUIRED, pki::CLIENT_PINS] {
-        match std::fs::remove_file(dir.join(name)) {
+pub fn disable_pins(paths: &PinPaths) -> Result<()> {
+    for path in [&paths.marker, &paths.pins] {
+        match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing {name}")),
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+        if let Some(dir) = path.parent() {
+            if dir.exists() {
+                sync_dir(dir)?;
+            }
         }
     }
-    sync_dir(dir)
+    Ok(())
 }
 
 /// Rate limit for "refused … not pinned" journal lines.
@@ -656,10 +855,10 @@ pub struct Tls {
 
 /// Server config from `<dir>/ca.crt`, the server identity (`server.pem`, or
 /// the legacy `server.crt` + `server.key`) and the optional
-/// `<dir>/clients.pins`. `ca.crt` may hold several CAs (overlap
-/// during CA rotation).
-pub fn server_config(dir: &Path) -> Result<Tls> {
-    let tls = server_config_unchecked(dir)?;
+/// `<dir>/clients.pins` with its marker under `root` ([`PinPaths`]).
+/// `ca.crt` may hold several CAs (overlap during CA rotation).
+pub fn server_config(dir: &Path, root: &Path) -> Result<Tls> {
+    let tls = server_config_unchecked(dir, root)?;
     tls.pins.check()?;
     Ok(tls)
 }
@@ -667,10 +866,10 @@ pub fn server_config(dir: &Path) -> Result<Tls> {
 /// [`server_config`] without the startup check of the pin file (tests: the
 /// request path must fail closed on its own).
 #[doc(hidden)]
-pub fn server_config_unchecked(dir: &Path) -> Result<Tls> {
+pub fn server_config_unchecked(dir: &Path, root: &Path) -> Result<Tls> {
     Ok(Tls {
         config: rustls_config(dir)?,
-        pins: Arc::new(ClientPins::new(dir.join(pki::CLIENT_PINS))),
+        pins: Arc::new(ClientPins::new(PinPaths::new(dir, root))),
     })
 }
 
@@ -736,31 +935,29 @@ pub async fn serve(
             let leaf = tls.get_ref().1.peer_certificates().and_then(|c| c.first());
             let cn = leaf.and_then(|c| pki::common_name(c.as_ref()));
             let pin = leaf.and_then(|c| pki::spki_pin(c.as_ref()));
-            let check = {
-                let cn = cn.clone();
-                move |req: Request, next: Next| {
-                    let ok = pins.allows(cn.as_deref(), pin.as_deref());
-                    if !ok {
-                        if let Some(line) = refusals.note(
-                            cn.as_deref().unwrap_or_default(),
-                            pin.as_deref().unwrap_or("(unreadable)"),
-                            std::time::Instant::now(),
-                        ) {
-                            eprintln!("panoptikon-gw serve: {line}");
-                        }
-                    }
-                    async move {
-                        if ok {
-                            next.run(req).await
-                        } else {
-                            key_not_pinned()
-                        }
+            // The pin verdict is taken per request (the file may change while
+            // the connection stays open) and handed to the router in `Peer`;
+            // the router refuses unpinned keys inside its audit layer, so a
+            // refused write is audited like any other refusal. Only the
+            // journal line is rate-limited here.
+            let check = move |mut req: Request, next: Next| {
+                let key_pinned = pins.allows(cn.as_deref(), pin.as_deref());
+                if !key_pinned {
+                    if let Some(line) = refusals.note(
+                        cn.as_deref().unwrap_or_default(),
+                        pin.as_deref().unwrap_or("(unreadable)"),
+                        std::time::Instant::now(),
+                    ) {
+                        eprintln!("panoptikon-gw serve: {line}");
                     }
                 }
+                req.extensions_mut().insert(Peer {
+                    cn: cn.clone(),
+                    key_pinned,
+                });
+                next.run(req)
             };
-            let app = app
-                .layer(Extension(Peer { cn }))
-                .layer(axum::middleware::from_fn(check));
+            let app = app.layer(axum::middleware::from_fn(check));
             let svc = TowerToHyperService::new(app);
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -769,15 +966,6 @@ pub async fn serve(
             let _ = conn.await;
         });
     }
-}
-
-fn key_not_pinned() -> Response {
-    ApiError(StoreError::new(
-        403,
-        "client_key_not_pinned",
-        "client certificate key is not pinned for its CN",
-    ))
-    .into_response()
 }
 
 #[cfg(test)]
@@ -805,8 +993,13 @@ mod tests {
         }
     }
 
+    /// Test layout: the pin file in `dir`, the marker under `dir/state-root`.
+    fn paths_in(dir: &Path) -> PinPaths {
+        PinPaths::new(dir, &dir.join("state-root"))
+    }
+
     fn pins_in(dir: &Path) -> ClientPins {
-        ClientPins::new(dir.join(pki::CLIENT_PINS))
+        ClientPins::new(paths_in(dir))
     }
 
     #[test]
@@ -850,13 +1043,19 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let src = tmp.path().join("new.pins");
         std::fs::write(&src, "# nothing\n").unwrap();
-        assert!(install_pins(&dir, &src).is_err(), "empty pin set refused");
+        assert!(
+            install_pins(&paths_in(&dir), &src).is_err(),
+            "empty pin set refused"
+        );
         std::fs::write(&src, "controller nonsense\n").unwrap();
-        assert!(install_pins(&dir, &src).is_err(), "invalid pins refused");
+        assert!(
+            install_pins(&paths_in(&dir), &src).is_err(),
+            "invalid pins refused"
+        );
         assert!(!dir.join(pki::CLIENT_PINS).exists());
         std::fs::write(&src, format!("controller {PIN_A}\n")).unwrap();
-        assert_eq!(install_pins(&dir, &src).unwrap(), 1);
-        assert!(dir.join(pki::CLIENT_PINS_REQUIRED).exists());
+        assert_eq!(install_pins(&paths_in(&dir), &src).unwrap(), 1);
+        assert!(paths_in(&dir).marker.exists());
         let pins = pins_in(&dir);
         assert!(pins.check().is_ok());
         assert!(pins.allows(Some("controller"), Some(PIN_A)));
@@ -871,12 +1070,12 @@ mod tests {
         assert!(restarted.check().is_err());
 
         // Reinstall restores service without a restart.
-        assert_eq!(install_pins(&dir, &src).unwrap(), 1);
+        assert_eq!(install_pins(&paths_in(&dir), &src).unwrap(), 1);
         assert!(restarted.allows(Some("controller"), Some(PIN_A)));
 
         // Leaving pinning: disable, and the running process stays closed;
         // only a restart returns to CA + CN.
-        disable_pins(&dir).unwrap();
+        disable_pins(&paths_in(&dir)).unwrap();
         assert!(!restarted.allows(Some("controller"), Some(PIN_A)));
         let fresh = pins_in(&dir);
         assert!(fresh.check().is_ok());
@@ -890,12 +1089,12 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let src = tmp.path().join("new.pins");
         std::fs::write(&src, format!("controller {PIN_A}\n")).unwrap();
-        install_pins(&dir, &src).unwrap();
+        install_pins(&paths_in(&dir), &src).unwrap();
         let pins = pins_in(&dir);
         assert!(pins.allows(Some("controller"), Some(PIN_A)));
         // The last key goes: refused at once, startup still succeeds.
-        revoke_all_pins(&dir).unwrap();
-        assert!(dir.join(pki::CLIENT_PINS_REQUIRED).exists());
+        revoke_all_pins(&paths_in(&dir)).unwrap();
+        assert!(paths_in(&dir).marker.exists());
         assert!(!pins.allows(Some("controller"), Some(PIN_A)));
         let restarted = pins_in(&dir);
         assert!(restarted.check().is_ok(), "deny-all must not block startup");
@@ -904,11 +1103,11 @@ mod tests {
         // Also from a never-pinned state.
         let fresh = tmp.path().join("fresh");
         std::fs::create_dir(&fresh).unwrap();
-        revoke_all_pins(&fresh).unwrap();
+        revoke_all_pins(&paths_in(&fresh)).unwrap();
         assert!(!pins_in(&fresh).allows(Some("controller"), Some(PIN_A)));
         // A replacement pin restores access without a restart.
         std::fs::write(&src, format!("controller {PIN_B}\n")).unwrap();
-        install_pins(&dir, &src).unwrap();
+        install_pins(&paths_in(&dir), &src).unwrap();
         assert!(restarted.allows(Some("controller"), Some(PIN_B)));
         assert!(!restarted.allows(Some("controller"), Some(PIN_A)));
     }
@@ -1061,12 +1260,13 @@ mod tests {
         assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
 
         let gid = unsafe { libc::getgid() };
-        install_server(&tls, &b, Some(gid)).unwrap();
+        install_server(&tls, &b, Some(gid), &["127.0.0.1".into()]).unwrap();
         let pem = tls.join(pki::SERVER_PEM);
         assert_eq!(mode(&pem), 0o640);
         assert_eq!(std::fs::metadata(&pem).unwrap().gid(), gid);
-        assert!(!tls.join(pki::SERVER_KEY).exists(), "legacy key removed");
-        assert!(!tls.join(pki::SERVER_CERT).exists(), "legacy cert removed");
+        // The legacy pair stays, so the previous binary still starts.
+        assert!(tls.join(pki::SERVER_KEY).exists(), "legacy key kept");
+        assert!(tls.join(pki::SERVER_CERT).exists(), "legacy cert kept");
         // Startup loads chain and key from the same file and generation.
         assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
         rustls_config_for_test(&tls, &a);
@@ -1077,7 +1277,7 @@ mod tests {
         std::fs::copy(a.join(pki::SERVER_CERT), mixed.join(pki::SERVER_CERT)).unwrap();
         std::fs::copy(b.join(pki::SERVER_KEY), mixed.join(pki::SERVER_KEY)).unwrap();
         let before = std::fs::read(&pem).unwrap();
-        assert!(install_server(&tls, &mixed, Some(gid)).is_err());
+        assert!(install_server(&tls, &mixed, Some(gid), &["127.0.0.1".into()]).is_err());
         assert_eq!(std::fs::read(&pem).unwrap(), before);
     }
 
@@ -1103,7 +1303,7 @@ mod tests {
         crt.extend(std::fs::read(b.join(pki::SERVER_CERT)).unwrap());
         std::fs::write(mixed.join(pki::SERVER_CERT), crt).unwrap();
         std::fs::copy(b.join(pki::SERVER_KEY), mixed.join(pki::SERVER_KEY)).unwrap();
-        install_server(&tls, &mixed, None).unwrap();
+        install_server(&tls, &mixed, None, &["127.0.0.1".into()]).unwrap();
         // The installed file holds b's chain and b's key, nothing else, and
         // the API loader accepts it.
         let (chain, key) = server_identity(&tls).unwrap();
@@ -1122,14 +1322,14 @@ mod tests {
         let b = server_pair(tmp.path(), "b");
         let tls = tmp.path().join("api");
         std::fs::create_dir(&tls).unwrap();
-        install_server(&tls, &a, None).unwrap();
+        install_server(&tls, &a, None, &["127.0.0.1".into()]).unwrap();
         let installed = std::fs::read(tls.join(pki::SERVER_PEM)).unwrap();
 
         // Fail after the new file is fully written, before the switch (the
         // only step between the old and the new identity).
         let mut combined = std::fs::read(b.join(pki::SERVER_CERT)).unwrap();
         combined.extend(std::fs::read(b.join(pki::SERVER_KEY)).unwrap());
-        let err = stage_and_switch(&tls, &combined, None, |staged| {
+        let err = stage_and_switch(&tls, pki::SERVER_PEM, &combined, None, |staged| {
             assert!(staged.exists());
             Err(anyhow!("simulated crash"))
         });
@@ -1151,6 +1351,128 @@ mod tests {
         std::fs::remove_file(tls.join(pki::SERVER_PEM)).unwrap();
         std::fs::copy(a.join(pki::SERVER_KEY), tls.join(pki::SERVER_KEY)).unwrap();
         assert!(server_identity(&tls).is_err());
+    }
+
+    #[test]
+    fn enforcement_marker_lives_outside_the_tls_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tls = tmp.path().join("api");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&tls).unwrap();
+        let paths = PinPaths::new(&tls, &root);
+        assert_eq!(
+            paths.marker,
+            root.join("var/lib/panoptikon-gw/pins-enforced")
+        );
+        let src = tmp.path().join("new.pins");
+        std::fs::write(&src, format!("controller {PIN_A}\n")).unwrap();
+        install_pins(&paths, &src).unwrap();
+        assert!(paths.marker.exists());
+        assert!(!tls.join("clients.pins.required").exists());
+        // Restoring an old TLS directory without any pin file does not turn
+        // enforcement off: the marker is elsewhere, so startup and requests
+        // fail closed.
+        std::fs::remove_dir_all(&tls).unwrap();
+        std::fs::create_dir(&tls).unwrap();
+        let restarted = ClientPins::new(paths.clone());
+        assert!(restarted.check().is_err());
+        assert!(!restarted.allows(Some("controller"), Some(PIN_A)));
+        // A corrupt file under the marker also fails closed.
+        std::fs::write(&paths.pins, "garbage\n").unwrap();
+        assert!(ClientPins::new(paths.clone()).check().is_err());
+        assert!(!restarted.allows(Some("controller"), Some(PIN_A)));
+    }
+
+    #[test]
+    fn revoke_by_key_removes_it_under_every_cn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("api");
+        std::fs::create_dir(&dir).unwrap();
+        let src = tmp.path().join("new.pins");
+        // The same key under two CNs is refused at install.
+        std::fs::write(&src, format!("controller {PIN_A}\nbackup {PIN_A}\n")).unwrap();
+        let err = install_pins(&paths_in(&dir), &src).unwrap_err();
+        assert!(err.to_string().contains("pinned under both"), "{err}");
+        // A file written by hand may still list it twice: revoke removes all.
+        std::fs::write(
+            &src,
+            format!("# master\ncontroller {PIN_A}\ncontroller {PIN_B}  # new\n"),
+        )
+        .unwrap();
+        install_pins(&paths_in(&dir), &src).unwrap();
+        std::fs::write(
+            dir.join(pki::CLIENT_PINS),
+            format!("controller {PIN_A}\nbackup {PIN_A}\ncontroller {PIN_B}\n"),
+        )
+        .unwrap();
+        let pins = pins_in(&dir);
+        assert!(pins.allows(Some("backup"), Some(PIN_A)));
+        let removed = revoke_pin(&paths_in(&dir), PIN_A).unwrap();
+        assert_eq!(
+            removed,
+            vec!["controller".to_string(), "backup".to_string()]
+        );
+        assert!(!pins.allows(Some("controller"), Some(PIN_A)));
+        assert!(!pins.allows(Some("backup"), Some(PIN_A)));
+        assert!(pins.allows(Some("controller"), Some(PIN_B)));
+        assert!(pins_in(&dir).check().is_ok());
+        // Unknown key, bad syntax, or no pin file: refused, file unchanged.
+        let before = std::fs::read(dir.join(pki::CLIENT_PINS)).unwrap();
+        assert!(revoke_pin(&paths_in(&dir), PIN_A).is_err());
+        assert!(revoke_pin(&paths_in(&dir), "sha256/short").is_err());
+        assert_eq!(std::fs::read(dir.join(pki::CLIENT_PINS)).unwrap(), before);
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(revoke_pin(&paths_in(&empty), PIN_A).is_err());
+        // Revoking the last key leaves a valid deny-all file.
+        revoke_pin(&paths_in(&dir), PIN_B).unwrap();
+        assert!(pins_in(&dir).check().is_ok());
+        assert!(!pins.allows(Some("controller"), Some(PIN_B)));
+    }
+
+    #[test]
+    fn install_server_checks_the_san_and_restores_the_previous_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = server_pair(tmp.path(), "a");
+        let b = server_pair(tmp.path(), "b");
+        let tls = tmp.path().join("api");
+        std::fs::create_dir(&tls).unwrap();
+        // Legacy pair of `a`, as deployed before #959.
+        std::fs::copy(a.join(pki::SERVER_CERT), tls.join(pki::SERVER_CERT)).unwrap();
+        std::fs::copy(a.join(pki::SERVER_KEY), tls.join(pki::SERVER_KEY)).unwrap();
+
+        // The SAN must cover the configured name; refused installs change nothing.
+        let err = install_server(&tls, &b, None, &["192.0.2.1".into()]).unwrap_err();
+        assert!(err.to_string().contains("192.0.2.1"), "{err}");
+        assert!(install_server(&tls, &b, None, &["gw.example.test".into()]).is_err());
+        assert!(!tls.join(pki::SERVER_PEM).exists());
+        // No configured name: installed, with a loud warning.
+        let warnings = install_server(&tls, &b, None, &[]).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("NOT checked"), "{warnings:?}");
+        assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
+        assert!(
+            !tls.join(pki::SERVER_PEM_PREV).exists(),
+            "previous = legacy pair"
+        );
+
+        // Second install: the replaced server.pem becomes server.pem.prev.
+        install_server(&tls, &a, None, &["127.0.0.1".into()]).unwrap();
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+        assert!(tls.join(pki::SERVER_PEM_PREV).exists());
+        // Restore: back to b.
+        restore_previous_server(&tls).unwrap();
+        assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
+        assert!(!tls.join(pki::SERVER_PEM_PREV).exists());
+        rustls_config_for_test(&tls, &b);
+        // Restore again: server.pem goes, the legacy pair (a) serves.
+        restore_previous_server(&tls).unwrap();
+        assert!(!tls.join(pki::SERVER_PEM).exists());
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+        assert!(
+            restore_previous_server(&tls).is_err(),
+            "nothing left to restore"
+        );
     }
 
     #[test]

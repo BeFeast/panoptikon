@@ -208,15 +208,15 @@ address and depends on nftables. Its unprivileged process sends privileged work
 to a group-restricted systemd socket.
 
 Client keys can be pinned per CN in `clients.pins` next to the server
-certificate (`panoptikon-gw pki pin --cert client.crt` prints a line;
-`pki pins-install` installs the list and the `clients.pins.required` marker;
-`pki pins-revoke-all` is the emergency deny-all).
-Once pinning is in force, only pinned keys are accepted, removing a line
-revokes that key on its next request without a restart, and a missing or
-broken pin file refuses every client (leaving pinning takes `pki pins-disable`
-and a restart). Enrollment, renewal, emergency
-revocation, local recovery and CA rotation are in the
-[mTLS runbook](../docs/gateway-mtls-runbook.md).
+certificate. Pinning is off until enabled with `pki pins-install`, which also
+writes the enforcement marker `/var/lib/panoptikon-gw/pins-enforced`. Once it
+is enforced, only pinned keys are accepted, `pki pins-revoke --spki` revokes one
+key on its next request without a restart, and a missing or broken pin file
+refuses every client. `pki pins-revoke-all` is the emergency deny-all, and
+leaving pinning takes `pki pins-disable` plus a restart. Refused writes are
+audited. `pki install-server` installs the server identity as `server.pem`
+(previous one kept for `--restore-previous`). Commands are listed in the
+[client key pins runbook](../docs/gateway-mtls-runbook.md).
 
 - Discover supported version and operations with `GET /capabilities`.
   Configuration and commands enter through `POST /changes`. All writes carry
