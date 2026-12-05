@@ -1656,13 +1656,14 @@ components:
     PortForward:
       type: object
       additionalProperties: false
-      required: [protocol, external_port, target, target_port]
+      required: [protocol, external_port, target, target_port, filter]
       properties:
         protocol: { type: string, enum: [tcp, udp, tcp/udp] }
         external_port: { type: integer, minimum: 1, maximum: 65535 }
         target: { type: string, format: ipv4 }
         target_port: { type: integer, minimum: 1, maximum: 65535 }
         description: { type: [string, 'null'] }
+        filter: { type: string, enum: [pass, associated_rule] }
     Ddns:
       type: object
       additionalProperties: false

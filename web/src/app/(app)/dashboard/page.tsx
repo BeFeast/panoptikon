@@ -349,10 +349,11 @@ export default function DashboardPage() {
           {modules.flatMap((entry) => {
             switch (entry.dashboardTile) {
               case "gateway": {
-                const available = moduleAvailability(entry, moduleConfiguration) === "available";
+                const destination = modules.find((candidate) => candidate.backend === "gateway"
+                  && moduleAvailability(candidate, moduleConfiguration) === "available");
                 const status = moduleError
                   ? "Status unavailable"
-                  : available ? "Available" : "Gateway not configured";
+                  : destination ? "Available" : "Gateway not configured";
                 const tile = (
                   <KPI
                     label={entry.title}
@@ -361,8 +362,8 @@ export default function DashboardPage() {
                       : <Skeleton className="h-4 w-24" />}
                   />
                 );
-                return available
-                  ? <Link key={entry.id} href={entry.route}>{tile}</Link>
+                return destination
+                  ? <Link key={entry.id} href={destination.route}>{tile}</Link>
                   : <div key={entry.id}>{tile}</div>;
               }
               case "devices":
