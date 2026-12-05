@@ -69,9 +69,14 @@ export function GatewayApplyDialog({
   const recheck = useCallback(async (p: GatewayPlan, known: string[]) => {
     if (!p.leaseReview) return null;
     const token = ++readToken.current;
-    const { addresses, mac } = p.leaseReview;
+    const { addresses, mac, reservedFor = [] } = p.leaseReview;
     const leases = await readGwLeasesForReview();
-    const next = { plan: p, warnings: leases ? leaseConflictWarnings(leases, addresses, mac) : known, unreadable: !leases };
+    // Reservation conflicts come from the planned state and do not change with the leases.
+    const next = {
+      plan: p,
+      warnings: leases ? [...reservedFor, ...leaseConflictWarnings(leases, addresses, mac)] : known,
+      unreadable: !leases,
+    };
     if (token === readToken.current) setLeaseReview(next);
     return next;
   }, []);
@@ -171,7 +176,7 @@ export function GatewayApplyDialog({
             )}
             {warnings.length > 0 && (
               <div role="alert" data-testid="gateway-lease-warning">
-                <p className="font-semibold">Warning: DHCP lease conflict</p>
+                <p className="font-semibold">Warning: DHCP lease or reservation conflict</p>
                 <ul className="list-disc pl-5">
                   {warnings.map((warning) => <li key={warning}>{warning}</li>)}
                 </ul>

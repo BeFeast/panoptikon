@@ -103,6 +103,8 @@ export interface GatewayLeaseReview {
   addresses: string[];
   mac: string | null;
   warnings: string[];
+  /** Conflicts with DHCP reservations of the planned desired state; they stay while leases are re-read. */
+  reservedFor?: string[];
   /** The lease list could not be read, so conflicts are unknown. A UI warning only, never a block. */
   leasesUnreadable?: boolean;
 }

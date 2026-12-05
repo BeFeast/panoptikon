@@ -119,6 +119,8 @@ export interface NetworkRequest {
 export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPlan> {
   const fields: GatewayPlan["meta"]["fields"] = [];
   let fqdn = "";
+  // A DNS address reserved for another MAC in the desired state (that client may be offline, so no lease shows it).
+  const reservedFor: string[] = [];
   const plan = await planGatewayChange(
     { title: "", summary: "", target: req.deviceName, fields, keys: [req.key] },
     (state) => {
@@ -156,6 +158,12 @@ export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPla
         fqdn = fqdnOf(entry);
         if (state.dns.host_overrides.some((h) => fqdnOf(h) === fqdn)) throw new Error(`${fqdn} already exists.`);
         state.dns.host_overrides.push(entry);
+        const owner = normMac(req.dns.mac);
+        for (const r of state.dhcp?.reservations ?? []) {
+          if (r.ip === req.dns.ip && normMac(r.mac) !== owner) {
+            reservedFor.push(`${r.ip} is reserved for MAC ${normMac(r.mac) ?? r.mac}${r.hostname ? ` (${r.hostname})` : ""}.`);
+          }
+        }
         fields.push({ host: req.deviceName, field: "DNS host override", before: null, after: `${fqdn} A ${req.dns.ip}` });
       }
     },
@@ -166,6 +174,6 @@ export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPla
   const addresses = [...new Set([req.reserve?.ip, req.dns?.ip].filter((ip): ip is string => !!ip))];
   const mac = normMac(req.reserve?.mac ?? req.dns?.mac);
   const leases = await readGwLeasesForReview();
-  const warnings = leases ? leaseConflictWarnings(leases, addresses, mac) : [];
-  return { ...plan, leaseReview: { addresses, mac, warnings, leasesUnreadable: !leases } };
+  const warnings = [...reservedFor, ...(leases ? leaseConflictWarnings(leases, addresses, mac) : [])];
+  return { ...plan, leaseReview: { addresses, mac, warnings, reservedFor, leasesUnreadable: !leases } };
 }

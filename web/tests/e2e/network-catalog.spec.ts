@@ -373,6 +373,34 @@ test.describe("Network catalog", () => {
     await expect(page.getByTestId("change-banner")).toHaveAttribute("data-state", "pending", { timeout: 15000 });
   });
 
+  test("a typed DNS address reserved for another MAC warns even without a lease", async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    await isolate(page, dev);
+    // No active leases at all: the printer is offline, only its reservation holds the address.
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) => r.fulfill({ json: { leases: [] } }));
+    await patchDeviceList(page, dev.id, seenAt(dev, "2000-01-01T00:00:00Z"));
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    const address = page.getByLabel("DNS address");
+    await expect(address).toBeVisible({ timeout: 15000 });
+    await address.fill(PRINTER.ip);
+    await page.getByTestId("add-dns").click();
+
+    const diff = page.getByTestId("gateway-apply-dialog");
+    const warning = diff.getByTestId("gateway-lease-warning");
+    await expect(warning).toContainText(`${PRINTER.ip} is reserved for MAC ${PRINTER.mac} (${PRINTER.reserved})`);
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await apply.click();
+    // The open-time and Apply-time lease reads are clean; the reservation conflict stays.
+    await expect(warning).toContainText(PRINTER.mac);
+    expect(gw.submits).toHaveLength(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-dns-reserved-address.png" });
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
+    await apply.click();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+  });
+
   test("a stale scanner IP gives way to the current lease holder without a conflict", async ({ page }) => {
     const dev = await createDevice(page);
     const holder = randomDocMac();
@@ -663,6 +691,18 @@ test.describe("Network catalog", () => {
     await expect(page.getByText("Saved to the Controller").first()).toBeVisible();
     await page.reload();
     await expect(page.locator("#dev-tags")).toHaveValue("server, iot", { timeout: 15000 });
+
+    // Saving only tags leaves out the owner, so another client's owner change survives.
+    await expect(page.locator("#dev-owner")).toHaveValue("Tag Owner");
+    expect((await page.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "Other Owner" } })).ok()).toBeTruthy();
+    writes.length = 0;
+    await page.locator("#dev-tags").fill("server, iot, media");
+    await page.getByTestId("save-owner-tags").click();
+    await expect(page.getByText("Saved to the Controller").first()).toBeVisible();
+    expect(writes.map((w) => w.body)).toEqual([{ tags_add: ["media"], tags_order: ["server", "iot", "media"] }]);
+    await page.reload();
+    await expect(page.locator("#dev-owner")).toHaveValue("Other Owner", { timeout: 15000 });
+    await expect(page.locator("#dev-tags")).toHaveValue("server, iot, media");
 
     // The read-only role is refused by the global write guard.
     const username = `ro-tags-${Date.now() % 100000}`;

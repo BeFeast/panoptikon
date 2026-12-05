@@ -218,7 +218,9 @@ function OverviewTab({
     try {
       // One PATCH, one server transaction. Tags go as a diff against what the
       // form started from, so a tag added elsewhere meanwhile (bulk Add tag) is kept.
-      const newId = await saveCatalogFields(d, { owner, tagDiff: tagDiff(d.tags, splitTags(tags)) });
+      // Only fields the operator changed go out, so a concurrent edit of the others is kept.
+      const ownerChanged = owner.trim() !== (d.owner ?? "");
+      const newId = await saveCatalogFields(d, { ...(ownerChanged ? { owner } : {}), tagDiff: tagDiff(d.tags, splitTags(tags)) });
       toast.success("Saved to the Controller");
       await onSaved();
       onFollow(newId);
