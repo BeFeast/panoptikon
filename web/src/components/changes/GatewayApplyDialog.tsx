@@ -57,20 +57,24 @@ export function GatewayApplyDialog({
   // review, so a slow open-time read cannot overwrite the Apply-time result.
   const readToken = useRef(0);
 
-  /** Re-read the leases for this plan; null when the plan has no lease review. */
-  const recheck = useCallback(async (p: GatewayPlan) => {
+  /**
+   * Re-read the leases for this plan; null when the plan has no lease review.
+   * A failed read is never "no conflict": the last known warnings (`known`)
+   * stay and still need "Apply anyway".
+   */
+  const recheck = useCallback(async (p: GatewayPlan, known: string[]) => {
     if (!p.leaseReview) return null;
     const token = ++readToken.current;
     const { addresses, mac } = p.leaseReview;
     const leases = await readGwLeasesForReview();
-    const next = { plan: p, warnings: leases ? leaseConflictWarnings(leases, addresses, mac) : [], unreadable: !leases };
+    const next = { plan: p, warnings: leases ? leaseConflictWarnings(leases, addresses, mac) : known, unreadable: !leases };
     if (token === readToken.current) setLeaseReview(next);
     return next;
   }, []);
 
   // The plan-time review may be stale by the time the dialog opens: read again on every open.
   useEffect(() => {
-    if (plan?.leaseReview) void recheck(plan);
+    if (plan?.leaseReview) void recheck(plan, plan.leaseReview.warnings);
   }, [plan, recheck]);
 
   const run = async () => {
@@ -78,7 +82,7 @@ export function GatewayApplyDialog({
     setError(null);
     setSubmitting(true);
     try {
-      const current = await recheck(plan);
+      const current = await recheck(plan, warnings);
       if (current) {
         const currentWarnings = current.warnings;
         // A new or changed conflict needs a fresh "Apply anyway" for exactly these warnings.
@@ -146,9 +150,11 @@ export function GatewayApplyDialog({
           )}
           <ChangeJsonDiff diff={[dry?.state_diff, dry?.rendered_diff].filter(Boolean).join("\n")} maxHeight="18rem" />
         </section>
-        {leasesUnreadable && warnings.length === 0 && (
+        {leasesUnreadable && (
           <p role="alert" data-testid="gateway-lease-unreadable" className="rounded-md border border-status-warning/40 p-3 text-sm text-status-warning">
-            Warning: DHCP leases could not be read, so lease conflicts were not checked.
+            {warnings.length
+              ? "Warning: DHCP leases could not be re-read. The conflicts below are the last known ones."
+              : "Warning: DHCP leases could not be read, so lease conflicts were not checked."}
           </p>
         )}
         {warnings.length > 0 && (

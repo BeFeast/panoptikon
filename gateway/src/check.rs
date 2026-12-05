@@ -464,6 +464,11 @@ fn validate_dns(s: &DesiredState, i: &mut Issues) {
         if h.ips.is_empty() {
             i.error(format!("dns host override {fq}: no IP address"));
         }
+        for ip in &h.ips {
+            if let Some(why) = non_host_address(*ip, &s.lan) {
+                i.error(format!("dns host override {fq}: {ip} is {why}"));
+            }
+        }
         if seen.insert(fq.clone(), h.ips.clone()).is_some() {
             i.error(format!("dns host override {fq} is defined twice"));
         }
@@ -513,6 +518,42 @@ fn validate_dns(s: &DesiredState, i: &mut Issues) {
 
 /// A client certificate CN as accepted in `management.api.allowed_client_cns`
 /// (it ends up in a systemd ExecStart line).
+/// Why `ip` cannot be the address of a host a DNS name points at, or None.
+/// The LAN network and broadcast addresses count only for a supported prefix
+/// (`validate_lan` reports the others).
+pub fn non_host_address(ip: IpAddr, lan: &crate::model::Lan) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                Some("the unspecified address")
+            } else if v4.is_loopback() {
+                Some("a loopback address")
+            } else if v4.is_multicast() {
+                Some("a multicast address")
+            } else if v4.is_broadcast() {
+                Some("the broadcast address")
+            } else if (8..=30).contains(&lan.prefix) && v4 == lan.network() {
+                Some("the LAN network address")
+            } else if (8..=30).contains(&lan.prefix) && v4 == lan.broadcast() {
+                Some("the LAN broadcast address")
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                Some("the unspecified address")
+            } else if v6.is_loopback() {
+                Some("a loopback address")
+            } else if v6.is_multicast() {
+                Some("a multicast address")
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub fn is_client_cn(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -736,6 +777,38 @@ mod tests {
         assert!(!is_secret_ref("infisical://a\"b"));
         assert!(!is_secret_ref("infisical://"));
         assert!(!is_secret_ref("vault://x"));
+    }
+
+    #[test]
+    fn dns_overrides_point_at_host_addresses() {
+        let golden = || -> DesiredState {
+            serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+        };
+        assert!(!validate_state(&golden()).has_errors());
+        // The golden LAN is 10.99.0.1/24.
+        for (ip, why) in [
+            ("127.0.0.1", "loopback"),
+            ("224.0.0.251", "multicast"),
+            ("255.255.255.255", "the broadcast address"),
+            ("0.0.0.0", "unspecified"),
+            ("10.99.0.0", "LAN network"),
+            ("10.99.0.255", "LAN broadcast"),
+            ("::1", "loopback"),
+            ("ff02::1", "multicast"),
+            ("::", "unspecified"),
+        ] {
+            let mut s = golden();
+            s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];
+            let issues = validate_state(&s);
+            assert!(
+                issues.errors.iter().any(|e| e.contains(ip) && e.contains(why)),
+                "{ip}: {:?}",
+                issues.errors
+            );
+        }
+        let mut s = golden();
+        s.dns.host_overrides[0].ips = vec!["10.99.0.254".parse().unwrap(), "198.51.100.7".parse().unwrap()];
+        assert!(!validate_state(&s).has_errors());
     }
 
     #[test]

@@ -175,6 +175,10 @@ pub struct UpdateDevice {
     pub location: Option<String>,
     pub owner: Option<String>,
     pub tags: Option<String>,
+    /// Tags to add to the stored value (instead of replacing it with `tags`).
+    pub tags_add: Option<Vec<String>>,
+    /// Tags to remove from the stored value.
+    pub tags_remove: Option<Vec<String>>,
     pub cpu_manual: Option<String>,
     pub ram_manual: Option<String>,
     pub disk_manual: Option<String>,
@@ -634,12 +638,22 @@ pub(crate) async fn insert_device_ip(
 ///
 /// Absent fields keep their value. For the catalog fields `notes`,
 /// `location`, `owner` and `tags` an empty string clears the value.
+/// `tags_add` / `tags_remove` change the stored tags instead of replacing
+/// them, so a tag another client added meanwhile (bulk Add tag) is kept.
+/// All fields are written in one transaction.
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<UpdateDevice>,
 ) -> Result<StatusCode, AppError> {
-    let affected = update_device_row(&state.db, &id, &body)
+    let add = clean_tags(body.tags_add.as_deref().unwrap_or_default())?;
+    let remove = clean_tags(body.tags_remove.as_deref().unwrap_or_default())?;
+    if body.tags.is_some() && !(add.is_empty() && remove.is_empty()) {
+        return Err(AppError::Validation(
+            "Send either tags or tags_add/tags_remove, not both.".into(),
+        ));
+    }
+    let affected = update_device(&state.db, &id, &body, &add, &remove)
         .await
         .map_err(|e| {
             tracing::error!("Failed to update device {id}: {e}");
@@ -651,6 +665,23 @@ pub async fn update(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// [`update_device_row`] plus a tag diff, in one transaction.
+async fn update_device(
+    db: &sqlx::SqlitePool,
+    id: &str,
+    body: &UpdateDevice,
+    add: &[String],
+    remove: &[String],
+) -> Result<u64, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let affected = update_device_row_in(&mut *tx, id, body).await?;
+    if affected > 0 && !(add.is_empty() && remove.is_empty()) {
+        edit_device_tags_in(&mut *tx, id, add, remove).await?;
+    }
+    tx.commit().await?;
+    Ok(affected)
 }
 
 #[derive(Debug, Deserialize)]
@@ -674,14 +705,6 @@ pub async fn add_tag(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct EditDeviceTags {
-    #[serde(default)]
-    add: Vec<String>,
-    #[serde(default)]
-    remove: Vec<String>,
-}
-
 fn clean_tags(tags: &[String]) -> Result<Vec<String>, AppError> {
     tags.iter()
         .map(|t| {
@@ -693,23 +716,6 @@ fn clean_tags(tags: &[String]) -> Result<Vec<String>, AppError> {
             }
         })
         .collect()
-}
-
-/// PATCH /api/v1/devices/:id/tags — add and remove tags in one transaction.
-///
-/// The detail page sends what the operator changed instead of the whole
-/// list, so a tag another client added meanwhile (bulk Add tag) is kept.
-pub async fn edit_tags(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<EditDeviceTags>,
-) -> Result<StatusCode, AppError> {
-    let add = clean_tags(&body.add)?;
-    let remove = clean_tags(&body.remove)?;
-    if !edit_device_tags(&state.db, &id, &add, &remove).await? {
-        return Err(AppError::NotFound);
-    }
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn append_device_tag(
@@ -728,9 +734,21 @@ async fn edit_device_tags(
     add: &[String],
     remove: &[String],
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let found = edit_device_tags_in(&mut *tx, id, add, remove).await?;
+    tx.commit().await?;
+    Ok(found)
+}
+
+/// The tag diff inside the caller's transaction; false when the device does not exist.
+async fn edit_device_tags_in(
+    tx: &mut sqlx::SqliteConnection,
+    id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<bool, sqlx::Error> {
     // Read under the write lock so another writer cannot update the tags
     // between this query and the write.
-    let mut tx = db.begin().await?;
     let Some(tags) = sqlx::query_scalar::<_, Option<String>>(
         "UPDATE devices SET tags = tags WHERE id = ? RETURNING tags",
     )
@@ -738,7 +756,6 @@ async fn edit_device_tags(
     .fetch_optional(&mut *tx)
     .await?
     else {
-        tx.rollback().await?;
         return Ok(false);
     };
     let tags = tags.unwrap_or_default();
@@ -767,13 +784,22 @@ async fn edit_device_tags(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
     Ok(true)
 }
 
 /// Apply an [`UpdateDevice`] to one row; returns the number of rows changed.
+/// `tags_add` / `tags_remove` are not applied here (see [`update_device`]).
 pub(crate) async fn update_device_row(
     db: &sqlx::SqlitePool,
+    id: &str,
+    body: &UpdateDevice,
+) -> Result<u64, sqlx::Error> {
+    let mut conn = db.acquire().await?;
+    update_device_row_in(&mut conn, id, body).await
+}
+
+async fn update_device_row_in(
+    conn: &mut sqlx::SqliteConnection,
     id: &str,
     body: &UpdateDevice,
 ) -> Result<u64, sqlx::Error> {
@@ -831,7 +857,7 @@ pub(crate) async fn update_device_row(
     .bind(&body.serial_number)
     .bind(&now)
     .bind(id)
-    .execute(db)
+    .execute(&mut *conn)
     .await?;
     Ok(result.rows_affected())
 }
@@ -2355,6 +2381,61 @@ Nmap done: 1 IP address (1 host up) scanned in 0.42 seconds
             r.get("notes"),
             r.get::<i32, _>("is_known"),
         )
+    }
+
+    #[tokio::test]
+    async fn owner_and_tag_diff_commit_together_or_not_at_all() {
+        let pool = test_db().await;
+        let id = insert_test_device(&pool, "02:00:5e:00:00:74").await;
+        let start = UpdateDevice {
+            owner: Some("Alex".into()),
+            tags: Some("server".into()),
+            ..Default::default()
+        };
+        update_device_row(&pool, &id, &start).await.unwrap();
+
+        // Owner and tag diff in one call.
+        let body = UpdateDevice {
+            owner: Some("Sam".into()),
+            ..Default::default()
+        };
+        let add = vec!["media".to_string()];
+        assert_eq!(
+            update_device(&pool, &id, &body, &add, &[]).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            catalog_fields(&pool, &id).await,
+            (Some("Sam".into()), Some("server,media".into()), None, 0)
+        );
+
+        // The tag write fails after the owner was written: neither change stays.
+        sqlx::query(
+            "CREATE TRIGGER fail_tag BEFORE UPDATE OF tags ON devices \
+             WHEN NEW.tags LIKE '%boom%' BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let body = UpdateDevice {
+            owner: Some("Kim".into()),
+            ..Default::default()
+        };
+        let add = vec!["boom".to_string()];
+        assert!(update_device(&pool, &id, &body, &add, &[]).await.is_err());
+        assert_eq!(
+            catalog_fields(&pool, &id).await,
+            (Some("Sam".into()), Some("server,media".into()), None, 0)
+        );
+
+        // Validation happens before any write.
+        assert!(clean_tags(&["a,b".to_string()]).is_err());
+        assert_eq!(
+            update_device(&pool, "missing", &body, &["x".to_string()], &[])
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

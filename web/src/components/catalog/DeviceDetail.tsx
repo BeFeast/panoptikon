@@ -27,7 +27,7 @@ import {
 import type { GatewayPlan } from "@/lib/gateway-client";
 import type { Alert } from "@/lib/types";
 import { Badge, GatewayNotice, PageHead, SeenCell, SourceBadges, Tags, cx } from "./Bits";
-import { editCatalogTags, planNetworkChange, saveCatalogFields, tagDiff } from "./actions";
+import { planNetworkChange, saveCatalogFields, tagDiff } from "./actions";
 import { useCatalog, type GatewayState } from "./useCatalog";
 import s from "./catalog.module.css";
 
@@ -216,10 +216,9 @@ function OverviewTab({
   const save = async () => {
     setSaving(true);
     try {
-      // Tags go as a diff against what the form started from, so a tag added
-      // elsewhere meanwhile (bulk Add tag) is kept.
-      const newId = await saveCatalogFields(d, { owner });
-      await editCatalogTags(newId, tagDiff(d.tags, splitTags(tags)));
+      // One PATCH, one server transaction. Tags go as a diff against what the
+      // form started from, so a tag added elsewhere meanwhile (bulk Add tag) is kept.
+      const newId = await saveCatalogFields(d, { owner, tagDiff: tagDiff(d.tags, splitTags(tags)) });
       toast.success("Saved to the Controller");
       await onSaved();
       onFollow(newId);

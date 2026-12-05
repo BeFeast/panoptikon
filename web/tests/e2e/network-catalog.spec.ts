@@ -343,11 +343,13 @@ test.describe("Network catalog", () => {
       await expect(page.getByTestId("device-dns")).toContainText(why);
       await expect(page.getByTestId("add-dns")).toBeDisabled();
     }
-    // The LAN broadcast address is known from the Gateway's desired state (192.0.2.1/24).
-    await address.fill("192.0.2.255");
-    await page.getByTestId("add-dns").click();
-    await expect(page.getByText("192.0.2.255 is the LAN broadcast address.")).toBeVisible();
-    await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
+    // The LAN network and broadcast addresses are known from the Gateway's desired state (192.0.2.1/24).
+    for (const [bad, why] of [["192.0.2.0", "LAN network address"], ["192.0.2.255", "LAN broadcast address"]]) {
+      await address.fill(bad);
+      await page.getByTestId("add-dns").click();
+      await expect(page.getByText(`${bad} is the ${why}.`)).toBeVisible();
+      await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
+    }
     await page.screenshot({ path: "tests/screenshots/catalog-dns-bad-address.png" });
     await address.fill(other.ip);
     await expect(page.getByTestId("add-dns")).toBeEnabled();
@@ -453,6 +455,40 @@ test.describe("Network catalog", () => {
     expect(gw.submits).toHaveLength(1);
   });
 
+  test("a failed lease re-read keeps the known conflict and still needs Apply anyway", async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    await isolate(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    let holder = dev.mac;
+    let failing = false;
+    const printer = gatewayData(dev).leases[1];
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) =>
+      failing
+        ? r.fulfill({ status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } })
+        : r.fulfill({ json: { leases: [{ ...lease, mac: holder, online: false }, printer] } }),
+    );
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
+    holder = randomDocMac();
+    await page.getByTestId("reserve-ip").click();
+
+    const diff = page.getByTestId("gateway-apply-dialog");
+    const warning = diff.getByTestId("gateway-lease-warning");
+    await expect(warning).toContainText(holder);
+    failing = true;
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await apply.click();
+    await expect(diff.getByTestId("gateway-lease-unreadable")).toContainText("last known");
+    await expect(warning).toContainText(holder);
+    expect(gw.submits).toHaveLength(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-lease-reread-failed.png" });
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
+    await apply.click();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+  });
+
   for (const [what, reply] of [
     ["an error", { status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } }],
     ["a body without leases", { status: 200, json: {} }],
@@ -482,13 +518,23 @@ test.describe("Network catalog", () => {
     await isolate(page, dev);
     await page.goto(`/network/devices/detail/?id=${dev.id}`);
     await expect(page.locator("#dev-tags")).toHaveValue("", { timeout: 15000 });
+    const writes: { url: string; method: string; body: unknown }[] = [];
+    page.on("request", (r) => {
+      if (r.method() !== "GET" && r.url().includes(`/api/v1/devices/${dev.id}`)) writes.push({ url: r.url(), method: r.method(), body: r.postDataJSON() });
+    });
+    await page.locator("#dev-owner").fill("Tag Owner");
     await page.locator("#dev-tags").fill("server, media");
     // A bulk Add tag from another tab lands before Save.
     expect((await page.request.post(`/api/v1/devices/${dev.id}/tags`, { data: { tag: "iot" } })).ok()).toBeTruthy();
     await page.getByTestId("save-owner-tags").click();
     await expect(page.getByText("Saved to the Controller")).toBeVisible();
+    // Owner and tags go in one PATCH (one server transaction).
+    expect(writes).toEqual([
+      { url: expect.stringMatching(new RegExp(`/api/v1/devices/${dev.id}$`)), method: "PATCH", body: { owner: "Tag Owner", tags_add: ["server", "media"] } },
+    ]);
     await page.reload();
     await expect(page.locator("#dev-tags")).toHaveValue("iot, server, media", { timeout: 15000 });
+    await expect(page.locator("#dev-owner")).toHaveValue("Tag Owner");
     await page.screenshot({ path: "tests/screenshots/catalog-tags-diff.png", fullPage: true });
 
     // Removing a tag sends only that removal.
@@ -506,7 +552,7 @@ test.describe("Network catalog", () => {
     const ro = await browser.newContext({ baseURL: test.info().project.use.baseURL });
     try {
       expect((await ro.request.post("/api/v1/auth/login", { data: { username, password: "readonly-pass1" } })).ok()).toBeTruthy();
-      const refused = await ro.request.patch(`/api/v1/devices/${dev.id}/tags`, { data: { add: ["x"], remove: [] } });
+      const refused = await ro.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "ro", tags_add: ["x"] } });
       expect(refused.status()).toBe(403);
     } finally {
       await ro.close();

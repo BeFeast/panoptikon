@@ -16,6 +16,8 @@ export interface CatalogFields {
   name?: string;
   owner?: string;
   tags?: string[];
+  /** Tags to add and remove, applied to the stored value (keeps tags others added meanwhile). */
+  tagDiff?: { add: string[]; remove: string[] };
   notes?: string;
   known?: boolean;
   location?: string;
@@ -26,6 +28,8 @@ function patchBody(f: CatalogFields): Record<string, unknown> {
   if (f.name !== undefined) body.custom_name = f.name.trim();
   if (f.owner !== undefined) body.owner = f.owner.trim();
   if (f.tags !== undefined) body.tags = f.tags.join(",");
+  if (f.tagDiff?.add.length) body.tags_add = f.tagDiff.add;
+  if (f.tagDiff?.remove.length) body.tags_remove = f.tagDiff.remove;
   if (f.notes !== undefined) body.notes = f.notes.trim();
   if (f.location !== undefined) body.location = f.location.trim();
   if (f.known !== undefined) body.is_known = f.known;
@@ -61,15 +65,6 @@ export async function addCatalogTag(id: string, tag: string): Promise<void> {
 /** The tags added and removed relative to what the form started from. */
 export function tagDiff(before: string[], after: string[]): { add: string[]; remove: string[] } {
   return { add: after.filter((t) => !before.includes(t)), remove: before.filter((t) => !after.includes(t)) };
-}
-
-/**
- * Apply a tag diff in one server transaction, so a tag another client added
- * meanwhile (bulk Add tag) survives the edit.
- */
-export async function editCatalogTags(id: string, diff: { add: string[]; remove: string[] }): Promise<void> {
-  if (!diff.add.length && !diff.remove.length) return;
-  await apiPatch<void>(`/api/v1/devices/${encodeURIComponent(id)}/tags`, diff);
 }
 
 export interface NewDevice {
