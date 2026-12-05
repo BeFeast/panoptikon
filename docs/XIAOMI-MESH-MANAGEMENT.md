@@ -9,7 +9,9 @@ guards.
 Pages: `/wifi` (mesh overview), `/wifi/node?ip=` (node page with tabs),
 `/wifi/topology`, and `/mesh/health` (settings, desired state, guards). API:
 `GET /api/v1/mesh/manage/state`, `/config`, `/latency`, `/actions`,
-`/labels`, `/nodes/{ip}/clients` (on request, cached 60 s);
+`/labels`, `/nodes/{ip}/clients` (on request, cached 60 s; read over the
+poller's session only, it never logs in and answers "available after the
+next poll" when there is no session);
 `PUT /config` (admin); `POST /fix`, `POST /nodes/{ip}/reboot`,
 `PUT /nodes/{ip}/label` (admin or operator). A Fix is confirmed or rolled
 back through `/api/v1/changes` (module `mesh`).
@@ -18,7 +20,9 @@ back through `/api/v1/changes` (module `mesh`).
 
 Every `xiaomi_mesh_health_interval_minutes` (default 15, 5–120), when the
 Xiaomi integration is enabled with a password and `xiaomi_mesh_monitor_enabled`
-is not `0`. Node list: the primary (`xiaomi_mesh_ip`) and the satellites in its
+is not `0`. Saving the Xiaomi settings form (admin or operator) resets the
+last snapshot and polls at once only when the address, proxy host or password
+changed; a new interval applies from the next scheduled poll. Node list: the primary (`xiaomi_mesh_ip`) and the satellites in its
 `misystem/topo_graph` (no login needed).
 
 **Credentials go only to verified nodes.** The primary is the trust anchor
@@ -77,8 +81,9 @@ day, and counts login **POSTs** (on a BE3600 the first login is two: the
 rejected SHA256 attempt and the plain one; later renewals are one).
 
 - Each POST is reserved in `mesh_login_events` by one atomic statement that
-  reads the saved daily limit and checks the rolling hourly cap **before**
-  the POST is sent. A crash after the POST still counts; a restart cannot reset the
+  reads the saved daily limit **before** the POST is sent. Logins of a write
+  (Fix, Reboot, restore) are also held to a rolling hourly cap of 2 per node;
+  polling and reads are not. A crash after the POST still counts; a restart cannot reset the
   budget; a lowered limit applies to the next POST.
 - If the store cannot be read or written, the login is refused (fail closed).
 - The store is attached at startup before the scanner or any API handler can

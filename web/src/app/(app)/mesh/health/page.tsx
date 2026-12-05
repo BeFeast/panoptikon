@@ -415,6 +415,11 @@ export default function MeshHealthPage() {
             .
           </div>
         )}
+        {data.configured && !data.config.monitor_enabled && (
+          <div className="mesh-card px-4 py-3 text-xs text-mesh-text-dim" data-testid="monitor-off">
+            Mesh polling is off (<span className="font-mono">xiaomi_mesh_monitor_enabled=0</span>).
+          </div>
+        )}
 
         {notice && (
           <div
@@ -507,7 +512,9 @@ export default function MeshHealthPage() {
               {data.nodes.length === 0 && (
                 <tr>
                   <td colSpan={9} className="px-3 py-6 text-center text-mesh-text-mute">
-                    No poll yet. The first poll runs shortly after startup.
+                    {data.config.monitor_enabled
+                      ? "No poll yet. The first poll runs shortly after startup."
+                      : "No poll data: mesh polling is off."}
                   </td>
                 </tr>
               )}

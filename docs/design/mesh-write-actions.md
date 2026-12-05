@@ -115,8 +115,8 @@ rebooting nodes that are not verified members of the mesh.
     Confirm, Fix and Reboot are refused (`change_pending`), so the restore at
     the deadline never meets a running action.
 14. **The login budget gates the UI and the server alike.** The daily budget
-    (default 60 per node) and the rolling hourly cap (2 per node) are shown
-    per node; Fix needs 2 logins of today's budget, Reboot 6. With less, the
+    (default 60 per node) and the rolling hourly cap (2 per node, write
+    logins only; polling keeps the daily budget alone) are shown per node; Fix needs 2 logins of today's budget, Reboot 6. With less, the
     action is blocked in the dialog and refused by the server. Fix, restore
     and reads reuse the node's session. A Fix also needs room in the rolling
     hour for its own restore login (plus its own login when its session has

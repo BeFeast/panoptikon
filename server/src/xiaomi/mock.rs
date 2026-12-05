@@ -445,6 +445,13 @@ fn handle(state: &MockState, method: Method, uri: Uri, body: Bytes) -> Response 
                 }
                 Json(json!({"code": 0, "info": *state.radios.lock().unwrap()})).into_response()
             }
+            "xqnetwork/wifi_connect_devices" => Json(json!({
+                "code": 0,
+                "list": [
+                    {"mac": "AA:BB:CC:00:00:03", "ip": "10.0.0.23", "name": "laptop", "signal": -55, "band": "5G"}
+                ]
+            }))
+            .into_response(),
             "xqnetwork/get_hostap_mlo" => Json(json!({
                 "code": 0,
                 "mlo_enable": *state.mlo_enable.lock().unwrap()

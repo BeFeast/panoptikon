@@ -5,7 +5,9 @@
 //! (UTC day), further logins are refused until midnight UTC, so a bug in any
 //! caller cannot turn into a login storm against the router again (#933).
 //!
-//! With a store attached (production), a rolling hourly cap also applies.
+//! With a store attached (production), logins of a mesh write (Fix,
+//! reboot, restore: see [`with_write_login`]) are also held to a rolling
+//! hourly cap; polling and reads keep the daily budget only.
 //! The permit is a row in
 //! `mesh_login_events` written **before** the POST, by one atomic
 //! check-and-insert. A crash right after the POST therefore still counts, a
@@ -41,6 +43,20 @@ tokio::task_local! {
     /// Change whose restore reservation logins in this task may use.
     static RESTORE_CHANGE: String;
 }
+tokio::task_local! {
+    /// Logins in this task serve a mesh write (Fix, reboot, restore).
+    static WRITE_LOGIN: ();
+}
+
+/// Run `fut` so that its logins count as write logins: they are also held
+/// to the rolling hourly cap. Polling and reads stay on the daily budget only.
+pub async fn with_write_login<F: std::future::Future>(fut: F) -> F::Output {
+    WRITE_LOGIN.scope((), fut).await
+}
+
+fn write_login() -> bool {
+    WRITE_LOGIN.try_with(|_| ()).is_ok() || !restore_change().is_empty()
+}
 
 /// Run `fut` so that a login it needs may use the restore reservation of
 /// `change_id` (the automatic restore of that mesh Fix).
@@ -48,7 +64,9 @@ pub async fn with_restore_reservation<F: std::future::Future>(
     change_id: &str,
     fut: F,
 ) -> F::Output {
-    RESTORE_CHANGE.scope(change_id.to_string(), fut).await
+    RESTORE_CHANGE
+        .scope(change_id.to_string(), WRITE_LOGIN.scope((), fut))
+        .await
 }
 
 fn restore_change() -> String {
@@ -289,35 +307,47 @@ impl LoginLedger {
         // restore itself.
         // The login and the use of a restore reservation are one transaction.
         let change = restore_change();
+        let write = write_login();
         let own =
             "(SELECT COUNT(*) FROM mesh_restore_reservations WHERE change_id = ? AND node_ip = ?)";
+        // The rolling hourly cap applies to write logins only; polling keeps
+        // the daily budget alone.
+        let hourly_clause = if write {
+            format!(
+                " AND (SELECT COUNT(*) FROM mesh_login_events \
+                  WHERE node_ip = ? AND at >= ? AND outcome != 'refused') \
+                   + {HELD_SQL} - {own} < {HOURLY_LOGIN_BUDGET}"
+            )
+        } else {
+            String::new()
+        };
         let attempt = async {
             let mut tx = db.begin().await?;
-            let res = sqlx::query(&format!(
+            let sql = format!(
                 "INSERT INTO mesh_login_events (at, node_ip, outcome) \
                  SELECT ?, ?, 'pending' WHERE \
                    (SELECT COUNT(*) FROM mesh_login_events \
                     WHERE node_ip = ? AND at >= ? AND outcome != 'refused') \
-                     + {HELD_SQL} - {own} < {} AND \
-                   (SELECT COUNT(*) FROM mesh_login_events \
-                    WHERE node_ip = ? AND at >= ? AND outcome != 'refused') \
-                     + {HELD_SQL} - {own} < {HOURLY_LOGIN_BUDGET}",
+                     + {HELD_SQL} - {own} < {}{hourly_clause}",
                 limit_sql()
-            ))
-            .bind(ts(now))
-            .bind(node)
-            .bind(node)
-            .bind(&since)
-            .bind(node)
-            .bind(&change)
-            .bind(node)
-            .bind(node)
-            .bind(&hour_start)
-            .bind(node)
-            .bind(&change)
-            .bind(node)
-            .execute(&mut *tx)
-            .await?;
+            );
+            let mut q = sqlx::query(&sql)
+                .bind(ts(now))
+                .bind(node)
+                .bind(node)
+                .bind(&since)
+                .bind(node)
+                .bind(&change)
+                .bind(node);
+            if write {
+                q = q
+                    .bind(node)
+                    .bind(&hour_start)
+                    .bind(node)
+                    .bind(&change)
+                    .bind(node);
+            }
+            let res = q.execute(&mut *tx).await?;
             if res.rows_affected() == 1 && !change.is_empty() {
                 // Consumed by this login: only the restore of `change` uses it.
                 sqlx::query(
@@ -376,7 +406,7 @@ impl LoginLedger {
             u.attempts = used;
             u.refused = u.refused.saturating_add(1);
         }
-        let err = refused(used, false, used < limit);
+        let err = refused(used, false, write && used < limit);
         tracing::warn!(node, "{err}");
         Err(err)
     }
@@ -665,11 +695,15 @@ mod tests {
     #[tokio::test]
     async fn reservation_is_durable_before_the_login_completes() {
         let (db, path) = store().await;
+        save_limit(&db, 10).await;
         let ledger = LoginLedger::new(60);
         ledger.attach_store(db.clone()).await;
-        // Both slots are reserved, but the process dies before either completes.
-        let _first = ledger.reserve("n").await.unwrap();
-        let _second = ledger.reserve("n").await.unwrap();
+        // Ten POSTs reserved, the process dies before any completes.
+        let mut permits = Vec::new();
+        for _ in 0..10 {
+            permits.push(ledger.reserve("n").await.unwrap());
+        }
+        drop(permits);
         drop(ledger);
 
         // "Restart": a fresh ledger on the same store refuses the next one.
@@ -677,8 +711,45 @@ mod tests {
         restarted.attach_store(db.clone()).await;
         let err = restarted.reserve("n").await.unwrap_err();
         assert!(!err.store_unavailable);
-        assert!(err.hourly);
+        assert!(!err.hourly);
+        assert_eq!((err.used, err.limit), (10, 10));
         restarted.reserve("other").await.unwrap();
+        cleanup(&path);
+    }
+
+    /// Gate review #1: polling logins are held to the daily budget only, as
+    /// on main; the rolling hourly cap is for write logins.
+    #[tokio::test]
+    async fn mesh_hourly_cap_applies_to_write_logins_only() {
+        let (db, path) = store().await;
+        let ledger = LoginLedger::new(60);
+        let at = "2026-01-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        // Five poll logins inside one hour: all allowed.
+        for m in 0..5 {
+            ledger
+                .reserve_durable(&db, "n", at + chrono::Duration::minutes(m))
+                .await
+                .expect("polling is not capped per hour");
+        }
+        // A write login in the same hour is refused by the hourly cap.
+        let err =
+            with_write_login(ledger.reserve_durable(&db, "n", at + chrono::Duration::minutes(10)))
+                .await
+                .unwrap_err();
+        assert!(err.hourly);
+        // Polling still goes on.
+        ledger
+            .reserve_durable(&db, "n", at + chrono::Duration::minutes(11))
+            .await
+            .expect("poll after a refused write login");
+        // A restore login counts as a write login too.
+        let err = with_restore_reservation(
+            "c1",
+            ledger.reserve_durable(&db, "n", at + chrono::Duration::minutes(12)),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.hourly);
         cleanup(&path);
     }
 
@@ -688,18 +759,18 @@ mod tests {
         let ledger = LoginLedger::new(60);
         let before = "2026-01-01T23:50:00Z".parse::<DateTime<Utc>>().unwrap();
         for _ in 0..2 {
-            ledger.reserve_durable(&db, "n", before).await.unwrap();
+            with_write_login(ledger.reserve_durable(&db, "n", before))
+                .await
+                .unwrap();
         }
         let after = before + chrono::Duration::minutes(20);
         assert!(
-            ledger
-                .reserve_durable(&db, "n", after)
+            with_write_login(ledger.reserve_durable(&db, "n", after))
                 .await
                 .unwrap_err()
                 .hourly
         );
-        ledger
-            .reserve_durable(&db, "n", before + chrono::Duration::minutes(61))
+        with_write_login(ledger.reserve_durable(&db, "n", before + chrono::Duration::minutes(61)))
             .await
             .unwrap();
         cleanup(&path);

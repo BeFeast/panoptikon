@@ -168,6 +168,24 @@ pub struct UpdateSettingsRequest {
     pub ui_lab_enabled: Option<bool>,
 }
 
+/// Whether the request changes the Xiaomi credentials or node addresses
+/// (compared with the saved values, so re-saving the same form is not a
+/// change).
+async fn xiaomi_target_changed(state: &AppState, body: &UpdateSettingsRequest) -> bool {
+    for (key, new) in [
+        ("xiaomi_mesh_ip", &body.xiaomi_mesh_ip),
+        ("xiaomi_mesh_password", &body.xiaomi_mesh_password),
+        ("xiaomi_mesh_proxy_host", &body.xiaomi_mesh_proxy_host),
+    ] {
+        if let Some(new) = new {
+            if get_setting(state, key).await.unwrap_or_default() != *new {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Helper: read a string setting from the settings table.
 async fn get_setting(state: &AppState, key: &str) -> Option<String> {
     sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
@@ -437,16 +455,6 @@ pub async fn update_settings(
         || body.xiaomi_mesh_password.is_some()
         || body.xiaomi_mesh_poll_interval.is_some()
         || body.xiaomi_mesh_proxy_host.is_some();
-    if changes_xiaomi
-        && super::auth::session_role(&state.db, &headers)
-            .await
-            .as_deref()
-            != Some("admin")
-    {
-        return Err(AppError::Forbidden(
-            "Only admins may change Xiaomi mesh settings.".into(),
-        ));
-    }
     update_gateway_settings(&state, &headers, &body).await?;
 
     if let Some(ref url) = body.webhook_url {
@@ -606,6 +614,10 @@ pub async fn update_settings(
     } else {
         None
     };
+    // Only new credentials or node addresses invalidate what the poller saw.
+    // Re-saving the form, toggling it or changing the interval does not: the
+    // interval applies from the next scheduled poll, with no extra login.
+    let mesh_target_changed = xiaomi_target_changed(&state, &body).await;
     if let Some(enabled) = body.xiaomi_mesh_enabled {
         upsert_setting(
             &state,
@@ -641,7 +653,7 @@ pub async fn update_settings(
         upsert_setting(&state, "xiaomi_mesh_proxy_host", proxy_host).await?;
         info!(xiaomi_mesh_proxy_host = %proxy_host, "Xiaomi Mesh proxy host updated");
     }
-    if changes_xiaomi {
+    if mesh_target_changed {
         // Discard observations made with the old target or credentials.
         state.mesh_manager.set_snapshot(None);
         state.mesh_manager.request_poll();

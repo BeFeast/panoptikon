@@ -3182,6 +3182,9 @@ export interface MeshClientsResponse {
   node: string;
   fetched_at: string;
   cached: boolean;
+  /** False when the poller holds no session for the node: never logs in. */
+  available?: boolean;
+  note?: string;
   clients: MeshClient[];
 }
 

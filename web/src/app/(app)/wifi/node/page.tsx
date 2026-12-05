@@ -397,11 +397,16 @@ function ClientsTab({ node }: { node: MeshManagedNode }) {
     >
       {!data && !error && (
         <p className="text-sm text-mesh-text-dim">
-          Loaded on request: one read over the node&apos;s session (a login only if the session expired, within the budget). Answers are kept for 60 s.
+          Loaded on request: one read over the poller&apos;s session of the node. It never logs in; without a session the list is available after the next poll. Answers are kept for 60 s.
         </p>
       )}
       {error && <p className="text-sm text-mesh-bad">{error}</p>}
-      {data && (
+      {data && data.available === false && (
+        <p className="text-sm text-mesh-text-dim" data-testid="clients-after-poll">
+          {data.note ?? "Clients are available after the next poll."}
+        </p>
+      )}
+      {data && data.available !== false && (
         <>
           <table className="w-full text-sm" data-testid="clients-table">
             <thead>

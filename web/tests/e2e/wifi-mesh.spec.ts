@@ -525,6 +525,36 @@ test.describe("Wi-Fi mesh pages", () => {
     expect(mock.rebootPosts).toBe(0);
   });
 
+  test("clients without a poller session say they load after the next poll", async ({ page }, info) => {
+    const mock = new MeshMock();
+    await mock.install(page);
+    let clientCalls = 0;
+    // Registered last, so it wins over the mock's clients route.
+    await page.route("**/api/v1/mesh/manage/nodes/*/clients", (r) => {
+      clientCalls += 1;
+      return r.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          node: DRIFTED,
+          fetched_at: new Date().toISOString(),
+          cached: false,
+          available: false,
+          note: "Clients are available after the next poll: the node has no active session, and loading clients never logs in.",
+          clients: [],
+        }),
+      });
+    });
+    await login(page);
+    await page.goto(`/wifi/node/?ip=${DRIFTED}&tab=clients`);
+    await expect(page.getByTestId("clients-card")).toContainText("never logs in");
+    await page.getByTestId("clients-load").click();
+    await expect(page.getByTestId("clients-after-poll")).toContainText("available after the next poll");
+    await expect(page.getByTestId("clients-table")).toHaveCount(0);
+    expect(clientCalls).toBe(1);
+    await shot(page, info, "wifi-mesh-node-clients-after-poll-dark");
+  });
+
   test("place label: save, reload, shown as the node title", async ({ page }, info) => {
     const mock = new MeshMock();
     await mock.install(page);

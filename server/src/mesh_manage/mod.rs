@@ -42,14 +42,19 @@ pub const KEY_QUIET_WINDOW: &str = "xiaomi_mesh_quiet_window";
 pub const KEY_SATELLITE_MACS: &str = "xiaomi_mesh_satellite_macs";
 pub const KEY_DESIRED_STATE: &str = "xiaomi_mesh_desired_state";
 
-/// Environment switch for mesh AP writes (Fix, Reboot). Off unless set to a
-/// truthy value; separate from the `xiaomi_mesh_manage_enabled` setting and
+/// Environment switch for mesh AP writes (Fix, Reboot). Off unless set to
+/// exactly `1` (`true`, `on`, `yes` keep it off); separate from the `xiaomi_mesh_manage_enabled` setting and
 /// not changeable from the UI. The automatic restore of a pending change is
 /// never gated by it.
 pub const ENV_WRITES_EXPERIMENTAL: &str = "PANOPTIKON_MESH_WRITES_EXPERIMENTAL";
 
+/// Only the exact value `1` enables AP writes; anything else keeps them off.
+fn writes_gate_value(v: &str) -> bool {
+    v == "1"
+}
+
 fn writes_enabled_from_env() -> bool {
-    std::env::var(ENV_WRITES_EXPERIMENTAL).is_ok_and(|v| truthy(&v))
+    std::env::var(ENV_WRITES_EXPERIMENTAL).is_ok_and(|v| writes_gate_value(&v))
 }
 
 pub const DEFAULT_POLL_MINUTES: u32 = 15;
@@ -462,7 +467,16 @@ pub fn redact(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_arp_table, redact};
+    use super::{parse_arp_table, redact, writes_gate_value};
+
+    /// Gate review #6: only the exact value "1" opens the AP writes gate.
+    #[test]
+    fn writes_gate_accepts_only_one() {
+        assert!(writes_gate_value("1"));
+        for v in ["", "0", "true", "on", "yes", " 1", "1 ", "TRUE"] {
+            assert!(!writes_gate_value(v), "{v:?}");
+        }
+    }
 
     #[test]
     fn parses_proc_net_arp() {

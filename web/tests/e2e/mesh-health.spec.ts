@@ -291,6 +291,32 @@ test.describe("Mesh health page", () => {
     await page.screenshot({ path: "tests/screenshots/mesh-health-read-only.png", fullPage: true });
   });
 
+  test("monitoring off says polling is off and promises no first poll", async ({ page }) => {
+    await login(page);
+    const off = {
+      ...mockState(false),
+      config: { ...DEFAULT_CONFIG, monitor_enabled: false },
+      polled_at: null,
+      satellites_seen: null,
+      nodes: [],
+      fixable_nodes: [],
+      untrusted_nodes: [],
+      recent_actions: [],
+    };
+    await page.route("**/api/v1/mesh/manage/state", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(off) }),
+    );
+    await page.route("**/api/v1/mesh/manage/latency*", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ hours: 24, nodes: {} }) }),
+    );
+    await page.goto("/mesh/health/");
+    await expect(page.getByTestId("monitor-off")).toContainText("Mesh polling is off", { timeout: 15000 });
+    const table = page.getByTestId("mesh-desired-vs-actual");
+    await expect(table).toContainText("mesh polling is off");
+    await expect(page.getByText("The first poll runs shortly after startup")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/mesh-health-monitor-off.png", fullPage: true });
+  });
+
   test("topology toolbar links to the health page", async ({ page }) => {
     await login(page);
     await mockManage(page, false);

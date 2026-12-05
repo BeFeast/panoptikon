@@ -126,6 +126,30 @@ pub fn not_sent(e: &anyhow::Error) -> bool {
     e.downcast_ref::<NotSent>().is_some() || e.downcast_ref::<DispatchRefused>().is_some()
 }
 
+tokio::task_local! {
+    /// Calls in this task use only the cached session and never log in.
+    static SESSION_ONLY: ();
+}
+
+/// Run `fut` so that its MiWiFi calls use only the existing session: when
+/// there is none (or the router rejects it) they fail with [`NoSession`]
+/// instead of logging in.
+pub async fn without_login<F: std::future::Future>(fut: F) -> F::Output {
+    SESSION_ONLY.scope((), fut).await
+}
+
+/// A call made under [`without_login`] found no usable session.
+#[derive(Debug)]
+pub struct NoSession;
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no MiWiFi session; available after the next poll")
+    }
+}
+
+impl std::error::Error for NoSession {}
+
 /// Decode a router answer. A shape mismatch is reported without the
 /// payload: serde messages quote values, and answers carry Wi-Fi secrets.
 fn decode<T: serde::de::DeserializeOwned>(val: Value, what: &str) -> Result<T> {
@@ -403,7 +427,7 @@ impl XiaomiClient {
     /// to plain password auth.
     /// Remember the login method, also across restarts (a router that
     /// rejects SHA256 would otherwise get a wasted SHA256 POST after every
-    /// restart, from a budget of two logins per hour).
+    /// restart, from the login budget).
     async fn set_prefer_plain(&self, plain: bool) {
         self.prefer_plain.store(plain, Ordering::Relaxed);
         if let Some(ledger) = &self.ledger {
@@ -510,6 +534,10 @@ impl XiaomiClient {
         // Another caller may have logged in while we waited for the gate.
         if let Some(token) = self.cached_stok().await {
             return Ok(token);
+        }
+
+        if SESSION_ONLY.try_with(|_| ()).is_ok() {
+            return Err(anyhow::Error::new(NoSession));
         }
 
         if let Some(wait) = backoff.remaining() {
@@ -1232,12 +1260,12 @@ mod tests {
 
         let before = XiaomiClients::new();
         before.ledger().attach_store(db.clone()).await;
-        before.ledger().consume_for_test(&mock.addr, 1).await;
+        before.ledger().consume_for_test(&mock.addr, 9).await;
         before
             .client_for(&mock.addr, "pw", None)
             .device_list()
             .await
-            .expect("second login of the hour");
+            .expect("tenth login");
         drop(before);
 
         let after = XiaomiClients::new();

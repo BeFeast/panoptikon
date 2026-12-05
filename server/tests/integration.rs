@@ -1422,6 +1422,8 @@ async fn test_mesh_management_writes_require_role() {
             .unwrap();
         assert_eq!(from_sibling.status(), StatusCode::UNAUTHORIZED);
     }
+    // The existing Xiaomi settings form stays open to operators, as on
+    // main (gate review #3); only the mesh-management config is admin-only.
     let settings = client
         .patch(format!("{base_url}/api/v1/settings"))
         .header("Cookie", &operator)
@@ -1429,7 +1431,17 @@ async fn test_mesh_management_writes_require_role() {
         .send()
         .await
         .unwrap();
-    assert_eq!(settings.status(), StatusCode::FORBIDDEN);
+    assert_eq!(settings.status(), StatusCode::OK);
+    let saved: Value = client
+        .get(format!("{base_url}/api/v1/settings"))
+        .header("Cookie", &operator)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["xiaomi_mesh_ip"], "192.0.2.10");
 
     // admin: configuration allowed.
     assert_eq!(put_config(admin).await.unwrap().status(), StatusCode::OK);

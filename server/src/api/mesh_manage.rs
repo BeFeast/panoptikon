@@ -222,7 +222,7 @@ pub struct NodeView {
 
 #[derive(Debug, Serialize)]
 pub struct MeshManageState {
-    /// `PANOPTIKON_MESH_WRITES_EXPERIMENTAL` is set: Fix and Reboot may
+    /// `PANOPTIKON_MESH_WRITES_EXPERIMENTAL` is `1`: Fix and Reboot may
     /// write to an AP. Off by default; the UI disables both buttons.
     pub writes_enabled: bool,
     pub configured: bool,
@@ -639,8 +639,18 @@ pub struct ClientsResponse {
     pub node: String,
     pub fetched_at: DateTime<Utc>,
     pub cached: bool,
+    /// False when the poller holds no usable session for the node: the list
+    /// is empty and becomes available after the next poll.
+    pub available: bool,
+    /// Why the list is not available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub clients: Vec<MeshClient>,
 }
+
+/// Shown when the poller has no session to read the clients over.
+const CLIENTS_AFTER_NEXT_POLL: &str =
+    "Clients are available after the next poll: the node has no active session, and loading clients never logs in.";
 
 /// Answers are reused for this long, so reloading the tab does not reach
 /// the node again.
@@ -655,11 +665,15 @@ fn clients_cache() -> &'static std::sync::Mutex<
     CACHE.get_or_init(Default::default)
 }
 
-/// GET /api/v1/mesh/manage/nodes/{ip}/clients — one read over the node's
-/// existing session (a login only when the session expired, and only within
-/// the login budget). Not while a mesh action runs.
+/// GET /api/v1/mesh/manage/nodes/{ip}/clients — one read over the poller's
+/// existing session of the node. It never logs in: without a fresh session
+/// it answers `available: false` (available after the next poll). Not while
+/// a mesh action runs.
 pub async fn node_clients(State(state): State<AppState>, Path(ip): Path<IpAddr>) -> Response {
-    let ip = ip.to_string();
+    read_clients(&state, ip.to_string()).await
+}
+
+pub(crate) async fn read_clients(state: &AppState, ip: String) -> Response {
     if let Some((at, cached)) = clients_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -694,12 +708,34 @@ pub async fn node_clients(State(state): State<AppState>, Path(ip): Path<IpAddr>)
     let Some(client) = state.mesh_manager.client_for(&cfg, &ip) else {
         return AppError::Conflict("No router password configured.".into()).into_response();
     };
-    match client.wifi_devices().await {
+    let unavailable = || {
+        Json(ClientsResponse {
+            node: ip.clone(),
+            fetched_at: Utc::now(),
+            cached: false,
+            available: false,
+            note: Some(CLIENTS_AFTER_NEXT_POLL.to_string()),
+            clients: Vec::new(),
+        })
+        .into_response()
+    };
+    if !client.has_fresh_session().await {
+        return unavailable();
+    }
+    match crate::xiaomi::client::without_login(client.wifi_devices()).await {
+        Err(e)
+            if e.downcast_ref::<crate::xiaomi::client::NoSession>()
+                .is_some() =>
+        {
+            unavailable()
+        }
         Ok(list) => {
             let resp = ClientsResponse {
                 node: ip.clone(),
                 fetched_at: Utc::now(),
                 cached: false,
+                available: true,
+                note: None,
                 clients: list
                     .into_iter()
                     .map(|d| MeshClient {

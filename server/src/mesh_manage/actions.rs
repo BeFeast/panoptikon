@@ -526,7 +526,8 @@ pub async fn start_fix(
 
     let db = db.clone();
     let manager = manager.clone();
-    tokio::spawn(async move {
+    // Logins of a write are held to the hourly cap as well.
+    tokio::spawn(crate::xiaomi::ledger::with_write_login(async move {
         let _guard = guard;
         let ip = &node.ip;
         let mut applied: Vec<AppliedBand> = Vec::new();
@@ -635,7 +636,7 @@ pub async fn start_fix(
             .await;
         }
         manager.request_poll();
-    });
+    }));
     Ok(Some(id))
 }
 
@@ -1874,7 +1875,8 @@ pub async fn start_reboot(
 
     let db = db.clone();
     let manager = manager.clone();
-    tokio::spawn(async move {
+    // Logins of a write are held to the hourly cap as well.
+    tokio::spawn(crate::xiaomi::ledger::with_write_login(async move {
         let _guard = guard;
         let ip = &node.ip;
         let (state, note) = match manager.client_for(&cfg, ip) {
@@ -1903,7 +1905,7 @@ pub async fn start_reboot(
         )
         .await;
         manager.request_poll();
-    });
+    }));
     Ok(id)
 }
 
@@ -4126,7 +4128,8 @@ mod tests {
                 .await
         );
         // A new process: no session. The poll login used one of the two
-        // hourly slots, the reservation holds the other.
+        // hourly slots, the reservation holds the other. Polling is not
+        // held to the hourly cap; another write login is.
         let mut state = app_state(&m);
         state.mesh_manager = restarted(m.macs.clone());
         crate::mesh_manage::init(&m.db, &state.mesh_manager).await;
@@ -4134,9 +4137,15 @@ mod tests {
             .mesh_manager
             .clients
             .client_for(&m.sat_b.addr, "pw", None);
-        let refused = ordinary.system_status().await.unwrap_err();
+        let refused = crate::xiaomi::ledger::with_write_login(ordinary.system_status())
+            .await
+            .unwrap_err();
         assert!(format!("{refused:#}").contains("budget"), "{refused:#}");
-        assert_eq!(m.sat_b.login_attempts(), 1, "no POST for an ordinary login");
+        assert_eq!(
+            m.sat_b.login_attempts(),
+            1,
+            "no POST for another write login"
+        );
         // The restore logs in on the reserved slot.
         assert_eq!(changes::expire_due(&state, due_after_window()).await, 1);
         let done = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
@@ -4151,6 +4160,103 @@ mod tests {
                 .has_restore_slot(&m.sat_b.addr)
                 .await
         );
+    }
+
+    /// Gate review #2: "Load clients" reads over the poll's session and never
+    /// logs in. Without a fresh session (new process, or an expired one) it
+    /// answers "available after the next poll" and sends no login POST.
+    #[tokio::test]
+    async fn mesh_clients_use_the_poll_session_and_never_log_in() {
+        let m = mesh(false).await;
+        poll(&m).await;
+        let body = |r: axum::response::Response| async move {
+            assert_eq!(r.status(), axum::http::StatusCode::OK);
+            let b = axum::body::to_bytes(r.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&b).unwrap()
+        };
+        let state = app_state(&m);
+        let v =
+            body(crate::api::mesh_manage::read_clients(&state, m.sat_b.addr.clone()).await).await;
+        assert_eq!(v["available"], true);
+        assert_eq!(v["clients"][0]["name"], "laptop");
+        assert_eq!(m.sat_b.login_attempts(), 1, "the poll's login only");
+
+        // Sat A's session expired: no login, a clear state instead.
+        m.manager
+            .clients
+            .client_for(&m.sat_a.addr, "pw", None)
+            .age_stok_for_test(Duration::from_secs(31 * 60))
+            .await;
+        let v =
+            body(crate::api::mesh_manage::read_clients(&state, m.sat_a.addr.clone()).await).await;
+        assert_eq!(v["available"], false, "{v}");
+        assert!(v["clients"].as_array().unwrap().is_empty());
+        assert!(
+            v["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("after the next poll"),
+            "{v}"
+        );
+        assert_eq!(m.sat_a.login_attempts(), 1, "no login for clients");
+
+        // A new process with the last snapshot but no session yet.
+        let mut fresh = app_state(&m);
+        fresh.mesh_manager = restarted(m.macs.clone());
+        crate::mesh_manage::init(&m.db, &fresh.mesh_manager).await;
+        fresh.mesh_manager.set_snapshot(m.manager.snapshot());
+        let v =
+            body(crate::api::mesh_manage::read_clients(&fresh, m.primary.addr.clone()).await).await;
+        assert_eq!(v["available"], false, "{v}");
+        assert_eq!(m.primary.login_attempts(), 1, "no login for clients");
+    }
+
+    /// Gate review #3: saving the Xiaomi settings form with the same
+    /// credentials and addresses (an interval change included) keeps the
+    /// snapshot and does not wake the poller; new credentials do both.
+    #[tokio::test]
+    async fn mesh_settings_save_resets_only_on_new_credentials_or_addresses() {
+        let m = mesh(false).await;
+        poll(&m).await;
+        let state = app_state(&m);
+        let woken = |mgr: Arc<MeshManager>| async move {
+            tokio::time::timeout(Duration::from_millis(50), mgr.poll_now.notified())
+                .await
+                .is_ok()
+        };
+        let save = |body: Value| {
+            let state = state.clone();
+            async move {
+                crate::api::settings::update_settings(
+                    axum::extract::State(state),
+                    axum::http::HeaderMap::new(),
+                    axum::Json(serde_json::from_value(body).unwrap()),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+            }
+        };
+        save(json!({
+            "xiaomi_mesh_enabled": true,
+            "xiaomi_mesh_ip": m.primary.addr,
+            "xiaomi_mesh_password": "pw",
+            "xiaomi_mesh_proxy_host": "",
+            "xiaomi_mesh_poll_interval": 15,
+        }))
+        .await
+        .unwrap();
+        assert!(m.manager.snapshot().is_some(), "same target: snapshot kept");
+        assert!(!woken(m.manager.clone()).await, "no immediate poll");
+        assert_eq!(m.primary.login_attempts(), 1);
+
+        save(json!({"xiaomi_mesh_password": "new-pw"}))
+            .await
+            .unwrap();
+        assert!(m.manager.snapshot().is_none(), "new credentials: reset");
+        assert!(woken(m.manager.clone()).await, "poller woken");
     }
 
     /// r5 #3: the controller dies after the first band; the startup restore
