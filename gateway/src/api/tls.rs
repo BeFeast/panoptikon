@@ -6,10 +6,10 @@
 //! allow-list with 403.
 //!
 //! Per-client key pins ([`ClientPins`], `<tls dir>/clients.pins`) revoke a
-//! single client key without touching the CA or other clients: once the
-//! file exists, every request must come from a key pinned under its CN.
-//! The file is re-read when it changes, so a revocation takes effect on the
-//! next request, including on connections that are already open.
+//! single client key without touching the CA or other clients: once pinning
+//! is in effect, every request must come from a key pinned under its CN.
+//! Changes are seen on the next request, including on connections that are
+//! already open, and pinning fails closed (see [`ClientPins`]).
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -82,85 +82,224 @@ pub fn parse_pins(text: &str) -> Result<BTreeSet<(String, String)>> {
     Ok(out)
 }
 
+/// Largest accepted `clients.pins` (a few hundred clients).
+pub const MAX_PIN_FILE: u64 = 64 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PinMode {
-    /// No pin file: CA + CN only (the pre-pin behaviour).
+    /// Pinning was never enabled: CA + CN only (the v1.1 behaviour).
     Unpinned,
     Enforced(BTreeSet<(String, String)>),
-    /// The file exists but cannot be read or parsed: nobody is trusted.
+    /// Pinning is required but the pins cannot be used: nobody is trusted.
     Broken(String),
 }
 
-/// The client pin file. It is a few lines long, so it is read on every
-/// request and parsed again only when its bytes change: a revocation takes
-/// effect immediately, whatever the file system's timestamp resolution.
-pub struct ClientPins {
-    path: PathBuf,
-    cache: Mutex<Option<CachedPins>>,
+/// What a `stat` of the pin file says; the file is re-read only when this
+/// changes (or while its timestamps are too recent to tell edits apart).
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Probe {
+    marker: bool,
+    file: std::result::Result<Option<Stamp>, String>,
 }
 
-/// What the last read returned (file bytes, `None` = no file, or the read
-/// error) and the mode derived from it.
-type CachedPins = (std::result::Result<Option<Vec<u8>>, String>, Arc<PinMode>);
+#[derive(Default)]
+struct PinState {
+    cached: Option<(Probe, Arc<PinMode>)>,
+    /// Pinning has been in effect in this process (marker seen or pins
+    /// loaded). From then on a missing file fails closed until restart.
+    sticky: bool,
+    logged: Option<String>,
+}
+
+/// The client pin file `clients.pins` and its marker
+/// `clients.pins.required`.
+///
+/// - The marker makes pinning durable: while it exists, a missing,
+///   unreadable or malformed pin file refuses every client, also after a
+///   restart. `pki pins-install` writes both; `pki pins-disable` plus a
+///   restart is the only way back to CA + CN.
+/// - Without the marker, pins found at runtime are enforced and pinning
+///   stays in effect for the rest of the process, so removing the file never
+///   reopens access. Startup refuses a pin file without its marker.
+/// - Each request costs two `stat` calls; the file itself (regular files of
+///   at most [`MAX_PIN_FILE`] bytes only) is read when its metadata changes.
+pub struct ClientPins {
+    path: PathBuf,
+    marker: PathBuf,
+    state: Mutex<PinState>,
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// Open without blocking (a FIFO in place of the file must not hang a
+/// worker), then require a regular file within the size cap.
+fn read_pin_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let shown = path.display();
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{shown}: {e}")),
+    };
+    let m = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !m.is_file() {
+        return Err(format!("{shown}: not a regular file"));
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_PIN_FILE + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if buf.len() as u64 > MAX_PIN_FILE {
+        return Err(format!("{shown}: larger than {MAX_PIN_FILE} bytes"));
+    }
+    Ok(Some(buf))
+}
+
+fn parse_pin_bytes(
+    path: &Path,
+    b: &[u8],
+) -> std::result::Result<BTreeSet<(String, String)>, String> {
+    std::str::from_utf8(b)
+        .map_err(anyhow::Error::from)
+        .and_then(parse_pins)
+        .map_err(|e| format!("{}: {e:#}", path.display()))
+}
 
 impl ClientPins {
     pub fn new(path: PathBuf) -> Self {
+        let mut marker = path.clone().into_os_string();
+        marker.push(".required");
         ClientPins {
             path,
-            cache: Mutex::new(None),
+            marker: PathBuf::from(marker),
+            state: Mutex::new(PinState::default()),
         }
+    }
+
+    fn probe(&self) -> (Probe, bool) {
+        use std::os::unix::fs::MetadataExt;
+        // An error other than "no marker" counts as a marker (fail closed).
+        let marker = !matches!(
+            std::fs::symlink_metadata(&self.marker),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        let mut recent = false;
+        let file = match std::fs::metadata(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", self.path.display())),
+            Ok(m) if !m.is_file() => Err(format!("{}: not a regular file", self.path.display())),
+            Ok(m) if m.len() > MAX_PIN_FILE => Err(format!(
+                "{}: larger than {MAX_PIN_FILE} bytes",
+                self.path.display()
+            )),
+            Ok(m) => {
+                // Timestamps are coarse: an edit within the same tick keeps
+                // them. Re-read while the file changed in the last seconds.
+                recent = now_secs() - m.mtime().max(m.ctime()) <= 2;
+                Ok(Some((
+                    m.dev(),
+                    m.ino(),
+                    m.size(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )))
+            }
+        };
+        (Probe { marker, file }, recent)
     }
 
     fn mode(&self) -> Arc<PinMode> {
-        // A read error other than "no file" (permissions, I/O) fails closed
-        // like a parse error, and goes through the same cache so the
-        // operator gets one journal line per state change.
-        let read = match std::fs::read(&self.path) {
-            Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", self.path.display())),
-        };
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((r, m)) = cache.as_ref() {
-            if *r == read {
-                return m.clone();
+        let (probe, recent) = self.probe();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !recent {
+            if let Some((p, m)) = st.cached.as_ref() {
+                if *p == probe {
+                    return m.clone();
+                }
             }
         }
-        let m = Arc::new(match &read {
+        if probe.marker {
+            st.sticky = true;
+        }
+        let mode = match &probe.file {
             Err(e) => PinMode::Broken(e.clone()),
+            Ok(None) if probe.marker => PinMode::Broken(format!(
+                "{} is missing and {} requires pinning",
+                self.path.display(),
+                self.marker.display()
+            )),
+            Ok(None) if st.sticky => PinMode::Broken(format!(
+                "{} was removed while pinning was in effect (restore it with `pki pins-install`, or leave pinning with `pki pins-disable` and a restart)",
+                self.path.display()
+            )),
             Ok(None) => PinMode::Unpinned,
-            Ok(Some(b)) => match std::str::from_utf8(b)
-                .map_err(anyhow::Error::from)
-                .and_then(parse_pins)
-            {
-                Ok(set) => PinMode::Enforced(set),
-                Err(e) => PinMode::Broken(format!("{}: {e:#}", self.path.display())),
+            Ok(Some(_)) => match read_pin_file(&self.path)
+                .and_then(|b| match b {
+                    Some(b) => parse_pin_bytes(&self.path, &b),
+                    None => Err(format!("{} vanished while reading", self.path.display())),
+                }) {
+                Ok(set) => {
+                    st.sticky = true;
+                    PinMode::Enforced(set)
+                }
+                Err(e) => PinMode::Broken(e),
             },
-        });
-        match m.as_ref() {
-            PinMode::Unpinned => eprintln!(
-                "panoptikon-gw serve: no {}: client keys are not pinned (CA and CN only)",
+        };
+        let line = match &mode {
+            PinMode::Unpinned => format!(
+                "no {}: client keys are not pinned (CA and CN only)",
                 self.path.display()
             ),
-            PinMode::Enforced(set) => eprintln!(
-                "panoptikon-gw serve: {} loaded: {} pinned client key(s)",
+            PinMode::Enforced(set) => format!(
+                "{} loaded: {} pinned client key(s){}",
                 self.path.display(),
-                set.len()
+                set.len(),
+                if probe.marker {
+                    ""
+                } else {
+                    " (no marker yet: run `pki pins-install` to keep pinning across restarts)"
+                }
             ),
-            PinMode::Broken(e) => {
-                eprintln!("panoptikon-gw serve: refusing every client: {e}")
-            }
+            PinMode::Broken(e) => format!("refusing every client: {e}"),
+        };
+        if st.logged.as_deref() != Some(&line) {
+            eprintln!("panoptikon-gw serve: {line}");
+            st.logged = Some(line);
         }
-        *cache = Some((read, m.clone()));
-        m
+        let mode = Arc::new(mode);
+        st.cached = Some((probe, mode.clone()));
+        mode
     }
 
-    /// Fail fast at startup on a pin file that cannot be used.
+    /// Startup: refuse unusable pins, and a pin file without its marker
+    /// (pinning that would silently end when the file goes away).
     pub fn check(&self) -> Result<()> {
-        match self.mode().as_ref() {
-            PinMode::Broken(e) => Err(anyhow!("{e}")),
-            _ => Ok(()),
+        let mode = self.mode();
+        if let PinMode::Broken(e) = mode.as_ref() {
+            bail!("{e}");
         }
+        if matches!(mode.as_ref(), PinMode::Enforced(_)) && !self.probe().0.marker {
+            bail!(
+                "{} exists without {}: install the pins with `panoptikon-gw pki pins-install`",
+                self.path.display(),
+                self.marker.display()
+            );
+        }
+        Ok(())
     }
 
     /// Whether a client with this CN and key pin may make a request.
@@ -176,6 +315,67 @@ impl ClientPins {
     }
 }
 
+fn sync_dir(dir: &Path) -> Result<()> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// `pki pins-install`: validate `from`, replace `<dir>/clients.pins`
+/// atomically (rename) and make pinning durable with the marker. Refuses an
+/// empty pin set (it would lock every client out). Returns the pin count.
+pub fn install_pins(dir: &Path, from: &Path) -> Result<usize> {
+    let bytes = read_pin_file(from)
+        .map_err(|e| anyhow!(e))?
+        .ok_or_else(|| anyhow!("{} does not exist", from.display()))?;
+    let set = parse_pin_bytes(from, &bytes).map_err(|e| anyhow!(e))?;
+    if set.is_empty() {
+        bail!(
+            "{} holds no pins; that would refuse every client",
+            from.display()
+        );
+    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".clients.pins.")
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+    let pins = dir.join(pki::CLIENT_PINS);
+    tmp.persist(&pins)
+        .with_context(|| format!("replacing {}", pins.display()))?;
+    sync_dir(dir)?;
+    let marker = dir.join(pki::CLIENT_PINS_REQUIRED);
+    if !marker.exists() {
+        std::fs::write(
+            &marker,
+            "# panoptikon-gw: client key pinning is required; a missing clients.pins refuses every client.\n# Leave pinning only with `panoptikon-gw pki pins-disable` and a service restart.\n",
+        )
+        .with_context(|| format!("writing {}", marker.display()))?;
+        sync_dir(dir)?;
+    }
+    Ok(set.len())
+}
+
+/// `pki pins-disable`: remove the marker and the pin file. The running
+/// server keeps refusing every client until it is restarted.
+pub fn disable_pins(dir: &Path) -> Result<()> {
+    for name in [pki::CLIENT_PINS_REQUIRED, pki::CLIENT_PINS] {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {name}")),
+        }
+    }
+    sync_dir(dir)
+}
+
 // ---------------------------------------------------------------- server
 
 /// Listener material: the rustls config and the client pin file.
@@ -188,11 +388,18 @@ pub struct Tls {
 /// optional `<dir>/clients.pins`. `ca.crt` may hold several CAs (overlap
 /// during CA rotation).
 pub fn server_config(dir: &Path) -> Result<Tls> {
-    let pins = Arc::new(ClientPins::new(dir.join(pki::CLIENT_PINS)));
-    pins.check()?;
+    let tls = server_config_unchecked(dir)?;
+    tls.pins.check()?;
+    Ok(tls)
+}
+
+/// [`server_config`] without the startup check of the pin file (tests: the
+/// request path must fail closed on its own).
+#[doc(hidden)]
+pub fn server_config_unchecked(dir: &Path) -> Result<Tls> {
     Ok(Tls {
         config: rustls_config(dir)?,
-        pins,
+        pins: Arc::new(ClientPins::new(dir.join(pki::CLIENT_PINS))),
     })
 }
 
@@ -325,30 +532,99 @@ mod tests {
         }
     }
 
+    fn pins_in(dir: &Path) -> ClientPins {
+        ClientPins::new(dir.join(pki::CLIENT_PINS))
+    }
+
     #[test]
-    fn pins_follow_the_file() {
+    fn pins_follow_the_file_and_never_fall_back() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(pki::CLIENT_PINS);
-        let pins = ClientPins::new(path.clone());
-        // No file: CA + CN only.
+        let pins = pins_in(tmp.path());
+        // Never enabled: CA + CN only.
         assert!(pins.allows(Some("controller"), Some(PIN_A)));
         assert!(pins.allows(Some("controller"), None));
+        assert!(pins.check().is_ok());
         std::fs::write(&path, format!("controller {PIN_A}\n")).unwrap();
         assert!(pins.allows(Some("controller"), Some(PIN_A)));
         assert!(!pins.allows(Some("controller"), Some(PIN_B)));
         assert!(!pins.allows(Some("other"), Some(PIN_A)), "pins are per CN");
         assert!(!pins.allows(None, None));
+        // Startup refuses pins without the marker.
+        assert!(pins_in(tmp.path()).check().is_err());
         // In-place edit of the same length: the next check sees it.
         std::fs::write(&path, format!("controller {PIN_B}\n")).unwrap();
         assert!(!pins.allows(Some("controller"), Some(PIN_A)));
         assert!(pins.allows(Some("controller"), Some(PIN_B)));
-        // A broken file trusts nobody and fails startup.
+        // A broken file trusts nobody.
         std::fs::write(&path, "controller nonsense\n").unwrap();
         assert!(!pins.allows(Some("controller"), Some(PIN_B)));
         assert!(pins.check().is_err());
         // An empty file is enforced and trusts nobody.
         std::fs::write(&path, "").unwrap();
-        assert!(pins.check().is_ok());
         assert!(!pins.allows(Some("controller"), Some(PIN_B)));
+        // Removing the file after pinning took effect does not reopen access.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!pins.allows(Some("controller"), Some(PIN_B)));
+        assert!(!pins.allows(Some("controller"), None));
+        assert!(pins.check().is_err());
+    }
+
+    #[test]
+    fn marker_keeps_pinning_across_restarts_until_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("api");
+        std::fs::create_dir(&dir).unwrap();
+        let src = tmp.path().join("new.pins");
+        std::fs::write(&src, "# nothing\n").unwrap();
+        assert!(install_pins(&dir, &src).is_err(), "empty pin set refused");
+        std::fs::write(&src, "controller nonsense\n").unwrap();
+        assert!(install_pins(&dir, &src).is_err(), "invalid pins refused");
+        assert!(!dir.join(pki::CLIENT_PINS).exists());
+        std::fs::write(&src, format!("controller {PIN_A}\n")).unwrap();
+        assert_eq!(install_pins(&dir, &src).unwrap(), 1);
+        assert!(dir.join(pki::CLIENT_PINS_REQUIRED).exists());
+        let pins = pins_in(&dir);
+        assert!(pins.check().is_ok());
+        assert!(pins.allows(Some("controller"), Some(PIN_A)));
+        assert!(!pins.allows(Some("controller"), Some(PIN_B)));
+
+        // The file goes away, then the service restarts: still closed.
+        std::fs::remove_file(dir.join(pki::CLIENT_PINS)).unwrap();
+        assert!(!pins.allows(Some("controller"), Some(PIN_A)));
+        let restarted = pins_in(&dir);
+        assert!(!restarted.allows(Some("controller"), Some(PIN_A)));
+        assert!(!restarted.allows(Some("controller"), None));
+        assert!(restarted.check().is_err());
+
+        // Reinstall restores service without a restart.
+        assert_eq!(install_pins(&dir, &src).unwrap(), 1);
+        assert!(restarted.allows(Some("controller"), Some(PIN_A)));
+
+        // Leaving pinning: disable, and the running process stays closed;
+        // only a restart returns to CA + CN.
+        disable_pins(&dir).unwrap();
+        assert!(!restarted.allows(Some("controller"), Some(PIN_A)));
+        let fresh = pins_in(&dir);
+        assert!(fresh.check().is_ok());
+        assert!(fresh.allows(Some("controller"), Some(PIN_B)));
+    }
+
+    #[test]
+    fn special_and_oversized_files_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(pki::CLIENT_PINS);
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let pins = pins_in(tmp.path());
+        // Does not block on the FIFO and refuses everyone.
+        assert!(!pins.allows(Some("controller"), Some(PIN_A)));
+        assert!(pins.check().is_err());
+        assert!(read_pin_file(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let line = format!("controller {PIN_A}\n");
+        std::fs::write(&path, line.repeat((MAX_PIN_FILE as usize) / line.len() + 1)).unwrap();
+        assert!(!pins.allows(Some("controller"), Some(PIN_A)));
+        assert!(pins.check().is_err());
     }
 }

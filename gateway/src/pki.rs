@@ -33,6 +33,9 @@ pub const CLIENT_CERT: &str = "client.crt";
 pub const CLIENT_KEY: &str = "client.key";
 /// Per-client key pins next to the server certificate on the gateway.
 pub const CLIENT_PINS: &str = "clients.pins";
+/// Marker that makes pinning durable (a missing pin file then refuses
+/// every client, also after a restart).
+pub const CLIENT_PINS_REQUIRED: &str = "clients.pins.required";
 /// Default client certificate lifetime. A client key is revoked through
 /// its pin, so the lifetime bounds an unpinned (legacy) or forgotten key,
 /// not the reaction to a compromise; renewal is a yearly runbook step.

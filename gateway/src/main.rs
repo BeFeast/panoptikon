@@ -262,6 +262,21 @@ enum PkiCmd {
         #[arg(long)]
         cert: PathBuf,
     },
+    /// Validate a pin file and install it as TLS_DIR/clients.pins (atomic
+    /// rename); also writes clients.pins.required, which keeps pinning in
+    /// force (a missing pin file then refuses every client).
+    PinsInstall {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Leave pinning: remove clients.pins.required and clients.pins. The
+    /// running API refuses every client until it is restarted.
+    PinsDisable {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+    },
 }
 
 fn epoch() -> u64 {
@@ -670,6 +685,20 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 }
                 PkiCmd::Pin { cert } => {
                     println!("{}", pki::pin_line(&cert)?);
+                }
+                PkiCmd::PinsInstall { tls_dir, from } => {
+                    let n = api::tls::install_pins(&tls_dir, &from)?;
+                    eprintln!(
+                        "{n} pin(s) installed in {}; pinning is required from now on",
+                        tls_dir.display()
+                    );
+                }
+                PkiCmd::PinsDisable { tls_dir } => {
+                    api::tls::disable_pins(&tls_dir)?;
+                    eprintln!(
+                        "pinning removed from {}; restart panoptikon-gw-api to return to CA + CN checks (it refuses every client until then)",
+                        tls_dir.display()
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
