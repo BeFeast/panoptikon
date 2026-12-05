@@ -77,8 +77,12 @@ export function GatewayApplyDialog({
     if (plan?.leaseReview) void recheck(plan, plan.leaseReview.warnings);
   }, [plan, recheck]);
 
+  // A second click while the lease re-read runs must not submit twice.
+  const inFlight = useRef(false);
+
   const run = async () => {
-    if (!plan) return;
+    if (!plan || inFlight.current) return;
+    inFlight.current = true;
     setError(null);
     setSubmitting(true);
     try {
@@ -105,6 +109,7 @@ export function GatewayApplyDialog({
     } catch (e) {
       setError(gatewayErrorText(e));
     } finally {
+      inFlight.current = false;
       setSubmitting(false);
     }
   };

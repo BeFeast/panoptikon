@@ -455,7 +455,10 @@ test.describe("Network catalog", () => {
     expect(gw.submits).toHaveLength(1);
   });
 
-  test("a failed lease re-read keeps the known conflict and still needs Apply anyway", async ({ page }) => {
+  for (const [what, failure] of [
+    ["an error", { status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } }],
+    ["a body without leases", { status: 200, json: {} }],
+  ] as const) test(`a lease re-read returning ${what} keeps the known conflict and still needs Apply anyway`, async ({ page }) => {
     const dev = await createDevice(page);
     const gw = await mockGateway(page, dev);
     await isolate(page, dev);
@@ -464,9 +467,7 @@ test.describe("Network catalog", () => {
     let failing = false;
     const printer = gatewayData(dev).leases[1];
     await page.route("**/api/v1/gateway/dhcp/leases", (r) =>
-      failing
-        ? r.fulfill({ status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } })
-        : r.fulfill({ json: { leases: [{ ...lease, mac: holder, online: false }, printer] } }),
+      failing ? r.fulfill(failure) : r.fulfill({ json: { leases: [{ ...lease, mac: holder, online: false }, printer] } }),
     );
     await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
     await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
@@ -482,11 +483,72 @@ test.describe("Network catalog", () => {
     await expect(diff.getByTestId("gateway-lease-unreadable")).toContainText("last known");
     await expect(warning).toContainText(holder);
     expect(gw.submits).toHaveLength(0);
-    await page.screenshot({ path: "tests/screenshots/catalog-lease-reread-failed.png" });
+    await page.screenshot({ path: `tests/screenshots/catalog-lease-reread-failed-${failure.status}.png` });
     await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
     await apply.click();
     await expect(diff).toBeHidden({ timeout: 15000 });
     expect(gw.submits).toHaveLength(1);
+  });
+
+  test("a late open-time lease read does not overwrite the Apply-time result; a double click submits once", async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    await isolate(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    const printer = gatewayData(dev).leases[1];
+    const stranger = randomDocMac();
+    // Scripted lease reads (holder MAC, delay); unscripted reads see the device itself.
+    const script: { mac: string; delay: number }[] = [];
+    await page.route("**/api/v1/gateway/dhcp/leases", async (r) => {
+      const step = script.shift() ?? { mac: dev.mac, delay: 0 };
+      if (step.delay) await new Promise((done) => setTimeout(done, step.delay));
+      await r.fulfill({ json: { leases: [{ ...lease, mac: step.mac, online: false }, printer] } }).catch(() => {});
+    });
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
+    // Plan read: clean. Open-time read: clean, but answers only after 4 s.
+    script.push({ mac: dev.mac, delay: 0 }, { mac: dev.mac, delay: 4000 });
+    await page.getByTestId("reserve-ip").click();
+    const diff = page.getByTestId("gateway-apply-dialog");
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeEnabled();
+    // The Apply-time read (answered at once) finds another holder.
+    script.push({ mac: stranger, delay: 0 });
+    await apply.click();
+    const warning = diff.getByTestId("gateway-lease-warning");
+    await expect(warning).toContainText(stranger);
+    expect(gw.submits).toHaveLength(0);
+    // The late clean answer of the open-time read must not clear the warning.
+    await page.waitForTimeout(4500);
+    await expect(warning).toContainText(stranger);
+    await expect(diff.getByRole("checkbox", { name: "Apply anyway" })).not.toBeChecked();
+    expect(gw.submits).toHaveLength(0);
+
+    // A slow Apply-time read and a double click: one submission.
+    await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
+    script.push({ mac: stranger, delay: 1500 });
+    await apply.dblclick();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+  });
+
+  test("Reserve IP refuses a typed address that is not a host address", async ({ page }) => {
+    const dev = await createDevice(page);
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    const field = page.locator("#res-ip");
+    await expect(field).toHaveValue(dev.ip, { timeout: 15000 });
+    for (const [bad, why] of [["127.0.0.1", "loopback"], ["239.1.1.1", "multicast"], ["0.0.0.0", "not a host address"]]) {
+      await field.fill(bad);
+      await expect(page.getByTestId("device-reservation")).toContainText(why);
+      await expect(page.getByTestId("reserve-ip")).toBeDisabled();
+    }
+    await field.fill("192.0.2.0");
+    await page.getByTestId("reserve-ip").click();
+    await expect(page.getByText("192.0.2.0 is the LAN network address.")).toBeVisible();
+    await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-reserve-bad-address.png" });
   });
 
   for (const [what, reply] of [
