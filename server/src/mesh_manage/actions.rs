@@ -148,7 +148,7 @@ async fn live_identity(
         );
     };
     if !is_primary {
-        neighbour_identity(manager, client, ip, neighbour_mac).await?;
+        neighbour_identity(manager, client, ip, neighbour_mac, false).await?;
     }
     let live = match client.system_status().await {
         Ok(st) => st
@@ -174,18 +174,27 @@ async fn live_identity(
 
 /// Unauthenticated identity check of a satellite: the device answering on
 /// `ip` must have the neighbour MAC recorded for the node. No session token
-/// is sent.
+/// is sent. With `strict`, the probe must succeed: a failed or timed-out
+/// probe refuses, since the neighbour entry may still be the old device's.
 async fn neighbour_identity(
     manager: &MeshManager,
     client: &XiaomiClient,
     ip: &str,
     neighbour_mac: Option<&str>,
+    strict: bool,
 ) -> Result<(), String> {
     let Some(neighbour) = neighbour_mac.and_then(normalize_mac) else {
         return Err("node identity check failed: no MAC address recorded for this node".into());
     };
     // Makes the node answer, which refreshes its neighbour entry.
-    let _ = client.init_info_no_auth().await;
+    let probe = client.init_info_no_auth().await;
+    if strict {
+        if let Err(e) = probe {
+            return Err(redact(&format!(
+                "node identity check failed: {ip} did not answer the identity probe ({e})"
+            )));
+        }
+    }
     match manager
         .mac_lookup
         .mac_of(ip)
@@ -222,7 +231,8 @@ pub(crate) async fn read_identity(
     if cfg.primary_ip == ip {
         return Err("node identity check failed: the node is now the primary".into());
     }
-    neighbour_identity(manager, client, ip, neighbour_mac).await
+    // Strict: the neighbour MAC must be confirmed after a successful probe.
+    neighbour_identity(manager, client, ip, neighbour_mac, true).await
 }
 
 /// Validate the snapshot used for admission against the current configuration.
@@ -4283,6 +4293,32 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["available"], true, "{v}");
+        assert_eq!(m.sat_a.login_attempts(), 1);
+    }
+
+    /// Gate re-review: the identity probe of "Load clients" times out while
+    /// the neighbour table still shows the polled MAC: nothing is sent with
+    /// the token and the list is unavailable.
+    #[tokio::test]
+    async fn mesh_clients_refuse_when_the_identity_probe_fails() {
+        let m = mesh(false).await;
+        poll(&m).await;
+        let state = app_state(&m);
+        m.sat_a.hold_path("xqsystem/init_info");
+        let authed = m.sat_a.authed_calls();
+        let r = crate::api::mesh_manage::read_clients(&state, m.sat_a.addr.clone()).await;
+        m.sat_a.release_all();
+        assert_eq!(r.status(), axum::http::StatusCode::OK);
+        let b = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["available"], false, "{v}");
+        assert!(
+            v["note"].as_str().unwrap_or("").contains("identity probe"),
+            "{v}"
+        );
+        assert_eq!(m.sat_a.authed_calls(), authed, "no request with the token");
         assert_eq!(m.sat_a.login_attempts(), 1);
     }
 
