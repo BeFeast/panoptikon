@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildCatalog,
   buildServices,
+  catalogEdits,
   catalogConflicts,
   filterCatalog,
   hostIpv4Problem,
@@ -211,6 +212,20 @@ describe("catalog merge", () => {
     expect(hostIpv4Problem("0.0.0.0")).toContain("0.0.0.0/8");
     expect(hostIpv4Problem("169.254.10.1")).toContain("link-local");
     expect(hostIpv4Problem("192.0.2")).toBe("Enter an IPv4 address.");
+  });
+
+  it("sends only changed catalog fields, compared trimmed, tags as a diff", () => {
+    const initial = { name: "nas", owner: " Alex ", notes: "rack 2", known: true, tags: "server, media" };
+    // Surrounding spaces in the stored owner are not a change.
+    expect(catalogEdits(initial, { ...initial, owner: "Alex" })).toEqual({});
+    expect(catalogEdits(initial, { ...initial, notes: "rack 2 " })).toEqual({});
+    // A notes-only save carries notes only.
+    expect(catalogEdits(initial, { ...initial, notes: "rack 3" })).toEqual({ notes: "rack 3" });
+    expect(catalogEdits(initial, { ...initial, owner: "Sam", known: false })).toEqual({ owner: "Sam", known: false });
+    expect(catalogEdits(initial, { ...initial, tags: "media, server, iot" })).toEqual({
+      tagDiff: { add: ["iot"], remove: [], order: ["media", "server", "iot"] },
+    });
+    expect(catalogEdits(initial, { ...initial, tags: "Server,media" })).toEqual({});
   });
 
   it("normalizes names and addresses", () => {

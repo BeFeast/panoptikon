@@ -37,6 +37,10 @@ async function isolate(page: Page, dev: CatalogDeviceRef) {
   );
 }
 
+function splitTagsForTest(tags: string | null | undefined): string[] {
+  return (tags ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+}
+
 /** Serve the Controller device list with `edit` applied to the spec's device. */
 async function patchDeviceList(page: Page, id: string, edit: (d: Device) => Partial<Device>) {
   await page.route("**/api/v1/devices", async (r) => {
@@ -767,6 +771,32 @@ test.describe("Network catalog", () => {
     await page.screenshot({ path: "tests/screenshots/catalog-services-dark.png", fullPage: true });
     await setTheme(page, "light");
     await page.screenshot({ path: "tests/screenshots/catalog-services-light.png", fullPage: true });
+  });
+
+  test("edit page: a notes-only save keeps a concurrent owner and tag change", async ({ page }) => {
+    const dev = await createDevice(page);
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    expect((await page.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "Alex", tags: "server" } })).ok()).toBeTruthy();
+    await page.goto(`/network/devices/edit/?id=${dev.id}`);
+    await expect(page.locator("#nd-owner")).toHaveValue("Alex", { timeout: 15000 });
+    await expect(page.locator("#nd-tags")).toHaveValue("server");
+    // Another client changes the owner and adds a tag while the form is open.
+    expect((await page.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "Sam" } })).ok()).toBeTruthy();
+    expect((await page.request.post(`/api/v1/devices/${dev.id}/tags`, { data: { tag: "iot" } })).ok()).toBeTruthy();
+    const writes: unknown[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "PATCH" && r.url().endsWith(`/api/v1/devices/${dev.id}`)) writes.push(r.postDataJSON());
+    });
+    await page.locator("#nd-notes").fill("rack 3");
+    await page.getByTestId("save-device").click();
+    await expect(page.getByText("Saved to the Controller")).toBeVisible();
+    expect(writes).toEqual([{ notes: "rack 3" }]);
+    const saved = (await (await page.request.get("/api/v1/devices")).json() as Device[]).find((d) => d.id === dev.id)!;
+    expect(saved.owner).toBe("Sam");
+    expect(splitTagsForTest(saved.tags)).toEqual(["server", "iot"]);
+    expect(saved.notes).toBe("rack 3");
+    await page.screenshot({ path: "tests/screenshots/catalog-edit-notes-only.png", fullPage: true });
   });
 
   test("add device page creates a known Controller record", async ({ page }) => {

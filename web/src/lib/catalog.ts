@@ -408,6 +408,63 @@ export function filterCatalog(list: CatalogDevice[], query: CatalogQuery, now = 
   });
 }
 
+export interface TagDiff {
+  add: string[];
+  remove: string[];
+  /** The full edited list when anything changed (a reorder included), so the order is kept. */
+  order: string[];
+}
+
+/** The tags added, removed and reordered relative to what the form started from. */
+export function tagDiff(before: string[], after: string[]): TagDiff {
+  const changed = before.join(",") !== after.join(",");
+  return {
+    add: after.filter((t) => !before.includes(t)),
+    remove: before.filter((t) => !after.includes(t)),
+    order: changed ? after : [],
+  };
+}
+
+export interface CatalogForm {
+  name?: string;
+  owner?: string;
+  notes?: string;
+  known?: boolean;
+  /** Comma-separated, as typed. */
+  tags?: string;
+}
+
+export interface CatalogEdits {
+  name?: string;
+  owner?: string;
+  notes?: string;
+  known?: boolean;
+  tagDiff?: TagDiff;
+}
+
+/**
+ * Only what the operator changed against the form's initial values (text
+ * compared trimmed), with tags as a diff. Saving one field then never
+ * overwrites another client's concurrent change of the others.
+ */
+export function catalogEdits(initial: CatalogForm, form: CatalogForm): CatalogEdits {
+  const out: CatalogEdits = {};
+  for (const key of ["name", "owner", "notes"] as const) {
+    const after = form[key];
+    if (after !== undefined && after.trim() !== (initial[key] ?? "").trim()) out[key] = after;
+  }
+  if (form.known !== undefined && form.known !== initial.known) out.known = form.known;
+  if (form.tags !== undefined) {
+    const diff = tagDiff(splitTags(initial.tags), splitTags(form.tags));
+    if (diff.order.length) out.tagDiff = diff;
+  }
+  return out;
+}
+
+export function catalogEditsEmpty(e: CatalogEdits): boolean {
+  return Object.keys(e).length === 0;
+}
+
 export function catalogOwners(list: CatalogDevice[]): string[] {
   return [...new Set(list.map((d) => d.owner).filter((o): o is string => !!o))].sort((a, b) => a.localeCompare(b));
 }

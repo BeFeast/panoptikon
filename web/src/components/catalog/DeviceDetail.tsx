@@ -21,13 +21,13 @@ import {
   isDnsLabel,
   mdnsServiceName,
   networkAddressChoices,
-  splitTags,
+  catalogEditsEmpty,
   type CatalogDevice,
 } from "@/lib/catalog";
 import type { GatewayPlan } from "@/lib/gateway-client";
 import type { Alert } from "@/lib/types";
 import { Badge, GatewayNotice, PageHead, SeenCell, SourceBadges, Tags, cx } from "./Bits";
-import { planNetworkChange, saveCatalogFields, tagDiff } from "./actions";
+import { catalogEdits, planNetworkChange, saveCatalogFields } from "./actions";
 import { useCatalog, type GatewayState } from "./useCatalog";
 import s from "./catalog.module.css";
 
@@ -211,7 +211,9 @@ function OverviewTab({
   const [saving, setSaving] = useState(false);
   const owners = useMemo(() => catalogOwners(catalog), [catalog]);
   const editable = !!(d.deviceId || d.mac);
-  const dirty = owner.trim() !== (d.owner ?? "") || splitTags(tags).join(",") !== d.tags.join(",");
+  const initial = { owner: d.owner ?? "", tags: d.tags.join(", ") };
+  const edits = catalogEdits(initial, { owner, tags });
+  const dirty = !catalogEditsEmpty(edits);
 
   const save = async () => {
     setSaving(true);
@@ -219,8 +221,7 @@ function OverviewTab({
       // One PATCH, one server transaction. Tags go as a diff against what the
       // form started from, so a tag added elsewhere meanwhile (bulk Add tag) is kept.
       // Only fields the operator changed go out, so a concurrent edit of the others is kept.
-      const ownerChanged = owner.trim() !== (d.owner ?? "");
-      const newId = await saveCatalogFields(d, { ...(ownerChanged ? { owner } : {}), tagDiff: tagDiff(d.tags, splitTags(tags)) });
+      const newId = await saveCatalogFields(d, edits);
       toast.success("Saved to the Controller");
       await onSaved();
       onFollow(newId);

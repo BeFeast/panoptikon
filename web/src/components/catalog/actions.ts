@@ -8,7 +8,7 @@
  *   in the shared banner (5 min).
  */
 import { apiPatch, apiPost } from "@/lib/api";
-import { hostIpv4Problem, hostLabel, leaseConflictWarnings, normMac, type CatalogDevice } from "@/lib/catalog";
+import { hostIpv4Problem, hostLabel, leaseConflictWarnings, normMac, type CatalogDevice, type TagDiff } from "@/lib/catalog";
 import { fqdnOf, planGatewayChange, readGwLeasesForReview, type GatewayPlan } from "@/lib/gateway-client";
 import type { Device } from "@/lib/types";
 
@@ -63,22 +63,7 @@ export async function addCatalogTag(id: string, tag: string): Promise<void> {
   await apiPost<void>(`/api/v1/devices/${encodeURIComponent(id)}/tags`, { tag });
 }
 
-export interface TagDiff {
-  add: string[];
-  remove: string[];
-  /** The full edited list when anything changed (a reorder included), so the order is kept. */
-  order: string[];
-}
-
-/** The tags added, removed and reordered relative to what the form started from. */
-export function tagDiff(before: string[], after: string[]): TagDiff {
-  const changed = before.join(",") !== after.join(",");
-  return {
-    add: after.filter((t) => !before.includes(t)),
-    remove: before.filter((t) => !after.includes(t)),
-    order: changed ? after : [],
-  };
-}
+export { catalogEdits, tagDiff, type TagDiff } from "@/lib/catalog";
 
 export interface NewDevice {
   name: string;
