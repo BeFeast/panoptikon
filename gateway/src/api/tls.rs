@@ -96,8 +96,11 @@ enum PinMode {
 /// effect immediately, whatever the file system's timestamp resolution.
 pub struct ClientPins {
     path: PathBuf,
-    cache: Mutex<Option<(Option<Vec<u8>>, Arc<PinMode>)>>,
+    cache: Mutex<Option<CachedPins>>,
 }
+
+/// File bytes (`None` = no file) and the mode parsed from them.
+type CachedPins = (Option<Vec<u8>>, Arc<PinMode>);
 
 impl ClientPins {
     pub fn new(path: PathBuf) -> Self {
