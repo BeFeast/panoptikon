@@ -1433,9 +1433,9 @@ async fn test_mesh_management_writes_require_role() {
     assert_eq!(put_config(admin).await.unwrap().status(), StatusCode::OK);
 }
 
-/// PR #954 review r4 #3: Confirm and Roll back of a change need the same
-/// roles as the mesh Fix and Reboot; a read-only session gets 403 and the
-/// change stays pending.
+/// PR #954 review r4 #3: a read-only session cannot Confirm or Roll back a
+/// mesh change (403 from the read-only guard in `auth_middleware`, #962) and
+/// the change stays pending; an operator can.
 #[tokio::test]
 async fn test_change_confirm_and_rollback_require_write_role() {
     let (base_url, pool) = spawn_test_server().await;

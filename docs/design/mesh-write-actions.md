@@ -133,6 +133,6 @@ rebooting nodes that are not verified members of the mesh.
     the dialog showed, and the job refuses to write a field that drifted only
     after that poll.
 17. **Only operators and admins resolve changes.** Confirm and Roll back of
-    any change need the `operator` or `admin` role (403 for `read-only`), the
-    same roles as Fix and Reboot.
+    any change need the `operator` or `admin` role: the read-only guard of
+    `auth_middleware` answers 403 to every write of a `read-only` session.
 
