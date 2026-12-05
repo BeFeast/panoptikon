@@ -16,7 +16,7 @@ import { Field, GatewayChangeForm, type LocalCheck } from "@/components/gateway/
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 import { dnsSettingsEdit, sameDnsSettings } from "@/lib/gateway/edits";
 import type { DesiredState, DnsSettings, DnsZone, DomainOverride, HostOverride, Reservation } from "@/lib/gateway/types";
-import { hostFqdn, isIPv4, redirectParent, resolveName, splitList } from "@/lib/gateway/validate";
+import { dnsZoneIdError, hostFqdn, isIPv4, redirectParent, resolveName, splitList } from "@/lib/gateway/validate";
 import { KIND_HELP, KIND_LABEL, KIND_TONE, gwPaths, recordHref } from "@/lib/gateway/labels";
 import { cn } from "@/lib/utils";
 
@@ -345,6 +345,7 @@ function ResolverTab({ confirmed }: { confirmed: DnsSettings }) {
   const [servers, setServers] = useState(confirmed.upstream_servers.join(", "));
   const upstream = splitList(servers);
   const bad = upstream.filter((s) => !isIPv4(s));
+  const serverError = dnsZoneIdError(bad) ?? (bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : null);
   const value: DnsSettings = { ...draft, upstream_servers: upstream };
   const baseline = useBaseline(confirmed, value, sameDnsSettings, (fresh) => {
     setDraft(fresh);
@@ -355,21 +356,21 @@ function ResolverTab({ confirmed }: { confirmed: DnsSettings }) {
     ? STALE_TEXT
     : !upstream.length
       ? "Enter at least one upstream server."
-      : bad.length
-        ? `Not an IPv4 address: ${bad.join(", ")}`
+      : serverError
+        ? serverError
         : !changed
           ? "No changes."
           : null;
   const edit = incomplete ? null : dnsSettingsEdit(baseline.base, value);
   const checks: LocalCheck[] = [
-    { key: "upstream", title: "Upstream servers", state: bad.length || !upstream.length ? "bad" : "ok", detail: bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : `${upstream.length} servers` },
+    { key: "upstream", title: "Upstream servers", state: serverError || !upstream.length ? "bad" : "ok", detail: serverError ?? `${upstream.length} servers` },
     ...(!value.forward_tls_upstream ? [{ key: "plain", title: "Plain DNS upstream", state: "warn" as const, detail: "Queries to the upstream servers are not encrypted." }] : []),
     ...(!value.dnssec ? [{ key: "dnssec", title: "DNSSEC off", state: "warn" as const, detail: "Forged upstream answers are not detected." }] : []),
   ];
   return (
     <GatewayChangeForm formTitle="Resolver settings" formHint="Unbound on the Gateway" checks={checks} edit={edit} incomplete={incomplete} diffHint="Unbound" emptyDiff="Change a setting to see the diff.">
       {baseline.stale && <StaleNote onReload={baseline.reload} />}
-      <Field id="upstream-servers" label="Upstream servers" help="Comma separated IPv4 addresses, tried in order." error={bad.length ? `Not an IPv4 address: ${bad.join(", ")}` : null}>
+      <Field id="upstream-servers" label="Upstream servers" help="Comma separated IPv4 addresses, tried in order." error={serverError}>
         <Input id="upstream-servers" className="font-mono" value={servers} onChange={(e) => setServers(e.target.value)} />
       </Field>
       <div className="divide-y divide-mesh-border">

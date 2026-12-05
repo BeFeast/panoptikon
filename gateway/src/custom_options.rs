@@ -3,6 +3,8 @@
 //! The text itself is rendered verbatim; this view exists only to validate it
 //! and to report what it contains (local zones, local data, clauses).
 
+use std::net::Ipv6Addr;
+
 use crate::model::{CustomOptionsView, LocalZone};
 
 /// Clauses that may appear in custom options.
@@ -123,6 +125,36 @@ pub fn parse(text: &str) -> ParseOutcome {
             out.view.clauses.push(key.to_string());
             continue;
         }
+        // Unbound accepts RFC 4007 scope IDs in these address directives.
+        // They refer to interfaces on the machine that supplied the config.
+        if matches!(
+            key,
+            "forward-addr"
+                | "stub-addr"
+                | "primary"
+                | "master"
+                | "allow-notify"
+                | "interface"
+                | "outgoing-interface"
+                | "control-interface"
+                | "access-control"
+                | "access-control-view"
+                | "access-control-tags"
+                | "access-control-tag-action"
+                | "access-control-tag-data"
+                | "tcp-connection-limit"
+                | "allow-proxy"
+                | "private-address"
+                | "do-not-query-address"
+        ) && value
+            .trim_start_matches('"')
+            .split_once('%')
+            .is_some_and(|(ip, _)| ip.parse::<Ipv6Addr>().is_ok())
+        {
+            out.errors.push(format!(
+                "unbound custom_options line {lineno}: IPv6 zone IDs are not supported in {key}"
+            ));
+        }
         match key {
             "local-zone" => match first_quoted(value)
                 .or_else(|| value.split_once(' ').map(|(a, b)| (a.into(), b.trim().into())))
@@ -233,6 +265,25 @@ mod tests {
         let out = parse("local-data: \"x.test. TXT \\\"a#b\\\"\" # c\n");
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         assert_eq!(out.view.local_data, vec!["x.test. TXT \\\"a#b\\\""]);
+    }
+
+    #[test]
+    fn rejects_ipv6_zone_ids_in_address_directives() {
+        for directive in [
+            "forward-addr",
+            "stub-addr",
+            "primary",
+            "interface",
+            "outgoing-interface",
+            "control-interface",
+        ] {
+            let scoped = parse(&format!("{directive}: \"fe80::1%eth0\""));
+            assert_eq!(scoped.errors.len(), 1);
+            assert!(scoped.errors[0].contains("IPv6 zone IDs are not supported"));
+            assert!(parse(&format!("{directive}: fe80::1")).errors.is_empty());
+        }
+        let txt = parse(r#"local-data: "example.test. TXT \"100%\"""#);
+        assert!(txt.errors.is_empty());
     }
 
     #[test]

@@ -81,6 +81,8 @@ interface ListEdit<T> {
    * `original`; never looked up by content.
    */
   index?: number;
+  /** Existing repeated keys can be edited in place without creating another copy. */
+  allowRepeatedKey?: boolean;
 }
 
 function listEdit<T extends object>(e: ListEdit<T>): GatewayEdit {
@@ -100,7 +102,9 @@ function listEdit<T extends object>(e: ListEdit<T>): GatewayEdit {
       if (e.action === "delete") {
         list.splice(index, 1);
       } else {
-        if (e.index === undefined && list.some((item, i) => i !== index && key(item) === key(e.value!))) {
+        const newKey = key(e.value!);
+        const keepsRepeatedKey = e.allowRepeatedKey && e.action === "replace" && key(e.original!) === newKey;
+        if (!keepsRepeatedKey && list.some((item, i) => i !== index && key(item) === newKey)) {
           throw new Error(`${e.label} ${e.keyOf(e.value!)} already exists.`);
         }
         if (e.action === "create") list.push(e.value!);
@@ -292,6 +296,7 @@ export function outboundEdit(action: Action, original?: OutboundMapping, value?:
     original,
     value,
     index,
+    allowRepeatedKey: true,
     label: "Outbound mapping",
     title: `Static-port mapping ${verb[action]}: ${outboundId(v)}`,
     get: (s) => s.nat.outbound_mappings,

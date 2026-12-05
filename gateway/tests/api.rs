@@ -1027,16 +1027,23 @@ fn restore_with_existing_shadowing_and_leases_succeeds() {
     std::fs::create_dir(&root).unwrap();
     let mut shadowed = merged_fixture();
     shadowed.nat.outbound_mappings.push(OutboundMapping {
-        source: "10.99.0.32/27".into(),
+        source: "10.99.0.44/32".into(),
+        protocol: Some(Protocol::Udp),
+        source_port: Some(500),
+        static_port: false,
+        description: Some("random UDP 500".into()),
+    });
+    shadowed.nat.outbound_mappings.push(OutboundMapping {
+        source: "10.99.0.44/32".into(),
         protocol: None,
         source_port: None,
-        static_port: false,
-        description: Some("broad".into()),
+        static_port: true,
+        description: Some("static Any".into()),
     });
     shadowed.nat.outbound_mappings.push(OutboundMapping {
         source: "10.99.0.44/32".into(),
         protocol: Some(Protocol::Udp),
-        source_port: Some(51820),
+        source_port: None,
         static_port: true,
         description: Some("shadowed".into()),
     });

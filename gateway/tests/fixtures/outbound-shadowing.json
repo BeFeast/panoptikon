@@ -3,6 +3,8 @@
   "mappings": {
     "A": { "source": "10.99.0.44/32", "protocol": "udp", "source_port": 51820, "static_port": true, "description": "A" },
     "A_any": { "source": "10.99.0.44/32", "protocol": null, "static_port": true, "description": "A any" },
+    "A_udp": { "source": "10.99.0.44/32", "protocol": "udp", "static_port": true, "description": "A any UDP port" },
+    "R_500": { "source": "10.99.0.44/32", "protocol": "udp", "source_port": 500, "static_port": false, "description": "A random UDP 500" },
     "A_copy": { "source": "10.99.0.44/32", "protocol": "udp", "source_port": 51820, "static_port": true, "description": "A copy" },
     "B": { "source": "10.99.0.32/27", "protocol": null, "static_port": false, "description": "B broad random" },
     "X": { "source": "10.99.0.10/32", "protocol": "udp", "source_port": 41641, "static_port": true, "description": "X unrelated" },
@@ -17,6 +19,9 @@
     { "name": "new mapping after a broader random one", "before": [], "after": ["B", "A"], "warn": [[1, [0]]] },
     { "name": "more specific first", "before": [], "after": ["A", "B"], "warn": [] },
     { "name": "an earlier static rule already covers it", "before": [], "after": ["A_any", "B", "A"], "warn": [] },
+    { "name": "random UDP 500 takes that port before static Any", "before": ["R_500", "A_any"], "after": ["R_500", "A_any", "A_udp"], "warn": [[2, [0]]] },
+    { "name": "static Any takes UDP 500 before the random rule", "before": ["A_any", "R_500"], "after": ["A_any", "R_500", "A_udp"], "warn": [] },
+    { "name": "random UDP 500 alone does not cover an any-port mapping", "before": ["R_500"], "after": ["R_500", "A_udp"], "warn": [] },
     { "name": "deleting an unrelated rule shifts indexes", "before": ["X", "B", "A"], "after": ["B", "A"], "warn": [] },
     { "name": "reordering unrelated rules", "before": ["B", "A", "X"], "after": ["X", "B", "A"], "warn": [] },
     { "name": "duplicates unchanged", "before": ["A", "B", "A_copy"], "after": ["A", "B", "A_copy"], "warn": [] },

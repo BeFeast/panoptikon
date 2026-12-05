@@ -35,6 +35,14 @@ export function isIPv6(s: string): boolean {
   }
 }
 
+export function dnsZoneIdError(addresses: string[]): string | undefined {
+  const scoped = addresses.filter((address) => {
+    const zone = address.indexOf("%");
+    return zone !== -1 && isIPv6(address.slice(0, zone).replace(/^\[/, ""));
+  });
+  if (scoped.length) return `IPv6 zone IDs are not supported (${scoped.join(", ")}). Enter an address without a zone ID.`;
+}
+
 export function ipToInt(ip: string): number {
   return ip
     .trim()
@@ -120,7 +128,7 @@ export function validateHostOverride(
   if (v.ips.length === 0) e.ips = "At least one IP address is required.";
   else {
     const bad = v.ips.filter((ip) => !isIPv4(ip) && !isIPv6(ip));
-    if (bad.length) e.ips = `Not an IP address: ${bad.join(", ")}`;
+    if (bad.length) e.ips = dnsZoneIdError(bad) ?? `Not an IP address: ${bad.join(", ")}`;
   }
   if (!e.host && !e.domain) {
     const key = hostFqdn(v).toLowerCase();
@@ -138,7 +146,7 @@ export function validateZone(v: DnsZone, existing: DnsZone[], originalKey: strin
   else if (existing.some((z) => z.name.toLowerCase() === v.name.toLowerCase() && z.name.toLowerCase() !== originalKey?.toLowerCase()))
     e.name = `Zone ${v.name} already exists.`;
   const bad = v.ips.filter((ip) => !isIPv4(ip));
-  if (bad.length) e.ips = `Not an IPv4 address: ${bad.join(", ")}`;
+  if (bad.length) e.ips = dnsZoneIdError(bad) ?? `Not an IPv4 address: ${bad.join(", ")}`;
   else if (v.kind !== "carve_out" && v.ips.length === 0) e.ips = "At least one IPv4 address is required for this zone type.";
   return e;
 }
@@ -290,7 +298,7 @@ export function validateDomainOverride(
       const [ip, port] = s.split(":");
       return !isIPv4(ip) || (port !== undefined && !(Number(port) >= 1 && Number(port) <= 65535));
     });
-    if (bad.length) e.servers = `Use ip or ip:port: ${bad.join(", ")}`;
+    if (bad.length) e.servers = dnsZoneIdError(bad) ?? `Use ip or ip:port: ${bad.join(", ")}`;
   }
   return e;
 }
@@ -331,18 +339,29 @@ export function outboundShadowers(list: OutboundMapping[], idx: number): number[
   const first = new Set<number>();
   for (const bit of PROTOS) {
     if (!protoMatches(b.protocol, bit)) continue;
-    const seen: Net[] = [];
+    const earlier: { index: number; port: number | null; part: Net }[] = [];
+    // null represents all ports absent from the earlier rules.
+    const ports = new Set([b.source_port ?? null]);
     for (let i = 0; i < idx; i++) {
       const a = list[i];
+      if (!protoMatches(a.protocol, bit)) continue;
       const n = netOf(a.source);
-      const port = !a.source_port || a.source_port === b.source_port;
-      if (!n || !port || !protoMatches(a.protocol, bit)) continue;
+      if (!n) continue;
       const part = netContains(n, target) ? target : netContains(target, n) ? n : null;
       if (!part) continue;
-      if (!netsCover(seen, part)) first.add(i);
-      seen.push(n);
+      const port = a.source_port ?? null;
+      earlier.push({ index: i, port, part });
+      if (b.source_port == null) ports.add(port);
     }
-    if (!netsCover(seen, target)) return null;
+    for (const port of ports) {
+      const seen: Net[] = [];
+      for (const rule of earlier) {
+        if (rule.port !== null && rule.port !== port) continue;
+        if (!netsCover(seen, rule.part)) first.add(rule.index);
+        seen.push(rule.part);
+      }
+      if (!netsCover(seen, target)) return null;
+    }
   }
   return [...first].sort((x, y) => x - y);
 }
