@@ -3936,12 +3936,13 @@ mod tests {
             let state = state.clone();
             tokio::spawn(async move { changes::expire_due(&state, due_after_window()).await })
         };
-        wait_held(&m.sat_b, 1).await; // first read
+        // First read, then the read-back after writing the snapshot.
+        wait_held(&m.sat_b, 1).await;
         m.sat_b.release(0);
-        wait_held(&m.sat_b, 2).await; // read-back after writing the snapshot
+        wait_held(&m.sat_b, 2).await;
         m.sat_b.release(1);
-        wait_held(&m.sat_b, 3).await; // first stability read
-        // The Fix's 160 MHz write lands late.
+        // The first stability read is held; the Fix's 160 MHz write lands late.
+        wait_held(&m.sat_b, 3).await;
         m.sat_b.set_radio("wl0", "bandwidth", "160");
         m.sat_b.release_all();
         assert_eq!(task.await.unwrap(), 1);
