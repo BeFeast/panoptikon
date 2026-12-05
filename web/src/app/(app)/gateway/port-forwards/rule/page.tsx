@@ -8,7 +8,7 @@ import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
 import { ForwardForm } from "@/components/gateway/ForwardForm";
 import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
-import { DesiredAppliedObserved, EntryValues, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useConfirmedEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { forwardEdit, restoreEdit } from "@/lib/gateway/edits";
 import { gwPaths, protocolLabel, reservationHref } from "@/lib/gateway/labels";
 import type { DesiredState, PortForward, Reservation } from "@/lib/gateway/types";
@@ -32,6 +32,7 @@ function ForwardRule() {
   const f = forwards.data?.find((x) => forwardId(x) === id) ?? null;
   const reserved = f ? reservations.find((r) => r.ip === f.target) : undefined;
   const select = useCallback((s: DesiredState) => s.nat.port_forwards.find((x) => forwardId(x) === id) ?? null, [id]);
+  const editable = useConfirmedEntry(select, f);
 
   return (
     <PageTransition>
@@ -94,7 +95,7 @@ function ForwardRule() {
             </div>
           )
         }
-        edit={f && <ForwardForm key={JSON.stringify(f)} original={f} />}
+        edit={editable && <ForwardForm key={JSON.stringify(editable)} original={editable} />}
         history={<EntryHistory label={id} select={select} current={f} restore={(v, c, g) => restoreEdit(forwardEdit, v, c, g)} />}
       />
     </PageTransition>

@@ -422,7 +422,7 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
   await confirm(page);
   await expect(page).toHaveURL(/tab=outbound/);
   await page.reload();
-  const mapping = page.getByTestId("outbound-row-10.99.0.44/32/udp:51820");
+  const mapping = page.locator('[data-mapping="10.99.0.44/32/udp:51820"]');
   await expect(mapping).toContainText("static");
   await shoot(page, info, "outbound-nat");
   await mapping.getByRole("button", { name: /^Delete / }).click();
@@ -541,4 +541,102 @@ test("Gateway resolver settings: a foreign pending value fetched before the bann
   await expect(page.getByTestId("what-changes")).toContainText(/dnssec/i);
   await expect(page.getByRole("button", { name: "Check", exact: true }).last()).toBeEnabled();
   await shoot(page, info, "dns-resolver-after-foreign-rollback");
+});
+
+const outboundOf = async (page: Page) =>
+  ((await (await page.request.get("/api/v1/gateway/desired-state")).json()) as RawState).nat.outbound_mappings as RawState[];
+
+test("Gateway outbound NAT: rows are positions; deleting a duplicate removes that row", async ({ page }, info) => {
+  test.setTimeout(150_000);
+  const A = { source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "dup e2e" };
+  const B = { source: "10.99.0.32/27", protocol: null, static_port: false, description: "dup e2e broad" };
+  const base = (await outboundOf(page)).length;
+  await concurrentChange(page, (s) => {
+    s.nat.outbound_mode = "hybrid";
+    s.nat.outbound_mappings.push({ ...A }, { ...B }, { ...A });
+  });
+  await page.goto("/gateway/port-forwards/?tab=outbound");
+  const row = (n: number) => page.getByTestId(`outbound-row-${n}`);
+  await expect(row(base + 3)).toHaveAttribute("data-mapping", "10.99.0.44/32/udp:51820");
+  await shoot(page, info, "outbound-duplicates");
+
+  // Row 3 of [static A, random B, copy of A]: that row goes, A and B stay in order.
+  await row(base + 3).getByRole("button", { name: /^Delete row / }).click();
+  await page.getByTestId("gateway-apply-submit").click();
+  await confirm(page);
+  let left = (await outboundOf(page)).slice(base);
+  expect(left.map((m) => m.description)).toEqual(["dup e2e", "dup e2e broad"]);
+
+  // After a reload, row 2 (B) goes.
+  await page.reload();
+  await row(base + 2).getByRole("button", { name: /^Delete row / }).click();
+  await page.getByTestId("gateway-apply-submit").click();
+  await confirm(page);
+  left = (await outboundOf(page)).slice(base);
+  expect(left.map((m) => m.description)).toEqual(["dup e2e"]);
+  await concurrentChange(page, (s) => (s.nat.outbound_mappings = s.nat.outbound_mappings.slice(0, base)));
+});
+
+test("Gateway Apply: a retry of the same plan sends the same Idempotency-Key", async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.goto("/gateway/port-forwards/new/");
+  await page.getByRole("radio", { name: "UDP", exact: true }).click();
+  await page.locator("#pf-wan-port").fill("55124");
+  await page.locator("#pf-target").fill("10.99.0.44");
+  await page.locator("#pf-target-port").fill("55000");
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("ready-callout")).toBeVisible({ timeout: 30_000 });
+
+  // The first POST /changes fails before it reaches the Gateway; the retry goes through.
+  const keys: string[] = [];
+  await page.route("**/api/v1/gateway/changes", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    keys.push(route.request().headers()["idempotency-key"] ?? "");
+    if (keys.length === 1) {
+      return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: "Gateway briefly unavailable" }) });
+    }
+    return route.continue();
+  });
+  await page.getByTestId("apply-gateway-change").click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await dialog.getByTestId("gateway-apply-submit").click();
+  await expect(dialog).toContainText("Gateway briefly unavailable");
+  await dialog.getByTestId("gateway-apply-submit").click();
+  await expect(dialog).toBeHidden({ timeout: 30_000 });
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  expect(keys).toHaveLength(2);
+  expect(keys[0]).toMatch(/^ui-/);
+  expect(keys[1]).toBe(keys[0]);
+  await page.unroute("**/api/v1/gateway/changes");
+  await banner(page).getByRole("button", { name: "Roll back", exact: true }).click();
+  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
+});
+
+test("Gateway reservation: a foreign pending change of the entry does not reset the Edit draft", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  await page.goto("/gateway/dhcp/reservation/?mac=aa:bb:cc:00:00:01");
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#res-description").fill("draft e2e");
+
+  // The banner does not learn of the pending change; a focus refetch serves it.
+  const hidePending = (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changes: [], pending_change_id: null }) })
+      : route.continue();
+  await page.route("**/api/v1/gateway/changes?*", hidePending);
+  const id = await submitChange(page, (s) => (s.dhcp.reservations.find((r: RawState) => r.mac === "aa:bb:cc:00:00:01").description = "foreign pending"));
+  await expect(async () => {
+    const fetched = page.waitForResponse((r) => r.url().includes("/api/v1/gateway/dhcp/reservations"), { timeout: 3_000 });
+    await refocus(page);
+    expect(JSON.stringify(await (await fetched).json())).toContain("foreign pending");
+  }).toPass({ timeout: 30_000 });
+  await page.waitForTimeout(1_000);
+  await expect(page.locator("#res-description")).toHaveValue("draft e2e");
+  await shoot(page, info, "dhcp-reservation-draft-kept");
+
+  await decide(page, id, "rollback");
+  await page.unroute("**/api/v1/gateway/changes?*", hidePending);
+  await refocus(page);
+  await page.waitForTimeout(1_000);
+  await expect(page.locator("#res-description")).toHaveValue("draft e2e");
 });

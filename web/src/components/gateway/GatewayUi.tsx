@@ -15,6 +15,8 @@ import { useChange } from "@/components/changes";
 import { TabBar, useGatewayStatus } from "@/components/gateway-ops/GatewayUi";
 import { useApiFetch } from "@/hooks/useApiFetch";
 import { gatewayErrorText, gatewayGet } from "@/lib/gateway-ops";
+import { gwPaths } from "@/lib/gateway/labels";
+import type { DesiredState } from "@/lib/gateway/types";
 import { cn } from "@/lib/utils";
 
 /**
@@ -71,6 +73,19 @@ export function useBaseline<T>(confirmed: T, current: T, same: (a: T, b: T) => b
       setBase(confirmed);
     },
   };
+}
+
+/**
+ * The entry an edit form starts from, read from `GET /desired-state` (the
+ * confirmed state; never a pending generation). `undefined` while loading,
+ * `fallback` when the entry is not in the confirmed state. Keying the form
+ * on it means a focus refetch that only reflects a pending generation never
+ * resets the draft.
+ */
+export function useConfirmedEntry<T>(select: (s: DesiredState) => T | null, fallback: T | null): T | null | undefined {
+  const desired = useGateway<DesiredState>(gwPaths.desiredState).data;
+  if (!desired) return undefined;
+  return select(desired) ?? fallback;
 }
 
 export const STALE_TEXT = "Changed on the Gateway since this form loaded. Reload the current values before applying.";

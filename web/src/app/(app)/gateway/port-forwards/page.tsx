@@ -187,8 +187,9 @@ function OutboundTab({ outbound, error }: { outbound: Outbound | null; error: un
         <tbody>
           {!outbound && !error && <SkeletonRows cols={6} />}
           {outbound && mappings.length === 0 && <EmptyRow cols={6}>No static-port mappings: every LAN client is masqueraded with random ports.</EmptyRow>}
-          {mappings.map((m) => (
-            <tr key={outboundId(m)} data-testid={`outbound-row-${outboundId(m)}`} className="border-t border-mesh-border">
+          {mappings.map((m, i) => (
+            // Mappings may repeat (imported rule order): rows are positions.
+            <tr key={i} data-testid={`outbound-row-${i + 1}`} data-mapping={outboundId(m)} className="border-t border-mesh-border">
               <td className="px-3 py-3 font-mono">{m.source}</td>
               <td className="px-3 py-3">{protocolLabel(m.protocol)}</td>
               <td className="px-3 py-3 font-mono">{m.source_port ?? "any"}</td>
@@ -198,9 +199,9 @@ function OutboundTab({ outbound, error }: { outbound: Outbound | null; error: un
                 <Button
                   size="icon"
                   variant="ghost"
-                  aria-label={`Delete ${outboundId(m)}`}
+                  aria-label={`Delete row ${i + 1}: ${outboundId(m)}`}
                   disabled={!access.allowed || !!pending || action.running}
-                  onClick={() => void action.run(outboundEdit("delete", m))}
+                  onClick={() => void action.run(outboundEdit("delete", m, undefined, i))}
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>

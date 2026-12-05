@@ -7,7 +7,7 @@ import { PageTransition } from "@/components/PageTransition";
 import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
 import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
-import { DesiredAppliedObserved, EntryValues, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useConfirmedEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { ReservationForm } from "@/components/gateway/ReservationForm";
 import { reservationEdit, restoreEdit } from "@/lib/gateway/edits";
 import { gwPaths, leaseLeft, recordHref } from "@/lib/gateway/labels";
@@ -35,6 +35,7 @@ function ReservationDetail() {
   const lease = leases.find((l) => normalizeMac(l.mac) === mac);
   const names = r ? hosts.filter((h) => h.ips.includes(r.ip)) : [];
   const select = useCallback((s: DesiredState) => s.dhcp?.reservations.find((x) => normalizeMac(x.mac) === mac) ?? null, [mac]);
+  const editable = useConfirmedEntry(select, r);
 
   return (
     <PageTransition>
@@ -107,7 +108,7 @@ function ReservationDetail() {
             </div>
           )
         }
-        edit={r && <ReservationForm key={JSON.stringify(r)} original={r} />}
+        edit={editable && <ReservationForm key={JSON.stringify(editable)} original={editable} />}
         history={<EntryHistory label={mac} select={select} current={r} restore={(v, c, g) => restoreEdit(reservationEdit, v, c, g)} />}
       />
     </PageTransition>

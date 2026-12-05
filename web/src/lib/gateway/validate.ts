@@ -318,30 +318,57 @@ const PROTOS = ["tcp", "udp", "other"] as const;
 const protoMatches = (p: ForwardProtocol | null, bit: (typeof PROTOS)[number]) => !p || p === bit || (p === "tcp/udp" && bit !== "other");
 
 /**
- * The earlier mappings that together match every packet of `value` placed
- * after `earlier` (source CIDR, protocol, source port), or null when some
- * of its traffic still reaches it. Mirrors the Gateway check: mappings are
- * evaluated in list order and the first match wins, so a covered mapping
- * never applies.
+ * The earlier mappings that are the first match for some of the traffic of
+ * mapping `idx` (source CIDR, protocol, source port; list order, first match
+ * wins), or null when some of its traffic reaches it. Same rule as the
+ * Gateway (`check::outbound_shadowers`); shared test vectors in
+ * gateway/tests/fixtures/outbound-shadowing.json.
  */
-export function outboundShadowers(earlier: OutboundMapping[], value: OutboundMapping): OutboundMapping[] | null {
-  const target = netOf(value.source);
+export function outboundShadowers(list: OutboundMapping[], idx: number): number[] | null {
+  const b = list[idx];
+  const target = netOf(b.source);
   if (!target) return null;
-  const used = new Set<OutboundMapping>();
+  const first = new Set<number>();
   for (const bit of PROTOS) {
-    if (!protoMatches(value.protocol, bit)) continue;
-    const nets: Net[] = [];
-    for (const a of earlier) {
+    if (!protoMatches(b.protocol, bit)) continue;
+    const seen: Net[] = [];
+    for (let i = 0; i < idx; i++) {
+      const a = list[i];
       const n = netOf(a.source);
-      const port = !a.source_port || a.source_port === value.source_port;
-      if (n && port && protoMatches(a.protocol, bit) && (netContains(n, target) || netContains(target, n))) {
-        nets.push(n);
-        used.add(a);
-      }
+      const port = !a.source_port || a.source_port === b.source_port;
+      if (!n || !port || !protoMatches(a.protocol, bit)) continue;
+      const part = netContains(n, target) ? target : netContains(target, n) ? n : null;
+      if (!part) continue;
+      if (!netsCover(seen, part)) first.add(i);
+      seen.push(n);
     }
-    if (!netsCover(nets, target)) return null;
+    if (!netsCover(seen, target)) return null;
   }
-  return earlier.filter((m) => used.has(m));
+  return [...first].sort((x, y) => x - y);
+}
+
+/** Static-port mappings whose non-static first matches take the static port: [index, those matches]. */
+export function shadowedStatic(list: OutboundMapping[]): [number, number[]][] {
+  const out: [number, number[]][] = [];
+  list.forEach((m, i) => {
+    if (!m.static_port) return;
+    const random = outboundShadowers(list, i)?.filter((k) => !list[k].static_port) ?? [];
+    if (random.length) out.push([i, random]);
+  });
+  return out;
+}
+
+const matchKey = (m: OutboundMapping) => JSON.stringify([m.source, m.protocol ?? null, m.source_port ?? null]);
+
+/**
+ * Mappings of `after` that newly lose their static port compared with
+ * `before`, by content (source, protocol, source port), so deleting or
+ * reordering an unrelated mapping never reports one. Mirrors
+ * `check::new_shadowed_static`.
+ */
+export function outboundShadowWarnings(before: OutboundMapping[], after: OutboundMapping[]): [number, number[]][] {
+  const known = new Set(shadowedStatic(before).map(([i]) => matchKey(before[i])));
+  return shadowedStatic(after).filter(([i]) => !known.has(matchKey(after[i])));
 }
 
 /** A lease that has not ended (`expires` 0 = never), at `now` in seconds. */

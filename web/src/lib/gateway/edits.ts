@@ -75,6 +75,12 @@ interface ListEdit<T> {
   original?: T;
   value?: T;
   order?: string[];
+  /**
+   * Position of `original` in the list, for lists that may hold identical
+   * entries (outbound mappings). The entry at that position must still be
+   * `original`; never looked up by content.
+   */
+  index?: number;
 }
 
 function listEdit<T extends object>(e: ListEdit<T>): GatewayEdit {
@@ -87,14 +93,14 @@ function listEdit<T extends object>(e: ListEdit<T>): GatewayEdit {
     fields: diffFields(target, e.action === "create" ? null : e.original!, e.action === "delete" ? null : e.value!, e.order),
     mutate: (state) => {
       const list = [...e.get(state)];
-      const index = e.original ? list.findIndex((item) => key(item) === key(e.original!)) : -1;
+      const index = !e.original ? -1 : e.index !== undefined ? e.index : list.findIndex((item) => key(item) === key(e.original!));
       if (e.action !== "create" && (index === -1 || canonical(list[index]) !== canonical(e.original))) {
         throw new Error(`${e.label} ${e.keyOf(e.original!)} changed on the Gateway since this page read it. Reload and try again.`);
       }
       if (e.action === "delete") {
         list.splice(index, 1);
       } else {
-        if (list.some((item, i) => i !== index && key(item) === key(e.value!))) {
+        if (e.index === undefined && list.some((item, i) => i !== index && key(item) === key(e.value!))) {
           throw new Error(`${e.label} ${e.keyOf(e.value!)} already exists.`);
         }
         if (e.action === "create") list.push(e.value!);
@@ -273,12 +279,19 @@ export function outboundId(m: Pick<OutboundMapping, "source" | "protocol" | "sou
   return `${m.source}${m.protocol ? `/${m.protocol}` : ""}${m.source_port ? `:${m.source_port}` : ""}`;
 }
 
-export function outboundEdit(action: Action, original?: OutboundMapping, value?: OutboundMapping): GatewayEdit {
+/**
+ * Outbound mappings may repeat (imported rule order), so an existing row is
+ * addressed by its position: `index` with the row's content as `original`,
+ * checked against the desired state at plan time.
+ */
+export function outboundEdit(action: Action, original?: OutboundMapping, value?: OutboundMapping, index?: number): GatewayEdit {
+  if (action !== "create" && index === undefined) throw new Error("An outbound mapping is changed by its position.");
   const v = value ?? original!;
   const edit = listEdit<OutboundMapping>({
     action,
     original,
     value,
+    index,
     label: "Outbound mapping",
     title: `Static-port mapping ${verb[action]}: ${outboundId(v)}`,
     get: (s) => s.nat.outbound_mappings,

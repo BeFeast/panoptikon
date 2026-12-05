@@ -749,70 +749,103 @@ fn nets_cover(nets: &[(u32, u8)], target: (u32, u8)) -> bool {
     nets_cover(nets, (target.0, p)) && nets_cover(nets, (target.0 | half, p))
 }
 
-/// The earlier mappings that together match every packet of mapping `idx`
-/// (first match wins: source network, protocol, source port), or `None`
-/// when some of its traffic still reaches it.
+/// The earlier mappings that are the first match for some of the traffic of
+/// mapping `idx` (source network, protocol, source port; rules are evaluated
+/// in list order), or `None` when some of its traffic reaches it.
 pub fn outbound_shadowers(list: &[OutboundMapping], idx: usize) -> Option<Vec<usize>> {
     let b = &list[idx];
     let target = net_of(&b.source)?;
-    let mut used = BTreeSet::new();
+    let mut first = BTreeSet::new();
     for bit in [P_TCP, P_UDP, P_OTHER] {
         if proto_set(b.protocol) & bit == 0 {
             continue;
         }
-        let mut nets = Vec::new();
+        let mut seen: Vec<(u32, u8)> = Vec::new();
         for (i, a) in list[..idx].iter().enumerate() {
             // A port-specific rule covers only that port.
             let port = a.source_port.is_none() || a.source_port == b.source_port;
-            match net_of(&a.source) {
-                Some(n)
-                    if proto_set(a.protocol) & bit != 0
-                        && port
-                        && (net_contains(n, target) || net_contains(target, n)) =>
-                {
-                    nets.push(n);
-                    used.insert(i);
-                }
-                _ => {}
+            let Some(n) = net_of(&a.source) else {
+                continue;
+            };
+            if proto_set(a.protocol) & bit == 0 || !port {
+                continue;
             }
+            let part = if net_contains(n, target) {
+                target
+            } else if net_contains(target, n) {
+                n
+            } else {
+                continue;
+            };
+            // First match for this part unless earlier rules took all of it.
+            if !nets_cover(&seen, part) {
+                first.insert(i);
+            }
+            seen.push(n);
         }
-        if !nets_cover(&nets, target) {
+        if !nets_cover(&seen, target) {
             return None;
         }
     }
-    Some(used.into_iter().collect())
+    Some(first.into_iter().collect())
 }
 
-/// Static-port mappings whose traffic earlier mappings without static port
-/// match first (first match wins), so they keep no static port. Warnings
-/// only, and only for occurrences this change touches: an occurrence is
-/// unchanged when it and every mapping before it are the same in `current`
-/// (by position), so the running order, duplicates included, never warns.
+/// Static-port mappings that keep no static port: earlier mappings match all
+/// of their traffic first and at least one of those first matches has no
+/// static port. Returns (index, the non-static first matches).
+pub fn shadowed_static(list: &[OutboundMapping]) -> Vec<(usize, Vec<usize>)> {
+    (0..list.len())
+        .filter(|&i| list[i].static_port)
+        .filter_map(|i| {
+            let random: Vec<usize> = outbound_shadowers(list, i)?
+                .into_iter()
+                .filter(|&k| !list[k].static_port)
+                .collect();
+            (!random.is_empty()).then_some((i, random))
+        })
+        .collect()
+}
+
+/// Mappings of `after` that are shadowed (see `shadowed_static`) while no
+/// mapping with the same match (source, protocol, source port) is shadowed
+/// in `before`. Compared by content, so deleting or reordering an unrelated
+/// mapping, or duplicates, never report anything new.
+pub fn new_shadowed_static(
+    before: &[OutboundMapping],
+    after: &[OutboundMapping],
+) -> Vec<(usize, Vec<usize>)> {
+    type Key<'a> = (&'a str, Option<Protocol>, Option<u16>);
+    fn key(m: &OutboundMapping) -> Key<'_> {
+        (m.source.as_str(), m.protocol, m.source_port)
+    }
+    let known: BTreeSet<Key> = shadowed_static(before)
+        .into_iter()
+        .map(|(i, _)| key(&before[i]))
+        .collect();
+    shadowed_static(after)
+        .into_iter()
+        .filter(|(i, _)| !known.contains(&key(&after[*i])))
+        .collect()
+}
+
+/// Dry-run warnings for static-port mappings this change makes lose their
+/// static port (`new_shadowed_static` of the running and the new list).
 pub fn outbound_shadowing(current: Option<&DesiredState>, next: &DesiredState) -> Vec<String> {
     let list = &next.nat.outbound_mappings;
     let before: &[OutboundMapping] = current.map_or(&[], |c| &c.nat.outbound_mappings);
-    let mut out = Vec::new();
-    for (idx, b) in list.iter().enumerate() {
-        if !b.static_port || before.get(..=idx) == Some(&list[..=idx]) {
-            continue;
-        }
-        let Some(by) = outbound_shadowers(list, idx) else {
-            continue;
-        };
-        let random: Vec<String> = by
-            .iter()
-            .filter(|&&k| !list[k].static_port)
-            .map(|&k| outbound_label(&list[k]))
-            .collect();
-        if !random.is_empty() {
-            out.push(format!(
+    new_shadowed_static(before, list)
+        .into_iter()
+        .map(|(i, by)| {
+            format!(
                 "outbound mapping {}: earlier mappings without static port ({}) match its traffic first, so it keeps no static port",
-                outbound_label(b),
-                random.join(", ")
-            ));
-        }
-    }
-    out
+                outbound_label(&list[i]),
+                by.iter()
+                    .map(|&k| outbound_label(&list[k]))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect()
 }
 
 /// One line of the dnsmasq lease file (`expiry mac ip hostname client-id`).
@@ -1071,6 +1104,27 @@ mod tests {
             warns(&w, "outbound mapping 10.99.0.44/32 tcp/udp: earlier mappings without static port (10.99.0.0/24 tcp, 10.99.0.0/24 udp)"),
             "{w:?}"
         );
+    }
+
+    /// Shared with the UI (`outboundShadowWarnings`): the same vectors run
+    /// in web/tests/unit/gateway-outbound.test.ts.
+    #[test]
+    fn outbound_shadowing_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/outbound-shadowing.json"))
+                .unwrap();
+        let m = |name: &serde_json::Value| -> OutboundMapping {
+            serde_json::from_value(v["mappings"][name.as_str().unwrap()].clone()).unwrap()
+        };
+        let list = |c: &serde_json::Value| -> Vec<OutboundMapping> {
+            c.as_array().unwrap().iter().map(m).collect()
+        };
+        for case in v["cases"].as_array().unwrap() {
+            let got = new_shadowed_static(&list(&case["before"]), &list(&case["after"]));
+            let want: Vec<(usize, Vec<usize>)> =
+                serde_json::from_value(case["warn"].clone()).unwrap();
+            assert_eq!(got, want, "{}", case["name"]);
+        }
     }
 
     /// A new reservation on an address another client holds an active lease

@@ -9,7 +9,7 @@ import { DnsRecordForm, type DnsOriginal } from "@/components/gateway/DnsRecordF
 import { EntryHistory } from "@/components/gateway/EntryHistory";
 import { EntryPage } from "@/components/gateway/EntryPage";
 import { GwCard, Pill } from "@/components/gateway-ops/GatewayUi";
-import { DesiredAppliedObserved, EntryValues, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
+import { DesiredAppliedObserved, EntryValues, useConfirmedEntry, useGateway, useGenerationInfo } from "@/components/gateway/GatewayUi";
 import { gatewayCall, gatewayErrorText, type DnsAnswer } from "@/lib/gateway-ops";
 import { domainOverrideEdit, hostOverrideEdit, restoreEdit, zoneEdit } from "@/lib/gateway/edits";
 import { KIND_LABEL, KIND_TONE, gwPaths, recordHref } from "@/lib/gateway/labels";
@@ -49,6 +49,22 @@ function DnsRecord() {
   const selectZone = useCallback((s: DesiredState) => (s.dns.zones ?? []).find((z) => norm(z.name) === name) ?? null, [name]);
   const selectDomain = useCallback((s: DesiredState) => (s.dns.domain_overrides ?? []).find((d) => norm(d.domain) === name) ?? null, [name]);
 
+  const selectOriginal = useCallback(
+    (s: DesiredState): DnsOriginal | null => {
+      if (kind === "host") {
+        const entry = selectHost(s);
+        return entry ? { kind: "host", entry } : null;
+      }
+      if (kind === "zone") {
+        const entry = selectZone(s);
+        return entry ? { kind: "zone", entry } : null;
+      }
+      const entry = selectDomain(s);
+      return entry ? { kind: "domain", entry } : null;
+    },
+    [kind, selectHost, selectZone, selectDomain],
+  );
+  const editable = useConfirmedEntry(selectOriginal, original);
   const label = kind === "host" ? "Host override" : kind === "zone" ? (zone ? KIND_LABEL[zone.kind] : "Zone") : "Domain override";
   const answer = kind === "host" && host ? host.ips.join(", ") : kind === "zone" && zone ? zone.ips.join(", ") || "public answer" : domain ? domain.servers.map((s) => s.ip).join(", ") : "";
   const description = original?.entry.description;
@@ -122,7 +138,7 @@ function DnsRecord() {
             </div>
           )
         }
-        edit={original && <DnsRecordForm key={JSON.stringify(original.entry)} original={original} />}
+        edit={editable && <DnsRecordForm key={JSON.stringify(editable.entry)} original={editable} />}
         history={
           kind === "host" ? (
             <EntryHistory label={name} select={selectHost} current={host} restore={(v, c, g) => restoreEdit(hostOverrideEdit, v, c, g)} />

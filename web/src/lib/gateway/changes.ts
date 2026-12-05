@@ -12,6 +12,7 @@ import type { Change, FieldChange } from "@/lib/changes";
 import {
   GATEWAY_CONFIRM_SECS,
   gatewayCall,
+  newGatewayIdempotencyKey,
   submitGatewayChange,
   type DesiredState as RawDesiredState,
   type DryRunResult,
@@ -53,6 +54,11 @@ export interface GatewayPlan {
   generation: number | null;
   state: DesiredState;
   confirmSecs: number;
+  /**
+   * One Idempotency-Key per planned change, made with the plan: a retry of
+   * the same plan (network error, a second click) cannot apply it twice.
+   */
+  idempotencyKey: string;
 }
 
 /** Read the desired state, apply the edit to a copy and dry-run it on the Gateway. */
@@ -63,7 +69,7 @@ export async function planGatewayChange(edit: GatewayEdit): Promise<GatewayPlan>
   const state = structuredClone(res.data);
   edit.mutate(state);
   const { data: preview } = await gatewayCall<DryRunResult>(gwPaths.dryRun, { method: "POST", body: state });
-  return { edit, preview, etag: res.etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow() };
+  return { edit, preview, etag: res.etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow(), idempotencyKey: newGatewayIdempotencyKey() };
 }
 
 /** Apply a reviewed plan; the returned change is pending until Confirm. */
@@ -72,7 +78,7 @@ export function submitPlan(p: GatewayPlan): Promise<Change> {
     { operation: "apply_desired_state", state: p.state as unknown as RawDesiredState, confirm_timeout_seconds: p.confirmSecs },
     p.edit.title,
     p.etag,
-    undefined,
+    p.idempotencyKey,
     p.edit.fields,
   );
 }
