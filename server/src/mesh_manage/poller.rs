@@ -521,6 +521,7 @@ mod mesh_tests {
     use crate::mesh_manage::{KEY_DESIRED_STATE, KEY_LOGIN_BUDGET};
     use crate::xiaomi::client::XiaomiClients;
     use crate::xiaomi::mock::MockMiwifi;
+    use sqlx::sqlite::SqlitePoolOptions;
 
     /// MAC table for mocks (they all live on 127.0.0.1 with their own port).
     #[derive(Clone, Default)]
@@ -572,10 +573,22 @@ mod mesh_tests {
         .unwrap();
     }
 
-    async fn mesh() -> Mesh {
+    async fn test_db() -> (SqlitePool, std::path::PathBuf) {
         let db_path =
             std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
-        let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
+        // Each fixture owns its database. Reuse one SQLite worker and allow
+        // extra time for opening and checking the connection on busy CI hosts.
+        let pool_options = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(120));
+        let db = crate::db::init_with_pool_options(db_path.to_str().unwrap(), pool_options)
+            .await
+            .expect("initialize mesh test database");
+        (db, db_path)
+    }
+
+    async fn mesh() -> Mesh {
+        let (db, db_path) = test_db().await;
         let primary = MockMiwifi::start().await;
         let sat_a = MockMiwifi::start().await;
         let sat_b = MockMiwifi::start().await;
@@ -712,9 +725,7 @@ mod mesh_tests {
     /// r1 #2: the configured limit applies before any caller logs in.
     #[tokio::test]
     async fn init_applies_configured_limit_before_any_login() {
-        let db_path =
-            std::env::temp_dir().join(format!("panoptikon-mesh-test-{}.db", uuid::Uuid::new_v4()));
-        let db = crate::db::init(db_path.to_str().unwrap()).await.unwrap();
+        let (db, db_path) = test_db().await;
         set(&db, KEY_LOGIN_BUDGET, "12").await;
         let manager = MeshManager::new(Arc::new(XiaomiClients::new()));
         crate::mesh_manage::init(&db, &manager).await;
