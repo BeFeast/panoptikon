@@ -10,6 +10,7 @@ import { useMeshData } from "@/components/wifi/useMeshData";
 import { MeshActionDialog, actionBlock, type MeshActionKind } from "@/components/wifi/MeshActionDialog";
 import { BackhaulBadge, Callout, Card, HealthBadge, HealthDot, Kpi, LoginBudget, RoleBadge } from "@/components/wifi/MeshParts";
 import {
+  WRITES_DISABLED_NOTE,
   driftLabel,
   fixableDrift,
   formatClock,
@@ -20,6 +21,7 @@ import {
   radioSummary,
   radioValue,
   shortIp,
+  writesOff,
 } from "@/components/wifi/mesh";
 import type { MeshManageState, MeshManagedNode } from "@/lib/types";
 
@@ -84,6 +86,11 @@ export default function WifiMeshPage() {
               Settings · Xiaomi mesh
             </Link>
             .
+          </Callout>
+        )}
+        {state && state.configured && writesOff(state) && (
+          <Callout tone="info" testId="wifi-writes-disabled">
+            {WRITES_DISABLED_NOTE} Fix and Reboot stay off; overview, nodes, topology, labels, login budget and history work as usual.
           </Callout>
         )}
         {state && state.configured && !state.config.manage_enabled && (
@@ -268,7 +275,7 @@ function DriftCallout({
               <Link href={nodeHref(n.ip)}>Open node</Link>
             </Button>
             {fixableDrift(n).length > 0 && (
-              <Button size="sm" variant="outline" onClick={() => onFix(n)} title={block ?? undefined}>
+              <Button size="sm" variant="outline" onClick={() => onFix(n)} disabled={writesOff(state)} title={block ?? undefined}>
                 Fix drift…
               </Button>
             )}
@@ -355,7 +362,14 @@ function NodeCard({
             </Link>
           </Button>
           {fixableDrift(node).length > 0 && state.config.manage_enabled && (
-            <Button size="sm" variant="outline" onClick={onFix} data-testid="node-fix">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onFix}
+              disabled={writesOff(state)}
+              title={writesOff(state) ? WRITES_DISABLED_NOTE : undefined}
+              data-testid="node-fix"
+            >
               Fix drift…
             </Button>
           )}

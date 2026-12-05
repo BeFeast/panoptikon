@@ -9,12 +9,13 @@ import { ChangeFieldsTable, useOptionalChange } from "@/components/changes";
 import { fixMeshDrift, rebootMeshNode } from "@/lib/api";
 import type { MeshManageState, MeshManagedNode } from "@/lib/types";
 import { LoginBudget } from "./MeshParts";
-import { budgetCheck, confirmWord, fixPlanRows, fixableDrift, nodeTitle, shortIp } from "./mesh";
+import { WRITES_DISABLED_NOTE, budgetCheck, confirmWord, fixPlanRows, fixableDrift, nodeTitle, shortIp, writesOff } from "./mesh";
 
 export type MeshActionKind = "fix" | "reboot";
 
 /** Why the action cannot start now, or null. Budget first: it is the hard limit. */
 export function actionBlock(kind: MeshActionKind, node: MeshManagedNode, state: MeshManageState): string | null {
+  if (writesOff(state)) return WRITES_DISABLED_NOTE;
   const need = kind === "fix" ? state.fix_logins_needed ?? 2 : state.reboot_logins_needed ?? 6;
   const budget = budgetCheck(node, need);
   if (!budget.enough) return `Login budget too low: needs ${need}, ${budget.left} left today.`;

@@ -42,6 +42,16 @@ pub const KEY_QUIET_WINDOW: &str = "xiaomi_mesh_quiet_window";
 pub const KEY_SATELLITE_MACS: &str = "xiaomi_mesh_satellite_macs";
 pub const KEY_DESIRED_STATE: &str = "xiaomi_mesh_desired_state";
 
+/// Environment switch for mesh AP writes (Fix, Reboot). Off unless set to a
+/// truthy value; separate from the `xiaomi_mesh_manage_enabled` setting and
+/// not changeable from the UI. The automatic restore of a pending change is
+/// never gated by it.
+pub const ENV_WRITES_EXPERIMENTAL: &str = "PANOPTIKON_MESH_WRITES_EXPERIMENTAL";
+
+fn writes_enabled_from_env() -> bool {
+    std::env::var(ENV_WRITES_EXPERIMENTAL).is_ok_and(|v| truthy(&v))
+}
+
 pub const DEFAULT_POLL_MINUTES: u32 = 15;
 pub const MIN_POLL_MINUTES: u32 = 5;
 pub const MAX_POLL_MINUTES: u32 = 120;
@@ -311,6 +321,8 @@ pub struct MeshManager {
     alerts: Mutex<poller::AlertTracker>,
     timing: Timing,
     mac_lookup: Arc<dyn MacLookup>,
+    /// [`ENV_WRITES_EXPERIMENTAL`], read once at startup.
+    writes_enabled: bool,
 }
 
 impl MeshManager {
@@ -329,6 +341,27 @@ impl MeshManager {
             alerts: Mutex::new(poller::AlertTracker::default()),
             timing,
             mac_lookup: Arc::new(ArpTable),
+            writes_enabled: writes_enabled_from_env(),
+        }
+    }
+
+    /// Override [`ENV_WRITES_EXPERIMENTAL`] (tests).
+    pub fn with_writes_enabled(mut self, enabled: bool) -> Self {
+        self.writes_enabled = enabled;
+        self
+    }
+
+    /// Whether Fix and Reboot may write to an AP at all.
+    pub fn writes_enabled(&self) -> bool {
+        self.writes_enabled
+    }
+
+    /// [`Self::writes_enabled`] as a guard.
+    pub fn check_writes_enabled(&self) -> Result<(), guards::Refusal> {
+        if self.writes_enabled {
+            Ok(())
+        } else {
+            Err(guards::Refusal::WritesDisabled)
         }
     }
 

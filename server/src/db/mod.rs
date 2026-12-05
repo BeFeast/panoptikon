@@ -120,9 +120,11 @@ const MESH_NODE_LABELS_MIGRATION: &str = include_str!("migrations/040_mesh_node_
 const CHANGE_RESTORE_RETRY_MIGRATION: &str =
     include_str!("migrations/041_change_restore_retry.sql");
 
-/// Migration 042: restore login reservations and the login method per node.
+/// Migration 043: restore login reservations and the login method per node.
+/// (Number 042 is skipped on purpose: an earlier draft of this branch used it
+/// on build-host databases, which would never run the current version.)
 const MESH_LOGIN_RESERVATIONS_MIGRATION: &str =
-    include_str!("migrations/042_mesh_login_reservations.sql");
+    include_str!("migrations/043_mesh_login_reservations.sql");
 
 /// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
@@ -928,7 +930,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     apply_versioned(pool, 39, CATALOG_INTEGRITY_MIGRATION).await?;
     apply_versioned(pool, 40, MESH_NODE_LABELS_MIGRATION).await?;
     apply_versioned(pool, 41, CHANGE_RESTORE_RETRY_MIGRATION).await?;
-    apply_versioned(pool, 42, MESH_LOGIN_RESERVATIONS_MIGRATION).await?;
+    apply_versioned(pool, 43, MESH_LOGIN_RESERVATIONS_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
@@ -1077,6 +1079,41 @@ mod tests {
             Some(("changes".into(), "restore_state".into()))
         );
         assert_eq!(added_column("CREATE TABLE x (a TEXT)"), None);
+    }
+
+    /// A build-host database that ran the draft 042 (old reservation table,
+    /// version 42 recorded) still gets the current reservation table: it
+    /// ships as 043.
+    #[tokio::test]
+    async fn test_stale_draft_042_database_gets_the_reservation_table() {
+        let path = std::env::temp_dir().join(format!("panoptikon-mig-{}.db", uuid::Uuid::new_v4()));
+        let pool = init(path.to_str().unwrap()).await.unwrap();
+        sqlx::query("DROP TABLE mesh_restore_reservations")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE mesh_login_reservations (node_ip TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _migrations WHERE version = 43")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT OR IGNORE INTO _migrations (version) VALUES (42)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_migrations(&pool).await.unwrap();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'mesh_%reservations'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tables, vec!["mesh_restore_reservations".to_string()]);
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

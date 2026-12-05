@@ -1395,13 +1395,14 @@ async fn test_mesh_management_writes_require_role() {
         put_config(operator.clone()).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    let body: Value = post("fix", operator.clone())
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(body["code"], "management_disabled", "{body}");
+    // ... and, without PANOPTIKON_MESH_WRITES_EXPERIMENTAL, the build's
+    // write gate refuses Fix and Reboot with 403 before any guard or login.
+    for path in ["fix", "nodes/192.0.2.10/reboot"] {
+        let resp = post(path, operator.clone()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "mesh_writes_disabled", "{path}: {body}");
+    }
 
     for path in ["fix", "nodes/192.0.2.10/reboot"] {
         let request = || client.post(format!("{base_url}/api/v1/mesh/manage/{path}"));

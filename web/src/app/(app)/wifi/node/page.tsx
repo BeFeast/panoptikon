@@ -15,6 +15,7 @@ import { MeshActionDialog, actionBlock, type MeshActionKind } from "@/components
 import { BackhaulBadge, Callout, Card, HealthBadge, LoginBudget, RoleBadge } from "@/components/wifi/MeshParts";
 import {
   RADIO_ROWS,
+  WRITES_DISABLED_NOTE,
   driftLabel,
   fixableDrift,
   formatClock,
@@ -26,6 +27,7 @@ import {
   radioSummary,
   radioValue,
   shortIp,
+  writesOff,
 } from "@/components/wifi/mesh";
 import { fetchMeshClients, fetchMeshLatency, saveMeshLabel } from "@/lib/api";
 import { fetchChanges, type Change } from "@/lib/changes";
@@ -103,13 +105,19 @@ function NodeDetail({ ip, initialTab }: { ip: string; initialTab: Tab }) {
                   variant="outline"
                   className="border-mesh-bad/50 text-mesh-bad"
                   onClick={() => setAction("reboot")}
+                  disabled={writesOff(state)}
                   title={rebootBlock ?? undefined}
                   data-testid="node-reboot"
                 >
                   <Power className="h-4 w-4" /> Reboot…
                 </Button>
                 {drift.length > 0 && (
-                  <Button onClick={() => setAction("fix")} title={fixBlock ?? undefined} data-testid="node-fix">
+                  <Button
+                    onClick={() => setAction("fix")}
+                    disabled={writesOff(state)}
+                    title={fixBlock ?? undefined}
+                    data-testid="node-fix"
+                  >
                     <Wrench className="h-4 w-4" /> Fix drift…
                   </Button>
                 )}
@@ -117,6 +125,12 @@ function NodeDetail({ ip, initialTab }: { ip: string; initialTab: Tab }) {
             )}
           </div>
         </div>
+
+        {writesOff(state) && (
+          <Callout tone="info" testId="wifi-writes-disabled">
+            {WRITES_DISABLED_NOTE}
+          </Callout>
+        )}
 
         <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
           <TabsList aria-label="Node sections">
@@ -265,7 +279,7 @@ function OverviewTab({
           />
           {node.drift.length > 0 && fixableDrift(node).length > 0 && state.config.manage_enabled && (
             <div className="mt-3">
-              <Button size="sm" variant="outline" onClick={onFix}>
+              <Button size="sm" variant="outline" onClick={onFix} disabled={writesOff(state)} title={writesOff(state) ? WRITES_DISABLED_NOTE : undefined}>
                 Fix drift…
               </Button>
             </div>
@@ -291,7 +305,7 @@ function RadioTab({ node, state, onFix }: { node: MeshManagedNode; state: MeshMa
         title="Radio: desired vs observed"
         right={
           fixableDrift(node).length > 0 && state.config.manage_enabled ? (
-            <Button size="sm" onClick={onFix}>
+            <Button size="sm" onClick={onFix} disabled={writesOff(state)} title={writesOff(state) ? WRITES_DISABLED_NOTE : undefined}>
               Fix drift…
             </Button>
           ) : node.drift.length === 0 ? (

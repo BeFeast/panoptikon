@@ -3144,6 +3144,8 @@ export interface MeshAction {
 }
 
 export interface MeshManageState {
+  /** Server build allows AP writes (PANOPTIKON_MESH_WRITES_EXPERIMENTAL). */
+  writes_enabled?: boolean;
   configured: boolean;
   config: MeshManageConfig;
   polled_at: string | null;

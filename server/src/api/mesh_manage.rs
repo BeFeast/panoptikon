@@ -222,6 +222,9 @@ pub struct NodeView {
 
 #[derive(Debug, Serialize)]
 pub struct MeshManageState {
+    /// `PANOPTIKON_MESH_WRITES_EXPERIMENTAL` is set: Fix and Reboot may
+    /// write to an AP. Off by default; the UI disables both buttons.
+    pub writes_enabled: bool,
     pub configured: bool,
     pub config: MeshManageConfig,
     pub polled_at: Option<DateTime<Utc>>,
@@ -320,16 +323,21 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
     }
 
     let fix = guard_view(
-        crate::mesh_manage::guards::check_fix(
-            Utc::now(),
-            cfg.manage_enabled,
-            busy,
-            cfg.quiet_window,
-        )
-        .and_then(|()| pending_refusal.clone().map_or(Ok(()), Err)),
+        manager
+            .check_writes_enabled()
+            .and_then(|()| {
+                crate::mesh_manage::guards::check_fix(
+                    Utc::now(),
+                    cfg.manage_enabled,
+                    busy,
+                    cfg.quiet_window,
+                )
+            })
+            .and_then(|()| pending_refusal.clone().map_or(Ok(()), Err)),
     );
 
     Json(MeshManageState {
+        writes_enabled: manager.writes_enabled(),
         configured: cfg.can_poll(),
         config: MeshManageConfig::from(&cfg),
         polled_at: snapshot.as_ref().map(|s| s.polled_at),
@@ -400,7 +408,7 @@ fn start_error(e: StartError) -> Response {
     match e {
         StartError::Refused(r) => {
             let status = match r {
-                Refusal::ManagementDisabled => StatusCode::FORBIDDEN,
+                Refusal::ManagementDisabled | Refusal::WritesDisabled => StatusCode::FORBIDDEN,
                 _ => StatusCode::CONFLICT,
             };
             (
@@ -463,6 +471,9 @@ pub async fn fix(
     if !body.confirmed {
         return AppError::Validation("Explicit confirmation is required.".into()).into_response();
     }
+    if let Err(refusal) = state.mesh_manager.check_writes_enabled() {
+        return start_error(StartError::Refused(refusal));
+    }
     let (Some(expected), Some(writes)) = (
         body.expected_target.as_ref(),
         body.expected_writes.as_deref(),
@@ -515,6 +526,9 @@ pub async fn reboot(
     }
     if !body.confirmed {
         return AppError::Validation("Explicit confirmation is required.".into()).into_response();
+    }
+    if let Err(refusal) = state.mesh_manager.check_writes_enabled() {
+        return start_error(StartError::Refused(refusal));
     }
     let ip = ip.to_string();
     let known = state

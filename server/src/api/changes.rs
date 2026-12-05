@@ -378,6 +378,7 @@ pub async fn close_unapplied_db(
     result: &str,
     steps: &[ChangeStep],
 ) -> Result<(), AppError> {
+    let mut tx = db.begin().await.map_err(db_err)?;
     sqlx::query(
         "UPDATE changes SET status = ?, resolved_by = ?, result = ?, steps = ?, resolved_at = ? \
          WHERE id = ? AND status = 'pending'",
@@ -388,10 +389,11 @@ pub async fn close_unapplied_db(
     .bind(serde_json::to_string(steps).unwrap_or_default())
     .bind(ts(Utc::now()))
     .bind(id)
-    .execute(db)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    release_login_reservation(db, id).await;
+    release_login_reservation(&mut tx, id).await?;
+    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 
@@ -454,6 +456,10 @@ pub async fn resolve(
     result: &str,
     steps: &[ChangeStep],
 ) -> Result<Change, AppError> {
+    // The terminal status and the release of the restore's reserved login
+    // commit together: no window where a closed change still holds the slot
+    // or a pending one has lost it.
+    let mut tx = state.db.begin().await.map_err(db_err)?;
     sqlx::query(
         "UPDATE changes SET status = ?, resolved_by = ?, result = ?, steps = ?, resolved_at = ?, \
            restore_state = NULL, next_restore_at = NULL \
@@ -465,26 +471,30 @@ pub async fn resolve(
     .bind(serde_json::to_string(steps).unwrap_or_default())
     .bind(ts(Utc::now()))
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    release_login_reservation(&state.db, id).await;
+    release_login_reservation(&mut tx, id).await?;
+    tx.commit().await.map_err(db_err)?;
     load(state, id).await?.ok_or(AppError::NotFound)
 }
 
 /// A resolved mesh change no longer needs the login slot its Fix reserved
-/// for the restore.
-async fn release_login_reservation(db: &SqlitePool, id: &str) {
-    let res = sqlx::query(
+/// for the restore. Runs inside the transaction that closes the change, so
+/// a failure here rolls the status update back too.
+async fn release_login_reservation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
         "DELETE FROM mesh_restore_reservations WHERE change_id = ? \
            AND (SELECT status FROM changes WHERE id = mesh_restore_reservations.change_id) != 'pending'",
     )
     .bind(id)
-    .execute(db)
-    .await;
-    if let Err(e) = res {
-        warn!(change = %id, "login reservation not released: {e}");
-    }
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// Mark the "awaiting confirm" step with its outcome.

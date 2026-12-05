@@ -95,6 +95,7 @@ pub(crate) async fn write_permit<'a>(
         tokio::time::sleep(manager.timing.before_write).await;
     }
     let gate = manager.write_gate.lock().await;
+    manager.check_writes_enabled()?;
     let cfg = MeshConfig::load(db).await;
     check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)?;
     Ok(gate)
@@ -422,6 +423,10 @@ pub async fn start_fix(
     expected_writes: &[ExpectedWrite],
     expected_mac: Option<&str>,
 ) -> Result<Option<i64>, StartError> {
+    if let Err(refusal) = manager.check_writes_enabled() {
+        record_refusal(db, "fix", ip, &refusal).await;
+        return Err(refusal.into());
+    }
     let cfg = MeshConfig::load(db).await;
     let admitted = check_fix(
         Utc::now(),
@@ -576,6 +581,7 @@ pub async fn start_fix(
                     mac: node.mac.clone(),
                     auth_mac: node.auth_mac.clone(),
                     bands: applied.iter().map(|a| a.before.clone()).collect(),
+                    sent: Some(applied.iter().map(|a| a.before.wifi_index).collect()),
                 };
                 match finish_fix_window(&db, cid, &node, &applied, &restore, &result).await {
                     Ok(c) => {
@@ -971,6 +977,7 @@ async fn fix_node(
             mac: node.mac.clone(),
             auth_mac: node.auth_mac.clone(),
             bands: planned.iter().map(|a| a.before.clone()).collect(),
+            sent: Some(Vec::new()),
         };
         let change = record_pending_fix(db, node, &planned, &restore)
             .await
@@ -1031,6 +1038,18 @@ async fn fix_node(
                 break;
             }
         };
+        // Marked sent before the POST: whatever happens next (crash, lost
+        // narrowing write), the restore covers this band and no other.
+        if let Some(cid) = change_out.as_deref() {
+            if let Err(e) = mark_band_sent(db, cid, plan.wifi_index).await {
+                drop(gate);
+                if applied.is_empty() && applied_out.is_empty() {
+                    return Err(FixError::Failed(format!("{e}; nothing sent")));
+                }
+                errors.push(e);
+                break;
+            }
+        }
         let check = dispatch_check(db, manager, cfg, node, false, verified);
         let res = client
             .set_wifi(
@@ -1243,6 +1262,41 @@ pub struct FixRestore {
     #[serde(default)]
     pub auth_mac: Option<String>,
     pub bands: Vec<BandSettings>,
+    /// `wifi_index` of every band marked sent, each recorded right before
+    /// its `set_wifi` POST. Authoritative for the restore: only these bands
+    /// are written back, even when the final narrowing of the change never
+    /// landed. `None` (rows of earlier builds): every band.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Vec<u8>>,
+}
+
+impl FixRestore {
+    /// The snapshot reduced to the bands that may have been written.
+    fn only_sent(mut self) -> Self {
+        if let Some(sent) = &self.sent {
+            self.bands.retain(|b| sent.contains(&b.wifi_index));
+        }
+        self
+    }
+}
+
+/// Record, before its POST, that band `wifi_index` of the Fix `change_id`
+/// is about to be sent. One statement on the stored snapshot; refused when
+/// the change is no longer pending.
+async fn mark_band_sent(db: &SqlitePool, change_id: &str, wifi_index: u8) -> Result<(), String> {
+    let res = sqlx::query(
+        "UPDATE changes SET before = json_insert(before, '$.sent[#]', ?) \
+         WHERE id = ? AND status = 'pending' AND json_type(before, '$.sent') = 'array'",
+    )
+    .bind(i64::from(wifi_index))
+    .bind(change_id)
+    .execute(db)
+    .await
+    .map_err(|e| format!("could not mark the band as sent ({e})"))?;
+    if res.rows_affected() == 0 {
+        return Err("could not mark the band as sent (change no longer pending)".into());
+    }
+    Ok(())
 }
 
 /// Field rows and a line diff for the change record.
@@ -1422,6 +1476,11 @@ pub async fn restore_fix(
     // A snapshot that does not parse is reported without its content.
     let snap: FixRestore = serde_json::from_value(changes::load_before_db(db, change_id).await)
         .map_err(|_| "stored restore snapshot unreadable; nothing restored".to_string())?;
+    // Only the bands marked sent before their POST can have changed.
+    let snap = snap.only_sent();
+    if snap.bands.is_empty() {
+        return Ok("no band was sent; nothing to restore".to_string());
+    }
     *manager.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningAction {
         kind: "restore".to_string(),
         nodes: vec![snap.node_ip.clone()],
@@ -1692,6 +1751,7 @@ pub async fn reboot_guard(
     ip: &str,
     action_running: bool,
 ) -> Result<(), Refusal> {
+    manager.check_writes_enabled()?;
     let snapshot = manager.snapshot();
     let node = snapshot.as_ref().and_then(|s| s.node(ip));
     let others = || {
@@ -1767,6 +1827,10 @@ pub async fn start_reboot(
     observed_at: DateTime<Utc>,
     expected_mac: Option<&str>,
 ) -> Result<i64, StartError> {
+    if let Err(refusal) = manager.check_writes_enabled() {
+        record_refusal(db, "reboot", ip, &refusal).await;
+        return Err(refusal.into());
+    }
     let cfg = MeshConfig::load(db).await;
     // Check the guards first, so a refused reboot never holds the action
     // lock (and never blocks a concurrent Fix). Taking the lock afterwards
@@ -2194,6 +2258,7 @@ mod tests {
         sat_b.set_status_mac(Some("02:00:00:00:00:03"));
         let manager = Arc::new(
             MeshManager::with_timing(Arc::new(XiaomiClients::new()), timing)
+                .with_writes_enabled(true)
                 .with_mac_lookup(Arc::new(macs.clone())),
         );
         crate::mesh_manage::init(&db, &manager).await;
@@ -3033,6 +3098,7 @@ mod tests {
     fn restarted(macs: FakeMacs) -> Arc<MeshManager> {
         Arc::new(
             MeshManager::with_timing(Arc::new(XiaomiClients::new()), test_timing())
+                .with_writes_enabled(true)
                 .with_mac_lookup(Arc::new(macs)),
         )
     }
@@ -3207,6 +3273,7 @@ mod tests {
         };
         let manager = Arc::new(
             MeshManager::with_timing(db_m.manager.clients.clone(), timing)
+                .with_writes_enabled(true)
                 .with_mac_lookup(Arc::new(db_m.macs.clone())),
         );
         manager.set_snapshot(db_m.manager.snapshot());
@@ -3348,6 +3415,53 @@ mod tests {
         assert_eq!(m.sat_b.radio("wl0", "bandwidth").as_deref(), Some("80"));
         // One new login for the new process, within the budget.
         assert_eq!(m.sat_b.logins(), 2);
+    }
+
+    /// r7 gate: without PANOPTIKON_MESH_WRITES_EXPERIMENTAL, Fix and Reboot
+    /// are refused before any login; the restore of a change left pending
+    /// by an earlier build still runs.
+    #[tokio::test]
+    async fn mesh_writes_gate_refuses_fix_and_reboot_but_not_restore() {
+        let m = mesh(true).await;
+        let c = fixed_and_pending(&m).await;
+        let logins_a = m.sat_a.logins();
+        let logins_b = m.sat_b.logins();
+
+        let gated = Arc::new(
+            MeshManager::with_timing(Arc::new(XiaomiClients::new()), test_timing())
+                .with_writes_enabled(false)
+                .with_mac_lookup(Arc::new(m.macs.clone())),
+        );
+        crate::mesh_manage::init(&m.db, &gated).await;
+        gated.set_snapshot(m.manager.snapshot());
+        assert!(matches!(
+            start_fix(&m.db, &gated, &m.sat_a.addr).await,
+            Err(StartError::Refused(Refusal::WritesDisabled))
+        ));
+        assert!(matches!(
+            start_reboot(&m.db, &gated, &m.sat_a.addr).await,
+            Err(StartError::Refused(Refusal::WritesDisabled))
+        ));
+        let cfg = MeshConfig::load(&m.db).await;
+        assert_eq!(
+            reboot_guard(&m.db, &gated, &cfg, &m.sat_a.addr, false).await,
+            Err(Refusal::WritesDisabled)
+        );
+        assert_eq!(Refusal::WritesDisabled.code(), "mesh_writes_disabled");
+        assert_eq!(m.sat_a.logins(), logins_a, "no login for a gated action");
+        assert_eq!(m.sat_a.reboots(), 0);
+
+        // The pending Fix from before is still restored by the gated build.
+        let mut state = app_state(&m);
+        state.mesh_manager = gated;
+        assert_eq!(
+            changes::rollback_all_pending(&state, changes::BY_RESTART).await,
+            1
+        );
+        let done = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(done.status, changes::STATUS_ROLLED_BACK, "{}", done.result);
+        assert_eq!(m.sat_b.radio("wl0", "bandwidth").as_deref(), Some("80"));
+        assert!(m.sat_b.logins() > logins_b);
     }
 
     #[tokio::test]
@@ -3499,6 +3613,69 @@ mod tests {
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[1]["wifiIndex"], "2");
         assert_eq!(calls[1]["bandwidth"], "80");
+    }
+
+    /// r7 finding 4: each band is marked sent right before its POST, and the
+    /// markers decide what the restore writes, even when the final
+    /// narrowing of the change fails. Here the 2.4 GHz band is never sent
+    /// (its marker cannot be stored), the narrowing write fails, and the
+    /// restore writes back only 5 GHz: a 2.4 GHz change made by someone else
+    /// meanwhile is left alone.
+    #[tokio::test]
+    async fn mesh_restore_covers_only_bands_marked_sent() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        m.sat_b.set_radio("wl1", "status", "0");
+        poll(&m).await;
+        for sql in [
+            // The second band's marker cannot be stored: no POST for it.
+            "CREATE TRIGGER fail_second_mark BEFORE UPDATE OF before ON changes \
+             WHEN json_array_length(NEW.before, '$.sent') >= 2 \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            // The narrowing after the writes fails too.
+            "CREATE TRIGGER fail_narrowing BEFORE UPDATE OF deadline ON changes \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        ] {
+            sqlx::query(sql).execute(&m.db).await.unwrap();
+        }
+        let id = start_fix(&m.db, &m.manager, &m.sat_b.addr)
+            .await
+            .unwrap()
+            .expect("fix starts");
+        wait_finished(&m, id).await;
+        let calls = m.sat_b.set_wifi_calls();
+        assert_eq!(calls.len(), 1, "only 5 GHz was sent: {calls:?}");
+        assert_eq!(calls[0]["wifiIndex"], "2");
+        assert_eq!(m.sat_b.radio("wl0", "bandwidth").as_deref(), Some("160"));
+
+        let c = changes::pending_change_db(&m.db)
+            .await
+            .unwrap()
+            .expect("still pending");
+        let snap: FixRestore =
+            serde_json::from_value(changes::load_before_db(&m.db, &c.id).await).unwrap();
+        // Not narrowed: both bands are in the snapshot, one is marked sent.
+        assert_eq!(snap.bands.len(), 2);
+        assert_eq!(snap.sent, Some(vec![2]));
+
+        // Someone switches 2.4 GHz on outside Panoptikon.
+        m.sat_b.set_radio("wl1", "status", "1");
+        let mut after = app_state(&m);
+        after.mesh_manager = restarted(m.macs.clone());
+        crate::mesh_manage::init(&m.db, &after.mesh_manager).await;
+        assert_eq!(
+            changes::rollback_all_pending(&after, changes::BY_RESTART).await,
+            1
+        );
+        let done = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(done.status, changes::STATUS_ROLLED_BACK, "{}", done.result);
+        assert_eq!(m.sat_b.radio("wl0", "bandwidth").as_deref(), Some("80"));
+        assert_eq!(m.sat_b.radio("wl1", "status").as_deref(), Some("1"));
+        let calls = m.sat_b.set_wifi_calls();
+        assert!(
+            calls.iter().all(|c| c["wifiIndex"] == "2"),
+            "2.4 GHz was never sent, so never restored: {calls:?}"
+        );
     }
 
     /// r4 #1: a Fix that sends nothing closes its pre-recorded change.
@@ -4293,6 +4470,36 @@ mod tests {
         );
         // Resolving the change releases its reservation, by change id.
         changes::confirm_change(&state, &c.id).await.unwrap();
+        assert!(reservations(&m.db).await.is_empty());
+    }
+
+    /// r7 finding 2: closing a change and releasing its reservation commit
+    /// together. When the release fails, the change stays pending with its
+    /// slot; once it works, both go in one step.
+    #[tokio::test]
+    async fn mesh_terminal_status_and_reservation_release_commit_together() {
+        let m = mesh(true).await;
+        let state = app_state(&m);
+        let c = fixed_and_pending(&m).await;
+        assert_eq!(reservations(&m.db).await.len(), 1);
+        sqlx::query(
+            "CREATE TRIGGER fail_release BEFORE DELETE ON mesh_restore_reservations \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .execute(&m.db)
+        .await
+        .unwrap();
+        assert!(changes::confirm_change(&state, &c.id).await.is_err());
+        let still = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(still.status, changes::STATUS_PENDING);
+        assert_eq!(reservations(&m.db).await.len(), 1);
+
+        sqlx::query("DROP TRIGGER fail_release")
+            .execute(&m.db)
+            .await
+            .unwrap();
+        let done = changes::confirm_change(&state, &c.id).await.unwrap();
+        assert_eq!(done.status, changes::STATUS_CONFIRMED);
         assert!(reservations(&m.db).await.is_empty());
     }
 

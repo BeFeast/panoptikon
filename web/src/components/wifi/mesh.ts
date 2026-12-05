@@ -56,6 +56,14 @@ export function confirmWord(n: MeshManagedNode, labels: Record<string, string>):
   return label && label.length <= 24 ? label : n.ip;
 }
 
+/** Shown wherever Fix or Reboot is disabled by the server build. */
+export const WRITES_DISABLED_NOTE = "AP writes are disabled in this build.";
+
+/** The server build refuses Fix and Reboot (PANOPTIKON_MESH_WRITES_EXPERIMENTAL unset). */
+export function writesOff(state: MeshManageState): boolean {
+  return state.writes_enabled === false;
+}
+
 export function fixableDrift(n: MeshManagedNode): MeshDriftItem[] {
   return n.ignored ? [] : n.drift.filter((d) => d.fixable);
 }

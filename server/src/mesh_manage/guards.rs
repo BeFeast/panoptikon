@@ -152,6 +152,9 @@ impl std::fmt::Display for QuietWindow {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum Refusal {
+    /// AP writes (Fix, Reboot) are compiled out of this build's behaviour:
+    /// `PANOPTIKON_MESH_WRITES_EXPERIMENTAL` is not set.
+    WritesDisabled,
     ManagementDisabled,
     ActionInProgress,
     QuietWindow {
@@ -212,6 +215,7 @@ pub enum Refusal {
 impl Refusal {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::WritesDisabled => "mesh_writes_disabled",
             Self::ManagementDisabled => "management_disabled",
             Self::ActionInProgress => "action_in_progress",
             Self::QuietWindow { .. } => "quiet_window",
@@ -243,6 +247,7 @@ impl Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::WritesDisabled => write!(f, "AP writes are disabled in this build."),
             Self::ManagementDisabled => write!(
                 f,
                 "Mesh management is disabled (setting xiaomi_mesh_manage_enabled=0)."

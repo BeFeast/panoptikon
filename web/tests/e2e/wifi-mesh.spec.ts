@@ -71,6 +71,8 @@ class MeshMock {
   restoreFails = false;
   /** The desired settings changed since the dialog opened: Fix answers 409. */
   fixConflict = false;
+  /** The server build's PANOPTIKON_MESH_WRITES_EXPERIMENTAL. */
+  writesEnabled = true;
   /** MAC of the drifted node in the current poll. */
   driftedMac = "02:00:00:00:00:53";
 
@@ -135,8 +137,13 @@ class MeshMock {
     this.settle();
     const pending: Json | null = this.pending() ? { ...(this.change as Json), remaining_ms: Math.max(0, this.deadline - Date.now()) } : null;
     const budget = { used: 60 - this.budgetLeft, limit: 60, remaining: this.budgetLeft, refused: 0, hourly_used: 1, hourly_limit: 2 };
-    const refusal = pending ? { allowed: false, code: "change_pending", reason: `A change is waiting for Confirm (${pending.title}).`, cooldown_until: null } : ALLOWED;
+    const refusal = !this.writesEnabled
+      ? { allowed: false, code: "mesh_writes_disabled", reason: "AP writes are disabled in this build.", cooldown_until: null }
+      : pending
+        ? { allowed: false, code: "change_pending", reason: `A change is waiting for Confirm (${pending.title}).`, cooldown_until: null }
+        : ALLOWED;
     return {
+      writes_enabled: this.writesEnabled,
       configured: true,
       config: {
         manage_enabled: true,
@@ -487,6 +494,33 @@ test.describe("Wi-Fi mesh pages", () => {
     const reboot = page.getByTestId("mesh-reboot-dialog");
     await expect(reboot.getByTestId("mesh-action-blocked")).toContainText("needs 6, 1 left today");
     await expect(reboot.getByTestId("mesh-action-submit")).toBeDisabled();
+    expect(mock.fixPosts).toBe(0);
+    expect(mock.rebootPosts).toBe(0);
+  });
+
+  test("AP writes disabled in this build: Fix and Reboot off, read pages work", async ({ page }, info) => {
+    const mock = new MeshMock();
+    mock.writesEnabled = false;
+    await mock.install(page);
+    await login(page);
+    await page.goto("/wifi/");
+    await expect(page.getByTestId("wifi-writes-disabled")).toContainText("AP writes are disabled in this build.");
+    // The overview still renders every node and the drifted one.
+    await expect(page.getByTestId("kpi-drift")).toContainText("1");
+    await expect(page.getByTestId("wifi-drift-callout").getByRole("button", { name: "Fix drift…" })).toBeDisabled();
+    await expect(page.getByTestId("node-fix")).toBeDisabled();
+    await shot(page, info, "wifi-mesh-writes-disabled-dark");
+
+    await page.goto(`/wifi/node/?ip=${DRIFTED}&tab=budget`);
+    await expect(page.getByTestId("wifi-writes-disabled")).toBeVisible();
+    await expect(page.getByTestId("node-budget-used")).toHaveText("12 / 60 today");
+    await expect(page.getByTestId("node-fix")).toBeDisabled();
+    await expect(page.getByTestId("node-reboot")).toBeDisabled();
+    await expect(page.getByTestId("node-fix")).toHaveAttribute("title", "AP writes are disabled in this build.");
+    await page.getByRole("tab", { name: "History" }).click();
+    await page.getByRole("tab", { name: "Radio" }).click();
+    await expect(page.getByTestId("radio-table")).toBeVisible();
+    await shot(page, info, "wifi-mesh-node-writes-disabled-dark");
     expect(mock.fixPosts).toBe(0);
     expect(mock.rebootPosts).toBe(0);
   });
