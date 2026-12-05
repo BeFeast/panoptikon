@@ -127,6 +127,7 @@ export async function mockGateway(page: Page, device: CatalogDeviceRef): Promise
       const added = state.dhcp.reservations.length - data.reservations.length;
       return route.fulfill({
         json: {
+          plan_digest: "a".repeat(64),
           valid: true,
           errors: [],
           warnings: [],

@@ -10,6 +10,7 @@
  */
 import type { Change, FieldChange } from "@/lib/changes";
 import {
+  checkGatewayState,
   GATEWAY_CONFIRM_SECS,
   gatewayCall,
   newGatewayIdempotencyKey,
@@ -100,14 +101,15 @@ export async function planGatewayChange(edit: GatewayEdit): Promise<GatewayPlan>
   if (edit.view && edit.view.etag !== res.etag) throw new Error(STALE_VIEW_TEXT);
   const state = structuredClone(edit.view ? edit.view.state : res.data);
   edit.mutate(state);
-  const { data: preview } = await gatewayCall<DryRunResult>(gwPaths.dryRun, { method: "POST", body: state });
-  return { edit, preview, etag: edit.view?.etag ?? res.etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow(), idempotencyKey: newGatewayIdempotencyKey() };
+  const etag = edit.view?.etag ?? res.etag;
+  const preview = await checkGatewayState(state as unknown as RawDesiredState, etag);
+  return { edit, preview, etag, generation: res.generation, state, confirmSecs: gatewayConfirmWindow(), idempotencyKey: newGatewayIdempotencyKey() };
 }
 
 /** Apply a reviewed plan; the returned change is pending until Confirm. */
 export function submitPlan(p: GatewayPlan): Promise<Change> {
   return submitGatewayChange(
-    { operation: "apply_desired_state", state: p.state as unknown as RawDesiredState, confirm_timeout_seconds: p.confirmSecs },
+    { operation: "apply_desired_state", state: p.state as unknown as RawDesiredState, confirm_timeout_seconds: p.confirmSecs, plan_digest: p.preview.plan_digest },
     p.edit.title,
     p.etag,
     p.idempotencyKey,

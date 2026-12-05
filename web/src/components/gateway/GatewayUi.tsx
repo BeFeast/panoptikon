@@ -109,7 +109,7 @@ export function useSnapshotEntry<T>(select: (s: DesiredState) => T | null) {
     view,
     entry: view ? select(view.state) : null,
     loading: !snap.data && !snap.error,
-    error: snap.data ? null : (snap.error ?? null),
+    error: snap.error ?? null,
   };
 }
 

@@ -116,26 +116,31 @@ export function GatewayApplyDialog({
   open,
   onOpenChange,
   onApplied,
+  onRecheck,
+  checkError,
 }: {
   plan: GatewayPlan | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onApplied?: (changeId: string) => void;
+  onRecheck: () => Promise<unknown>;
+  checkError?: string | null;
 }) {
-  const blocker = plan ? planBlocker(plan) : null;
+  const blocker = plan ? planBlocker(plan) : checkError;
   const warnings = plan?.preview.confirm_warnings ?? [];
   // The acknowledgement belongs to one plan: a new Check asks again.
   const [acked, setAcked] = useState<GatewayPlan | null>(null);
   const ack = acked !== null && acked === plan;
   return (
     <ApplyDialog
-      open={open && !!plan}
+      open={open}
       onOpenChange={onOpenChange}
       title={plan?.edit.title ?? "Apply change"}
       description={plan ? `${plan.edit.target} · generation ${plan.generation ?? "?"} → next` : undefined}
       diff={plan ? plan.preview.rendered_diff || plan.preview.state_diff : null}
       diffLabel={plan?.preview.rendered_diff ? "Rendered config" : "Desired state"}
-      disabled={!!blocker || (warnings.length > 0 && !ack)}
+      disabled={!plan || !!blocker || (warnings.length > 0 && !ack)}
+      onPlanChanged={async () => { await onRecheck(); }}
       notes={
         blocker ? (
           <p role="alert" className="text-sm text-status-offline">
@@ -199,12 +204,13 @@ export function useGatewayAction(onApplied?: (changeId: string) => void) {
       return true;
     } catch (e) {
       setError(gatewayErrorText(e));
+      setPlan(null);
       return false;
     } finally {
       setRunning(false);
     }
   }, []);
-  const dialog = <GatewayApplyDialog plan={plan} open={open} onOpenChange={setOpen} onApplied={onApplied} />;
+  const dialog = <GatewayApplyDialog plan={plan} open={open} onOpenChange={setOpen} onApplied={onApplied} checkError={error} onRecheck={async () => { if (plan) await run(plan.edit); }} />;
   return { run, running, error, dialog };
 }
 
@@ -368,6 +374,8 @@ export function GatewayChangeForm({
         plan={plan}
         open={open}
         onOpenChange={setOpen}
+        onRecheck={runCheck}
+        checkError={error}
         onApplied={(id) => {
           own.setId(id);
           onApplied?.(id);

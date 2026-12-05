@@ -229,6 +229,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean } = {})
       return {
         status: 200,
         json: {
+          plan_digest: "a".repeat(64),
           valid: true, errors: [], warnings: [], protected_fields: [],
           state_diff: "",
           files_changed: changed ? ["etc/nftables.conf"] : [],

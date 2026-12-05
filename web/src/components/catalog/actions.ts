@@ -139,5 +139,5 @@ export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPla
   const addresses = [...new Set([req.reserve?.ip, req.dns?.ip].filter((ip): ip is string => !!ip))];
   const mac = normMac(req.reserve?.mac ?? req.dns?.mac);
   const warnings = leaseConflictWarnings(await fetchGwLeases(), addresses, mac);
-  return { ...plan, leaseReview: { addresses, mac, warnings } };
+  return { ...plan, leaseReview: { addresses, mac, warnings }, recheck: () => planNetworkChange(req) };
 }

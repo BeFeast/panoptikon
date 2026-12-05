@@ -140,6 +140,7 @@ fn bootstrap_state(root: &Path, state: DesiredState) -> DesiredState {
             ApplyRequest {
                 state: state.clone(),
                 if_match: None,
+                plan_digest: None,
                 confirm_timeout: 60,
                 source: ChangeSource::Cli,
                 restored_from: None,
@@ -461,6 +462,7 @@ fn cli_apply(root: &Path, state: DesiredState) -> Result<store::ApplyOutcome, st
         ApplyRequest {
             state,
             if_match: None,
+            plan_digest: None,
             confirm_timeout: 600,
             source: ChangeSource::Cli,
             restored_from: None,
@@ -645,7 +647,34 @@ async fn change_retry_confirm_and_export_share_the_apply_generation() {
     let mut state: Value = r.json().await.unwrap();
     assert_eq!(state["host"]["wan_monitor"]["alert_command"], "<redacted>");
     state["dns"]["host_overrides"][0]["description"] = json!("Changed with v1.1");
-    let body = json!({"operation": "apply_desired_state", "state": state});
+    let (status, dry) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .header("If-Match", tag.clone())
+            .json(&state)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{dry}");
+    assert_eq!(dry["valid"], true, "{dry}");
+    assert_eq!(dry["plan_digest"].as_str().unwrap().len(), 64);
+    let body = json!({"operation": "apply_desired_state", "state": state, "plan_digest": dry["plan_digest"]});
+    let mut changed = body.clone();
+    changed["state"]["dns"]["host_overrides"][0]["description"] = json!("Different payload");
+    let (status, error) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "different-payload-key")
+            .header("If-Match", tag.clone())
+            .json(&changed)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["code"], "plan_changed");
+    assert!(Store::new(&root).pending().is_none());
     let submit = |body: &Value| {
         c.post(format!("{base}/changes"))
             .header("Idempotency-Key", "config-change-key-01")
@@ -793,6 +822,19 @@ async fn unsupported_and_stale_writes_are_rejected() {
     assert_eq!(error["source"], "gateway");
     assert_eq!(error["retryable"], false);
     assert!(error["request_id"].is_string());
+    // A client that cached a content-only ETag before upgrading can still submit.
+    let (_, current) = Store::new(&root).current().unwrap().unwrap();
+    let (http, result) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "legacy-tag-gateway-001")
+            .header("If-Match", store::content_etag(&current))
+            .json(&json!({"operation":"apply_desired_state","state":state}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 202, "{result}");
     assert!(Store::new(&root).pending().is_none());
 }
 
@@ -1016,6 +1058,12 @@ fn rollback_ignores_lease_conflicts() {
     assert!(current.dhcp.unwrap().reservations.contains(&kept));
 }
 
+fn dry_run_current(store: &Store, state: DesiredState) -> store::DryRun {
+    let (generation, base) = store.current().unwrap().unwrap();
+    let tag = store::etag(generation, &base);
+    store.dry_run(state, Some(&tag), false).unwrap()
+}
+
 /// Re-review #3 of #961: restoring a confirmed generation never runs the
 /// shadowing or lease checks; pre-existing shadowing and a lease conflict
 /// do not block it.
@@ -1052,7 +1100,7 @@ fn restore_with_existing_shadowing_and_leases_succeeds() {
     let st = Store::new(&root);
     let (_, current) = st.current().unwrap().unwrap();
     // The dry run of the same state reports both, as warnings.
-    let dry = st.dry_run(base.clone(), false).unwrap();
+    let dry = dry_run_current(&st, base.clone());
     assert!(dry.valid, "{dry:?}");
     let codes: Vec<&str> = dry
         .confirm_warnings
@@ -1065,7 +1113,7 @@ fn restore_with_existing_shadowing_and_leases_succeeds() {
     );
     // Restore installs the generation as a new pending one.
     let out = st
-        .restore(first, Some(store::etag(&current)), 60, &cli())
+        .restore(first, Some(store::content_etag(&current)), 60, &cli())
         .unwrap();
     let restored = Store::new(&root).load_generation(out.generation).unwrap();
     assert_eq!(restored.nat.outbound_mappings, base.nat.outbound_mappings);
@@ -1096,7 +1144,7 @@ fn unreadable_leases_only_warn_in_dry_run() {
             max_lease_secs: None,
             from_overlay: false,
         });
-    let dry = Store::new(&root).dry_run(add.clone(), false).unwrap();
+    let dry = dry_run_current(&Store::new(&root), add.clone());
     assert!(dry.valid, "{dry:?}");
     assert_eq!(dry.confirm_warnings.len(), 1, "{dry:?}");
     assert_eq!(dry.confirm_warnings[0].code, "leases_unreadable");
@@ -1118,6 +1166,6 @@ fn empty_lease_file_reports_nothing() {
     std::fs::write(root.join("var/lib/misc/dnsmasq.leases"), "").unwrap();
     let mut add = base.clone();
     add.dhcp.as_mut().unwrap().reservations[0].ip = "10.99.0.44".parse().unwrap();
-    let dry = Store::new(&root).dry_run(add, false).unwrap();
+    let dry = dry_run_current(&Store::new(&root), add);
     assert!(dry.valid && dry.confirm_warnings.is_empty(), "{dry:?}");
 }

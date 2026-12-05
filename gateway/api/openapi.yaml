@@ -140,7 +140,8 @@ paths:
       description: |
         apply_desired_state and restore_generation require If-Match. Missing,
         weak, wildcard and multiple validators are refused with 428. A strong
-        ETag for an older desired state is refused with 412. Only one
+        ETag for an older desired state is refused with 412 for unbound writes.
+        Bound applies return 409 plan_changed if the payload or base revision changed. Only one
         configuration apply or command may be in progress. A protected change
         is refused with 422. An identical configuration completes without
         allocating a generation or requiring confirm. Direct commands allocate
@@ -343,7 +344,13 @@ paths:
     post:
       tags: [desired-state]
       operationId: dryRun
-      summary: Validate and render a desired state; nothing is applied.
+      summary: Validate and render the submitted desired state against the named confirmed revision.
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          description: Exactly one strong ETag from GET /desired-state.
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -351,7 +358,7 @@ paths:
             schema: { $ref: '#/components/schemas/DesiredState' }
       responses:
         '200':
-          description: Validation result and the diff against the current state and installed files.
+          description: Validation result, plan digest, and the diff against the named revision and installed files.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/DryRunResult' }
@@ -782,7 +789,7 @@ components:
 
   headers:
     ETag:
-      description: Strong ETag of the state represented by the response.
+      description: Strong ETag identifying the revision represented by the response.
       schema: { type: string }
     Generation:
       description: Number N of the represented apply generation gen/N. Omit when the response has no associated generation.
@@ -1002,6 +1009,10 @@ components:
       properties:
         operation: { type: string, const: apply_desired_state }
         state: { $ref: '#/components/schemas/DesiredState' }
+        plan_digest:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Digest returned by dryRun for this state and If-Match. Omit only for legacy clients.
         confirm_timeout_seconds: { $ref: '#/components/schemas/ConfirmTimeout' }
     RestoreGeneration:
       type: object
@@ -1096,8 +1107,12 @@ components:
 
     DryRunResult:
       type: object
-      required: [valid, errors, warnings, protected_fields, state_diff, files_changed]
+      required: [valid, errors, warnings, protected_fields, state_diff, files_changed, plan_digest]
       properties:
+        plan_digest:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 binding the submitted desired state to the base ETag.
         valid: { type: boolean }
         errors: { type: array, items: { type: string } }
         warnings: { type: array, items: { type: string } }

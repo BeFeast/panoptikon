@@ -14,7 +14,7 @@ import {
 import { CONFIRM_WINDOW_SECS } from "@/lib/changes";
 import { leaseConflictWarnings } from "@/lib/catalog";
 import { fetchGwLeases, type GatewayPlan } from "@/lib/gateway-client";
-import { gatewayErrorText, submitGatewayChange, type DesiredState } from "@/lib/gateway-ops";
+import { gatewayErrorText, isPlanChanged, submitGatewayChange, type DesiredState } from "@/lib/gateway-ops";
 import { useChange } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
 
@@ -27,15 +27,18 @@ export function GatewayApplyDialog({
   plan,
   onOpenChange,
   onApplied,
+  onRechecked,
 }: {
   /** null = closed. */
   plan: GatewayPlan | null;
   onOpenChange: (open: boolean) => void;
   onApplied?: (changeId: string) => void;
+  onRechecked: (plan: GatewayPlan) => void;
 }) {
   const { track, pending, busy } = useChange();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invalidated, setInvalidated] = useState<GatewayPlan | null>(null);
   const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[] } | null>(null);
   const [acknowledgment, setAcknowledgment] = useState<string | null>(null);
   const warnings = (leaseReview?.plan === plan ? leaseReview?.warnings : plan?.leaseReview?.warnings) ?? [];
@@ -62,7 +65,7 @@ export function GatewayApplyDialog({
         if (!currentWarnings.length) setAcknowledgment(null);
       }
       const c = await submitGatewayChange(
-        { operation: "apply_desired_state", state: plan.state as DesiredState },
+        { operation: "apply_desired_state", state: plan.state as DesiredState, plan_digest: plan.dryRun.plan_digest },
         plan.meta.title,
         plan.etag,
         plan.idempotencyKey,
@@ -73,6 +76,16 @@ export function GatewayApplyDialog({
       onApplied?.(c.id);
     } catch (e) {
       setError(gatewayErrorText(e));
+      if (isPlanChanged(e)) {
+        setInvalidated(plan);
+        if (plan.recheck) {
+          try {
+            onRechecked(await plan.recheck());
+          } catch (checkError) {
+            setError(`${gatewayErrorText(e)} ${gatewayErrorText(checkError)}`);
+          }
+        }
+      }
     } finally {
       setSubmitting(false);
     }
@@ -159,7 +172,7 @@ export function GatewayApplyDialog({
           <Button variant="outline" disabled={submitting} onClick={() => { setError(null); onOpenChange(false); }}>
             Cancel
           </Button>
-          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalid || (warnings.length > 0 && !acknowledged)}>
+          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalidated === plan || invalid || (warnings.length > 0 && !acknowledged)}>
             Apply
           </Button>
         </DialogFooter>

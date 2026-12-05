@@ -814,7 +814,7 @@ mod tests {
             .header("if-match", "\"abc123\"")
             .header("content-type", "application/json")
             .header("Idempotency-Key", "gateway-controller-test")
-            .body(r#"{"operation":"apply_desired_state","state":{"schema_version":1}}"#)
+            .body(r#"{"operation":"apply_desired_state","state":{"schema_version":1},"plan_digest":"example-digest"}"#)
             .send()
             .await
             .unwrap();
@@ -826,7 +826,7 @@ mod tests {
         assert_eq!(v["if_match"], "\"abc123\"");
         assert_eq!(
             v["body"],
-            r#"{"operation":"apply_desired_state","state":{"schema_version":1}}"#
+            r#"{"operation":"apply_desired_state","state":{"schema_version":1},"plan_digest":"example-digest"}"#
         );
         assert_eq!(v["actor"], "name-op-tok");
 

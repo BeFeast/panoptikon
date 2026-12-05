@@ -45,8 +45,11 @@ test.describe("Gateway firewall", () => {
     await expect(banner).toContainText("log dropped WAN traffic");
     await expect(page.getByTestId("change-countdown")).toHaveText(/^[45]:\d\d$/);
     await expect(page.getByTestId("gateway-generation-pill")).toContainText("awaiting confirm");
+    const dry = gw.requests.find((r) => r.method === "POST" && r.path === "/dry-run");
+    expect(dry?.headers["if-match"]).toBe('"g5"');
     const post = gw.requests.find((r) => r.method === "POST" && r.path === "/changes");
     expect(post?.headers["if-match"]).toBe('"g5"');
+    expect(post?.body).toMatchObject({ plan_digest: "a".repeat(64) });
     expect((post?.body as { operation: string; state: { firewall: { log_drops: boolean } }; confirm_timeout_seconds: number }).operation).toBe("apply_desired_state");
     expect((post?.body as { state: { firewall: { log_drops: boolean } } }).state.firewall.log_drops).toBe(true);
     expect((post?.body as { confirm_timeout_seconds: number }).confirm_timeout_seconds).toBe(300);
