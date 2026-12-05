@@ -4,6 +4,7 @@ import {
   buildServices,
   catalogConflicts,
   filterCatalog,
+  hostIpv4Problem,
   hostLabel,
   isMac,
   networkAddressChoices,
@@ -193,6 +194,23 @@ describe("catalog merge", () => {
       ["Printer (IPP)", "lan"],
     ]);
     expect(svc.every((x) => x.deviceKey === "dev-1")).toBe(true);
+  });
+
+  it("accepts only host IPv4 addresses", () => {
+    const lan = { address: "192.0.2.1", prefix: 24 };
+    for (const ok of ["192.0.2.10", "198.51.100.50", "203.0.113.254"]) expect(hostIpv4Problem(ok, lan)).toBeNull();
+    expect(hostIpv4Problem("192.0.2.0")).toBeNull(); // the LAN is unknown here
+    expect(hostIpv4Problem("192.0.2.0", lan)).toContain("LAN network address");
+    expect(hostIpv4Problem("192.0.2.255", lan)).toContain("LAN broadcast address");
+    expect(hostIpv4Problem("198.51.100.255", lan)).toBeNull(); // outside the LAN
+    expect(hostIpv4Problem("127.0.0.1")).toContain("loopback");
+    expect(hostIpv4Problem("224.0.0.1")).toContain("multicast");
+    expect(hostIpv4Problem("239.255.255.250")).toContain("multicast");
+    expect(hostIpv4Problem("255.255.255.255")).toContain("broadcast");
+    expect(hostIpv4Problem("240.0.0.1")).toContain("reserved");
+    expect(hostIpv4Problem("0.0.0.0")).toContain("0.0.0.0/8");
+    expect(hostIpv4Problem("169.254.10.1")).toContain("link-local");
+    expect(hostIpv4Problem("192.0.2")).toBe("Enter an IPv4 address.");
   });
 
   it("normalizes names and addresses", () => {

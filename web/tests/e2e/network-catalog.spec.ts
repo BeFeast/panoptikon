@@ -280,7 +280,10 @@ test.describe("Network catalog", () => {
     await apply.click();
     const warning = diff.getByTestId("gateway-lease-warning");
     await expect(warning).toContainText(`${dev.ip} is currently leased to MAC ${holder}`);
-    await expect(apply).toBeDisabled();
+    // Apply stays clickable (each click re-reads the leases), but needs the acknowledgment.
+    await expect(apply).toBeEnabled();
+    await apply.click();
+    await expect(warning).toContainText(holder);
     expect(firstKey).toBe("");
     expect(gw.submits).toHaveLength(0);
     await page.screenshot({ path: "tests/screenshots/catalog-lease-warning.png" });
@@ -288,7 +291,9 @@ test.describe("Network catalog", () => {
     holder = randomDocMac();
     await apply.click();
     await expect(warning).toContainText(holder);
-    await expect(apply).toBeDisabled();
+    // A changed warning set clears the earlier acknowledgment.
+    await expect(diff.getByRole("checkbox", { name: "Apply anyway" })).not.toBeChecked();
+    expect(gw.submits).toHaveLength(0);
     await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
     await apply.click();
     await expect(diff.getByText("Gateway submission timed out.")).toBeVisible();
@@ -321,7 +326,7 @@ test.describe("Network catalog", () => {
   test("Add DNS name takes a typed address when none is current, behind the lease warning", async ({ page }) => {
     const dev = await createDevice(page);
     const other = { ip: "198.51.100.50", mac: randomDocMac() };
-    await mockGateway(page, dev);
+    const gw = await mockGateway(page, dev);
     await isolate(page, dev);
     const lease = gatewayData(dev).leases[0];
     await routeLeases(page, dev, () => [{ ...lease, ip: other.ip, mac: other.mac, hostname: "other-box" }]);
@@ -332,6 +337,18 @@ test.describe("Network catalog", () => {
     await expect(address).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId("device-dns")).toContainText("No current IPv4 address: enter the address to point at.");
     await expect(page.getByTestId("add-dns")).toBeDisabled();
+    // Not a host address: refused before planning.
+    for (const [bad, why] of [["127.0.0.1", "loopback"], ["224.0.0.1", "multicast"], ["255.255.255.255", "broadcast"], ["169.254.1.1", "link-local"], ["0.0.0.0", "not a host address"]]) {
+      await address.fill(bad);
+      await expect(page.getByTestId("device-dns")).toContainText(why);
+      await expect(page.getByTestId("add-dns")).toBeDisabled();
+    }
+    // The LAN broadcast address is known from the Gateway's desired state (192.0.2.1/24).
+    await address.fill("192.0.2.255");
+    await page.getByTestId("add-dns").click();
+    await expect(page.getByText("192.0.2.255 is the LAN broadcast address.")).toBeVisible();
+    await expect(page.getByTestId("gateway-apply-dialog")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/catalog-dns-bad-address.png" });
     await address.fill(other.ip);
     await expect(page.getByTestId("add-dns")).toBeEnabled();
     await page.getByTestId("add-dns").click();
@@ -341,10 +358,17 @@ test.describe("Network catalog", () => {
     const warning = diff.getByTestId("gateway-lease-warning");
     await expect(warning).toContainText(`${other.ip} is currently leased to MAC ${other.mac}`);
     const apply = diff.getByRole("button", { name: "Apply", exact: true });
-    await expect(apply).toBeDisabled();
     await page.screenshot({ path: "tests/screenshots/catalog-dns-custom-address.png" });
+    await apply.click();
+    await expect(warning).toBeVisible();
+    expect(gw.submits).toHaveLength(0);
     await diff.getByRole("checkbox", { name: "Apply anyway" }).check();
-    await expect(apply).toBeEnabled();
+    await apply.click();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+    // The device name (catalog-xx-nnnnn) is already a DNS label.
+    expect(gw.submits[0].body.state.dns.host_overrides).toContainEqual(expect.objectContaining({ host: dev.name, ips: [other.ip] }));
+    await expect(page.getByTestId("change-banner")).toHaveAttribute("data-state", "pending", { timeout: 15000 });
   });
 
   test("a stale scanner IP gives way to the current lease holder without a conflict", async ({ page }) => {
@@ -406,13 +430,37 @@ test.describe("Network catalog", () => {
     expect(gw.submits).toHaveLength(1);
   });
 
-  test("Apply warns when the leases cannot be read and does not block", async ({ page }) => {
+  test("Apply submits without acknowledgment once a shown conflict clears", async ({ page }) => {
     const dev = await createDevice(page);
     const gw = await mockGateway(page, dev);
     await isolate(page, dev);
-    await page.route("**/api/v1/gateway/dhcp/leases", (r) =>
-      r.fulfill({ status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } }),
-    );
+    const lease = gatewayData(dev).leases[0];
+    let holder = dev.mac;
+    await routeLeases(page, dev, () => [{ ...lease, mac: holder, online: false }]);
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
+    holder = randomDocMac();
+    await page.getByTestId("reserve-ip").click();
+
+    const diff = page.getByTestId("gateway-apply-dialog");
+    await expect(diff.getByTestId("gateway-lease-warning")).toContainText(holder);
+    // The other client releases the address while the dialog is open.
+    holder = dev.mac;
+    const apply = diff.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeEnabled();
+    await apply.click();
+    await expect(diff).toBeHidden({ timeout: 15000 });
+    expect(gw.submits).toHaveLength(1);
+  });
+
+  for (const [what, reply] of [
+    ["an error", { status: 502, json: { code: "gateway_unreachable", message: "The Controller cannot reach the Gateway." } }],
+    ["a body without leases", { status: 200, json: {} }],
+  ] as const) test(`Apply warns when reading the leases returns ${what} and does not block`, async ({ page }) => {
+    const dev = await createDevice(page);
+    const gw = await mockGateway(page, dev);
+    await isolate(page, dev);
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) => r.fulfill(reply));
     await patchDeviceList(page, dev.id, seenAt(dev, new Date().toISOString()));
     await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
     await expect(page.locator("#res-ip")).toHaveValue(dev.ip, { timeout: 15000 });
@@ -422,7 +470,7 @@ test.describe("Network catalog", () => {
     await expect(diff.getByTestId("gateway-lease-unreadable")).toContainText("DHCP leases could not be read");
     const apply = diff.getByRole("button", { name: "Apply", exact: true });
     await expect(apply).toBeEnabled();
-    await page.screenshot({ path: "tests/screenshots/catalog-leases-unreadable.png" });
+    await page.screenshot({ path: `tests/screenshots/catalog-leases-unreadable-${reply.status}.png` });
     await apply.click();
     await expect(diff).toBeHidden({ timeout: 15000 });
     expect(gw.submits).toHaveLength(1);

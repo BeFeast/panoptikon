@@ -8,7 +8,7 @@
  *   in the shared banner (5 min).
  */
 import { apiPatch, apiPost } from "@/lib/api";
-import { hostLabel, leaseConflictWarnings, normMac, type CatalogDevice } from "@/lib/catalog";
+import { hostIpv4Problem, hostLabel, leaseConflictWarnings, normMac, type CatalogDevice } from "@/lib/catalog";
 import { fqdnOf, planGatewayChange, readGwLeasesForReview, type GatewayPlan } from "@/lib/gateway-client";
 import type { Device } from "@/lib/types";
 
@@ -114,6 +114,11 @@ export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPla
   const plan = await planGatewayChange(
     { title: "", summary: "", target: req.deviceName, fields, keys: [req.key] },
     (state) => {
+      // The LAN network and broadcast addresses are known only from the desired state.
+      for (const ip of [req.reserve?.ip, req.dns?.ip]) {
+        const problem = ip ? hostIpv4Problem(ip, state.lan) : null;
+        if (problem) throw new Error(problem);
+      }
       if (req.reserve) {
         if (!state.dhcp) throw new Error("DHCP is not enabled on the Gateway.");
         const mac = normMac(req.reserve.mac)!;

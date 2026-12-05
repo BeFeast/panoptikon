@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,8 +24,9 @@ import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
  * the 5-minute confirm window. After Apply the shared banner takes over.
  *
  * Lease conflicts are warnings, never Gateway blocks: the dialog re-reads
- * the leases when it opens and again on Apply, and asks for "Apply anyway"
- * only while a conflict is still current.
+ * the leases when it opens and again on every Apply click. Apply stays
+ * clickable; it submits when no conflict remains or when "Apply anyway"
+ * covers exactly the current warnings, and otherwise shows the fresh ones.
  */
 export function GatewayApplyDialog({
   plan,
@@ -52,19 +53,24 @@ export function GatewayApplyDialog({
   const invalid = !!dry && (!dry.valid || dry.protected_fields.length > 0);
   const mins = CONFIRM_WINDOW_SECS.gateway / 60;
 
+  // Each lease read takes a token; only the newest read may update the
+  // review, so a slow open-time read cannot overwrite the Apply-time result.
+  const readToken = useRef(0);
+
   /** Re-read the leases for this plan; null when the plan has no lease review. */
   const recheck = useCallback(async (p: GatewayPlan) => {
     if (!p.leaseReview) return null;
+    const token = ++readToken.current;
     const { addresses, mac } = p.leaseReview;
     const leases = await readGwLeasesForReview();
     const next = { plan: p, warnings: leases ? leaseConflictWarnings(leases, addresses, mac) : [], unreadable: !leases };
-    setLeaseReview(next);
+    if (token === readToken.current) setLeaseReview(next);
     return next;
   }, []);
 
-  // A plan-time warning (or an unreadable lease list) may be stale by the time the dialog opens.
+  // The plan-time review may be stale by the time the dialog opens: read again on every open.
   useEffect(() => {
-    if (plan?.leaseReview && (plan.leaseReview.warnings.length || plan.leaseReview.leasesUnreadable)) void recheck(plan);
+    if (plan?.leaseReview) void recheck(plan);
   }, [plan, recheck]);
 
   const run = async () => {
@@ -75,6 +81,7 @@ export function GatewayApplyDialog({
       const current = await recheck(plan);
       if (current) {
         const currentWarnings = current.warnings;
+        // A new or changed conflict needs a fresh "Apply anyway" for exactly these warnings.
         if (currentWarnings.length && JSON.stringify([plan.idempotencyKey, currentWarnings]) !== acknowledgment) {
           setAcknowledgment(null);
           return;
@@ -184,7 +191,7 @@ export function GatewayApplyDialog({
           <Button variant="outline" disabled={submitting} onClick={() => { setError(null); onOpenChange(false); }}>
             Cancel
           </Button>
-          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalid || (warnings.length > 0 && !acknowledged)}>
+          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalid}>
             Apply
           </Button>
         </DialogFooter>

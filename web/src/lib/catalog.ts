@@ -567,6 +567,36 @@ export function isIpv4(s: string): boolean {
   return p.length === 4 && p.every((x) => /^\d{1,3}$/.test(x) && Number(x) <= 255);
 }
 
+function ipv4Int(s: string): number {
+  return s.trim().split(".").reduce((n, x) => n * 256 + Number(x), 0);
+}
+
+/**
+ * Why `ip` cannot be a device (host) address, or null when it can. Without
+ * `lan` only the address classes are checked; with the Gateway LAN
+ * (address + prefix) its network and broadcast addresses are refused too.
+ */
+export function hostIpv4Problem(ip: string, lan?: { address: string; prefix: number } | null): string | null {
+  if (!isIpv4(ip)) return "Enter an IPv4 address.";
+  const n = ipv4Int(ip);
+  const first = n >>> 24;
+  if (first === 0) return `${ip} is not a host address (0.0.0.0/8).`;
+  if (first === 127) return `${ip} is a loopback address.`;
+  if (first >= 224 && first <= 239) return `${ip} is a multicast address.`;
+  if (n === 0xffffffff) return `${ip} is the broadcast address.`;
+  if (first >= 240) return `${ip} is a reserved address (240.0.0.0/4).`;
+  if (n >>> 16 === 0xa9fe) return `${ip} is a link-local address.`;
+  if (lan && isIpv4(lan.address) && lan.prefix >= 0 && lan.prefix <= 30) {
+    const mask = lan.prefix === 0 ? 0 : (0xffffffff << (32 - lan.prefix)) >>> 0;
+    const net = (ipv4Int(lan.address) & mask) >>> 0;
+    if (((n & mask) >>> 0) === net) {
+      if (n === net) return `${ip} is the LAN network address.`;
+      if (n === (net | (~mask >>> 0)) >>> 0) return `${ip} is the LAN broadcast address.`;
+    }
+  }
+  return null;
+}
+
 export function isMac(s: string): boolean {
   return /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(normMac(s) ?? "");
 }

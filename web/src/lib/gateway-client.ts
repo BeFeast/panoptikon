@@ -51,6 +51,7 @@ export interface GwPortForward {
 /** Desired state, schema 1. Only the parts the catalog edits are typed. */
 export interface GwDesiredState {
   system?: { hostname: string; domain: string };
+  lan?: { address: string; prefix: number } & Record<string, unknown>;
   dhcp: ({ reservations: GwReservation[] } & Record<string, unknown>) | null;
   dns: { host_overrides: GwHostOverride[] } & Record<string, unknown>;
   [key: string]: unknown;

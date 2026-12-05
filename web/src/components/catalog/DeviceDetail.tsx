@@ -16,9 +16,9 @@ import { apiGet, fetchDeviceEvents, type DeviceEvent } from "@/lib/api";
 import {
   catalogConflicts,
   catalogOwners,
+  hostIpv4Problem,
   hostLabel,
   isDnsLabel,
-  isIpv4,
   mdnsServiceName,
   networkAddressChoices,
   splitTags,
@@ -400,10 +400,11 @@ function NetworkTab({
   const [domain, setDomain] = useState(() => mostCommonDomain(catalog));
   const [busy, setBusy] = useState(false);
   const gwOk = writable;
-  const ipOk = isIpv4(ip);
-  const reserveError = !d.mac ? "No MAC address to reserve." : !multiple && !ipOk ? "Enter an IPv4 address." : hostname && !isDnsLabel(hostname) ? "Hostname: letters, digits and dashes." : null;
+  const ipProblem = hostIpv4Problem(ip);
+  const reserveError = !d.mac ? "No MAC address to reserve." : !multiple && ipProblem ? ipProblem : hostname && !isDnsLabel(hostname) ? "Hostname: letters, digits and dashes." : null;
   // No current address: the operator types one (a lease conflict shows as a warning on Apply).
-  const dnsError = !addresses.length && !isIpv4(dnsIp) ? "No current IPv4 address: enter the address to point at." : !isDnsLabel(label) ? "Name: letters, digits and dashes, e.g. printer-office." : null;
+  const dnsIpProblem = !addresses.length && dnsIp ? hostIpv4Problem(dnsIp) : null;
+  const dnsError = !addresses.length && !dnsIp ? "No current IPv4 address: enter the address to point at." : dnsIpProblem ? dnsIpProblem : !isDnsLabel(label) ? "Name: letters, digits and dashes, e.g. printer-office." : null;
 
   const review = async (action: "reserve" | "dns", address: string, explicit = false) => {
     if (!explicit && !networkAddressChoices(d, undefined, scanFreshMs).includes(address)) {
@@ -458,7 +459,7 @@ function NetworkTab({
           <DialogFooter>
             <Button variant="outline" onClick={() => setChoosing(null)}>Cancel</Button>
             <Button
-              disabled={!choosing || (chosenIp === "custom" ? !isIpv4(customIp ?? "") : !addresses.includes(chosenIp))}
+              disabled={!choosing || (chosenIp === "custom" ? !!hostIpv4Problem(customIp ?? "") : !addresses.includes(chosenIp))}
               onClick={() => choosing && void review(choosing, chosenIp === "custom" ? customIp! : chosenIp, chosenIp === "custom")}
             >
               Review change
@@ -583,7 +584,7 @@ function NetworkTab({
                 </button>
               </div>
               {dnsError && label && <p className={s.err}>{dnsError}</p>}
-              <div className={s.help}>Host override (A record and PTR){singleIp ? ` to ${singleIp}` : !addresses.length && isIpv4(dnsIp) ? ` to ${dnsIp}` : ""}. Gateway change with a 5-minute confirm.</div>
+              <div className={s.help}>Host override (A record and PTR){singleIp ? ` to ${singleIp}` : !addresses.length && dnsIp && !dnsIpProblem ? ` to ${dnsIp}` : ""}. Gateway change with a 5-minute confirm.</div>
             </>
           )}
         </Card>
