@@ -306,16 +306,26 @@ enum PkiCmd {
         /// is given.
         #[arg(long, default_value = "/")]
         root: PathBuf,
-        #[arg(long, required_unless_present_any = ["restore_previous", "undo_restore", "restore_legacy"])]
+        #[arg(
+            long,
+            required_unless_present_any = ["restore_previous", "undo_restore", "restore_legacy"]
+        )]
         from: Option<PathBuf>,
         /// Name or address the certificate's SAN must cover. Repeatable.
         /// Default: the management API listen address of the active state.
         #[arg(long)]
         name: Vec<String>,
-        /// Put back the identity the last install replaced (server.pem.prev
-        /// only; the replaced server.pem is kept as server.pem.undo).
-        #[arg(long, conflicts_with_all = ["from", "name", "undo_restore", "restore_legacy"])]
-        restore_previous: bool,
+        /// Put a backup back as server.pem: the newest server.pem.prev.*, or
+        /// `--restore-previous=FILE` (a backup file name in TLS_DIR). The
+        /// replaced server.pem is kept as server.pem.undo.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_name = "FILE",
+            conflicts_with_all = ["from", "name", "undo_restore", "restore_legacy"]
+        )]
+        restore_previous: Option<String>,
         /// Undo the last restore (server.pem.undo back as server.pem).
         #[arg(long, conflicts_with_all = ["from", "name", "restore_legacy"])]
         undo_restore: bool,
@@ -795,8 +805,9 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     restore_legacy,
                     force,
                 } => {
-                    let restored = if restore_previous {
-                        Some(api::tls::restore_previous_server(&tls_dir)?)
+                    let restored = if let Some(which) = restore_previous {
+                        let which = (!which.is_empty()).then_some(which.as_str());
+                        Some(api::tls::restore_previous_server(&tls_dir, which)?)
                     } else if undo_restore {
                         Some(api::tls::undo_restore_server(&tls_dir)?)
                     } else if restore_legacy {

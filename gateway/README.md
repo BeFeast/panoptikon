@@ -213,9 +213,10 @@ writes the enforcement marker `/var/lib/panoptikon-gw/pins-enforced`. Once it
 is enforced, only pinned keys are accepted, `pki pins-revoke --spki` revokes one
 key on its next request without a restart, and a missing or broken pin file
 refuses every client. `pki pins-revoke-all` is the emergency deny-all, and
-leaving pinning takes `pki pins-disable` plus a restart. Refused writes are
-audited. `pki install-server` installs the server identity as `server.pem`
-(previous one kept for `--restore-previous`). Commands are listed in the
+leaving pinning takes `pki pins-disable` plus a restart. Refusals are answered
+without the privileged helper and logged to the journal (rate-limited).
+`pki install-server` installs the server identity as `server.pem` and keeps
+the replaced one as a timestamped backup for `--restore-previous`. Commands are listed in the
 [client key pins runbook](../docs/gateway-mtls-runbook.md).
 
 - Discover supported version and operations with `GET /capabilities`.

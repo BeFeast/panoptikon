@@ -349,12 +349,20 @@ fn pins_write_lock(paths: &PinPaths) -> Result<std::fs::File> {
         .parent()
         .ok_or_else(|| anyhow!("{} has no directory", paths.pins.display()))?;
     let path = dir.join(".clients.pins.lock");
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let f = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        // Not left to the umask, also for a file created earlier.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting the mode of {}", path.display()))?;
+        f
+    };
     f.lock()
         .with_context(|| format!("locking {}", path.display()))?;
     Ok(f)
@@ -379,6 +387,9 @@ fn check_unique_keys(set: &BTreeSet<(String, String)>, what: &str) -> Result<()>
 /// set (it would lock every client out) and a key pinned under two CNs.
 /// Returns the pin count.
 pub fn install_pins(paths: &PinPaths, from: &Path) -> Result<usize> {
+    // Take the lock before reading `from`: a revoke that runs meanwhile is
+    // either fully before this read or waits for this install.
+    let _lock = pins_write_lock(paths)?;
     let bytes = read_pin_file(from)
         .map_err(|e| anyhow!(e))?
         .ok_or_else(|| anyhow!("{} does not exist", from.display()))?;
@@ -390,7 +401,6 @@ pub fn install_pins(paths: &PinPaths, from: &Path) -> Result<usize> {
         );
     }
     check_unique_keys(&set, &from.display().to_string())?;
-    let _lock = pins_write_lock(paths)?;
     write_pins_file(paths, &bytes)?;
     Ok(set.len())
 }
@@ -608,15 +618,28 @@ fn san_covers(leaf: &CertificateDer<'_>, name: &str) -> Result<bool> {
 /// - `expected_names` (the gateway's API address or name) must all be
 ///   covered by the certificate's SAN. When none is given, the returned
 ///   warnings say that the SAN was not checked.
-/// - The identity it replaces is kept as `server.pem.prev` for
-///   [`restore_previous_server`]. The legacy `server.crt` + `server.key` are
-///   left in place, so the previous binary (which reads only those) still
-///   starts after a rollback.
+/// - The `server.pem` it replaces is kept as a new backup
+///   `server.pem.prev.<UTC timestamp>` (never overwriting one; the newest
+///   [`MAX_SERVER_BACKUPS`] are kept) for [`restore_previous_server`]. The
+///   legacy `server.crt` + `server.key` are left in place, so the previous
+///   binary (which reads only those) still starts after a rollback.
 pub fn install_server(
     tls_dir: &Path,
     from: &Path,
     key_gid: Option<u32>,
     expected_names: &[String],
+) -> Result<Vec<String>> {
+    install_server_with(tls_dir, from, key_gid, expected_names, |_| Ok(()))
+}
+
+/// [`install_server`] with a hook between writing the new `server.pem` and
+/// switching it in (tests fail there, standing in for a crash).
+fn install_server_with(
+    tls_dir: &Path,
+    from: &Path,
+    key_gid: Option<u32>,
+    expected_names: &[String],
+    before_switch: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Vec<String>> {
     let cert_path = from.join(pki::SERVER_CERT);
     let key_path = from.join(pki::SERVER_KEY);
@@ -651,19 +674,93 @@ pub fn install_server(
     }
     let current = tls_dir.join(pki::SERVER_PEM);
     match std::fs::read(&current) {
-        Ok(old) => stage_and_switch(tls_dir, pki::SERVER_PEM_PREV, &old, key_gid, |_| Ok(()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // First switch from the legacy pair: "previous" is that pair.
-            match std::fs::remove_file(tls_dir.join(pki::SERVER_PEM_PREV)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).context("removing a stale server.pem.prev"),
-            }
+        // Back up whatever is there (even an unusable file) under a new name;
+        // an existing backup is never overwritten.
+        Ok(old) => {
+            write_server_backup(tls_dir, &old, key_gid)?;
+            prune_server_backups(tls_dir)?;
         }
+        // First switch from the legacy pair: it stays in place
+        // (`--restore-legacy`).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("reading {}", current.display())),
     }
-    stage_and_switch(tls_dir, pki::SERVER_PEM, &combined, key_gid, |_| Ok(()))?;
+    stage_and_switch(tls_dir, pki::SERVER_PEM, &combined, key_gid, before_switch)?;
     Ok(warnings)
+}
+
+/// Server identity backups kept in the TLS directory.
+pub const MAX_SERVER_BACKUPS: usize = 5;
+
+/// `server.pem.prev.<UTC timestamp>`; names sort by time.
+fn server_backup_name() -> String {
+    let t = time::OffsetDateTime::now_utc();
+    format!(
+        "{}{:04}{:02}{:02}T{:02}{:02}{:02}.{:09}Z",
+        pki::SERVER_PEM_PREV_PREFIX,
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.nanosecond()
+    )
+}
+
+/// Backup file names, oldest first.
+pub fn server_backups(tls_dir: &Path) -> Result<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(tls_dir)
+        .with_context(|| format!("listing {}", tls_dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(pki::SERVER_PEM_PREV_PREFIX))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Write `bytes` as a new backup (never replacing an existing file), synced.
+fn write_server_backup(tls_dir: &Path, bytes: &[u8], gid: Option<u32>) -> Result<String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    for _ in 0..16 {
+        let name = server_backup_name();
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".server.")
+            .tempfile_in(tls_dir)
+            .with_context(|| format!("creating a temporary file in {}", tls_dir.display()))?;
+        if let Some(gid) = gid {
+            std::os::unix::fs::fchown(tmp.as_file(), None, Some(gid))
+                .with_context(|| format!("setting group {gid} on the backup"))?;
+        }
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o640))?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(tls_dir.join(&name)) {
+            Ok(_) => {
+                sync_dir(tls_dir)?;
+                return Ok(name);
+            }
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.error).with_context(|| format!("writing {name}")),
+        }
+    }
+    bail!("could not find a free backup name in {}", tls_dir.display())
+}
+
+/// Delete the oldest backups beyond [`MAX_SERVER_BACKUPS`] (called after the
+/// new backup is synced).
+fn prune_server_backups(tls_dir: &Path) -> Result<()> {
+    let names = server_backups(tls_dir)?;
+    if names.len() <= MAX_SERVER_BACKUPS {
+        return Ok(());
+    }
+    for old in &names[..names.len() - MAX_SERVER_BACKUPS] {
+        std::fs::remove_file(tls_dir.join(old)).with_context(|| format!("removing {old}"))?;
+    }
+    sync_dir(tls_dir)
 }
 
 /// Keep the current `server.pem` as `server.pem.undo` (hard link, same
@@ -679,48 +776,57 @@ fn keep_undo(tls_dir: &Path) -> Result<()> {
         .context("keeping server.pem as server.pem.undo")
 }
 
-/// `pki install-server --restore-previous`: put back the identity the last
-/// install replaced (`server.pem.prev`, load-checked). The replaced
-/// `server.pem` is kept as `server.pem.undo`. Only `server.pem.prev` is
-/// used: a second call fails instead of falling back to anything else.
-pub fn restore_previous_server(tls_dir: &Path) -> Result<String> {
-    let prev = tls_dir.join(pki::SERVER_PEM_PREV);
-    let pem = match std::fs::read(&prev) {
-        Ok(pem) => pem,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
-            "no server.pem.prev in {}: nothing to restore (see --undo-restore and --restore-legacy)",
-            tls_dir.display()
-        ),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", prev.display())),
+/// `pki install-server --restore-previous[=FILE]`: put a backup back as
+/// `server.pem`: the newest `server.pem.prev.*`, or the one named (a file
+/// name in the TLS directory). The backup is load-checked and kept; the
+/// replaced `server.pem` is kept as `server.pem.undo`. Restoring the
+/// identity already in use changes nothing, so a retry is harmless.
+pub fn restore_previous_server(tls_dir: &Path, which: Option<&str>) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let name = match which {
+        Some(w) => {
+            let base = Path::new(w)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow!("{w:?} is not a backup file name"))?
+                .to_string();
+            if !base.starts_with(pki::SERVER_PEM_PREV_PREFIX) {
+                bail!("{base:?} is not a server.pem.prev.* backup");
+            }
+            base
+        }
+        None => server_backups(tls_dir)?.pop().ok_or_else(|| {
+            anyhow!(
+                "no server.pem.prev.* backup in {} (see --undo-restore and --restore-legacy)",
+                tls_dir.display()
+            )
+        })?,
     };
-    identity_from_pem(&pem, &pem, &prev.display().to_string())?;
-    if tls_dir.join(pki::SERVER_PEM).exists() {
+    let backup = tls_dir.join(&name);
+    let pem = std::fs::read(&backup).with_context(|| format!("reading {}", backup.display()))?;
+    identity_from_pem(&pem, &pem, &backup.display().to_string())?;
+    let current = tls_dir.join(pki::SERVER_PEM);
+    if std::fs::read(&current).ok().as_deref() == Some(pem.as_slice()) {
+        return Ok(format!("{name} is already in use; nothing changed"));
+    }
+    if current.exists() {
         keep_undo(tls_dir)?;
     }
-    std::fs::rename(&prev, tls_dir.join(pki::SERVER_PEM)).context("restoring server.pem.prev")?;
-    sync_dir(tls_dir)?;
-    Ok("server.pem restored from server.pem.prev (the replaced one is server.pem.undo)".into())
+    let gid = std::fs::metadata(&backup).ok().map(|m| m.gid());
+    stage_and_switch(tls_dir, pki::SERVER_PEM, &pem, gid, |_| Ok(()))?;
+    Ok(format!(
+        "server.pem restored from {name} (the replaced one is server.pem.undo)"
+    ))
 }
 
-/// `pki install-server --undo-restore`: undo the last restore. The current
-/// `server.pem` becomes `server.pem.prev` again and `server.pem.undo` is
-/// put back.
+/// `pki install-server --undo-restore`: put `server.pem.undo` back as
+/// `server.pem` (load-checked).
 pub fn undo_restore_server(tls_dir: &Path) -> Result<String> {
     let undo = tls_dir.join(pki::SERVER_PEM_UNDO);
     let pem = std::fs::read(&undo)
         .with_context(|| format!("reading {} (nothing to undo?)", undo.display()))?;
     identity_from_pem(&pem, &pem, &undo.display().to_string())?;
-    let current = tls_dir.join(pki::SERVER_PEM);
-    if current.exists() {
-        let prev = tls_dir.join(pki::SERVER_PEM_PREV);
-        match std::fs::remove_file(&prev) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).context("removing server.pem.prev"),
-        }
-        std::fs::hard_link(&current, &prev).context("keeping server.pem as server.pem.prev")?;
-    }
-    std::fs::rename(&undo, &current).context("restoring server.pem.undo")?;
+    std::fs::rename(&undo, tls_dir.join(pki::SERVER_PEM)).context("restoring server.pem.undo")?;
     sync_dir(tls_dir)?;
     Ok("server.pem.undo put back as server.pem".into())
 }
@@ -1048,7 +1154,6 @@ pub async fn serve(
                 }
                 req.extensions_mut().insert(Peer {
                     cn: cn.clone(),
-                    key_pin: pin.clone(),
                     key_pinned,
                 });
                 next.run(req)
@@ -1548,33 +1653,151 @@ mod tests {
         assert!(warnings[0].contains("NOT checked"), "{warnings:?}");
         assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
         assert!(
-            !tls.join(pki::SERVER_PEM_PREV).exists(),
+            server_backups(&tls).unwrap().is_empty(),
             "previous = legacy pair"
         );
 
-        // Second install: the replaced server.pem becomes server.pem.prev.
+        // Second install: the replaced server.pem (b) becomes a backup.
         install_server(&tls, &a, None, &["127.0.0.1".into()]).unwrap();
         assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
-        assert!(tls.join(pki::SERVER_PEM_PREV).exists());
-        // Restore: back to b; a is kept as server.pem.undo.
-        restore_previous_server(&tls).unwrap();
+        assert_eq!(server_backups(&tls).unwrap().len(), 1);
+        // Restore the newest backup: back to b; a is kept as server.pem.undo.
+        restore_previous_server(&tls, None).unwrap();
         assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
-        assert!(!tls.join(pki::SERVER_PEM_PREV).exists());
         assert!(tls.join(pki::SERVER_PEM_UNDO).exists());
+        assert_eq!(server_backups(&tls).unwrap().len(), 1, "backup kept");
         rustls_config_for_test(&tls, &b);
-        // A retry is refused and changes nothing (no fall-through to legacy).
-        assert!(restore_previous_server(&tls).is_err());
+        // A retry changes nothing (b already in use; undo still holds a).
+        let msg = restore_previous_server(&tls, None).unwrap();
+        assert!(msg.contains("already in use"), "{msg}");
         assert_eq!(leaf_of(&tls), leaf_file(&b.join(pki::SERVER_CERT)));
-        // The restore can be undone: back to a, with b as server.pem.prev.
+        // The restore can be undone: back to a.
         undo_restore_server(&tls).unwrap();
         assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
-        assert!(tls.join(pki::SERVER_PEM_PREV).exists());
         // Legacy only on request: the legacy pair (a, valid) serves again.
         restore_legacy_server(&tls, false).unwrap();
         assert!(!tls.join(pki::SERVER_PEM).exists());
         assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
         undo_restore_server(&tls).unwrap();
         assert!(tls.join(pki::SERVER_PEM).exists());
+        // A name outside the backups is refused.
+        assert!(restore_previous_server(&tls, Some("server.pem.undo")).is_err());
+    }
+
+    #[test]
+    fn server_backups_are_never_overwritten_and_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = server_pair(tmp.path(), "a");
+        let b = server_pair(tmp.path(), "b");
+        let tls = tmp.path().join("api");
+        std::fs::create_dir(&tls).unwrap();
+        let ip = ["127.0.0.1".to_string()];
+        install_server(&tls, &a, None, &ip).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..(MAX_SERVER_BACKUPS + 3) {
+            let from = if i % 2 == 0 { &b } else { &a };
+            install_server(&tls, from, None, &ip).unwrap();
+            let names = server_backups(&tls).unwrap();
+            assert!(names.len() <= MAX_SERVER_BACKUPS);
+            seen.insert(names.last().unwrap().clone());
+        }
+        assert_eq!(
+            seen.len(),
+            MAX_SERVER_BACKUPS + 3,
+            "each install adds a new backup"
+        );
+        let names = server_backups(&tls).unwrap();
+        assert_eq!(names.len(), MAX_SERVER_BACKUPS);
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        // The kept ones are the newest.
+        let newest: Vec<_> = seen
+            .iter()
+            .rev()
+            .take(MAX_SERVER_BACKUPS)
+            .cloned()
+            .collect();
+        for n in newest {
+            assert!(names.contains(&n), "{n}");
+        }
+    }
+
+    /// Review 8: B (the identity in use) is unusable, A exists only as a
+    /// backup, and installing C fails midway. A must stay restorable.
+    #[test]
+    fn a_failed_install_keeps_older_backups_restorable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = server_pair(tmp.path(), "a");
+        let b = server_pair(tmp.path(), "b");
+        let c = server_pair(tmp.path(), "c");
+        let tls = tmp.path().join("api");
+        std::fs::create_dir(&tls).unwrap();
+        let ip = ["127.0.0.1".to_string()];
+        install_server(&tls, &a, None, &ip).unwrap();
+        install_server(&tls, &b, None, &ip).unwrap();
+        let a_backup = server_backups(&tls).unwrap().pop().unwrap();
+        let a_bytes = std::fs::read(tls.join(&a_backup)).unwrap();
+        // B becomes unusable; A exists only as its backup.
+        std::fs::write(tls.join(pki::SERVER_PEM), "garbage B\n").unwrap();
+        // Installing C fails after backing B up and before the switch.
+        let err = install_server_with(&tls, &c, None, &ip, |_| Err(anyhow!("simulated crash")));
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read_to_string(tls.join(pki::SERVER_PEM)).unwrap(),
+            "garbage B\n"
+        );
+        let names = server_backups(&tls).unwrap();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(
+            std::fs::read(tls.join(&a_backup)).unwrap(),
+            a_bytes,
+            "A untouched"
+        );
+        // The newest backup is the unusable B: refused, nothing changes.
+        assert!(restore_previous_server(&tls, None).is_err());
+        assert_eq!(
+            std::fs::read_to_string(tls.join(pki::SERVER_PEM)).unwrap(),
+            "garbage B\n"
+        );
+        // A is restorable by name.
+        restore_previous_server(&tls, Some(&a_backup)).unwrap();
+        assert_eq!(std::fs::read(tls.join(pki::SERVER_PEM)).unwrap(), a_bytes);
+        assert_eq!(leaf_of(&tls), leaf_file(&a.join(pki::SERVER_CERT)));
+    }
+
+    /// Review 8: `pins-install` reads `--from` only once it holds the lock,
+    /// so a change made while another pin command runs is not undone by a
+    /// stale read.
+    #[test]
+    fn pins_install_reads_its_source_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("api");
+        std::fs::create_dir(&dir).unwrap();
+        let src = tmp.path().join("new.pins");
+        std::fs::write(&src, format!("controller {PIN_A}\ncontroller {PIN_B}\n")).unwrap();
+        install_pins(&paths_in(&dir), &src).unwrap();
+        // Another pin command holds the lock; meanwhile an install starts.
+        let held = pins_write_lock(&paths_in(&dir)).unwrap();
+        let paths = paths_in(&dir);
+        let src2 = src.clone();
+        let install = std::thread::spawn(move || install_pins(&paths, &src2));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // The source changes before the lock is released (A revoked there).
+        std::fs::write(&src, format!("controller {PIN_B}\n")).unwrap();
+        drop(held);
+        assert_eq!(install.join().unwrap().unwrap(), 1);
+        let pins = pins_in(&dir);
+        assert!(!pins.allows(Some("controller"), Some(PIN_A)));
+        assert!(pins.allows(Some("controller"), Some(PIN_B)));
+        // The lock file is 0600 whatever the umask.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join(".clients.pins.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     /// Write an expired server certificate signed by the test CA as the

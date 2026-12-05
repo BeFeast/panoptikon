@@ -34,8 +34,9 @@ pub const CLIENT_KEY: &str = "client.key";
 /// Server chain and key in one file on the gateway (`pki install-server`);
 /// preferred over the legacy `server.crt` + `server.key`.
 pub const SERVER_PEM: &str = "server.pem";
-/// The identity `pki install-server` replaced (`--restore-previous`).
-pub const SERVER_PEM_PREV: &str = "server.pem.prev";
+/// Prefix of the identities `pki install-server` replaced
+/// (`server.pem.prev.<UTC timestamp>`, `--restore-previous`).
+pub const SERVER_PEM_PREV_PREFIX: &str = "server.pem.prev.";
 /// The identity a restore replaced (`--undo-restore`).
 pub const SERVER_PEM_UNDO: &str = "server.pem.undo";
 /// Per-client key pins next to the server certificate on the gateway.

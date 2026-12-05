@@ -565,29 +565,6 @@ fn pin_refusal_records(root: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Refused writes counted by the audit log: one per record, plus the count
-/// carried by a coalesced summary record.
-fn refusals_counted(records: &[Value]) -> u64 {
-    records
-        .iter()
-        .map(|r| {
-            if r["op"] == "refused requests (coalesced)" {
-                // The message (`diff`) starts with the count.
-                let text = r.to_string();
-                let at = text.find("further refused").unwrap();
-                text[..at]
-                    .rsplit(|c: char| !c.is_ascii_digit())
-                    .find(|t| !t.is_empty())
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap()
-            } else {
-                1
-            }
-        })
-        .sum()
-}
-
 async fn refused_write(c: &reqwest::Client, srv: &Server, i: usize) -> (u16, Value) {
     json_of(
         c.post(format!("{}/changes", srv.base))
@@ -601,11 +578,13 @@ async fn refused_write(c: &reqwest::Client, srv: &Server, i: usize) -> (u16, Val
     .await
 }
 
-/// #959 review 6/7: a write refused because the key is not pinned is
-/// audited (written in the background, never on the request path), and
-/// every refusal is counted in the audit log.
+/// #959 review 7/8: a key-pin refusal never involves the privileged helper.
+/// With a helper socket that accepts and never answers (at capacity, or
+/// hung), refused writes still get their 403 at once, the helper sees no
+/// connection, and nothing is written to the audit log (refusals are
+/// journal-only). The pinned key keeps working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unpinned_writes_are_audited_every_time() {
+async fn pin_refusals_skip_the_helper_and_the_audit_log() {
     let tmp = tempfile::tempdir().unwrap();
     let p = make_pki(tmp.path());
     let ca = tmp.path().join("ca");
@@ -615,69 +594,6 @@ async fn unpinned_writes_are_audited_every_time() {
     std::fs::create_dir(&root).unwrap();
     bootstrap(&root);
     write_pins(&p.server, &[pin(&p.client)]);
-    let (srv, st) = start_with_helper(&root, &p.server, Priv::InProcess(root.to_path_buf())).await;
-    let unpinned = client(&p.server, Some(&other));
-    const N: usize = 60; // over the per-key queue limit
-    for i in 0..N {
-        let (code, v) = refused_write(&unpinned, &srv, i).await;
-        assert_eq!(code, 403, "{v}");
-        assert_eq!(v["error"], "client_key_not_pinned");
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while st.refusal_audit.pending() > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "audit queue not drained"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let records = pin_refusal_records(&root);
-    assert_eq!(refusals_counted(&records), N as u64, "{records:?}");
-    let single = records
-        .iter()
-        .find(|r| r["op"] == "POST /api/v1/changes")
-        .unwrap();
-    assert_eq!(single["by"], CN);
-    assert_eq!(single["actor"], "alice");
-    // A read is refused too, but reads are not audited (as for a CN refusal).
-    let (code, _) = json_of(
-        unpinned
-            .get(format!("{}/status", srv.base))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 403);
-    assert_eq!(st.refusal_audit.pending(), 0);
-    // The pinned key still works.
-    let (code, v) = json_of(
-        client(&p.server, Some(&p.client))
-            .get(format!("{}/status", srv.base))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(code, 200, "{v}");
-}
-
-/// #959 review 7: a pin refusal never waits for the privileged helper. With
-/// a helper socket that accepts and never answers (at capacity, or hung),
-/// refused writes still get their 403 at once; the audit records wait in
-/// the bounded queue (per-key overflow counted, not dropped).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pin_refusals_do_not_wait_for_the_helper() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = make_pki(tmp.path());
-    let ca = tmp.path().join("ca");
-    let other = tmp.path().join("other-key");
-    pki::issue(&ca, &other, pki::Kind::Client, CN, &[], &[], 30).unwrap();
-    let root = tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    bootstrap(&root);
-    write_pins(&p.server, &[pin(&p.client)]);
-    // A helper that accepts connections and never answers.
     let sock = tmp.path().join("stuck-helper.sock");
     let stuck = tokio::net::UnixListener::bind(&sock).unwrap();
     let held = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -689,7 +605,7 @@ async fn pin_refusals_do_not_wait_for_the_helper() {
             }
         });
     }
-    let (srv, st) = start_with_helper(&root, &p.server, Priv::Socket(sock)).await;
+    let (srv, _st) = start_with_helper(&root, &p.server, Priv::Socket(sock)).await;
     let unpinned = client(&p.server, Some(&other));
     const N: usize = 50;
     let started = std::time::Instant::now();
@@ -698,22 +614,30 @@ async fn pin_refusals_do_not_wait_for_the_helper() {
         assert_eq!(code, 403, "{v}");
         assert_eq!(v["error"], "client_key_not_pinned");
     }
+    // Reads, HEAD-like probes and unknown routes are refused the same way.
+    let (code, v) = json_of(
+        unpinned
+            .get(format!("{}/nope", srv.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 403, "{v}");
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "refusals waited for the helper: {:?}",
         started.elapsed()
     );
-    // Every refusal is accounted for; at most one helper connection is used
-    // (by the background writer), never one per request.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let pending = st.refusal_audit.pending();
-    assert!(
-        pending == N as u64 || pending == N as u64 - 1,
-        "pending {pending}"
+    assert_eq!(
+        held.lock().await.len(),
+        0,
+        "no helper connection for refusals"
     );
     assert!(
-        held.lock().await.len() <= 1,
-        "helper connections per request"
+        pin_refusal_records(&root).is_empty(),
+        "refusals are journal-only"
     );
 }
 

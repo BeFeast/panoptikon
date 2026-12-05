@@ -27,11 +27,10 @@ A request is accepted only when all of these hold:
    `/etc/panoptikon-gw/api/clients.pins`. Otherwise the API answers
    `403 client_key_not_pinned`.
 
-Each refused write is recorded in the audit log, the same way as a CN
-refusal. The record is written in the background, so a refused request never
-waits for, or occupies, the privileged helper. When one key sends more refused
-writes than the queue holds for it, the extra ones are counted in one summary
-record. Journal lines for refused requests are rate-limited.
+A key-pin refusal is answered at once and never involves the privileged
+helper, so a revoked client cannot occupy the helper's connections. It is
+logged to the journal of `panoptikon-gw-api`, rate-limited (`refused CN …
+key sha256/…: not pinned`), and not written to the audit log.
 
 The marker `/var/lib/panoptikon-gw/pins-enforced` keeps pinning enforced. It
 lives outside the TLS directory, so replacing or restoring that directory
@@ -105,16 +104,28 @@ sudo panoptikon-gw pki pins-revoke --spki "$SPKI"
 ```
 
 This removes every entry with that key, under any CN, effective from the next
-request, including on open connections. Then, on the CA host, remove **every**
-line with that SPKI from the master list, under any CN (see
-[the rule](#the-master-pin-list)):
+request, including on open connections. Then bring the master list in line
+(see [the rule](#the-master-pin-list)). **Preferred:** copy the gateway's
+updated `/etc/panoptikon-gw/api/clients.pins`, which `pins-revoke` just
+wrote, back to the CA host as the new master list, so nobody edits it by hand.
+
+If you edit the master list on the CA host instead, remove **every** line with
+that SPKI, under any CN. grep exits with 0 when lines were kept and 1 when none
+were; anything else is an error, and the list must stay as it is:
 
 ```sh
 SPKI='sha256/q1Yk0o0Q5eMm0V0ar2c0Wq1oSx9aJ6cXyTnFq3n5c0E='   # set this: pin of the revoked key
 MASTER=/srv/gw-ca/clients.pins                             # set this: the master pin list
-grep -vF -e "$SPKI" "$MASTER" > "$MASTER.new" || true
-mv "$MASTER.new" "$MASTER"
-! grep -qF -e "$SPKI" "$MASTER" && echo "revoked key gone from the master list"
+grep -vF -e "$SPKI" "$MASTER" > "$MASTER.new"
+rc=$?
+if [ "$rc" -le 1 ]; then mv "$MASTER.new" "$MASTER"; else rm -f "$MASTER.new"; echo "grep failed ($rc): master list unchanged" >&2; fi
+grep -qF -e "$SPKI" "$MASTER"
+rc=$?
+case $rc in
+  0) echo "the key is STILL listed: check $MASTER" >&2 ;;
+  1) echo "revoked key gone from the master list" ;;
+  *) echo "grep failed ($rc)" >&2 ;;
+esac
 ```
 
 ## Revoke all
@@ -153,9 +164,11 @@ sudo systemctl restart panoptikon-gw-api
   (or each `--name` given). Without a configured name it prints a loud
   warning instead.
 
-It writes `server.pem` (`root:panoptikon-gw-api 0640`) with a single rename,
-keeps the replaced identity as `server.pem.prev`, and leaves any legacy
-`server.crt` and `server.key` in place, so an older binary still starts.
+It writes `server.pem` (`root:panoptikon-gw-api 0640`) with a single rename.
+The `server.pem` it replaces is kept as a new backup,
+`server.pem.prev.<UTC timestamp>`. An existing backup is never overwritten,
+and the newest five are kept. Any legacy `server.crt` and `server.key` stay in
+place, so an older binary still starts.
 
 ### Going back
 
@@ -163,11 +176,15 @@ Every command below keeps the identity it replaces as
 `server.pem.undo`, and each is followed by
 `sudo systemctl restart panoptikon-gw-api`.
 
-- Back to the identity the last install replaced (`server.pem.prev` only;
-  a second run fails instead of falling back to anything else):
+- Back to the newest backup, or to a chosen one (list them with
+  `ls /etc/panoptikon-gw/api/server.pem.prev.*`). A backup that does not load
+  is refused and changes nothing. Restoring the identity already in use is a
+  no-op, so a retry is harmless.
 
   ```sh
   sudo panoptikon-gw pki install-server --restore-previous
+  BACKUP=server.pem.prev.20270101T120000.000000000Z   # set this: a backup file name
+  sudo panoptikon-gw pki install-server --restore-previous="$BACKUP"
   ```
 
 - Undo the last restore (puts `server.pem.undo` back):
