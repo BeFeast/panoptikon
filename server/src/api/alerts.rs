@@ -5,7 +5,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::HashMap;
 
 use super::{AppError, AppState};
 
@@ -150,7 +149,7 @@ pub async fn list(
 }
 
 /// One group of alerts: same type for the same device (or agent).
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, sqlx::FromRow)]
 pub struct AlertGroup {
     /// Stable key: `type:device:<id>`, `type:agent:<id>` or `type:none`.
     pub key: String,
@@ -184,112 +183,55 @@ pub struct AlertGroupsQuery {
     pub status: Option<String>,
 }
 
-fn severity_rank(s: &str) -> u8 {
-    match s {
-        "CRITICAL" => 3,
-        "WARNING" => 2,
-        _ => 1,
-    }
-}
-
-/// Fold alerts (any order) into groups by type and device (or agent).
-/// Groups are sorted by severity, then by the newest alert.
-pub fn group_alerts(alerts: &[Alert], device_names: &HashMap<String, String>) -> Vec<AlertGroup> {
-    let mut groups: Vec<AlertGroup> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for a in alerts {
-        let key = match (&a.device_id, &a.agent_id) {
-            (Some(d), _) => format!("{}:device:{d}", a.alert_type),
-            (None, Some(g)) => format!("{}:agent:{g}", a.alert_type),
-            (None, None) => format!("{}:none", a.alert_type),
-        };
-        let unread = i64::from(!a.is_read);
-        match index.get(&key) {
-            Some(&i) => {
-                let g = &mut groups[i];
-                g.count += 1;
-                g.unread += unread;
-                if severity_rank(&a.severity) > severity_rank(&g.severity) {
-                    g.severity = a.severity.clone();
-                }
-                if a.created_at < g.first_at {
-                    g.first_at = a.created_at.clone();
-                }
-                if a.created_at > g.last_at {
-                    g.last_at = a.created_at.clone();
-                    g.latest_id = a.id.clone();
-                    g.latest_message = a.message.clone();
-                }
-            }
-            None => {
-                index.insert(key.clone(), groups.len());
-                groups.push(AlertGroup {
-                    key,
-                    alert_type: a.alert_type.clone(),
-                    device_id: a.device_id.clone(),
-                    device_name: a
-                        .device_id
-                        .as_ref()
-                        .and_then(|d| device_names.get(d).cloned()),
-                    agent_id: a.agent_id.clone(),
-                    severity: a.severity.clone(),
-                    count: 1,
-                    unread,
-                    first_at: a.created_at.clone(),
-                    last_at: a.created_at.clone(),
-                    latest_id: a.id.clone(),
-                    latest_message: a.message.clone(),
-                });
-            }
-        }
-    }
-    groups.sort_by(|a, b| {
-        severity_rank(&b.severity)
-            .cmp(&severity_rank(&a.severity))
-            .then_with(|| b.last_at.cmp(&a.last_at))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    groups
-}
-
-/// Most recent alerts considered for grouping.
-const GROUP_SCAN_LIMIT: i64 = 20_000;
-
-/// Load alerts and fold them into groups (see [`group_alerts`]).
+/// Group in SQLite and look up only the labels referenced by the result.
 pub async fn load_alert_groups(
     db: &sqlx::SqlitePool,
     status: Option<&str>,
 ) -> Result<AlertGroups, sqlx::Error> {
-    let filter = match status {
-        Some("all") => "",
-        _ => "WHERE acknowledged_at IS NULL",
+    let filter = if status == Some("all") {
+        ""
+    } else {
+        "WHERE acknowledged_at IS NULL"
     };
-    let rows = sqlx::query(&format!(
-        r#"SELECT id, type, device_id, agent_id, message, details, is_read, severity, acknowledged_at, acknowledged_by, created_at
-         FROM alerts {filter} ORDER BY created_at DESC LIMIT ?"#
+    let groups: Vec<AlertGroup> = sqlx::query_as(&format!(
+        r#"
+        WITH ranked AS (
+            SELECT id, type, device_id, agent_id, created_at, is_read,
+                   CASE severity WHEN 'CRITICAL' THEN 3 WHEN 'WARNING' THEN 2 ELSE 1 END AS severity_rank,
+                   row_number() OVER (
+                       PARTITION BY type, device_id, CASE WHEN device_id IS NULL THEN agent_id END
+                       ORDER BY created_at DESC, id DESC
+                   ) AS newest
+            FROM alerts {filter}
+        ), grouped AS (
+            SELECT type, device_id, CASE WHEN device_id IS NULL THEN agent_id END AS group_agent,
+                   count(*) AS count, sum(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
+                   min(created_at) AS first_at, max(created_at) AS last_at,
+                   max(severity_rank) AS severity_rank,
+                   max(CASE WHEN newest = 1 THEN id END) AS latest_id
+            FROM ranked
+            GROUP BY type, device_id, group_agent
+        )
+        SELECT g.type || CASE
+                   WHEN g.device_id IS NOT NULL THEN ':device:' || g.device_id
+                   WHEN g.group_agent IS NOT NULL THEN ':agent:' || g.group_agent
+                   ELSE ':none'
+               END AS key,
+               g.type AS alert_type, g.device_id, a.agent_id,
+               COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.name, ''), d.hostname) AS device_name,
+               CASE g.severity_rank WHEN 3 THEN 'CRITICAL' WHEN 2 THEN 'WARNING' ELSE 'INFO' END AS severity,
+               g.count, g.unread, g.first_at, g.last_at, g.latest_id, a.message AS latest_message
+        FROM grouped g
+        JOIN alerts a ON a.id = g.latest_id
+        LEFT JOIN devices d ON d.id = g.device_id
+        ORDER BY g.severity_rank DESC, g.last_at DESC, key
+        "#
     ))
-    .bind(GROUP_SCAN_LIMIT)
     .fetch_all(db)
     .await?;
-    let alerts: Vec<Alert> = rows
-        .into_iter()
-        .filter_map(|r| Alert::from_row(r).ok())
-        .collect();
-    let names: HashMap<String, String> = sqlx::query(
-        "SELECT id, COALESCE(NULLIF(custom_name, ''), NULLIF(name, ''), hostname) AS label FROM devices",
-    )
-    .fetch_all(db)
-    .await?
-    .into_iter()
-    .filter_map(|r| {
-        let id: String = r.try_get("id").ok()?;
-        let label: Option<String> = r.try_get("label").ok()?;
-        label.map(|l| (id, l))
-    })
-    .collect();
     Ok(AlertGroups {
-        total: alerts.len() as i64,
-        groups: group_alerts(&alerts, &names),
+        total: groups.iter().map(|g| g.count).sum(),
+        groups,
     })
 }
 
@@ -978,119 +920,42 @@ mod tests {
         );
     }
 
-    fn alert(id: &str, t: &str, device: Option<&str>, sev: &str, at: &str, read: bool) -> Alert {
-        Alert {
-            id: id.into(),
-            alert_type: t.into(),
-            device_id: device.map(Into::into),
-            agent_id: None,
-            message: format!("{t} {id}"),
-            details: None,
-            is_read: read,
-            severity: sev.into(),
-            acknowledged_at: None,
-            acknowledged_by: None,
-            created_at: at.into(),
-        }
-    }
+    #[tokio::test]
+    async fn load_alert_groups_counts_old_critical_alert_beyond_recent_rows() {
+        let pool = test_db().await;
+        let device = insert_test_device(&pool, "02:00:5e:00:00:71").await;
+        sqlx::query(
+            "INSERT INTO alerts (id, type, device_id, message, severity, created_at)
+             VALUES ('old', 'device_offline', ?, 'Old critical', 'CRITICAL', '2026-12-01T09:00:00Z')",
+        )
+        .bind(&device)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 20001)
+             INSERT INTO alerts (id, type, device_id, message, severity, created_at, is_read)
+             SELECT printf('recent-%05d', n), 'device_offline', ?, 'Recent', 'WARNING', '2026-12-01T10:00:00Z', n % 2
+             FROM seq",
+        )
+        .bind(&device)
+        .execute(&pool)
+        .await
+        .unwrap();
 
-    #[test]
-    fn group_alerts_folds_by_type_and_device() {
-        let alerts = vec![
-            alert(
-                "1",
-                "device_offline",
-                Some("d1"),
-                "WARNING",
-                "2026-12-01T10:00:00Z",
-                false,
-            ),
-            alert(
-                "2",
-                "device_online",
-                Some("d1"),
-                "INFO",
-                "2026-12-01T10:05:00Z",
-                true,
-            ),
-            alert(
-                "3",
-                "device_offline",
-                Some("d1"),
-                "WARNING",
-                "2026-12-01T11:00:00Z",
-                false,
-            ),
-            alert(
-                "4",
-                "device_offline",
-                Some("d2"),
-                "CRITICAL",
-                "2026-12-01T09:00:00Z",
-                true,
-            ),
-            alert(
-                "5",
-                "certificate_expiring",
-                None,
-                "WARNING",
-                "2026-12-01T08:00:00Z",
-                false,
-            ),
-            alert(
-                "6",
-                "device_offline",
-                Some("d1"),
-                "WARNING",
-                "2026-12-01T10:30:00Z",
-                false,
-            ),
-        ];
-        let names = HashMap::from([("d1".to_string(), "nas".to_string())]);
-        let groups = group_alerts(&alerts, &names);
-        assert_eq!(groups.len(), 4, "6 alerts fold into 4 groups");
-        // Critical first, then by newest alert.
-        assert_eq!(groups[0].key, "device_offline:device:d2");
-        assert_eq!(groups[0].severity, "CRITICAL");
-        let nas = &groups[1];
-        assert_eq!(nas.key, "device_offline:device:d1");
-        assert_eq!(nas.count, 3);
-        assert_eq!(nas.unread, 3);
-        assert_eq!(nas.device_name.as_deref(), Some("nas"));
-        assert_eq!(nas.first_at, "2026-12-01T10:00:00Z");
-        assert_eq!(nas.last_at, "2026-12-01T11:00:00Z");
-        assert_eq!(nas.latest_id, "3");
-        assert_eq!(groups[2].key, "certificate_expiring:none");
-        assert_eq!(groups[3].alert_type, "device_online");
-        assert_eq!(groups[3].unread, 0);
-        assert_eq!(groups[3].severity, "INFO");
-    }
-
-    #[test]
-    fn group_alerts_raises_severity_to_the_highest_member() {
-        let alerts = vec![
-            alert(
-                "1",
-                "high_bandwidth",
-                Some("d1"),
-                "INFO",
-                "2026-12-01T10:00:00Z",
-                false,
-            ),
-            alert(
-                "2",
-                "high_bandwidth",
-                Some("d1"),
-                "CRITICAL",
-                "2026-12-01T09:00:00Z",
-                false,
-            ),
-        ];
-        let groups = group_alerts(&alerts, &HashMap::new());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].severity, "CRITICAL");
-        assert_eq!(groups[0].latest_id, "1", "latest is by time, not severity");
-        assert!(group_alerts(&[], &HashMap::new()).is_empty());
+        let result = load_alert_groups(&pool, None).await.unwrap();
+        assert_eq!(result.total, 20002);
+        let [group] = result.groups.as_slice() else {
+            panic!("expected one group")
+        };
+        assert_eq!(group.key, format!("device_offline:device:{device}"));
+        assert_eq!(group.count, 20002);
+        assert_eq!(group.unread, 10001);
+        assert_eq!(group.severity, "CRITICAL");
+        assert_eq!(group.first_at, "2026-12-01T09:00:00Z");
+        assert_eq!(group.last_at, "2026-12-01T10:00:00Z");
+        assert_eq!(group.latest_id, "recent-20001");
+        assert_eq!(group.latest_message, "Recent");
     }
 
     #[tokio::test]

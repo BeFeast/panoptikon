@@ -18,7 +18,7 @@ test.describe("Settings landing", () => {
     ).toBeVisible({ timeout: 15000 });
 
     const summary = page.getByTestId("settings-summary");
-    await expect(summary).toContainText("12 items");
+    await expect(summary).toContainText("13 items");
     await expect(summary).toContainText("6 groups");
     await expect(summary).toContainText("need attention");
     await expect(page.getByRole("heading", { name: "Wi-Fi", level: 3 })).toBeVisible();

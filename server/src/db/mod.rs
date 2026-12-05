@@ -112,6 +112,7 @@ const CADDY_UPSTREAM_TIMEOUTS_MIGRATION: &str =
     include_str!("migrations/037_caddy_upstream_timeouts.sql");
 /// Migration 038: change workflow (pending change, confirm, auto-rollback).
 const CHANGES_MIGRATION: &str = include_str!("migrations/038_changes.sql");
+const CATALOG_INTEGRITY_MIGRATION: &str = include_str!("migrations/039_catalog_integrity.sql");
 
 /// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
@@ -877,6 +878,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     apply_versioned(pool, 35, CADDY_CERTIFICATES_MIGRATION).await?;
     apply_versioned(pool, 37, CADDY_UPSTREAM_TIMEOUTS_MIGRATION).await?;
     apply_versioned(pool, 38, CHANGES_MIGRATION).await?;
+    apply_versioned(pool, 39, CATALOG_INTEGRITY_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
@@ -956,6 +958,44 @@ mod tests {
 
             assert_eq!(count, 1, "Table '{table}' should exist after migration");
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_migration_canonicalizes_legacy_macs_without_removing_ids() {
+        let pool = init(":memory:").await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at) VALUES
+                ('legacy', '02-00-5E-00-00-01', datetime('now'), datetime('now')),
+                ('existing', '02:00:5e:00:00:02', datetime('now'), datetime('now')),
+                ('alias', '02:00:5E:00:00:02', datetime('now'), datetime('now'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for _ in 0..2 {
+            // The fixture adds legacy rows after database initialization.
+            sqlx::query("DELETE FROM _migrations WHERE version = 39")
+                .execute(&pool)
+                .await
+                .unwrap();
+            apply_versioned(&pool, 39, CATALOG_INTEGRITY_MIGRATION)
+                .await
+                .unwrap();
+        }
+        let devices: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, mac FROM devices ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            devices,
+            [
+                ("alias".to_owned(), "02:00:5E:00:00:02".to_owned()),
+                ("existing".to_owned(), "02:00:5e:00:00:02".to_owned()),
+                ("legacy".to_owned(), "02:00:5e:00:00:01".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]

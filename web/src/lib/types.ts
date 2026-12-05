@@ -20,6 +20,7 @@ export interface Device {
   is_online: boolean;
   /** Current IP addresses — backend returns plain strings. */
   ips: string[];
+  ip_seen_at?: Record<string, string>;
   /** mDNS/Bonjour discovered service types (comma-separated). */
   mdns_services?: string | null;
   agent?: AgentSummary | null;
@@ -582,7 +583,15 @@ export interface ScanSummary {
   sources: string[];
 }
 
-export interface SettingsData {
+export interface GatewayConnectionSettings {
+  gateway_api_url: string | null;
+  gateway_api_client_cert_path: string | null;
+  gateway_api_client_key_path: string | null;
+  gateway_api_ca_cert_path: string | null;
+  gateway_api_server_pins: string | null;
+}
+
+export interface SettingsData extends GatewayConnectionSettings {
   webhook_url: string | null;
   // Network Scanner
   scan_interval_seconds: number | null;

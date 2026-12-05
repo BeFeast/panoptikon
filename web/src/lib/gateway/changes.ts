@@ -72,6 +72,7 @@ export function submitPlan(p: GatewayPlan): Promise<Change> {
     { operation: "apply_desired_state", state: p.state as unknown as RawDesiredState, confirm_timeout_seconds: p.confirmSecs },
     p.edit.title,
     p.etag,
+    undefined,
     p.edit.fields,
   );
 }

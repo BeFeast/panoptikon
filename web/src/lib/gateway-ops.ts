@@ -252,14 +252,14 @@ export interface GatewayResponse<T> {
   pending: string | null;
 }
 
-function idempotencyKey(): string {
+export function newGatewayIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return `ui-${crypto.randomUUID()}`;
   return `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 export async function gatewayCall<T>(
   path: string,
-  init: { method?: "GET" | "POST"; body?: unknown; ifMatch?: string | null; timeoutMs?: number } = {},
+  init: { method?: "GET" | "POST"; body?: unknown; ifMatch?: string | null; timeoutMs?: number; idempotencyKey?: string } = {},
 ): Promise<GatewayResponse<T>> {
   const method = init.method ?? "GET";
   const controller = new AbortController();
@@ -268,7 +268,7 @@ export async function gatewayCall<T>(
   if (method === "POST") {
     // Originless write clients must send the JSON media type, even without a body.
     headers["Content-Type"] = "application/json";
-    if (path === "/changes" || path.startsWith("/changes/")) headers["Idempotency-Key"] = idempotencyKey();
+    if (path === "/changes" || path.startsWith("/changes/")) headers["Idempotency-Key"] = init.idempotencyKey ?? newGatewayIdempotencyKey();
   }
   if (init.ifMatch) headers["If-Match"] = init.ifMatch;
   try {
@@ -352,13 +352,14 @@ export async function submitGatewayChange(
   req: GatewayChangeRequest,
   title: string,
   ifMatch?: string | null,
+  idempotencyKey?: string,
   fields?: FieldChange[],
 ): Promise<Change> {
   const body =
     req.operation === "apply_desired_state" || req.operation === "restore_generation"
       ? { confirm_timeout_seconds: GATEWAY_CONFIRM_SECS, ...req }
       : req;
-  const res = await gatewayCall<GatewayChange>("/changes", { method: "POST", body, ifMatch });
+  const res = await gatewayCall<GatewayChange>("/changes", { method: "POST", body, ifMatch, idempotencyKey });
   titles.set(res.data.id, title);
   if (fields?.length) fieldsOf.set(res.data.id, fields);
   return toChange(res.data);

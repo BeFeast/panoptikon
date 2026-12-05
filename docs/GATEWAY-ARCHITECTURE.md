@@ -114,6 +114,9 @@ unsafe requests before changing the packet path.
 - **Native x86 Linux:** a Linux/Netlink adapter owns interfaces, addresses,
   routes, firewall/NAT, and related host networking through documented kernel
   APIs. Shelling out is not the primary contract.
+  Which data-plane functions stay managed standard daemons (pppd, nftables,
+  unbound, dnsmasq) and which become native code is recorded in
+  [`DATA-PLANE-STACK.md`](./DATA-PLANE-STACK.md).
 - **OpenWrt Edge:** an OpenWrt adapter integrates with `ubus` and UCI, respecting
   OpenWrt's configuration and service lifecycle. It is separately packaged and
   tested from the x86 build.

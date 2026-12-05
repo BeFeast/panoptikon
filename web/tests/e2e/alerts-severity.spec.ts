@@ -35,11 +35,11 @@ test.describe('Alerts page severity indicators', () => {
     // Wait for alerts API to finish loading
     await page.waitForLoadState('networkidle');
 
-    const summaryBar = page.getByText('Severity');
+    const summaryBar = page.getByLabel('Severity', { exact: true });
     const emptyState = page.getByText('All clear!');
 
     if (await emptyState.isVisible().catch(() => false)) {
-      // No alerts — summary bar should not be visible
+      // No alerts — the empty state replaces the severity cards.
       await expect(summaryBar).not.toBeVisible();
       await page.screenshot({ path: 'tests/screenshots/alerts-summary-empty.png', fullPage: true });
       return;
