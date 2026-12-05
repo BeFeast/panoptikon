@@ -169,6 +169,14 @@ the reference appliance and does not define the supported Gateway architecture.
 | **4 — OpenWrt Edge** | Package the Edge profile and implement the `ubus`/UCI adapter on selected targets | Per-target capabilities, resource limits, upgrade and recovery HIL pass |
 | **5 — Productization** | Installer, lifecycle, observability, documentation, and support boundaries for the primary x86 Gateway | Release criteria and migration path are explicit |
 
+## pfSense cutover
+
+[`CUTOVER.md`](./CUTOVER.md) records the staged replacement of a pfSense VM by
+the Gateway v0 VM (shadow import, lab, shadow DNS, service peel-off, VM swap,
+out-of-band access, later hardware move) with the status of each stage.
+Gateway v0 renders configuration for standard Debian daemons; it does not ship
+routerd, native forwarding, commit-confirm or OpenWrt support.
+
 ## Explicit non-goals
 
 - Replacing or disrupting supported Controller-mode integrations while Gateway is

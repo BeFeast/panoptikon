@@ -1,6 +1,6 @@
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -467,6 +467,32 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
             "forbidden_origin",
             "Use the Controller origin for this request",
         );
+    }
+
+    // The read-only role may look but never change anything. `/auth/*`
+    // (logout, own session) and `/users/*` (own password; users.rs enforces
+    // its own rules) keep their per-route checks; gateway writes are refused
+    // by the gateway proxy with its own error body.
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        && !path.starts_with("/auth/")
+        && !(path == "/users" || path.starts_with("/users/"))
+        && !gateway_path
+    {
+        match session_user(&state.db, req.headers()).await {
+            Ok(Some(user)) if !user.can_write() => {
+                warn!(username = %user.username, method = %req.method(), %path, "read-only session tried to write");
+                return super::gateway::err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "The read-only role cannot change anything",
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "DB error resolving session role");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
     }
 
     next.run(req).await
