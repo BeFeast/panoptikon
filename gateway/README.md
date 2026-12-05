@@ -209,7 +209,8 @@ to a group-restricted systemd socket.
 
 Client keys can be pinned per CN in `clients.pins` next to the server
 certificate (`panoptikon-gw pki pin --cert client.crt` prints a line;
-`pki pins-install` installs the list and the `clients.pins.required` marker).
+`pki pins-install` installs the list and the `clients.pins.required` marker;
+`pki pins-revoke-all` is the emergency deny-all).
 Once pinning is in force, only pinned keys are accepted, removing a line
 revokes that key on its next request without a restart, and a missing or
 broken pin file refuses every client (leaving pinning takes `pki pins-disable`

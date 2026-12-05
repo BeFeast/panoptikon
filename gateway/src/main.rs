@@ -271,6 +271,21 @@ enum PkiCmd {
         #[arg(long)]
         from: PathBuf,
     },
+    /// Emergency deny-all: revoke every client key now (valid empty pin set
+    /// plus the marker). `serve` still starts; `pins-install` restores access.
+    PinsRevokeAll {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+    },
+    /// Install FROM/server.crt and FROM/server.key into TLS_DIR (pair checked;
+    /// key 0640 with group panoptikon-gw-api so the API user can read it). Run
+    /// as root on the gateway, then restart panoptikon-gw-api.
+    InstallServer {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long)]
+        from: PathBuf,
+    },
     /// Leave pinning: remove clients.pins.required and clients.pins. The
     /// running API refuses every client until it is restarted.
     PinsDisable {
@@ -690,6 +705,31 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     let n = api::tls::install_pins(&tls_dir, &from)?;
                     eprintln!(
                         "{n} pin(s) installed in {}; pinning is required from now on",
+                        tls_dir.display()
+                    );
+                }
+                PkiCmd::PinsRevokeAll { tls_dir } => {
+                    api::tls::revoke_all_pins(&tls_dir)?;
+                    eprintln!(
+                        "every client key is revoked in {} (deny-all); restore access with `pki pins-install`",
+                        tls_dir.display()
+                    );
+                }
+                PkiCmd::InstallServer { tls_dir, from } => {
+                    let group = std::ffi::CString::new(panoptikon_gw::render::API_USER)?;
+                    // SAFETY: getgrnam returns a pointer into static storage or null.
+                    let gr = unsafe { libc::getgrnam(group.as_ptr()) };
+                    if gr.is_null() {
+                        bail!(
+                            "group {} does not exist (run on the gateway)",
+                            panoptikon_gw::render::API_USER
+                        );
+                    }
+                    let gid = unsafe { (*gr).gr_gid };
+                    api::tls::install_server(&tls_dir, &from, Some(gid))?;
+                    eprintln!(
+                        "server.crt, server.key (0640, group {}) installed in {}; restart panoptikon-gw-api",
+                        panoptikon_gw::render::API_USER,
                         tls_dir.display()
                     );
                 }

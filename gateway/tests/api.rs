@@ -476,6 +476,46 @@ async fn client_key_pins_rotate_and_revoke_one_key() {
     );
 }
 
+/// #959: the only Controller key is compromised and no replacement exists
+/// yet. `pki pins-revoke-all` cuts it off at once (open connection too),
+/// survives a restart without blocking startup, and a later install of the
+/// replacement pin restores access without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_all_cuts_off_the_last_key_until_a_replacement_is_pinned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    write_pins(&p.server, &[pin(&p.client)]);
+    let srv = start_allowing(&root, &p.server, &[CN]).await;
+    let only = client(&p.server, Some(&p.client));
+    assert_eq!(status_code(&only, &srv).await.0, 200);
+
+    api::tls::revoke_all_pins(&p.server).unwrap();
+    let (code, v) = status_code(&only, &srv).await;
+    assert_eq!(code, 403, "{v}");
+    assert_eq!(v["error"], "client_key_not_pinned");
+    // Restart: the server starts and keeps refusing the key.
+    let restarted = start_allowing(&root, &p.server, &[CN]).await;
+    assert_eq!(
+        status_code(&client(&p.server, Some(&p.client)), &restarted)
+            .await
+            .0,
+        403
+    );
+
+    // Replacement key enrolled later: access returns without a restart.
+    let ca = tmp.path().join("ca");
+    let replacement = tmp.path().join("replacement");
+    pki::issue(&ca, &replacement, pki::Kind::Client, CN, &[], &[], 30).unwrap();
+    write_pins(&p.server, &[pin(&replacement)]);
+    let new = client(&p.server, Some(&replacement));
+    assert_eq!(status_code(&new, &restarted).await.0, 200);
+    assert_eq!(status_code(&new, &srv).await.0, 200);
+    assert_eq!(status_code(&only, &srv).await.0, 403);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_only_endpoints_and_strict_arguments() {
     let tmp = tempfile::tempdir().unwrap();
