@@ -12,6 +12,8 @@ import { BrandMark } from "@/components/brand/BrandMark";
 import { StatusDot } from "@/components/mesh/StatusDot";
 import type { Alert } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
+import { PendingChangePill } from "@/components/changes";
+import { ThemeToggle } from "./ThemeToggle";
 
 /**
  * Literal port of shell.jsx `function TopBar(...)` (lines 198-262).
@@ -200,6 +202,9 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
 
       {/* Action buttons */}
       <div className="topbar-actions" data-testid="topbar-actions">
+        <span className="hidden md:contents">
+          <PendingChangePill />
+        </span>
         <button
           type="button"
           className="btn btn-ghost topbar-icon-button"
@@ -395,6 +400,9 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
         )}
         </div>
 
+        <span className="hidden sm:contents">
+          <ThemeToggle />
+        </span>
         <button
           type="button"
           className="btn btn-ghost topbar-icon-button"

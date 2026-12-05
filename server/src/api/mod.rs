@@ -31,6 +31,7 @@ pub mod caddy_certificates;
 pub mod caddy_history;
 pub mod caddy_import;
 pub mod caddy_ops;
+pub mod changes;
 pub mod cloudflare_tunnel;
 pub mod config_backups;
 pub mod dashboard;
@@ -43,6 +44,7 @@ pub mod dns_query_log;
 pub mod dns_security;
 pub mod error;
 pub mod export;
+pub mod ingress;
 pub mod mesh;
 pub mod mesh_manage;
 pub mod metrics;
@@ -95,6 +97,8 @@ pub struct AppState {
     pub caddy_ops: caddy_ops::SharedOps,
     /// Caddy access logs received over UDP.
     pub caddy_logs: crate::caddy_logs::SharedAccessLogs,
+    /// Serialises change-workflow transitions (apply, confirm, rollback).
+    pub change_lock: Arc<tokio::sync::Mutex<()>>,
     /// Long-lived Xiaomi MiWiFi clients, shared with the scanner so that the
     /// router sees one login per token lifetime rather than one per request.
     pub xiaomi_clients: Arc<crate::xiaomi::client::XiaomiClients>,
@@ -129,6 +133,7 @@ impl AppState {
             caddy_probe: Default::default(),
             caddy_ops: Default::default(),
             caddy_logs: Default::default(),
+            change_lock: Default::default(),
             xiaomi_clients: scan_ctx.xiaomi_clients.clone(),
             mesh_manager: Arc::new(crate::mesh_manage::MeshManager::new(
                 scan_ctx.xiaomi_clients.clone(),
@@ -353,6 +358,14 @@ pub fn router(state: AppState) -> Router {
         .route("/caddy/proxy-hosts/{id}/check", post(caddy_ops::check))
         .route("/caddy/proxy-hosts/{id}/route", get(caddy_ops::route))
         .route("/caddy/proxy-hosts/{id}/logs", get(caddy_ops::logs))
+        // Change workflow (shared by modules) and Ingress changes
+        .route("/changes", get(changes::list))
+        .route("/changes/pending", get(changes::pending))
+        .route("/changes/{id}", get(changes::get_one))
+        .route("/changes/{id}/confirm", post(changes::confirm))
+        .route("/changes/{id}/rollback", post(changes::rollback))
+        .route("/ingress/changes", post(ingress::submit))
+        .route("/ingress/state", get(ingress::state))
         .route("/caddy/certificates", get(caddy_certificates::list))
         .route(
             "/caddy/certificates/probe",

@@ -53,22 +53,25 @@ const config: Config = {
         "status-inactive": "#6b7280", // gray-500
         // Mesh design tokens (direction: mesh) — cornflower-blue navy palette
         mesh: {
-          bg: "#060f25",
-          "surface-1": "#091633",
-          "surface-2": "#0e2148",
-          "surface-3": "#163065",
-          border: "rgba(96,144,212,0.20)",
-          "border-strong": "rgba(96,144,212,0.40)",
-          "border-faint": "rgba(120,160,220,0.05)",
-          text: "#e9f0fc",
-          "text-dim": "#98aecf",
-          "text-mute": "#5d7799",
-          "text-faint": "#3a5278",
-          accent: "#38bdf8",
-          primary: "#2563eb",
+          // Themed through CSS variables (dark default, `html.light` override
+          // in globals.css). Solid colours are RGB triplets so opacity
+          // modifiers (bg-mesh-surface-2/60) keep working.
+          bg: "rgb(var(--mesh-bg) / <alpha-value>)",
+          "surface-1": "rgb(var(--mesh-surface-1) / <alpha-value>)",
+          "surface-2": "rgb(var(--mesh-surface-2) / <alpha-value>)",
+          "surface-3": "rgb(var(--mesh-surface-3) / <alpha-value>)",
+          border: "var(--mesh-border)",
+          "border-strong": "var(--mesh-border-strong)",
+          "border-faint": "var(--mesh-border-faint)",
+          text: "rgb(var(--mesh-text) / <alpha-value>)",
+          "text-dim": "rgb(var(--mesh-text-dim) / <alpha-value>)",
+          "text-mute": "rgb(var(--mesh-text-mute) / <alpha-value>)",
+          "text-faint": "rgb(var(--mesh-text-faint) / <alpha-value>)",
+          accent: "rgb(var(--mesh-accent) / <alpha-value>)",
+          primary: "rgb(var(--mesh-primary) / <alpha-value>)",
           "primary-hover": "#3672f0",
           "primary-press": "#1d4fd7",
-          "primary-soft": "rgba(37,99,235,0.16)",
+          "primary-soft": "var(--mesh-primary-soft)",
         },
       },
       borderRadius: {

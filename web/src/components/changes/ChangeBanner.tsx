@@ -1,0 +1,249 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { Check, CircleDashed, Minus, RotateCcw, TriangleAlert, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { cn } from "@/lib/utils";
+import { MODULE_LABELS, statusLabel, type Change, type ChangeStep } from "@/lib/changes";
+import { formatCountdown, useChange, useChangeCountdown } from "./ChangeProvider";
+import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
+
+function StepIcon({ state }: { state: ChangeStep["state"] }) {
+  const cls = "h-3.5 w-3.5 shrink-0";
+  switch (state) {
+    case "ok":
+      return <Check aria-hidden className={cn(cls, "text-status-online")} />;
+    case "warn":
+      return <TriangleAlert aria-hidden className={cn(cls, "text-status-warning")} />;
+    case "failed":
+      return <X aria-hidden className={cn(cls, "text-status-offline")} />;
+    case "skipped":
+      return <Minus aria-hidden className={cn(cls, "text-mesh-text-mute")} />;
+    default:
+      return <CircleDashed aria-hidden className={cn(cls, "text-status-warning")} />;
+  }
+}
+
+/** The steps of a change as one wrapping row (detail on hover). */
+export function ChangeSteps({ steps, className }: { steps: ChangeStep[]; className?: string }) {
+  return (
+    <ol data-testid="change-steps" className={cn("flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px]", className)}>
+      {steps.map((s) => (
+        <li
+          key={s.key}
+          data-step={s.key}
+          data-state={s.state}
+          title={s.detail}
+          className={cn(
+            "inline-flex items-center gap-1.5",
+            s.state === "failed" ? "text-status-offline" : s.state === "skipped" ? "text-mesh-text-mute" : "text-mesh-text-dim",
+          )}
+        >
+          <StepIcon state={s.state} />
+          {s.label}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+const PILL: Record<Change["status"], string> = {
+  pending: "border-status-warning/40 bg-status-warning/15 text-status-warning",
+  confirmed: "border-status-online/40 bg-status-online/15 text-status-online",
+  rolled_back: "border-status-offline/40 bg-status-offline/15 text-status-offline",
+  failed: "border-status-offline/40 bg-status-offline/15 text-status-offline",
+};
+
+export function ChangeStatusPill({ change, className }: { change: Pick<Change, "status" | "resolved_by">; className?: string }) {
+  return (
+    <span
+      data-testid="change-status"
+      data-status={change.status}
+      className={cn("inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold", PILL[change.status], className)}
+    >
+      {statusLabel(change)}
+    </span>
+  );
+}
+
+/** Fields + Caddy JSON of a change, in a dialog. */
+export function ChangeDiffDialog({
+  change,
+  open,
+  onOpenChange,
+}: {
+  change: Change;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>{change.title}</DialogTitle>
+          <DialogDescription>
+            {MODULE_LABELS[change.module] ?? change.module} · {change.target} · {change.summary}
+          </DialogDescription>
+        </DialogHeader>
+        <section className="grid gap-2">
+          <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
+          <ChangeFieldsTable fields={change.fields} />
+        </section>
+        <section className="grid gap-2">
+          <h3 className="text-sm font-semibold text-mesh-text">{change.module === "ingress" ? "Caddy JSON" : "Config"}</h3>
+          <ChangeJsonDiff diff={change.diff} />
+        </section>
+        {change.result && <p className="text-sm text-mesh-text-dim">{change.result}</p>}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * Full-width bar under the top bar: the pending change with steps,
+ * countdown, Diff / Roll back / Confirm; then its outcome until dismissed.
+ * One component for every module (Ingress now, DNS / Gateway next).
+ */
+export function ChangeBanner() {
+  const { pending, outcome, clockOffsetMs, busy, confirm, rollback, dismissOutcome } = useChange();
+  const [diffOpen, setDiffOpen] = useState(false);
+  const change = pending ?? outcome;
+  const remaining = useChangeCountdown(pending, clockOffsetMs);
+
+  // A confirmed outcome fades; a rollback or failure stays until dismissed.
+  useEffect(() => {
+    if (pending || outcome?.status !== "confirmed") return;
+    const id = setTimeout(dismissOutcome, 15_000);
+    return () => clearTimeout(id);
+  }, [pending, outcome, dismissOutcome]);
+
+  if (!change) return null;
+  const isPending = change.status === "pending";
+  const total = change.confirm_timeout_secs * 1000;
+  const fraction = remaining === null || total <= 0 ? 0 : Math.min(1, remaining / total);
+  const moduleLabel = MODULE_LABELS[change.module] ?? change.module;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="change-banner"
+      data-state={change.status}
+      data-change-id={change.id}
+      className={cn(
+        "relative z-20 border-b px-3 py-2.5 md:px-6",
+        isPending
+          ? "border-status-warning/40 bg-[color:var(--banner-pending-bg)]"
+          : change.status === "confirmed"
+            ? "border-status-online/30 bg-[color:var(--banner-ok-bg)]"
+            : "border-status-offline/30 bg-[color:var(--banner-bad-bg)]",
+      )}
+    >
+      <div className="flex flex-col gap-2 md:flex-row md:items-center md:gap-4">
+        <div className="flex w-16 shrink-0 items-center justify-center md:w-20">
+          {isPending ? (
+            <span data-testid="change-countdown" className="font-mono text-2xl font-semibold tabular-nums text-mesh-text">
+              {remaining === null ? "—" : formatCountdown(remaining)}
+            </span>
+          ) : change.status === "confirmed" ? (
+            <Check aria-hidden className="h-6 w-6 text-status-online" />
+          ) : change.status === "failed" ? (
+            <X aria-hidden className="h-6 w-6 text-status-offline" />
+          ) : (
+            <RotateCcw aria-hidden className="h-6 w-6 text-status-offline" />
+          )}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span data-testid="change-title" className="font-semibold text-mesh-text">
+              {change.title}
+            </span>
+            <ChangeStatusPill change={change} />
+            <span className="text-sm text-mesh-text-mute">
+              · {moduleLabel} · {change.target}
+            </span>
+          </div>
+          <ChangeSteps steps={change.steps} className="mt-1" />
+          {isPending ? (
+            <>
+              <div className="mt-1.5 h-0.5 w-full max-w-xl overflow-hidden rounded bg-mesh-border">
+                <div
+                  className="h-full bg-status-warning transition-[width] duration-300 ease-linear"
+                  style={{ width: `${fraction * 100}%` }}
+                />
+              </div>
+              <p className="mt-1 text-xs text-mesh-text-mute">
+                Rolls back automatically unless confirmed. Check the service in another tab.
+              </p>
+            </>
+          ) : (
+            change.result && (
+              <p data-testid="change-result" className="mt-1 text-xs text-mesh-text-mute">
+                {change.result}
+              </p>
+            )
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {isPending ? (
+            <>
+              <Button size="sm" variant="outline" onClick={() => setDiffOpen(true)}>
+                Diff
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={rollback}
+                className="border-status-offline/60 text-status-offline hover:border-status-offline hover:bg-status-offline/10"
+              >
+                Roll back
+              </Button>
+              <Button
+                size="sm"
+                disabled={busy || remaining === 0}
+                onClick={confirm}
+                className="bg-status-online text-[#04210f] shadow-none hover:bg-status-online/90"
+              >
+                Confirm
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button size="sm" variant="ghost" onClick={() => setDiffOpen(true)}>
+                Diff
+              </Button>
+              <Button size="sm" variant="ghost" asChild>
+                <Link href="/changes/">History</Link>
+              </Button>
+              <Button size="icon" variant="ghost" aria-label="Dismiss" onClick={dismissOutcome} className="h-9 w-9">
+                <X className="h-4 w-4" />
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+      <ChangeDiffDialog change={change} open={diffOpen} onOpenChange={setDiffOpen} />
+    </div>
+  );
+}
+
+/** Top-bar pill "1 change" while a change is pending. */
+export function PendingChangePill() {
+  const { pending, clockOffsetMs } = useChange();
+  const remaining = useChangeCountdown(pending, clockOffsetMs);
+  if (!pending) return null;
+  return (
+    <span
+      data-testid="pending-change-pill"
+      title={`${pending.title} — ${remaining === null ? "" : formatCountdown(remaining)} to confirm`}
+      className="inline-flex h-7 items-center gap-1.5 rounded-full border border-status-warning/50 px-2.5 font-mono text-[11px] text-mesh-text"
+    >
+      <span aria-hidden className="h-2 w-2 rounded-full bg-status-warning" />1 change
+    </span>
+  );
+}

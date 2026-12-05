@@ -134,7 +134,7 @@ pub async fn list(
 }
 
 /// Write a full snapshot back (insert or replace by id).
-async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppError> {
+pub(crate) async fn write_snapshot(state: &AppState, h: &CaddyProxyHost) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO caddy_proxy_hosts (id, domain, forward_host, forward_port, forward_scheme, enabled, \
            tls_enabled, kind, aliases, path_routes, force_https, hsts, hsts_subdomains, \
