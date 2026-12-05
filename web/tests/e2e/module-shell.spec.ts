@@ -13,7 +13,9 @@ test("current navigation, Lab settings round trip, and guarded routes", async ({
   await expect(page.getByText("Gateway not configured")).toBeVisible();
   for (const [name, route] of [
     ["Dashboard", "/dashboard"],
-    ["Devices", "/devices"],
+    ["Devices", "/network/devices"],
+    ["Services", "/network/services"],
+    ["Scanner", "/devices"],
     ["Mesh topology", "/mesh"],
     ["Mesh health", "/mesh/health"],
     ["NPM", "/npm"],
