@@ -394,8 +394,8 @@ async fn require_allowed_cn(
     next: Next,
 ) -> Response {
     let peer = req.extensions().get::<Peer>().cloned().unwrap_or_default();
-    match peer.cn {
-        Some(cn) if st.allowed_cns.contains(&cn) => {}
+    match peer.cn.as_ref() {
+        Some(cn) if st.allowed_cns.contains(cn) => {}
         _ => {
             return ApiError(StoreError::new(
                 403,
