@@ -470,6 +470,7 @@ export function GatewayApplyDialog({
     <Dialog
       open={open}
       onOpenChange={(o) => {
+        if (!o && busy) return;
         if (!o) {
           setError(null);
           setInvalidated(false);
@@ -511,7 +512,7 @@ export function GatewayApplyDialog({
           </p>
         )}
         <DialogFooter>
-          <Button variant="outline" onClick={() => {
+          <Button variant="outline" disabled={busy} onClick={() => {
             setError(null);
             setInvalidated(false);
             onOpenChange(false);

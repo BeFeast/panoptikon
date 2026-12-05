@@ -123,7 +123,7 @@ export function GatewayApplyDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onApplied?: (changeId: string) => void;
-  onRecheck: () => Promise<unknown>;
+  onRecheck: () => Promise<void>;
   checkError?: string | null;
 }) {
   const blocker = plan ? planBlocker(plan) : checkError;
@@ -140,7 +140,7 @@ export function GatewayApplyDialog({
       diff={plan ? plan.preview.rendered_diff || plan.preview.state_diff : null}
       diffLabel={plan?.preview.rendered_diff ? "Rendered config" : "Desired state"}
       disabled={!plan || !!blocker || (warnings.length > 0 && !ack)}
-      onPlanChanged={async () => { await onRecheck(); }}
+      onPlanChanged={onRecheck}
       notes={
         blocker ? (
           <p role="alert" className="text-sm text-status-offline">

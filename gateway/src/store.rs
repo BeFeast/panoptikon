@@ -320,7 +320,7 @@ pub fn content_etag(state: &DesiredState) -> String {
 }
 
 fn plan_digest(state: &DesiredState, base_etag: &str) -> String {
-    crate::import::sha256_hex(format!("{base_etag}\n{}", render::canonical_json(state)).as_bytes())
+    crate::import::sha256_hex(format!("{}{base_etag}", render::canonical_json(state)).as_bytes())
 }
 
 pub(crate) fn require_strong_etag(tag: Option<&str>) -> SResult<&str> {
@@ -337,14 +337,6 @@ pub(crate) fn require_strong_etag(tag: Option<&str>) -> SResult<&str> {
             "Supply one strong ETag from GET /desired-state.",
         )
     })
-}
-
-fn plan_changed() -> StoreError {
-    StoreError::new(
-        409,
-        "plan_changed",
-        "The configuration changed. Run Check again.",
-    )
 }
 
 /// Compare an `If-Match` header value with an ETag (`*` matches any
@@ -1345,7 +1337,14 @@ impl Store {
             if !cur_etag.as_deref().is_some_and(|tag| {
                 req.if_match.as_deref() == Some(tag) && *digest == plan_digest(&req.state, tag)
             }) {
-                return self.refuse(caller, plan_changed());
+                return self.refuse(
+                    caller,
+                    StoreError::new(
+                        409,
+                        "plan_changed",
+                        "The configuration changed. Run Check again.",
+                    ),
+                );
             }
         }
         if let Some(m) = &req.if_match {

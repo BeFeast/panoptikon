@@ -141,8 +141,9 @@ paths:
         apply_desired_state and restore_generation require If-Match. Missing,
         weak, wildcard and multiple validators are refused with 428. A strong
         ETag for an older desired state is refused with 412 for unbound writes.
-        Bound applies return 409 plan_changed if the payload or base revision changed. Only one
-        configuration apply or command may be in progress. A protected change
+        Bound applies return 409 plan_changed if the payload or base revision
+        changed. Only one configuration apply or command may be in progress.
+        A protected change
         is refused with 422. An identical configuration completes without
         allocating a generation or requiring confirm. Direct commands allocate
         no generation, have no rollback step, and are opt-in capabilities.
@@ -923,6 +924,7 @@ components:
         - local_transaction
         - state_out_of_sync
         - etag_mismatch
+        - plan_changed
         - json_required
         - invalid_state
         - protected_field
@@ -1112,7 +1114,7 @@ components:
         plan_digest:
           type: string
           pattern: '^[0-9a-f]{64}$'
-          description: SHA-256 binding the submitted desired state to the base ETag.
+          description: SHA-256 of the canonical desired state JSON (including its trailing newline) followed by the base ETag.
         valid: { type: boolean }
         errors: { type: array, items: { type: string } }
         warnings: { type: array, items: { type: string } }
