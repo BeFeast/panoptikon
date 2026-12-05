@@ -991,9 +991,9 @@ mod tests {
         assert_eq!(
             devices,
             [
-                ("alias".into(), "02:00:5E:00:00:02".into()),
-                ("existing".into(), "02:00:5e:00:00:02".into()),
-                ("legacy".into(), "02:00:5e:00:00:01".into()),
+                ("alias".to_owned(), "02:00:5E:00:00:02".to_owned()),
+                ("existing".to_owned(), "02:00:5e:00:00:02".to_owned()),
+                ("legacy".to_owned(), "02:00:5e:00:00:01".to_owned()),
             ]
         );
     }
