@@ -2067,6 +2067,7 @@ version = "0.6.138"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bcrypt",
  "chrono",
  "clap",
@@ -2076,6 +2077,7 @@ dependencies = [
  "lettre",
  "mdns-sd",
  "mime_guess",
+ "rcgen",
  "reqwest",
  "rust-embed",
  "rustls",
@@ -2085,6 +2087,7 @@ dependencies = [
  "similar",
  "sqlx",
  "ssh2",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",

@@ -89,6 +89,7 @@ pub struct SettingsResponse {
     pub gateway_api_client_cert_path: Option<String>,
     pub gateway_api_client_key_path: Option<String>,
     pub gateway_api_ca_cert_path: Option<String>,
+    pub gateway_api_server_pins: Option<String>,
     pub ui_lab_enabled: bool,
 }
 
@@ -165,6 +166,7 @@ pub struct UpdateSettingsRequest {
     pub gateway_api_client_cert_path: Option<String>,
     pub gateway_api_client_key_path: Option<String>,
     pub gateway_api_ca_cert_path: Option<String>,
+    pub gateway_api_server_pins: Option<String>,
     pub ui_lab_enabled: Option<bool>,
 }
 
@@ -365,6 +367,8 @@ pub async fn get_settings(
     let gateway_api_client_key_path =
         get_setting(&state, crate::gateway_api::SETTING_CLIENT_KEY).await;
     let gateway_api_ca_cert_path = get_setting(&state, crate::gateway_api::SETTING_CA_CERT).await;
+    let gateway_api_server_pins =
+        get_setting(&state, crate::gateway_api::SETTING_SERVER_PINS).await;
 
     Ok(Json(SettingsResponse {
         webhook_url,
@@ -422,6 +426,7 @@ pub async fn get_settings(
         gateway_api_client_cert_path,
         gateway_api_client_key_path,
         gateway_api_ca_cert_path,
+        gateway_api_server_pins,
         ui_lab_enabled: ui_lab_enabled(&state).await?,
     }))
 }
@@ -888,6 +893,7 @@ async fn update_gateway_settings(
         (gw::SETTING_CLIENT_CERT, &body.gateway_api_client_cert_path),
         (gw::SETTING_CLIENT_KEY, &body.gateway_api_client_key_path),
         (gw::SETTING_CA_CERT, &body.gateway_api_ca_cert_path),
+        (gw::SETTING_SERVER_PINS, &body.gateway_api_server_pins),
     ];
     if fields.iter().all(|(_, v)| v.is_none()) {
         return Ok(());
@@ -905,10 +911,10 @@ async fn update_gateway_settings(
         if v.is_empty() {
             continue;
         }
-        let check = if *key == gw::SETTING_URL {
-            gw::validate_url(v)
-        } else {
-            gw::validate_path(v)
+        let check = match *key {
+            gw::SETTING_URL => gw::validate_url(v),
+            gw::SETTING_SERVER_PINS => gw::parse_server_pins(v).map(|_| ()),
+            _ => gw::validate_path(v),
         };
         check.map_err(AppError::Validation)?;
     }
@@ -919,7 +925,11 @@ async fn update_gateway_settings(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             )
             .bind(key)
-            .bind(v.trim_end_matches('/'))
+            .bind(if key == gw::SETTING_SERVER_PINS {
+                v
+            } else {
+                v.trim_end_matches('/')
+            })
             .execute(&mut *tx)
             .await?;
         }
