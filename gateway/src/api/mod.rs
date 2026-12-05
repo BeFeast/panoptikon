@@ -161,71 +161,173 @@ pub enum PrivTarget {
 /// this the API answers 503 `unavailable` (retryable) instead of queueing.
 /// The TLS layer admits at most [`tls::MAX_CONNECTIONS`] HTTP connections,
 /// so this only bites when detached submits and audit writes pile up.
+/// Decisions queue separately (same bound), so reads cannot fill their queue.
 pub const MAX_QUEUED_HELPER_CALLS: usize = tls::MAX_CONNECTIONS;
 
-/// How long a helper call waits for a free connection before 503.
+/// How long a helper call waits for a free connection before 503. A
+/// decision with a commit-confirm deadline waits less (see
+/// [`DECISION_MARGIN`]).
 pub const HELPER_QUEUE_WAIT: Duration = Duration::from_secs(30);
 
+/// Helper slots only decisions may use (see [`Lane::Decision`]). Slow reads
+/// such as `/logs` or `/firewall/ruleset` can hold every other slot; a
+/// confirm or rollback still starts at once.
+pub const DECISION_SLOTS: usize = 2;
+
+/// A decision stops waiting for a helper slot this long before its
+/// commit-confirm deadline, so the helper still has time to commit it.
+pub const DECISION_MARGIN: Duration = Duration::from_secs(2);
+
+/// How long the API waits for a helper answer. The helper call itself keeps
+/// its slot until the helper closes the connection (see [`Priv::call`]).
+pub const HELPER_ANSWER_WAIT: Duration = Duration::from_secs(180);
+
+/// Which helper slots a call may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Reads, submits, dry-runs, audit records: the shared slots only.
+    Shared,
+    /// Confirm, rollback and the automatic rollback (`Sync` after the
+    /// deadline): the reserved slots first, then any free shared slot.
+    Decision,
+}
+
+impl Lane {
+    pub fn of(req: &Request) -> Lane {
+        match req {
+            Request::DecideChange { .. } | Request::Sync => Lane::Decision,
+            _ => Lane::Shared,
+        }
+    }
+}
+
 /// Bounded admission to the helper: at most `slots` calls run at once
-/// (below the socket's `MaxConnections=`); at most `max_queued` more wait,
-/// each for at most `wait`.
+/// (below the socket's `MaxConnections=`), [`DECISION_SLOTS`] of them only
+/// for decisions; at most `max_queued` more wait per lane, each for at most
+/// `wait` (a decision never past its deadline).
 #[derive(Debug)]
 pub struct HelperSlots {
-    running: tokio::sync::Semaphore,
+    shared: Arc<tokio::sync::Semaphore>,
+    reserved: Arc<tokio::sync::Semaphore>,
     queued: std::sync::atomic::AtomicUsize,
+    decisions_queued: std::sync::atomic::AtomicUsize,
+    total: usize,
     max_queued: usize,
     wait: Duration,
 }
 
-/// A running helper call; frees its slot when dropped.
-pub struct HelperPermit<'a>(#[allow(dead_code)] tokio::sync::SemaphorePermit<'a>);
+/// A running helper call; frees its slot when dropped. Owned, so it can
+/// move into the task that talks to the helper and outlive the request.
+#[derive(Debug)]
+pub struct HelperPermit(#[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
+
+fn busy() -> StoreError {
+    StoreError::new(
+        503,
+        "unavailable",
+        "The gateway is busy with other requests; retry shortly.",
+    )
+}
+
+struct Leave<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn join(counter: &std::sync::atomic::AtomicUsize, max: usize) -> Result<Leave<'_>, StoreError> {
+    use std::sync::atomic::Ordering;
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .map(|_| Leave(counter))
+        .map_err(|_| busy())
+}
 
 impl HelperSlots {
+    /// `slots` calls at once, [`DECISION_SLOTS`] of them reserved for
+    /// decisions (at least one shared slot is always left).
     pub fn new(slots: usize, max_queued: usize, wait: Duration) -> Self {
+        let reserved = DECISION_SLOTS.min(slots.saturating_sub(1));
         HelperSlots {
-            running: tokio::sync::Semaphore::new(slots),
+            shared: Arc::new(tokio::sync::Semaphore::new(slots - reserved)),
+            reserved: Arc::new(tokio::sync::Semaphore::new(reserved)),
             queued: std::sync::atomic::AtomicUsize::new(0),
+            decisions_queued: std::sync::atomic::AtomicUsize::new(0),
+            total: slots,
             max_queued,
             wait,
         }
     }
 
-    /// Calls waiting for a slot right now.
+    /// Calls waiting for a slot right now (both lanes).
     pub fn queued(&self) -> usize {
-        self.queued.load(std::sync::atomic::Ordering::SeqCst)
+        use std::sync::atomic::Ordering;
+        self.queued.load(Ordering::SeqCst) + self.decisions_queued.load(Ordering::SeqCst)
     }
 
-    pub async fn admit(&self) -> Result<HelperPermit<'_>, StoreError> {
-        use std::sync::atomic::Ordering;
-        if let Ok(permit) = self.running.try_acquire() {
-            return Ok(HelperPermit(permit));
-        }
-        let busy = || {
-            StoreError::new(
-                503,
-                "unavailable",
-                "The gateway is busy with other requests; retry shortly.",
-            )
-        };
-        if self
-            .queued
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < self.max_queued).then_some(n + 1)
-            })
-            .is_err()
-        {
-            return Err(busy());
-        }
-        struct Leave<'a>(&'a std::sync::atomic::AtomicUsize);
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    /// Helper calls running right now.
+    pub fn running(&self) -> usize {
+        self.total - self.shared.available_permits() - self.reserved.available_permits()
+    }
+
+    /// A shared slot (reads, submits, audit records).
+    pub async fn admit(&self) -> Result<HelperPermit, StoreError> {
+        self.admit_lane(Lane::Shared, None).await
+    }
+
+    /// A slot in `lane`. `deadline` bounds the wait of a decision: if no
+    /// slot frees up before it, the call is refused (503, retryable)
+    /// instead of reaching the helper after the commit-confirm deadline.
+    pub async fn admit_lane(
+        &self,
+        lane: Lane,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<HelperPermit, StoreError> {
+        match lane {
+            Lane::Shared => {
+                if let Ok(p) = self.shared.clone().try_acquire_owned() {
+                    return Ok(HelperPermit(p));
+                }
+                let _leave = join(&self.queued, self.max_queued)?;
+                match tokio::time::timeout(self.wait, self.shared.clone().acquire_owned()).await {
+                    Ok(Ok(p)) => Ok(HelperPermit(p)),
+                    _ => Err(busy()),
+                }
             }
-        }
-        let _leave = Leave(&self.queued);
-        match tokio::time::timeout(self.wait, self.running.acquire()).await {
-            Ok(Ok(permit)) => Ok(HelperPermit(permit)),
-            _ => Err(busy()),
+            Lane::Decision => {
+                if let Ok(p) = self.reserved.clone().try_acquire_owned() {
+                    return Ok(HelperPermit(p));
+                }
+                if let Ok(p) = self.shared.clone().try_acquire_owned() {
+                    return Ok(HelperPermit(p));
+                }
+                let mut until = tokio::time::Instant::now() + self.wait;
+                if let Some(d) = deadline {
+                    until = until.min(d);
+                }
+                if until <= tokio::time::Instant::now() {
+                    return Err(StoreError::new(
+                        503,
+                        "unavailable",
+                        "The gateway is busy and cannot reach the decision before its deadline.",
+                    ));
+                }
+                let _leave = join(&self.decisions_queued, self.max_queued)?;
+                let first = async {
+                    tokio::select! {
+                        p = self.reserved.clone().acquire_owned() => p,
+                        p = self.shared.clone().acquire_owned() => p,
+                    }
+                };
+                match tokio::time::timeout_at(until, first).await {
+                    Ok(Ok(p)) => Ok(HelperPermit(p)),
+                    _ => Err(busy()),
+                }
+            }
         }
     }
 }
@@ -236,6 +338,23 @@ impl HelperSlots {
 pub struct Priv {
     target: PrivTarget,
     slots: Arc<HelperSlots>,
+}
+
+/// One request to the helper socket, read to the end. Runs to completion
+/// even when nobody waits for the answer any more.
+async fn socket_call(path: PathBuf, body: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let mut s = tokio::net::UnixStream::connect(path).await?;
+    s.write_all(&body).await?;
+    s.shutdown().await?;
+    let mut out = Vec::new();
+    // Read to EOF: the helper instance (and systemd's count of it) lives
+    // until it closes the connection.
+    let mut rest = s.take(privileged::MAX_REQUEST * 2);
+    rest.read_to_end(&mut out).await?;
+    let mut s = rest.into_inner();
+    let mut sink = [0u8; 4096];
+    while s.read(&mut sink).await? > 0 {}
+    Ok(out)
 }
 
 impl Priv {
@@ -272,28 +391,39 @@ impl Priv {
         &self.slots
     }
 
+    /// A helper call in the lane of its request, without a deadline.
     pub async fn call(&self, req: Request) -> Result<Value, StoreError> {
-        let _permit = self.slots.admit().await?;
+        let lane = Lane::of(&req);
+        self.call_until(req, lane, None).await
+    }
+
+    /// A helper call. The slot moves into the task that talks to the
+    /// helper and is freed only when the helper has finished, so a client
+    /// that disconnects (and drops this future) cannot free a slot while
+    /// its helper instance still holds a systemd connection.
+    pub async fn call_until(
+        &self,
+        req: Request,
+        lane: Lane,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Value, StoreError> {
+        let permit = self.slots.admit_lane(lane, deadline).await?;
         let resp: privileged::Response = match &self.target {
             PrivTarget::Socket(path) => {
-                let fail = |e: std::io::Error| {
-                    StoreError::new(502, "helper_failed", format!("privileged helper: {e}"))
-                };
                 let body = serde_json::to_vec(&req).map_err(|e| StoreError::internal(e.into()))?;
-                let io = async {
-                    let mut s = tokio::net::UnixStream::connect(path).await?;
-                    s.write_all(&body).await?;
-                    s.shutdown().await?;
-                    let mut out = Vec::new();
-                    s.take(privileged::MAX_REQUEST * 2)
-                        .read_to_end(&mut out)
-                        .await?;
-                    Ok::<_, std::io::Error>(out)
-                };
-                let out = tokio::time::timeout(Duration::from_secs(180), io)
+                let path = path.clone();
+                let task = tokio::spawn(async move {
+                    let out = socket_call(path, body).await;
+                    drop(permit);
+                    out
+                });
+                let out = tokio::time::timeout(HELPER_ANSWER_WAIT, task)
                     .await
                     .map_err(|_| StoreError::new(504, "timeout", "privileged helper timed out"))?
-                    .map_err(fail)?;
+                    .map_err(|e| StoreError::internal(e.into()))?
+                    .map_err(|e| {
+                        StoreError::new(502, "helper_failed", format!("privileged helper: {e}"))
+                    })?;
                 serde_json::from_slice(&out).map_err(|e| {
                     StoreError::new(502, "helper_failed", format!("helper answer: {e}"))
                 })?
@@ -305,9 +435,13 @@ impl Priv {
                 )
                 .map_err(|e| StoreError::internal(e.into()))?;
                 let root = root.clone();
-                tokio::task::spawn_blocking(move || privileged::handle(&root, req))
-                    .await
-                    .map_err(|e| StoreError::internal(e.into()))?
+                tokio::task::spawn_blocking(move || {
+                    let resp = privileged::handle(&root, req);
+                    drop(permit);
+                    resp
+                })
+                .await
+                .map_err(|e| StoreError::internal(e.into()))?
             }
         };
         if resp.ok {
@@ -389,11 +523,17 @@ impl AppState {
             }
         }
         let value = self.helper.call(Request::Observe).await?;
-        *cached = Some(Observation {
-            key,
-            taken: std::time::Instant::now(),
-            value: value.clone(),
-        });
+        // The helper observes whatever is applied when it runs. Cache the
+        // answer only if nothing it is linked to changed meanwhile and it
+        // describes the generation of the key; otherwise answer it once
+        // and observe again next time.
+        let after = self.observation_key()?;
+        *cached =
+            (after == key && value["generation"].as_u64() == key.applied).then(|| Observation {
+                key,
+                taken: std::time::Instant::now(),
+                value: value.clone(),
+            });
         Ok(value)
     }
 
@@ -717,13 +857,24 @@ fn bounded_limit(value: Option<usize>) -> ApiResult<usize> {
     Ok(value)
 }
 
-async fn list_changes(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
+#[derive(Deserialize)]
+struct ChangesQ {
+    limit: Option<usize>,
+    /// `next_cursor` of the previous page.
+    cursor: Option<String>,
+}
+
+async fn list_changes(State(st): S, Query(q): Query<ChangesQ>) -> ApiResult {
     let limit = bounded_limit(q.limit)?;
+    let cursor = q
+        .cursor
+        .as_deref()
+        .map(changes::Cursor::parse)
+        .transpose()?;
     st.synced().await?;
-    Ok(pending_response(
-        Json(changes::list(&st.store(), limit)?).into_response(),
-        &st.store(),
-    ))
+    let store = st.store();
+    let page = blocking(move || changes::list(&store, limit, cursor.as_ref())).await??;
+    Ok(pending_response(Json(page).into_response(), &st.store()))
 }
 
 async fn get_change(State(st): S, UrlPath(id): UrlPath<String>) -> ApiResult {
@@ -814,14 +965,30 @@ async fn decide_change(
     };
     let reply = st
         .helper
-        .call(Request::DecideChange {
-            id: id.clone(),
-            key: idempotency_key(&headers),
-            keep,
-            caller: caller(&peer, &headers, op, Some(id)),
-        })
+        .call_until(
+            Request::DecideChange {
+                id: id.clone(),
+                key: idempotency_key(&headers),
+                keep,
+                caller: caller(&peer, &headers, op, Some(id)),
+            },
+            Lane::Decision,
+            decision_deadline(&st.root),
+        )
         .await?;
     change_reply(&st, reply)
+}
+
+/// The latest moment a decision may still enter the helper: the
+/// commit-confirm deadline of the pending generation (boot-scoped monotonic
+/// seconds, immune to wall-clock jumps) minus [`DECISION_MARGIN`]. `None`
+/// when nothing is pending: the decision then only waits the usual time.
+fn decision_deadline(root: &std::path::Path) -> Option<tokio::time::Instant> {
+    let engine = crate::apply::read_state(root).ok()?;
+    engine.pending?;
+    let left = engine.deadline? - crate::apply::uptime();
+    let left = Duration::from_secs_f64(left.max(0.0)).saturating_sub(DECISION_MARGIN);
+    Some(tokio::time::Instant::now() + left)
 }
 
 fn change_reply(st: &AppState, value: Value) -> ApiResult {
@@ -1152,10 +1319,27 @@ mod tests {
         served: AtomicUsize,
     }
 
+    type Handler = Arc<dyn Fn(&[u8]) -> (Duration, Vec<u8>) + Send + Sync>;
+
     /// A helper socket that behaves like systemd with `Accept=yes`: a
     /// connection above `limit` is closed at once, and a connection still
     /// counts for a moment after the answer was sent (instance exiting).
     fn fake_helper(path: &std::path::Path, limit: usize) -> Arc<Counters> {
+        fake_helper_with(
+            path,
+            limit,
+            Arc::new(|_| {
+                (
+                    Duration::from_millis(20),
+                    br#"{"ok":true,"result":"served"}"#.to_vec(),
+                )
+            }),
+        )
+    }
+
+    /// [`fake_helper`] whose answer (and time to answer) `handler` picks
+    /// from the request.
+    fn fake_helper_with(path: &std::path::Path, limit: usize, handler: Handler) -> Arc<Counters> {
         let listener = tokio::net::UnixListener::bind(path).unwrap();
         let c = Arc::new(Counters::default());
         let counters = c.clone();
@@ -1173,11 +1357,13 @@ mod tests {
                 let calls = c.in_call.fetch_add(1, Ordering::SeqCst) + 1;
                 c.peak_in_call.fetch_max(calls, Ordering::SeqCst);
                 let c = c.clone();
+                let handler = handler.clone();
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let _ = s.read_to_end(&mut req).await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    let _ = s.write_all(br#"{"ok":true,"result":"served"}"#).await;
+                    let (delay, answer) = handler(&req);
+                    tokio::time::sleep(delay).await;
+                    let _ = s.write_all(&answer).await;
                     c.in_call.fetch_sub(1, Ordering::SeqCst);
                     drop(s);
                     c.served.fetch_add(1, Ordering::SeqCst);
@@ -1254,5 +1440,196 @@ mod tests {
         let e = slots.admit().await.err().unwrap();
         assert_eq!(e.status, 503);
         assert_eq!(slots.queued(), 0);
+    }
+
+    fn decide_request() -> Request {
+        Request::DecideChange {
+            id: "chg-x".into(),
+            key: "decision-key-0001".into(),
+            keep: true,
+            caller: Caller::default(),
+        }
+    }
+
+    /// Review #963: slow reads fill every shared slot and the read queue;
+    /// a confirm still reaches the helper at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn decisions_are_not_blocked_by_slow_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv.sock");
+        let counters = fake_helper_with(
+            &path,
+            privileged::MAX_CONNECTIONS,
+            Arc::new(|req| {
+                let slow = String::from_utf8_lossy(req).contains(r#""op":"logs""#);
+                let delay = if slow { 1_500 } else { 20 };
+                (
+                    Duration::from_millis(delay),
+                    br#"{"ok":true,"result":"served"}"#.to_vec(),
+                )
+            }),
+        );
+        let helper = Priv::socket(path);
+        let shared = privileged::API_CONCURRENCY - DECISION_SLOTS;
+        let reads: Vec<_> = (0..shared + MAX_QUEUED_HELPER_CALLS)
+            .map(|_| {
+                let helper = helper.clone();
+                tokio::spawn(async move {
+                    helper
+                        .call(Request::Logs {
+                            unit: "dnsmasq".into(),
+                            since: None,
+                            lines: 10,
+                        })
+                        .await
+                })
+            })
+            .collect();
+        while helper.slots().queued() < MAX_QUEUED_HELPER_CALLS {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(helper.slots().running(), shared);
+        // One more read is refused; a decision runs at once.
+        let refused = helper.slots().admit().await.err().unwrap();
+        assert_eq!(refused.status, 503);
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let answer = helper
+            .call_until(decide_request(), Lane::Decision, Some(deadline))
+            .await
+            .unwrap();
+        assert_eq!(answer, json!("served"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // So does the automatic rollback (`Sync`), next to the confirm.
+        helper.call(Request::Sync).await.unwrap();
+        for read in reads {
+            read.await.unwrap().unwrap();
+        }
+        assert_eq!(counters.refused.load(Ordering::SeqCst), 0);
+        let calls = counters.peak_in_call.load(Ordering::SeqCst);
+        assert!(calls <= privileged::API_CONCURRENCY, "{calls} at once");
+    }
+
+    /// Review #963: a decision never waits for a slot past its deadline,
+    /// and reads cannot take the reserved slots.
+    #[tokio::test]
+    async fn decision_wait_ends_at_its_deadline() {
+        let slots = HelperSlots::new(DECISION_SLOTS + 1, 4, Duration::from_secs(30));
+        let _read = slots.admit().await.unwrap();
+        // The reserved slots are free, but not for reads.
+        let quick = HelperSlots::new(DECISION_SLOTS + 1, 4, Duration::from_millis(50));
+        let _held = quick.admit().await.unwrap();
+        assert_eq!(quick.admit().await.err().unwrap().status, 503);
+        let _decisions: Vec<_> = futures_admit(&slots, DECISION_SLOTS).await;
+        assert_eq!(slots.running(), DECISION_SLOTS + 1);
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let e = slots
+            .admit_lane(Lane::Decision, Some(deadline))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!((e.status, e.error.as_str()), (503, "unavailable"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited past the deadline"
+        );
+        // Already past the deadline: refused without queueing.
+        let past = tokio::time::Instant::now();
+        let e = slots
+            .admit_lane(Lane::Decision, Some(past))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.status, 503);
+        assert_eq!(slots.queued(), 0);
+    }
+
+    async fn futures_admit(slots: &HelperSlots, n: usize) -> Vec<HelperPermit> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(slots.admit_lane(Lane::Decision, None).await.unwrap());
+        }
+        out
+    }
+
+    /// Review #963: a client that disconnects drops the request future, but
+    /// its slot stays taken until the helper instance has finished, so the
+    /// next requests cannot oversubscribe the socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_calls_keep_their_slot_until_the_helper_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv.sock");
+        let counters = fake_helper_with(
+            &path,
+            privileged::MAX_CONNECTIONS,
+            Arc::new(|_| {
+                (
+                    Duration::from_millis(1_000),
+                    br#"{"ok":true,"result":"served"}"#.to_vec(),
+                )
+            }),
+        );
+        let helper = Priv::socket(path);
+        let shared = privileged::API_CONCURRENCY - DECISION_SLOTS;
+        for _ in 0..shared {
+            let helper = helper.clone();
+            // The HTTP request goes away long before the helper answers.
+            let _ = tokio::time::timeout(Duration::from_millis(50), async move {
+                helper.call(Request::Observe).await
+            })
+            .await;
+        }
+        assert_eq!(helper.slots().running(), shared);
+        let next: Vec<_> = (0..shared)
+            .map(|_| {
+                let helper = helper.clone();
+                tokio::spawn(async move { helper.call(Request::Observe).await })
+            })
+            .collect();
+        for call in next {
+            assert_eq!(call.await.unwrap().unwrap(), json!("served"));
+        }
+        let calls = counters.peak_in_call.load(Ordering::SeqCst);
+        assert!(calls <= shared, "{calls} helper calls at once");
+        assert_eq!(counters.refused.load(Ordering::SeqCst), 0);
+    }
+
+    /// Review #963: an observation taken while the generation changed is
+    /// not cached under the generation read before the call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn status_cache_never_keeps_an_observation_of_another_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let state = root.join(crate::apply::STATE);
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let path = dir.path().join("priv.sock");
+        let flip = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: Handler = {
+            let (state, flip, calls) = (state.clone(), flip.clone(), calls.clone());
+            Arc::new(move |_| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                // The first observation runs while another generation
+                // becomes pending.
+                if flip.swap(false, Ordering::SeqCst) {
+                    std::fs::write(&state, r#"{"pending":5}"#).unwrap();
+                }
+                let answer = json!({"ok": true, "result": {"generation": null, "call": n}});
+                (Duration::from_millis(1), answer.to_string().into_bytes())
+            })
+        };
+        fake_helper_with(&path, privileged::MAX_CONNECTIONS, handler);
+        let st = AppState::new(root.clone(), Priv::socket(path), BTreeSet::new());
+        let first = st.observation().await.unwrap();
+        assert_eq!(first["call"], 0);
+        // Back to the state read before the first call, within the TTL.
+        std::fs::remove_file(&state).unwrap();
+        let second = st.observation().await.unwrap();
+        assert_eq!(second["call"], 1, "reused an observation of another state");
+        // Nothing changes now: the next read reuses it.
+        let third = st.observation().await.unwrap();
+        assert_eq!(third["call"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

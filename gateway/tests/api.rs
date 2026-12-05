@@ -162,6 +162,16 @@ fn protocol_lock(root: &Path) -> std::fs::File {
 }
 
 async fn submit_configuration(c: &reqwest::Client, server: &Server, key: &str) -> Value {
+    submit_description(c, server, key, key).await
+}
+
+/// Submit the current desired state with a new host override description.
+async fn submit_description(
+    c: &reqwest::Client,
+    server: &Server,
+    key: &str,
+    description: &str,
+) -> Value {
     let r = c
         .get(format!("{}/desired-state", server.base))
         .send()
@@ -170,7 +180,7 @@ async fn submit_configuration(c: &reqwest::Client, server: &Server, key: &str) -
     assert_eq!(r.status(), 200);
     let tag = r.headers()["etag"].clone();
     let mut state: Value = r.json().await.unwrap();
-    state["dns"]["host_overrides"][0]["description"] = json!(key);
+    state["dns"]["host_overrides"][0]["description"] = json!(description);
     let (status, change) = json_of(
         c.post(format!("{}/changes", server.base))
             .header("Idempotency-Key", key)
@@ -1088,16 +1098,10 @@ async fn expired_receipts_are_pruned_without_losing_exports() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(expired.len(), 2, "submit and confirm receipts");
-    let past = std::time::SystemTime::now()
-        - Duration::from_secs(panoptikon_gw::changes::IDEMPOTENCY_RETENTION_SECS + 60);
-    for path in &expired {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(past)
-            .unwrap();
-    }
+    advance_store_clock(
+        &root,
+        panoptikon_gw::changes::IDEMPOTENCY_RETENTION_SECS as f64 + 60.0,
+    );
 
     let second = submit_configuration(&c, &s, "prune-test-change-0002").await;
     for path in &expired {
@@ -1136,5 +1140,116 @@ async fn expired_receipts_are_pruned_without_losing_exports() {
     assert_eq!(
         export_ids(&c, &s, 0, 10).await,
         vec![old, first_gen, newest]
+    );
+}
+
+/// Let `secs` of gateway uptime pass on the store clock that ages receipts.
+fn advance_store_clock(root: &Path, secs: f64) {
+    let path = root.join(store::STORE_REL).join("clock.json");
+    let mut clock: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    clock["elapsed"] = json!(clock["elapsed"].as_f64().unwrap() + secs);
+    std::fs::write(&path, serde_json::to_vec(&clock).unwrap()).unwrap();
+}
+
+fn receipt_file(root: &Path, key: &str) -> PathBuf {
+    let principal = serde_json::to_vec(&(CN, None::<&str>, key)).unwrap();
+    root.join(store::STORE_REL).join("receipts").join(format!(
+        "chg-{}.json",
+        panoptikon_gw::import::sha256_hex(&principal)
+    ))
+}
+
+/// Review #963: once the receipt of a submit is pruned, the same
+/// Idempotency-Key starts a new change with a new id, and a late confirm of
+/// the first attempt is refused instead of confirming the new generation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reused_key_never_reuses_a_change_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let key = "reused-change-key-0001";
+
+    let first = submit_description(&c, &s, key, "first attempt").await;
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let (http, _) = decision(&c, &s, &first_id, "confirm", "reused-confirm-key-01").await;
+    assert_eq!(http, 200);
+
+    // A day of uptime later the next write prunes the submit receipt.
+    advance_store_clock(
+        &root,
+        panoptikon_gw::changes::IDEMPOTENCY_RETENTION_SECS as f64 + 60.0,
+    );
+    let (http, refused) = decision(&c, &s, &first_id, "confirm", "reused-confirm-key-02").await;
+    assert_eq!(http, 409, "{refused}");
+    assert!(!receipt_file(&root, key).exists(), "receipt not pruned");
+
+    let second = submit_description(&c, &s, key, "second attempt").await;
+    let second_id = second["id"].as_str().unwrap().to_string();
+    assert_ne!(second_id, first_id, "change id reused");
+    assert_ne!(second["generation"], first["generation"]);
+
+    // The late confirm of attempt 1 does not touch attempt 2.
+    let (http, late) = decision(&c, &s, &first_id, "confirm", "reused-confirm-key-03").await;
+    assert_eq!(http, 409, "{late}");
+    assert_eq!(late["code"], "transaction_decided");
+    let (code, open) = json_of(
+        c.get(format!("{}/changes/{second_id}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200, "{open}");
+    assert_eq!(open["status"], "pending");
+    let (code, history) = json_of(
+        c.get(format!("{}/changes/{first_id}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200, "{history}");
+    assert_eq!(history["status"], "confirmed");
+    assert_eq!(history["generation"], first["generation"]);
+    let (http, confirmed) = decision(&c, &s, &second_id, "confirm", "reused-confirm-key-04").await;
+    assert_eq!(http, 200, "{confirmed}");
+    assert_eq!(confirmed["generation"], second["generation"]);
+
+    // The history pages with a cursor.
+    let (code, page) = json_of(
+        c.get(format!("{}/changes?limit=1", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(page["changes"][0]["id"], second_id);
+    let cursor = page["next_cursor"].as_str().unwrap().to_string();
+    let (code, page) = json_of(
+        c.get(format!("{}/changes?limit=1&cursor={cursor}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(page["changes"][0]["id"], first_id);
+    assert!(page["next_cursor"].is_null());
+    let (code, bad) = json_of(
+        c.get(format!("{}/changes?cursor=nope", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (code, bad["code"].as_str()),
+        (400, Some("bad_request")),
+        "{bad}"
     );
 }

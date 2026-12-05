@@ -34,8 +34,15 @@ use crate::gateway_api::{
 const PREFIX: &str = "/api/v1/gateway";
 
 /// Query parameters the contract defines (all others are dropped).
-pub const FORWARDED_QUERY: &[&str] =
-    &["after_generation", "limit", "lines", "top", "unit", "since"];
+pub const FORWARDED_QUERY: &[&str] = &[
+    "after_generation",
+    "limit",
+    "cursor",
+    "lines",
+    "top",
+    "unit",
+    "since",
+];
 
 /// Segment kinds in [`ROUTES`] patterns: `{n}` = positive integer, `{s}` = one
 /// path segment of a name (FQDN, MAC, zone, `tcp-443`, `ppp@wan`).
@@ -609,6 +616,10 @@ mod tests {
         let q = filter_query(vec![
             ("after_generation".into(), "120".into()),
             ("unit".into(), "dnsmasq".into()),
+            (
+                "cursor".into(),
+                "1733400000.12.0123456789abcdef0123456789abcdef".into(),
+            ),
             ("evil".into(), "1".into()),
             ("lines".into(), "x".repeat(65)),
             ("since".into(), "1h\n".into()),
@@ -618,6 +629,10 @@ mod tests {
             vec![
                 ("after_generation".to_string(), "120".to_string()),
                 ("unit".to_string(), "dnsmasq".to_string()),
+                (
+                    "cursor".to_string(),
+                    "1733400000.12.0123456789abcdef0123456789abcdef".to_string()
+                ),
             ]
         );
     }
