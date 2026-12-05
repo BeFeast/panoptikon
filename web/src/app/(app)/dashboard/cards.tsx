@@ -10,7 +10,7 @@ import { useState, type ReactNode } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { formatBps, formatBytes, timeAgo } from "@/lib/format";
-import type { Alert, MeshHealthState } from "@/lib/types";
+import type { Alert, MeshManageState } from "@/lib/types";
 import { MODULE_LABELS, type Change } from "@/lib/changes";
 import { ChangeDiffDialog, ChangeStatusPill, formatCountdown, useChangeCountdown, useOptionalChange } from "@/components/changes";
 import {
@@ -551,7 +551,7 @@ const CLASS_LABEL: Record<string, string> = {
   unknown: "not polled",
 };
 
-export function MeshCard({ mesh }: { mesh: Loaded<MeshHealthState> }) {
+export function MeshCard({ mesh }: { mesh: Loaded<MeshManageState> }) {
   let body: ReactNode;
   if (mesh === undefined) body = <Lines n={4} />;
   else if (mesh === null) body = <Failed what="mesh health" />;

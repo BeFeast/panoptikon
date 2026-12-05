@@ -250,11 +250,13 @@ export default function MeshHealthPage() {
   }, [latency]);
 
   async function handleFix() {
-    if (!fixNode || !confirmationCurrent || !confirmationPoll) return;
+    // The target shown for this node; the server refuses a changed one.
+    const target = data?.nodes.find((n) => n.ip === fixNode)?.target;
+    if (!fixNode || !target || !confirmationCurrent || !confirmationPoll) return;
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fixMeshDrift(fixNode, confirmationPoll);
+      const res = await fixMeshDrift(fixNode, confirmationPoll, target);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {
