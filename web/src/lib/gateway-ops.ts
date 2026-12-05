@@ -9,7 +9,7 @@
  * Idempotency-Key, and `toChange` maps the Gateway change resource onto the
  * shared `Change` shape the banner renders.
  */
-import type { Change, ChangeStep } from "./changes";
+import type { Change, ChangeStep, FieldChange } from "./changes";
 
 const PREFIX = "/api/v1/gateway";
 
@@ -149,6 +149,8 @@ export interface DryRunResult {
   state_diff: string;
   files_changed: string[];
   rendered_diff?: string;
+  /** Shown before Apply; the operator acknowledges them ("Apply anyway"). They never block. */
+  confirm_warnings?: { code: string; message: string }[];
 }
 
 export interface DdnsStatus {
@@ -310,10 +312,14 @@ export async function gatewayGet<T>(path: string): Promise<T> {
   return (await gatewayCall<T>(path)).data;
 }
 
+/** A 412 on a change: the state moved since the page read it. */
+export const STALE_VIEW_TEXT = "The list changed on the Gateway since this page loaded. Reload and try again.";
+
 export function gatewayErrorText(e: unknown): string {
   if (e instanceof GatewayApiError) {
     if (e.code === "gateway_not_configured") return "The Gateway API is not configured on this Controller.";
     if (e.code === "gateway_unreachable") return "The Controller cannot reach the Gateway.";
+    if (e.code === "etag_mismatch") return STALE_VIEW_TEXT;
     return e.message;
   }
   return e instanceof Error ? e.message : String(e);
@@ -331,6 +337,8 @@ export const GATEWAY_CONFIRM_SECS = 300;
 
 /** Titles the UI gave its own submissions (the Gateway stores none). */
 const titles = new Map<string, string>();
+/** Field diffs of this tab's own submissions (DNS, DHCP, port forward edits). */
+const fieldsOf = new Map<string, FieldChange[]>();
 /** Changes this tab asked to roll back (the rest rolled back by deadline). */
 const rolledBackByOperator = new Set<string>();
 
@@ -344,13 +352,20 @@ export type GatewayChangeRequest =
  * Submit a change. Configuration changes need the strong ETag of the
  * confirmed desired state they were based on (`GET /desired-state`).
  */
-export async function submitGatewayChange(req: GatewayChangeRequest, title: string, ifMatch?: string | null, idempotencyKey?: string): Promise<Change> {
+export async function submitGatewayChange(
+  req: GatewayChangeRequest,
+  title: string,
+  ifMatch?: string | null,
+  idempotencyKey?: string,
+  fields?: FieldChange[],
+): Promise<Change> {
   const body =
     req.operation === "apply_desired_state" || req.operation === "restore_generation"
       ? { confirm_timeout_seconds: GATEWAY_CONFIRM_SECS, ...req }
       : req;
   const res = await gatewayCall<GatewayChange>("/changes", { method: "POST", body, ifMatch, idempotencyKey });
   titles.set(res.data.id, title);
+  if (fields?.length) fieldsOf.set(res.data.id, fields);
   return toChange(res.data);
 }
 
@@ -448,7 +463,7 @@ export function toChange(c: GatewayChange): Change {
       state: STEP_STATE[s.status] ?? "active",
       detail: s.duration_ms != null ? `${s.duration_ms} ms` : undefined,
     })),
-    fields: [],
+    fields: fieldsOf.get(c.id) ?? [],
     diff: c.rendered_diff || c.state_diff || "",
     confirm_timeout_secs: window,
     created_at: iso(c.created_at),

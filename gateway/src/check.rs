@@ -782,6 +782,228 @@ fn validate_nat(s: &DesiredState, i: &mut Issues) {
     }
 }
 
+fn outbound_label(m: &OutboundMapping) -> String {
+    let mut out = m.source.clone();
+    if let Some(p) = m.protocol {
+        out.push(' ');
+        out.push_str(p.as_str());
+    }
+    if let Some(port) = m.source_port {
+        out.push_str(&format!(":{port}"));
+    }
+    out
+}
+
+const P_TCP: u8 = 1;
+const P_UDP: u8 = 2;
+const P_OTHER: u8 = 4;
+
+/// Protocols a mapping matches: TCP, UDP, everything else.
+fn proto_set(p: Option<Protocol>) -> u8 {
+    match p {
+        None => P_TCP | P_UDP | P_OTHER,
+        Some(Protocol::Tcp) => P_TCP,
+        Some(Protocol::Udp) => P_UDP,
+        Some(Protocol::TcpUdp) => P_TCP | P_UDP,
+    }
+}
+
+/// Source network as (aligned network, prefix).
+fn net_of(source: &str) -> Option<(u32, u8)> {
+    let (ip, prefix) = parse_cidr(source)?;
+    Some((u32::from(ip) & u32::from(prefix_mask(prefix)), prefix))
+}
+
+fn net_contains(a: (u32, u8), b: (u32, u8)) -> bool {
+    a.1 <= b.1 && b.0 & u32::from(prefix_mask(a.1)) == a.0
+}
+
+/// The union of `nets` contains `target`.
+fn nets_cover(nets: &[(u32, u8)], target: (u32, u8)) -> bool {
+    if nets.iter().any(|n| net_contains(*n, target)) {
+        return true;
+    }
+    if target.1 >= 32 || !nets.iter().any(|n| net_contains(target, *n)) {
+        return false;
+    }
+    let p = target.1 + 1;
+    let half = 1u32 << (32 - u32::from(p));
+    nets_cover(nets, (target.0, p)) && nets_cover(nets, (target.0 | half, p))
+}
+
+/// The earlier mappings that are the first match for some of the traffic of
+/// mapping `idx` (source network, protocol, source port; rules are evaluated
+/// in list order), or `None` when some of its traffic reaches it.
+pub fn outbound_shadowers(list: &[OutboundMapping], idx: usize) -> Option<Vec<usize>> {
+    let b = &list[idx];
+    let target = net_of(&b.source)?;
+    let mut first = BTreeSet::new();
+    for bit in [P_TCP, P_UDP, P_OTHER] {
+        if proto_set(b.protocol) & bit == 0 {
+            continue;
+        }
+        let mut seen: Vec<(u32, u8)> = Vec::new();
+        for (i, a) in list[..idx].iter().enumerate() {
+            // A port-specific rule covers only that port.
+            let port = a.source_port.is_none() || a.source_port == b.source_port;
+            let Some(n) = net_of(&a.source) else {
+                continue;
+            };
+            if proto_set(a.protocol) & bit == 0 || !port {
+                continue;
+            }
+            let part = if net_contains(n, target) {
+                target
+            } else if net_contains(target, n) {
+                n
+            } else {
+                continue;
+            };
+            // First match for this part unless earlier rules took all of it.
+            if !nets_cover(&seen, part) {
+                first.insert(i);
+            }
+            seen.push(n);
+        }
+        if !nets_cover(&seen, target) {
+            return None;
+        }
+    }
+    Some(first.into_iter().collect())
+}
+
+/// Static-port mappings that keep no static port: earlier mappings match all
+/// of their traffic first and at least one of those first matches has no
+/// static port. Returns (index, the non-static first matches).
+pub fn shadowed_static(list: &[OutboundMapping]) -> Vec<(usize, Vec<usize>)> {
+    (0..list.len())
+        .filter(|&i| list[i].static_port)
+        .filter_map(|i| {
+            let random: Vec<usize> = outbound_shadowers(list, i)?
+                .into_iter()
+                .filter(|&k| !list[k].static_port)
+                .collect();
+            (!random.is_empty()).then_some((i, random))
+        })
+        .collect()
+}
+
+/// Mappings of `after` that are shadowed (see `shadowed_static`) while no
+/// mapping with the same match (source, protocol, source port) is shadowed
+/// in `before`. Compared by content, so deleting or reordering an unrelated
+/// mapping, or duplicates, never report anything new.
+pub fn new_shadowed_static(
+    before: &[OutboundMapping],
+    after: &[OutboundMapping],
+) -> Vec<(usize, Vec<usize>)> {
+    type Key<'a> = (&'a str, Option<Protocol>, Option<u16>);
+    fn key(m: &OutboundMapping) -> Key<'_> {
+        (m.source.as_str(), m.protocol, m.source_port)
+    }
+    let known: BTreeSet<Key> = shadowed_static(before)
+        .into_iter()
+        .map(|(i, _)| key(&before[i]))
+        .collect();
+    shadowed_static(after)
+        .into_iter()
+        .filter(|(i, _)| !known.contains(&key(&after[*i])))
+        .collect()
+}
+
+/// Dry-run warnings for static-port mappings this change makes lose their
+/// static port (`new_shadowed_static` of the running and the new list).
+pub fn outbound_shadowing(current: Option<&DesiredState>, next: &DesiredState) -> Vec<String> {
+    let list = &next.nat.outbound_mappings;
+    let before: &[OutboundMapping] = current.map_or(&[], |c| &c.nat.outbound_mappings);
+    new_shadowed_static(before, list)
+        .into_iter()
+        .map(|(i, by)| {
+            format!(
+                "outbound mapping {}: earlier mappings without static port ({}) match its traffic first, so it keeps no static port",
+                outbound_label(&list[i]),
+                by.iter()
+                    .map(|&k| outbound_label(&list[k]))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect()
+}
+
+/// One line of the dnsmasq lease file (`expiry mac ip hostname client-id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseLine {
+    pub ip: Ipv4Addr,
+    pub mac: String,
+    /// Unix time the lease ends; 0 = never.
+    pub expires: u64,
+}
+
+pub fn parse_lease_file(text: &str) -> Vec<LeaseLine> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 || f[0] == "duid" {
+                return None;
+            }
+            Some(LeaseLine {
+                expires: f[0].parse().ok()?,
+                mac: normalize_mac(f[1])?,
+                ip: f[2].parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Reservations of `next` that are new or moved (MAC or address differs
+/// from every reservation of `current`).
+pub fn new_or_moved_reservations<'a>(
+    current: Option<&DesiredState>,
+    next: &'a DesiredState,
+) -> Vec<&'a Reservation> {
+    let Some(d) = &next.dhcp else {
+        return Vec::new();
+    };
+    let existing: BTreeSet<(String, Ipv4Addr)> = current
+        .and_then(|c| c.dhcp.as_ref())
+        .map(|c| {
+            c.reservations
+                .iter()
+                .map(|r| (r.mac.clone(), r.ip))
+                .collect()
+        })
+        .unwrap_or_default();
+    d.reservations
+        .iter()
+        .filter(|r| !existing.contains(&(r.mac.clone(), r.ip)))
+        .collect()
+}
+
+/// Reservations that are new or move to another address in `next` and take
+/// an address with an active lease of another client: dnsmasq would hand the
+/// same address to two clients until that lease ends.
+pub fn reservation_lease_conflicts(
+    current: Option<&DesiredState>,
+    next: &DesiredState,
+    leases: &[LeaseLine],
+    now: u64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in new_or_moved_reservations(current, next) {
+        let mac = normalize_mac(&r.mac).unwrap_or_else(|| r.mac.clone());
+        if let Some(l) = leases
+            .iter()
+            .find(|l| l.ip == r.ip && l.mac != mac && (l.expires == 0 || l.expires > now))
+        {
+            out.push(format!(
+                "dhcp reservation {} ({}): {} is leased to another client ({}); pick a free address or let that lease end first",
+                r.mac, r.ip, r.ip, l.mac
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1132,231 @@ mod tests {
         );
         assert_eq!(dot_auth_name(Ipv4Addr::new(8, 8, 4, 4)), Some("dns.google"));
         assert_eq!(dot_auth_name(Ipv4Addr::new(9, 9, 9, 9)), None);
+    }
+
+    fn golden() -> DesiredState {
+        serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+    }
+
+    fn mapping(
+        source: &str,
+        protocol: Option<Protocol>,
+        port: Option<u16>,
+        static_port: bool,
+    ) -> OutboundMapping {
+        OutboundMapping {
+            source: source.into(),
+            protocol,
+            source_port: port,
+            static_port,
+            description: None,
+        }
+    }
+
+    fn with(mut s: DesiredState, extra: &[OutboundMapping]) -> DesiredState {
+        s.nat.outbound_mappings.extend(extra.iter().cloned());
+        s
+    }
+
+    fn warns(w: &[String], needle: &str) -> bool {
+        w.iter().any(|m| m.contains(needle))
+    }
+
+    /// A static-port mapping appended after a broader masquerade mapping
+    /// keeps no static port (first rule wins): a warning, never an error.
+    #[test]
+    fn new_shadowed_static_port_mapping_warns() {
+        let base = golden();
+        assert!(outbound_shadowing(Some(&base), &base).is_empty());
+        let broad = mapping("10.99.0.32/27", None, None, false);
+        let narrow = mapping("10.99.0.44/32", Some(Protocol::Udp), Some(51820), true);
+        let next = with(base.clone(), &[broad.clone(), narrow.clone()]);
+        let w = outbound_shadowing(Some(&base), &next);
+        assert!(
+            warns(&w, "outbound mapping 10.99.0.44/32 udp:51820: earlier mappings without static port (10.99.0.32/27)"),
+            "{w:?}"
+        );
+        assert!(!validate_state(&next).has_errors());
+        // More specific first: both apply, nothing to report.
+        assert!(outbound_shadowing(Some(&base), &with(base.clone(), &[narrow, broad])).is_empty());
+        // Covered only by static-port mappings: still static, nothing to report.
+        let next = with(
+            base.clone(),
+            &[mapping(
+                "10.99.0.150/32",
+                Some(Protocol::Udp),
+                Some(3074),
+                true,
+            )],
+        );
+        assert!(outbound_shadowing(Some(&base), &next).is_empty());
+    }
+
+    /// Re-review #3 of #961: the running order, duplicates included, never
+    /// warns on an unrelated change; occurrences are compared by position.
+    #[test]
+    fn unchanged_occurrences_never_warn() {
+        let a = mapping("10.99.0.44/32", Some(Protocol::Udp), Some(51820), true);
+        let b = mapping("10.99.0.32/27", None, None, false);
+        // [A static, B random, A copy]: the copy is shadowed by A (static)
+        // and B; it is installed as is.
+        let live = with(golden(), &[a.clone(), b.clone(), a.clone()]);
+        let mut next = live.clone();
+        next.dns.dnssec = !next.dns.dnssec;
+        assert!(outbound_shadowing(Some(&live), &next).is_empty());
+        assert!(!validate_state(&next).has_errors());
+        // A pre-existing shadowed pair, restored as is: no warning either.
+        let shadowed = with(golden(), &[b.clone(), a.clone()]);
+        let mut removed = shadowed.clone();
+        removed.nat.outbound_mappings.pop();
+        assert!(outbound_shadowing(Some(&shadowed), &shadowed).is_empty());
+        // Restoring it after the removal re-adds the occurrence: a warning.
+        assert!(warns(
+            &outbound_shadowing(Some(&removed), &shadowed),
+            "10.99.0.44/32 udp:51820"
+        ));
+        // Moving a random rule in front of an installed static mapping warns.
+        let reachable = with(golden(), std::slice::from_ref(&a));
+        let mut next = reachable.clone();
+        next.nat
+            .outbound_mappings
+            .insert(0, mapping("10.99.0.0/24", None, None, false));
+        assert!(warns(
+            &outbound_shadowing(Some(&reachable), &next),
+            "10.99.0.44/32 udp:51820"
+        ));
+    }
+
+    /// Re-review of #961, finding 3: earlier TCP and UDP rules together
+    /// shadow a TCP+UDP mapping; coverage is the union of earlier rules.
+    #[test]
+    fn coverage_is_the_union_of_earlier_mappings() {
+        let list = |v: &[OutboundMapping]| v.to_vec();
+        let tcp = mapping("10.99.0.0/24", Some(Protocol::Tcp), None, false);
+        let udp = mapping("10.99.0.0/24", Some(Protocol::Udp), None, false);
+        let both = mapping("10.99.0.44/32", Some(Protocol::TcpUdp), None, true);
+        assert_eq!(
+            outbound_shadowers(&list(&[tcp.clone(), udp.clone(), both.clone()]), 2),
+            Some(vec![0, 1])
+        );
+        assert_eq!(
+            outbound_shadowers(&list(&[tcp.clone(), both.clone()]), 1),
+            None
+        );
+        // Any protocol needs rules for every protocol, not only TCP and UDP.
+        let any = mapping("10.99.0.44/32", None, None, true);
+        assert_eq!(
+            outbound_shadowers(&list(&[tcp.clone(), udp.clone(), any]), 2),
+            None
+        );
+        // Two halves of a network cover it.
+        let lo = mapping("10.99.0.0/25", None, None, false);
+        let hi = mapping("10.99.0.128/25", None, None, false);
+        let net = mapping("10.99.0.0/24", Some(Protocol::Udp), Some(500), true);
+        assert!(outbound_shadowers(&list(&[lo.clone(), hi, net.clone()]), 2).is_some());
+        assert!(outbound_shadowers(&list(&[lo, net.clone()]), 1).is_none());
+        // A port-specific rule covers only that port.
+        let port = mapping("10.99.0.0/24", Some(Protocol::Udp), Some(500), false);
+        assert!(outbound_shadowers(&list(&[port.clone(), net.clone()]), 1).is_some());
+        let all_ports = mapping("10.99.0.44/32", Some(Protocol::Udp), None, true);
+        assert!(outbound_shadowers(&list(&[port, all_ports]), 1).is_none());
+        // A split pair takes the static port away: a warning.
+        let base = golden();
+        let next = with(base.clone(), &[tcp, udp, both]);
+        let w = outbound_shadowing(Some(&base), &next);
+        assert!(
+            warns(&w, "outbound mapping 10.99.0.44/32 tcp/udp: earlier mappings without static port (10.99.0.0/24 tcp, 10.99.0.0/24 udp)"),
+            "{w:?}"
+        );
+    }
+
+    /// Shared with the UI (`outboundShadowWarnings`): the same vectors run
+    /// in web/tests/unit/gateway-outbound.test.ts.
+    #[test]
+    fn outbound_shadowing_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/outbound-shadowing.json"))
+                .unwrap();
+        let m = |name: &serde_json::Value| -> OutboundMapping {
+            serde_json::from_value(v["mappings"][name.as_str().unwrap()].clone()).unwrap()
+        };
+        let list = |c: &serde_json::Value| -> Vec<OutboundMapping> {
+            c.as_array().unwrap().iter().map(m).collect()
+        };
+        for case in v["cases"].as_array().unwrap() {
+            let got = new_shadowed_static(&list(&case["before"]), &list(&case["after"]));
+            let want: Vec<(usize, Vec<usize>)> =
+                serde_json::from_value(case["warn"].clone()).unwrap();
+            assert_eq!(got, want, "{}", case["name"]);
+        }
+    }
+
+    /// A new reservation on an address another client holds an active lease
+    /// for is reported (a dry-run warning).
+    #[test]
+    fn reservation_on_an_active_lease_of_another_client_is_reported() {
+        let current = golden();
+        let leases = parse_lease_file(
+            "2000 02:00:00:00:00:55 10.99.0.44 phone *\n\
+             500 02:00:00:00:00:66 10.99.0.45 old *\n\
+             0 02:00:00:00:00:77 10.99.0.46 forever *\n\
+             duid 00:01:00:01\n",
+        );
+        assert_eq!(leases.len(), 3);
+        let add = |ip: &str, mac: &str| {
+            let mut s = current.clone();
+            s.dhcp.as_mut().unwrap().reservations.push(Reservation {
+                mac: mac.into(),
+                ip: ip.parse().unwrap(),
+                hostname: None,
+                description: None,
+                default_lease_secs: None,
+                max_lease_secs: None,
+                from_overlay: false,
+            });
+            s
+        };
+        let now = 1000;
+        // Active lease of another MAC: reported.
+        let e = reservation_lease_conflicts(
+            Some(&current),
+            &add("10.99.0.44", "aa:bb:cc:00:09:01"),
+            &leases,
+            now,
+        );
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].contains("10.99.0.44 is leased to another client (02:00:00:00:00:55)"),
+            "{e:?}"
+        );
+        // Infinite lease: reported.
+        assert_eq!(
+            reservation_lease_conflicts(
+                Some(&current),
+                &add("10.99.0.46", "aa:bb:cc:00:09:01"),
+                &leases,
+                now
+            )
+            .len(),
+            1
+        );
+        // Expired lease, or the leaseholder itself: allowed.
+        assert!(reservation_lease_conflicts(
+            Some(&current),
+            &add("10.99.0.45", "aa:bb:cc:00:09:01"),
+            &leases,
+            now
+        )
+        .is_empty());
+        assert!(reservation_lease_conflicts(
+            Some(&current),
+            &add("10.99.0.44", "02:00:00:00:00:55"),
+            &leases,
+            now
+        )
+        .is_empty());
+        // Unchanged reservations are not re-checked.
+        let next = add("10.99.0.44", "aa:bb:cc:00:09:01");
+        assert!(reservation_lease_conflicts(Some(&next), &next, &leases, now).is_empty());
     }
 }
