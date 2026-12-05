@@ -6,6 +6,8 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Info } from "lucide-react";
 import useSWR from "swr";
 import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageTransition } from "@/components/PageTransition";
@@ -18,6 +20,7 @@ import {
   isDnsLabel,
   isIpv4,
   mdnsServiceName,
+  networkAddressChoices,
   splitTags,
   type CatalogDevice,
 } from "@/lib/catalog";
@@ -58,7 +61,7 @@ export function DeviceDetail({ id }: { id: string }) {
   const pathname = usePathname();
   const params = useSearchParams();
   const { catalog, loading, gateway, gatewayError, gatewayWritable, reload } = useCatalog();
-  const d = catalog.find((x) => x.key === id || x.deviceId === id) ?? null;
+  const d = catalog.find((x) => x.key === id || x.deviceIds.includes(id)) ?? null;
   const tabParam = params.get("tab");
   const tab: Tab = (TABS as readonly string[]).includes(tabParam ?? "") ? (tabParam as Tab) : "overview";
   const [plan, setPlan] = useState<GatewayPlan | null>(null);
@@ -379,27 +382,81 @@ function NetworkTab({
   pending: boolean;
   onPlan: (req: Parameters<typeof planNetworkChange>[0]) => Promise<void>;
 }) {
-  const [ip, setIp] = useState(d.ip ?? "");
+  const [customIp, setCustomIp] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState<"reserve" | "dns" | null>(null);
+  const [chosenIp, setChosenIp] = useState("");
+  const addresses = networkAddressChoices(d);
+  const multiple = addresses.length > 1;
+  const singleIp = addresses.length === 1 ? addresses[0] : "";
+  const ip = customIp ?? singleIp;
   const [hostname, setHostname] = useState(hostLabel(d.name.startsWith("unnamed") ? "" : d.name));
   const [label, setLabel] = useState(hostLabel(d.name.startsWith("unnamed") ? "" : d.name));
   const [domain, setDomain] = useState(() => mostCommonDomain(catalog));
   const [busy, setBusy] = useState(false);
   const gwOk = writable;
   const ipOk = isIpv4(ip);
-  const reserveError = !d.mac ? "No MAC address to reserve." : !ipOk ? "Enter an IPv4 address." : hostname && !isDnsLabel(hostname) ? "Hostname: letters, digits and dashes." : null;
-  const dnsError = !d.ip ? "No address to point at." : !isDnsLabel(label) ? "Name: letters, digits and dashes, e.g. printer-office." : null;
+  const reserveError = !d.mac ? "No MAC address to reserve." : !multiple && !ipOk ? "Enter an IPv4 address." : hostname && !isDnsLabel(hostname) ? "Hostname: letters, digits and dashes." : null;
+  const dnsError = !addresses.length ? "No current IPv4 address to point at." : !isDnsLabel(label) ? "Name: letters, digits and dashes, e.g. printer-office." : null;
 
-  const run = async (req: Parameters<typeof planNetworkChange>[0]) => {
+  const review = async (action: "reserve" | "dns", address: string, explicit = false) => {
+    if (!explicit && !networkAddressChoices(d).includes(address)) {
+      toast.error("This address is no longer current. Choose an address again.");
+      setChoosing(null);
+      return;
+    }
+    setChoosing(null);
     setBusy(true);
     try {
-      await onPlan(req);
+      await onPlan({
+        key: d.key,
+        deviceName: d.name,
+        reserve: action === "reserve" ? { mac: d.mac!, ip: address, hostname } : undefined,
+        dns: action === "dns" ? { label, domain, ip: address, mac: d.mac } : undefined,
+      });
     } finally {
       setBusy(false);
     }
   };
 
+  const selectAddress = (action: "reserve" | "dns") => {
+    if (multiple) {
+      setChosenIp("");
+      setChoosing(action);
+    } else {
+      void review(action, action === "reserve" ? ip : singleIp, action === "reserve" && customIp !== null);
+    }
+  };
+
   return (
     <>
+      <Dialog open={choosing !== null} onOpenChange={(open) => !open && setChoosing(null)}>
+        <DialogContent data-testid="catalog-address-dialog">
+          <DialogHeader>
+            <DialogTitle>Choose an IP address</DialogTitle>
+            <DialogDescription>{d.name} has multiple addresses. Select one for {choosing === "reserve" ? "the DHCP reservation" : "the DNS name"}.</DialogDescription>
+          </DialogHeader>
+          <label htmlFor="catalog-address-choice">IP address</label>
+          <select id="catalog-address-choice" className={s.select} value={chosenIp} onChange={(e) => setChosenIp(e.target.value)}>
+            <option value="">Select an address</option>
+            {addresses.map((address) => <option key={address} value={address}>{address}</option>)}
+            {choosing === "reserve" && <option value="custom">Enter another address</option>}
+          </select>
+          {chosenIp === "custom" && (
+            <label className={s.input}>
+              <input aria-label="Custom IP address" value={customIp ?? ""} onChange={(e) => setCustomIp(e.target.value.trim())} />
+            </label>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setChoosing(null)}>Cancel</Button>
+            <Button
+              disabled={!choosing || (chosenIp === "custom" ? !isIpv4(customIp ?? "") : !addresses.includes(chosenIp))}
+              onClick={() => choosing && void review(choosing, chosenIp === "custom" ? customIp! : chosenIp, chosenIp === "custom")}
+            >
+              Review change
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <GatewayNotice state={gateway} error={gatewayError} />
       <div className={s.grid2}>
         <Card title="DHCP reservation" right={<span className={s.mute} style={{ fontSize: 12 }}>Gateway</span>} testId="device-reservation">
@@ -423,14 +480,14 @@ function NetworkTab({
               </p>
               {gwOk && d.mac && (
                 <>
-                  <div className={s.field}>
-                    <label className={s.label} htmlFor="res-ip">
-                      Address
-                    </label>
-                    <div className={s.input}>
-                      <input id="res-ip" className={s.mono} value={ip} onChange={(e) => setIp(e.target.value.trim())} placeholder="192.0.2.50" />
+                  {!multiple && (
+                    <div className={s.field}>
+                      <label className={s.label} htmlFor="res-ip">Address</label>
+                      <div className={s.input}>
+                        <input id="res-ip" className={s.mono} value={ip} onChange={(e) => setCustomIp(e.target.value.trim())} />
+                      </div>
                     </div>
-                  </div>
+                  )}
                   <div className={s.field}>
                     <label className={s.label} htmlFor="res-host">
                       Hostname
@@ -445,7 +502,7 @@ function NetworkTab({
                     type="button"
                     className={cx(s.btn, s.pri)}
                     disabled={busy || pending || !!reserveError}
-                    onClick={() => run({ key: d.key, deviceName: d.name, reserve: { mac: d.mac!, ip, hostname } })}
+                    onClick={() => selectAddress("reserve")}
                     data-testid="reserve-ip"
                   >
                     Reserve IP…
@@ -491,7 +548,7 @@ function NetworkTab({
               No host override points here.
             </p>
           )}
-          {gwOk && d.ip && (
+          {gwOk && (
             <>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <label className={s.input} style={{ flex: "1 1 140px" }}>
@@ -505,14 +562,14 @@ function NetworkTab({
                   type="button"
                   className={s.btn}
                   disabled={busy || pending || !!dnsError}
-                  onClick={() => run({ key: d.key, deviceName: d.name, dns: { label, domain, ip: d.ip! } })}
+                  onClick={() => selectAddress("dns")}
                   data-testid="add-dns"
                 >
                   Add DNS name…
                 </button>
               </div>
               {dnsError && label && <p className={s.err}>{dnsError}</p>}
-              <div className={s.help}>Host override (A record and PTR) to {d.ip}. Gateway change with a 5-minute confirm.</div>
+              <div className={s.help}>Host override (A record and PTR){singleIp ? ` to ${singleIp}` : ""}. Gateway change with a 5-minute confirm.</div>
             </>
           )}
         </Card>
