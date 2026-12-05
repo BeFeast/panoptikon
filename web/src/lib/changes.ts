@@ -130,6 +130,7 @@ export const CONFIRM_WINDOW_SECS: Record<string, number> = {
 
 export const MODULE_LABELS: Record<string, string> = {
   ingress: "Ingress",
+  cutover: "LAN cutover",
   gateway: "Gateway",
   dns: "DNS",
 };

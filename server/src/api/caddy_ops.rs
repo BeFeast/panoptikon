@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -859,6 +859,127 @@ pub async fn logs(
     }))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct AccessLogQuery {
+    /// Proxy host id (its domain, aliases and lane name).
+    pub host: Option<String>,
+    /// `2xx` | `3xx` | `4xx` | `5xx`
+    pub status: Option<String>,
+    /// Substring of the client address.
+    pub client: Option<String>,
+    /// Unix seconds.
+    pub since: Option<f64>,
+    pub until: Option<f64>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccessLogEntry {
+    #[serde(flatten)]
+    pub line: crate::caddy_logs::AccessLine,
+    /// The proxy host that owns the name (None: no host serves it).
+    pub host_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccessLogHost {
+    pub id: String,
+    pub domain: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccessLogs {
+    pub listening: bool,
+    pub target: Option<String>,
+    pub received_total: u64,
+    pub lines: Vec<AccessLogEntry>,
+    /// Lines per status class under every filter except the status class.
+    pub counts: crate::caddy_logs::ClassCounts,
+    pub hosts: Vec<AccessLogHost>,
+}
+
+/// `"4xx"` → 4.
+pub fn parse_status_class(s: &str) -> Option<u16> {
+    let s = s.trim().to_ascii_lowercase();
+    let d = s.strip_suffix("xx")?;
+    match d {
+        "2" | "3" | "4" | "5" => d.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Every name a host answers to (domain, aliases, lane name), lowercased.
+fn host_names(h: &CaddyProxyHost, lane_zone: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::iter::once(h.domain.to_ascii_lowercase())
+        .chain(h.aliases.iter().map(|a| a.to_ascii_lowercase()))
+        .collect();
+    names.extend(lane_alias(&h.domain, lane_zone));
+    names
+}
+
+/// GET /api/v1/caddy/access-logs — the access log of every host in one
+/// stream, newest first, filtered by host, status class, client and time.
+pub async fn access_logs(
+    State(state): State<AppState>,
+    Query(q): Query<AccessLogQuery>,
+) -> Result<Json<AccessLogs>, AppError> {
+    let hosts = load_hosts(&state, false)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let s = CaddySettings::load(&state).await;
+    let mut owner: HashMap<String, String> = HashMap::new();
+    for h in &hosts {
+        for n in host_names(h, &s.lane_zone) {
+            owner.entry(n).or_insert_with(|| h.id.clone());
+        }
+    }
+    let names = match q.host.as_deref().filter(|h| !h.is_empty()) {
+        Some(id) => Some(host_names(
+            hosts
+                .iter()
+                .find(|h| h.id == id)
+                .ok_or(AppError::NotFound)?,
+            &s.lane_zone,
+        )),
+        None => None,
+    };
+    let status_class = match q.status.as_deref().filter(|v| !v.is_empty() && *v != "all") {
+        Some(v) => Some(parse_status_class(v).ok_or_else(|| {
+            AppError::Validation(format!("status must be 2xx, 3xx, 4xx or 5xx, not {v}"))
+        })?),
+        None => None,
+    };
+    let filter = crate::caddy_logs::LineFilter {
+        names,
+        status_class,
+        client: q.client.map(|c| c.trim().to_string()),
+        since: q.since,
+        until: q.until,
+    };
+    let store = state.caddy_logs.store.read().await;
+    let (lines, counts) = store.query(&filter, q.limit.unwrap_or(500).clamp(1, 2000));
+    Ok(Json(AccessLogs {
+        listening: state.caddy_logs.listening.lock().await.is_some(),
+        target: super::caddy_admin::get_setting(&state, "caddy_access_log_target").await,
+        received_total: store.received,
+        lines: lines
+            .into_iter()
+            .map(|line| AccessLogEntry {
+                host_id: owner.get(&line.host).cloned(),
+                line,
+            })
+            .collect(),
+        counts,
+        hosts: hosts
+            .iter()
+            .map(|h| AccessLogHost {
+                id: h.id.clone(),
+                domain: h.domain.clone(),
+            })
+            .collect(),
+    }))
+}
+
 // ─── Pre-check (live, no network probes) ────────────────────
 
 /// How one name gets its certificate.
@@ -1159,5 +1280,125 @@ mod tests {
         let h = tcp_check("127.0.0.1", 1).await;
         assert!(!h.reachable);
         assert!(h.error.is_some());
+    }
+
+    #[test]
+    fn status_class_parsing() {
+        assert_eq!(parse_status_class("4xx"), Some(4));
+        assert_eq!(parse_status_class("5XX"), Some(5));
+        assert_eq!(parse_status_class("1xx"), None);
+        assert_eq!(parse_status_class("404"), None);
+    }
+
+    #[tokio::test]
+    async fn access_logs_merge_hosts_and_filter() {
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let state = AppState::new(pool, crate::config::AppConfig::default());
+        let req = |d: &str, aliases: Vec<&str>| -> super::super::caddy::CaddyProxyHostRequest {
+            serde_json::from_value(serde_json::json!({
+                "domain": d, "aliases": aliases, "forward_host": "10.0.0.5",
+                "forward_port": 80, "forward_scheme": "http", "tls_enabled": false
+            }))
+            .unwrap()
+        };
+        let a = super::super::caddy::create_host(
+            &state,
+            &req("a.example.com", vec!["www.example.com"]),
+            false,
+            "test",
+        )
+        .await
+        .unwrap();
+        let b =
+            super::super::caddy::create_host(&state, &req("b.example.com", vec![]), false, "test")
+                .await
+                .unwrap();
+        {
+            let mut store = state.caddy_logs.store.write().await;
+            let mk = |host: &str, ts: f64, status: u16, ip: &str| crate::caddy_logs::AccessLine {
+                ts,
+                host: host.into(),
+                method: "GET".into(),
+                uri: "/".into(),
+                status,
+                duration_ms: 1.0,
+                size: 10,
+                remote_ip: ip.into(),
+            };
+            store.ingest(mk("a.example.com", 100.0, 200, "10.0.0.7"));
+            store.ingest(mk("www.example.com", 101.0, 502, "10.0.0.8"));
+            store.ingest(mk("b.example.com", 102.0, 404, "10.0.0.7"));
+            store.ingest(mk("stray.example.net", 103.0, 200, "10.0.0.9"));
+        }
+        let run = |q: AccessLogQuery| access_logs(State(state.clone()), Query(q));
+
+        let all = run(AccessLogQuery::default()).await.unwrap().0;
+        assert_eq!(all.lines.len(), 4);
+        assert_eq!(all.counts.all, 4);
+        assert_eq!(all.hosts.len(), 2);
+        assert_eq!(all.lines[0].line.host, "stray.example.net");
+        assert_eq!(all.lines[0].host_id, None);
+        assert_eq!(
+            all.lines[2].host_id.as_deref(),
+            Some(a.id.as_str()),
+            "alias maps to its host"
+        );
+
+        let only_a = run(AccessLogQuery {
+            host: Some(a.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(only_a.lines.len(), 2);
+
+        let errs = run(AccessLogQuery {
+            status: Some("5xx".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(errs.lines.len(), 1);
+        assert_eq!(errs.counts.s5xx, 1);
+        assert_eq!(errs.counts.all, 4);
+
+        let client = run(AccessLogQuery {
+            client: Some("10.0.0.7".into()),
+            host: Some(b.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(client.lines.len(), 1);
+        assert_eq!(client.lines[0].line.status, 404);
+
+        let since = run(AccessLogQuery {
+            since: Some(102.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(since.lines.len(), 2);
+
+        assert!(matches!(
+            run(AccessLogQuery {
+                status: Some("7xx".into()),
+                ..Default::default()
+            })
+            .await,
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            run(AccessLogQuery {
+                host: Some("missing".into()),
+                ..Default::default()
+            })
+            .await,
+            Err(AppError::NotFound)
+        ));
     }
 }

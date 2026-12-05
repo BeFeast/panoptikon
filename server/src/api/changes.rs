@@ -327,6 +327,7 @@ pub async fn rollback_change(state: &AppState, id: &str, by: &str) -> Result<Cha
     );
     let restore = match c.module.as_str() {
         "ingress" => super::ingress::restore(state, &before, by).await,
+        "cutover" => super::cutover::restore(&before),
         other => Err(format!("no rollback handler for module {other}")),
     };
     let (step, mut result) = match restore {

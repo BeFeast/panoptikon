@@ -26,6 +26,7 @@ pub mod assets;
 pub mod audit;
 pub mod auth;
 pub mod caddy;
+pub mod caddy_acl_check;
 pub mod caddy_admin;
 pub mod caddy_certificates;
 pub mod caddy_history;
@@ -34,6 +35,7 @@ pub mod caddy_ops;
 pub mod changes;
 pub mod cloudflare_tunnel;
 pub mod config_backups;
+pub mod cutover;
 pub mod dashboard;
 pub mod ddns;
 pub mod device_resolve;
@@ -332,6 +334,8 @@ pub fn router(state: AppState) -> Router {
             post(caddy_history::restore),
         )
         .route("/caddy/access-lists", get(caddy::list_access_lists))
+        .route("/caddy/access-lists/check", get(caddy_acl_check::check))
+        .route("/caddy/access-logs", get(caddy_ops::access_logs))
         .route("/caddy/access-lists", post(caddy::create_access_list))
         .route("/caddy/access-lists/{id}", put(caddy::update_access_list))
         .route(
@@ -367,6 +371,8 @@ pub fn router(state: AppState) -> Router {
         .route("/changes/{id}/rollback", post(changes::rollback))
         .route("/ingress/changes", post(ingress::submit))
         .route("/ingress/state", get(ingress::state))
+        .route("/ingress/cutover", get(cutover::plan))
+        .route("/ingress/cutover/simulate", post(cutover::simulate))
         .route("/caddy/certificates", get(caddy_certificates::list))
         .route(
             "/caddy/certificates/probe",

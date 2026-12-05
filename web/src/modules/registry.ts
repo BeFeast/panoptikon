@@ -57,8 +57,11 @@ export const modules: readonly ModuleEntry[] = [
 
   { id: "caddy", title: "Hosts", route: "/caddy", icon: Globe, group: "ingress", backend: "caddy", status: "current" },
   { id: "caddy-add-host", title: "Add host", route: "/caddy/new", icon: Plus, group: "ingress", backend: "caddy", status: "current", menu: false },
+  { id: "caddy-host", title: "Host", route: "/caddy/host", icon: Globe, group: "ingress", backend: "caddy", status: "current", menu: false },
   { id: "caddy-access-lists", title: "Access lists", route: "/caddy/access-lists", icon: Shield, group: "ingress", backend: "caddy", status: "current" },
   { id: "certificates", title: "Certificates", route: "/certificates", icon: Shield, group: "ingress", backend: "controller", status: "current" },
+  { id: "ingress-access-logs", title: "Access logs", route: "/ingress/access-logs", icon: ScrollText, group: "ingress", backend: "caddy", status: "current" },
+  { id: "ingress-cutover", title: "Cutover", route: "/ingress/cutover", icon: ArrowRightLeft, group: "ingress", backend: "caddy", status: "current" },
   { id: "cloudflare-tunnel", title: "Cloudflare tunnel", route: "/cloudflare-tunnel", icon: Cloud, group: "ingress", backend: "cloudflare", status: "current" },
   { id: "npm", title: "NPM", route: "/npm", icon: Server, group: "ingress", backend: "npm", status: "current" },
   { id: "mesh-health", title: "Mesh health", route: "/mesh/health", icon: Activity, group: "wifi", backend: "xiaomi", status: "current" },
@@ -137,4 +140,45 @@ export function getNavigation(configuration: ModuleConfiguration | null) {
       entry.group === group.key && entry.menu !== false && moduleAvailability(entry, configuration) === "available",
     ),
   })).filter(({ items }) => items.length > 0);
+}
+
+/** Labels for path segments below a module route (e.g. /settings/email). */
+const SEGMENT_LABELS: Record<string, string> = {
+  "alert-rules": "Alert rules",
+  "config-backup": "Config backup",
+  detail: "Detail",
+  email: "Email",
+  health: "Health",
+  password: "Password",
+  retention: "Retention",
+  scanner: "Scanner",
+  snmp: "SNMP",
+  speedtest: "Speed test",
+  users: "Users",
+  webhook: "Webhook",
+  "xiaomi-mesh": "Xiaomi mesh",
+  advanced: "Advanced",
+  caddy: "Caddy",
+  npm: "NPM",
+};
+
+function segmentLabel(seg: string): string {
+  return SEGMENT_LABELS[seg] ?? seg.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase());
+}
+
+/**
+ * Top-bar trail for a path: section › page from the registry
+ * ("Ingress › Hosts", "Ingress › Add host"), then any segments below the
+ * module route. Hidden (menu: false) pages resolve by their exact route.
+ */
+export function breadcrumbForPath(path: string): string[] {
+  const pathname = path.replace(/\/$/, "") || "/";
+  const entry = moduleForPath(pathname);
+  if (!entry) {
+    return pathname.split("/").filter(Boolean).map(segmentLabel);
+  }
+  const group = navGroups.find((g) => g.key === entry.group)?.label;
+  const trail = group && group !== entry.title ? [group, entry.title] : [entry.title];
+  const rest = pathname.slice(entry.route.length).split("/").filter(Boolean);
+  return [...trail, ...rest.map(segmentLabel)];
 }

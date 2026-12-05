@@ -1,6 +1,7 @@
 "use client";
 
 import { AccessListsPanel } from "@/components/caddy/AccessListsPanel";
+import { AccessListIpCheck } from "@/components/caddy/AccessListIpCheck";
 
 /** IP rules shared by several hosts (Caddy: remote_ip match, everyone else gets 403). */
 export default function IngressAccessListsPage() {
@@ -13,7 +14,10 @@ export default function IngressAccessListsPage() {
           IP rules shared by several hosts. In Caddy: remote_ip match, everyone else gets 403.
         </p>
       </div>
-      <AccessListsPanel />
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+        <AccessListsPanel />
+        <AccessListIpCheck />
+      </div>
     </div>
   );
 }

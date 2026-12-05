@@ -14,7 +14,7 @@ import type { Alert } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
 import { PendingChangePill } from "@/components/changes";
 import { ThemeToggle } from "./ThemeToggle";
-import { modules } from "@/modules/registry";
+import { breadcrumbForPath } from "@/modules/registry";
 
 /**
  * Literal port of shell.jsx `function TopBar(...)` (lines 198-262).
@@ -35,7 +35,7 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
   const wsConnected = useWsConnected();
-  const breadcrumbs = useMemo(() => breadcrumbFromPath(pathname || ""), [pathname]);
+  const breadcrumbs = useMemo(() => breadcrumbForPath(pathname || ""), [pathname]);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   // /version ping for the "live · ws · Nms" pill latency.
@@ -151,7 +151,7 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
       <BrandMark size={18} className="hidden text-mesh-accent md:block" />
 
       {/* Breadcrumbs */}
-      <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+      <nav aria-label="Breadcrumb" data-testid="breadcrumbs" style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
         {breadcrumbs.map((b, i) => (
           <span key={i} style={{ display: "contents" }}>
             {i > 0 && (
@@ -163,6 +163,8 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
               />
             )}
             <span
+              data-testid="breadcrumb"
+              aria-current={i === breadcrumbs.length - 1 ? "page" : undefined}
               style={{
                 font: `${i === breadcrumbs.length - 1 ? 500 : 400} 13px var(--font-sans)`,
                 color: i === breadcrumbs.length - 1 ? "var(--text)" : "var(--text-mute)",
@@ -173,7 +175,7 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
             </span>
           </span>
         ))}
-      </div>
+      </nav>
 
       {/* Live status pill */}
       <div
@@ -428,63 +430,4 @@ function severityColor(severity: string): string {
     default:
       return "var(--text-dim)";
   }
-}
-
-// Realm root (core.lan) is fixed in the render. This helper returns just the
-// route-derived trail per shell.jsx breadcrumb pattern.
-const BREADCRUMB_LABELS: Record<string, string> = {
-  dashboard: "Overview",
-  alerts: "Alerts",
-  "audit-log": "Audit log",
-  devices: "Devices",
-  assets: "Assets",
-  topology: "Topology",
-  mesh: "Mesh",
-  traffic: "Traffic",
-  qos: "QoS",
-  nat: "NAT",
-  router: "Router",
-  mikrotik: "MikroTik",
-  pfsense: "pfSense",
-  xiaomi: "Xiaomi",
-  caddy: "Caddy",
-  services: "Services",
-  "vpn-status": "VPN status",
-  ddns: "DDNS",
-  "dns-logs": "DNS logs",
-  "dns-queries": "DNS queries",
-  certificates: "Certificates",
-  "cloudflare-tunnel": "Cloudflare tunnel",
-  agents: "Agents",
-  "ssh-hosts": "SSH hosts",
-  settings: "Settings",
-  "alert-rules": "Alert rules",
-  "config-backup": "Config backup",
-  "dns-blocklists": "DNS blocklists",
-  "dns-security": "DNS security",
-  email: "Email",
-  password: "Password",
-  retention: "Retention",
-  scanner: "Scanner",
-  snmp: "SNMP",
-  speedtest: "Speed test",
-  tailscale: "Tailscale",
-  users: "Users",
-  webhook: "Webhook",
-  "xiaomi-mesh": "Xiaomi mesh",
-  advanced: "Advanced",
-  detail: "Detail",
-  npm: "NPM",
-};
-
-function breadcrumbFromPath(pathname: string): string[] {
-  const segments = pathname.split("/").filter(Boolean);
-  // A registered module route wins (e.g. /caddy/new → "Add host").
-  const trail = segments.map(
-    (seg, i) =>
-      modules.find((m) => m.route === `/${segments.slice(0, i + 1).join("/")}` && m.menu === false)?.title ??
-      BREADCRUMB_LABELS[seg] ??
-      seg,
-  );
-  return ["core.lan", ...trail];
 }
