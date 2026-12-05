@@ -1,6 +1,7 @@
 import { test, expect, login } from "../../e2e/fixtures";
 import { applyFromDialog, changeBanner, confirmFromBanner, waitForNoPendingChange, searchHosts } from "../../e2e/changes";
-import type { Page } from "@playwright/test";
+import type { APIRequestContext, Page } from "@playwright/test";
+import type { Change, PendingResponse } from "../../src/lib/changes";
 
 /**
  * Ingress change workflow on the Hosts list: plan → Apply dialog → global
@@ -36,6 +37,35 @@ async function openFiltered(page: Page, tag: string) {
 async function selectAndDisable(page: Page, domains: string[]) {
   for (const d of domains) await page.getByRole("checkbox", { name: `Select ${d}` }).check();
   await page.getByTestId("bulk-bar").getByRole("button", { name: "Disable" }).click();
+}
+
+async function applyWithDeadline(page: Page, seconds: number): Promise<Change> {
+  const endpoint = "**/api/v1/ingress/changes";
+  await page.route(endpoint, async (route) => {
+    const body = route.request().postDataJSON();
+    if (body && body.dry_run === false) body.confirm_timeout_secs = seconds;
+    await route.continue({ postData: JSON.stringify(body) });
+  });
+  const [response] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/api/v1/ingress/changes")
+      && r.request().method() === "POST" && r.request().postDataJSON()?.dry_run === false),
+    page.getByTestId("apply-change-dialog").getByRole("button", { name: "Apply", exact: true }).click(),
+  ]);
+  expect(response.ok(), await response.text()).toBeTruthy();
+  const { change } = await response.json() as { change: Change };
+  expect(change).toMatchObject({ status: "pending", confirm_timeout_secs: seconds });
+  return change;
+}
+
+async function expectTimerRollback(request: APIRequestContext, change: Change) {
+  await expect.poll(async () => {
+    const response = await request.get(`/api/v1/changes/${change.id}`);
+    return response.ok() ? await response.json() : { httpStatus: response.status() };
+  }, { timeout: change.confirm_timeout_secs * 1_000 + 30_000 }).toMatchObject({
+    status: "rolled_back",
+    resolved_by: "timer",
+    result: expect.stringContaining(`not confirmed within ${change.confirm_timeout_secs} s`),
+  });
 }
 
 test.describe("Ingress change workflow", () => {
@@ -99,48 +129,40 @@ test.describe("Ingress change workflow", () => {
     test.setTimeout(240_000);
     const tag = `auto${Date.now()}`;
     const [host] = await createHosts(page, tag, 1);
-    await waitForNoPendingChange(page);
-    // Shorten the 2-minute window for the test (the API accepts 5..600 s).
-    await page.route("**/api/v1/ingress/changes", async (route) => {
-      const body = route.request().postDataJSON();
-      if (body && body.dry_run === false) body.confirm_timeout_secs = 8;
-      await route.continue({ postData: JSON.stringify(body) });
-    });
     await openFiltered(page, tag);
+    await waitForNoPendingChange(page);
     await selectAndDisable(page, [host.domain]);
-    await applyFromDialog(page);
-    await expect(changeBanner(page).getByTestId("change-countdown")).toHaveText(/^0:0\d$/);
+    const firstChange = await applyWithDeadline(page, 15);
     expect(await hostEnabled(page, host.id)).toBe(false);
 
     // Close the page: nobody can confirm, the server timer must roll back.
-    const pendingId = await changeBanner(page).getAttribute("data-change-id");
     await page.close();
+    await expectTimerRollback(context.request, firstChange);
     const probe = await context.newPage();
-    await expect
-      .poll(async () => (await (await probe.request.get(`/api/v1/changes/${pendingId}`)).json()).status, {
-        timeout: 30_000,
-        intervals: [1000],
-      })
-      .toBe("rolled_back");
-    const change = await (await probe.request.get(`/api/v1/changes/${pendingId}`)).json();
-    expect(change.resolved_by).toBe("timer");
-    expect(change.result).toContain("not confirmed within 8 s");
     expect(await hostEnabled(probe, host.id)).toBe(true);
 
-    // A tab that stays open sees the rollback in the banner.
-    await waitForNoPendingChange(probe);
-    await probe.route("**/api/v1/ingress/changes", async (route) => {
-      const body = route.request().postDataJSON();
-      if (body && body.dry_run === false) body.confirm_timeout_secs = 6;
-      await route.continue({ postData: JSON.stringify(body) });
+    // Keep the global banner on this host while other Playwright workers
+    // start and resolve their own changes. This host's state stays server-backed.
+    await probe.route("**/api/v1/changes/pending", async (route) => {
+      const response = await route.fetch();
+      if (response.ok()) {
+        const pending = await response.json() as PendingResponse;
+        if (pending.change && !pending.change.host_ids.includes(host.id)) {
+          await route.fulfill({ response, json: { ...pending, change: null } });
+          return;
+        }
+      }
+      await route.fulfill({ response });
     });
     await openFiltered(probe, tag);
+    await waitForNoPendingChange(probe);
     await selectAndDisable(probe, [host.domain]);
-    await applyFromDialog(probe);
-    await expect(changeBanner(probe)).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
-    await expect(changeBanner(probe).getByTestId("change-status")).toHaveText("rolled back automatically");
-    await expect(changeBanner(probe).getByTestId("change-result")).toContainText("not confirmed within 6 s");
-    await expect(changeBanner(probe).locator('[data-step="rollback"]')).toHaveAttribute("data-state", "ok");
+    const secondChange = await applyWithDeadline(probe, 8);
+    const ownBanner = changeBanner(probe).and(probe.locator(`[data-change-id="${secondChange.id}"]`));
+    await expectTimerRollback(probe.request, secondChange);
+    await expect(ownBanner.getByTestId("change-status")).toHaveText("rolled back automatically", { timeout: 15_000 });
+    await expect(ownBanner.getByTestId("change-result")).toContainText(`not confirmed within ${secondChange.confirm_timeout_secs} s`);
+    await expect(ownBanner.locator('[data-step="rollback"]')).toHaveAttribute("data-state", "ok");
     await probe.screenshot({ path: "tests/screenshots/ingress-auto-rolled-back.png" });
     await probe.reload();
     await searchHosts(probe, tag);

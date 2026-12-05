@@ -1,11 +1,19 @@
-import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
 
 test.describe("pfSense Settings — save / reload roundtrip", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
-    await page.goto("/settings/pfsense/");
-    await expect(page.locator("#pf-host")).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState("networkidle");
+    await loginViaApi(page);
+    const [settings] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/v1/settings" && r.request().method() === "GET"),
+      page.goto("/settings/pfsense/", { waitUntil: "domcontentloaded" }),
+    ]);
+    expect(settings.ok()).toBeTruthy();
+    const values = await settings.json();
+    await expect(page.locator("#pf-host")).toHaveValue(values.pfsense_host ?? "");
+    await expect(page.locator("#pf-enabled")).toHaveAttribute(
+      "aria-checked",
+      String(values.pfsense_enabled),
+    );
   });
 
   test("form renders with expected fields", async ({ page }) => {

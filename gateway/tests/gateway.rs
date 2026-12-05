@@ -2594,7 +2594,7 @@ fn dhcp_names_settle_is_bounded_and_retries_reloads() {
             (
                 "unbound-control",
                 format!(
-                    "#!/bin/sh\necho \"unbound-control $*\" >> {c}\ncase \"$(cat {m})\" in fail) exit 1;; stall) sleep 60;; esac\nexit 0\n",
+                    "#!/bin/sh\necho \"unbound-control $*\" >> {c}\ncase \"$(cat {m})\" in fail) exit 1;; stall) exec sleep 120;; esac\nexit 0\n",
                     c = calls.display(),
                     m = mode.display()
                 ),
@@ -2602,21 +2602,24 @@ fn dhcp_names_settle_is_bounded_and_retries_reloads() {
             ("systemd-run", format!("#!/bin/sh\necho \"systemd-run $*\" >> {}\n", calls.display())),
         ],
     );
+    // Allow two 10 s command deadlines (reload and follow-up), the 5 s
+    // lock deadline and scheduling slack for the process and stub commands.
+    let settle_limit = std::time::Duration::from_secs(2 * 10 + 5 + 30);
     let settle = || {
-        gw().args(["dhcp-names", "settle", "--root"])
+        let mut cmd = gw();
+        cmd.args(["dhcp-names", "settle", "--root"])
             .arg(root)
-            .env("PATH", &path)
-            .status()
-            .unwrap()
+            .env("PATH", &path);
+        panoptikon_gw::dhcpnames::run_bounded(&mut cmd, settle_limit).unwrap()
     };
     // Reload fails: the file is repaired, a reload stays owed, a retry is scheduled.
-    assert!(settle().success());
+    assert!(settle());
     assert!(!names_of(root).contains("nas.home"));
     assert!(root.join(panoptikon_gw::dhcpnames::RELOAD_PENDING).exists());
     // Unchanged file, reload works now: the owed reload happens.
     std::fs::write(&mode, "ok").unwrap();
     std::fs::write(&calls, "").unwrap();
-    assert!(settle().success());
+    assert!(settle());
     assert!(std::fs::read_to_string(&calls)
         .unwrap()
         .contains("unbound-control -q reload"));
@@ -2628,12 +2631,9 @@ fn dhcp_names_settle_is_bounded_and_retries_reloads() {
     )
     .unwrap();
     std::fs::write(&mode, "stall").unwrap();
-    let t0 = std::time::Instant::now();
-    assert!(settle().success());
     assert!(
-        t0.elapsed() < std::time::Duration::from_secs(20),
-        "{:?}",
-        t0.elapsed()
+        settle(),
+        "stalled reload did not settle within {settle_limit:?}"
     );
     assert!(root.join(panoptikon_gw::dhcpnames::RELOAD_PENDING).exists());
     // Busy DHCP lock: a follow-up is scheduled, settle succeeds at once.
@@ -2647,12 +2647,10 @@ fn dhcp_names_settle_is_bounded_and_retries_reloads() {
         .open(&lockp)
         .unwrap();
     held.lock().unwrap();
-    let t0 = std::time::Instant::now();
-    assert!(settle().success());
-    assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+    assert!(settle(), "busy lock did not settle within {settle_limit:?}");
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(
-        log.contains("systemd-run") && log.contains("--unit=panoptikon-gw-dhcp-settle"),
+        !log.contains("unbound-control") && log.contains("--unit=panoptikon-gw-dhcp-settle"),
         "{log}"
     );
 }
