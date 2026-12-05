@@ -237,7 +237,7 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
   await shoot(page, info, "port-forwards");
 
   await page.getByTestId("add-port-forward").click();
-  await page.getByRole("radio", { name: "UDP" }).click();
+  await page.getByRole("radio", { name: "UDP", exact: true }).click();
   await page.locator("#pf-wan-port").fill("55123");
   await page.locator("#pf-target").fill("10.99.0.44");
   await page.locator("#pf-target-port").fill("55000");
