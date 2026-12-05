@@ -1081,7 +1081,11 @@ fn restore_of_a_generation_with_a_loopback_override_only_warns() {
         op: "restore".into(),
         ..Default::default()
     };
-    let out = st.restore(with_ads, None, 600, &caller).unwrap();
+    // A restore is a remote-style write: it needs the current ETag.
+    let (_, current) = st.current().unwrap().unwrap();
+    let out = st
+        .restore(with_ads, Some(store::etag(&current)), 600, &caller)
+        .unwrap();
     assert!(
         out.warnings
             .iter()
