@@ -28,6 +28,8 @@ export default function WebhookSettingsPage() {
   const [testMsg, setTestMsg] = useState("");
 
   const settingsLoadTokenRef = useRef(0);
+  // Set once the operator types: the initial load must not overwrite the field.
+  const editedRef = useRef(false);
 
   useEffect(() => {
     const loadToken = ++settingsLoadTokenRef.current;
@@ -36,7 +38,7 @@ export default function WebhookSettingsPage() {
       .then(
         (data: { webhook_url: string | null }) => {
           if (loadToken !== settingsLoadTokenRef.current) return;
-          setWebhookUrl(data.webhook_url ?? "");
+          if (!editedRef.current) setWebhookUrl(data.webhook_url ?? "");
           setSavedWebhookUrl(data.webhook_url ?? null);
         }
       )
@@ -134,7 +136,10 @@ export default function WebhookSettingsPage() {
                 id="webhook-url"
                 type="url"
                 value={webhookUrl}
-                onChange={(e) => setWebhookUrl(e.target.value)}
+                onChange={(e) => {
+                  editedRef.current = true;
+                  setWebhookUrl(e.target.value);
+                }}
                 className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
                   urlValid === "valid"
                     ? "border-[#4ade80]/40"
