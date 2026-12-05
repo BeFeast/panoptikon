@@ -1568,7 +1568,16 @@ async fn reboot_job(
     if let Err(r) = check_identity(manager, cfg, node) {
         return ("refused", format!("not sent: {r}"));
     }
-    if let Err(e) = live_identity(manager, cfg, client, ip, node.is_primary, node.mac.as_deref()).await {
+    if let Err(e) = live_identity(
+        manager,
+        cfg,
+        client,
+        ip,
+        node.is_primary,
+        node.mac.as_deref(),
+    )
+    .await
+    {
         return ("refused", format!("not sent: {e}"));
     }
 
@@ -3118,7 +3127,10 @@ mod tests {
         assert_eq!(changes::expire_due(&state, due_after_window()).await, 1);
         let failed = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
         assert_eq!(failed.status, changes::STATUS_PENDING);
-        assert_eq!(failed.restore_state.as_deref(), Some(changes::RESTORE_FAILED));
+        assert_eq!(
+            failed.restore_state.as_deref(),
+            Some(changes::RESTORE_FAILED)
+        );
         assert_eq!(failed.restore_attempts, 1);
         assert!(failed.restore_error.is_some());
         assert!(failed.next_restore_at.is_some());
@@ -3169,9 +3181,16 @@ mod tests {
         assert_eq!(changes::expire_due(&state, due_after_window()).await, 1);
         let failed = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
         assert_eq!(failed.status, changes::STATUS_PENDING);
-        assert_eq!(failed.restore_state.as_deref(), Some(changes::RESTORE_FAILED));
+        assert_eq!(
+            failed.restore_state.as_deref(),
+            Some(changes::RESTORE_FAILED)
+        );
         assert!(
-            failed.restore_error.as_deref().unwrap_or("").contains("budget"),
+            failed
+                .restore_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("budget"),
             "{:?}",
             failed.restore_error
         );
@@ -3242,7 +3261,11 @@ mod tests {
             .expect("admitted on the last poll");
         let row = wait_finished(&m, id).await;
         assert_ne!(row.state, "ok");
-        assert!(row.note.as_deref().unwrap_or("").contains("identity"), "{:?}", row.note);
+        assert!(
+            row.note.as_deref().unwrap_or("").contains("identity"),
+            "{:?}",
+            row.note
+        );
         assert!(m.primary.set_wifi_calls().is_empty());
         assert!(changes::pending_change_db(&m.db).await.unwrap().is_none());
     }
@@ -3264,7 +3287,11 @@ mod tests {
             .expect("admitted on the last poll");
         let row = wait_finished(&m, id).await;
         assert_eq!(row.state, "refused", "{:?}", row.note);
-        assert!(row.note.as_deref().unwrap_or("").contains("identity"), "{:?}", row.note);
+        assert!(
+            row.note.as_deref().unwrap_or("").contains("identity"),
+            "{:?}",
+            row.note
+        );
         assert!(!row.reboot_sent);
         assert_eq!(m.primary.reboots(), 0);
     }
@@ -3321,9 +3348,19 @@ mod tests {
         ));
         // Even a dialog that already knows the new target: the poll's drift
         // was computed against the old one.
-        let new_target = MeshConfig::load(&m.db).await.desired.radio_for(&m.sat_b.addr);
+        let new_target = MeshConfig::load(&m.db)
+            .await
+            .desired
+            .radio_for(&m.sat_b.addr);
         assert!(matches!(
-            super::start_fix(&m.db, &m.manager, &m.sat_b.addr, snap.polled_at, &new_target).await,
+            super::start_fix(
+                &m.db,
+                &m.manager,
+                &m.sat_b.addr,
+                snap.polled_at,
+                &new_target
+            )
+            .await,
             Err(StartError::Refused(Refusal::DesiredChanged))
         ));
         assert!(m.sat_b.set_wifi_calls().is_empty());
@@ -3342,7 +3379,11 @@ mod tests {
             .expect("fix starts");
         let row = wait_finished(&m, id).await;
         assert_eq!(row.state, "failed", "{:?}", row.note);
-        assert!(row.note.as_deref().unwrap_or("").contains("band5_channel"), "{:?}", row.note);
+        assert!(
+            row.note.as_deref().unwrap_or("").contains("band5_channel"),
+            "{:?}",
+            row.note
+        );
         assert!(m.sat_b.set_wifi_calls().is_empty());
     }
 
@@ -3360,7 +3401,11 @@ mod tests {
         assert_eq!(done.status, changes::STATUS_ROLLED_BACK, "{}", done.result);
         let rollback = done.steps.iter().find(|s| s.key == "rollback").unwrap();
         assert!(
-            rollback.detail.as_deref().unwrap_or("").contains("nothing sent"),
+            rollback
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("nothing sent"),
             "{:?}",
             rollback.detail
         );

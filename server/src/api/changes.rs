@@ -600,12 +600,12 @@ pub async fn expire_due(state: &AppState, now: DateTime<Utc>) -> usize {
     .fetch_all(&state.db)
     .await
     {
-            Ok(v) => v,
-            Err(e) => {
-                error!("change watchdog: {e}");
-                return 0;
-            }
-        };
+        Ok(v) => v,
+        Err(e) => {
+            error!("change watchdog: {e}");
+            return 0;
+        }
+    };
     let mut n = 0;
     for (id, deadline, next_restore) in pending {
         let due = deadline
