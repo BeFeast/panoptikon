@@ -163,9 +163,11 @@ async fn live_identity(
                     "node identity check failed: {ip} answers with MAC {mac}, expected {neighbour}"
                 ))
             }
-            None => return Err(format!(
+            None => {
+                return Err(format!(
                 "node identity check failed: the MAC address of {ip} is not in the neighbour table"
-            )),
+            ))
+            }
         }
     }
     let live = match client.system_status().await {
@@ -3920,53 +3922,29 @@ mod tests {
         assert_eq!(m.sat_b.radio("wl0", "status").as_deref(), Some("0"));
     }
 
-    /// r5 #7: a write of the Fix that lands after the startup restore looked
-    /// at the node keeps the change open (restore_failed), not rolled back.
+    /// r5 #7: a write of the Fix that lands after the restore looked at the
+    /// node (e.g. one still in flight when the controller restarted) keeps
+    /// the change open as restore_failed instead of closing it.
     #[tokio::test]
     async fn mesh_restore_waits_for_a_late_write_before_closing() {
         let m = mesh(true).await;
-        m.sat_b.set_radio("wl0", "bandwidth", "80");
-        m.sat_b.set_radio("wl1", "status", "0");
-        poll(&m).await;
-        m.sat_b.hold_path("xqnetwork/set_wifi");
-        start_fix(&m.db, &m.manager, &m.sat_b.addr)
-            .await
-            .unwrap()
-            .expect("fix starts");
-        wait_held(&m.sat_b, 1).await;
-        m.sat_b.release(0); // 5 GHz lands
-        wait_held(&m.sat_b, 2).await; // 2.4 GHz on the wire (index 1)
-        let c = changes::pending_change_db(&m.db).await.unwrap().unwrap();
-
-        // Restart; the restore's radio reads are held one by one.
+        let state = app_state(&m);
+        let c = fixed_and_pending(&m).await;
+        // The restore's radio reads are held one by one.
         m.sat_b.hold_path("xqnetwork/wifi_detail_all");
-        let mut after = app_state(&m);
-        after.mesh_manager = restarted(m.macs.clone());
-        crate::mesh_manage::init(&m.db, &after.mesh_manager).await;
         let task = {
-            let after = after.clone();
-            tokio::spawn(
-                async move { changes::rollback_all_pending(&after, changes::BY_RESTART).await },
-            )
+            let state = state.clone();
+            tokio::spawn(async move { changes::expire_due(&state, due_after_window()).await })
         };
-        wait_held(&m.sat_b, 3).await; // first read (index 2)
-        m.sat_b.release(2);
-        wait_held(&m.sat_b, 4).await; // read-back after the 5 GHz restore (3)
-        m.sat_b.release(3);
-        wait_held(&m.sat_b, 5).await; // first stability read (4)
-                                      // The old 2.4 GHz write lands now.
+        wait_held(&m.sat_b, 1).await; // first read
+        m.sat_b.release(0);
+        wait_held(&m.sat_b, 2).await; // read-back after writing the snapshot
         m.sat_b.release(1);
-        for _ in 0..100 {
-            if m.sat_b.radio("wl1", "status").as_deref() == Some("1") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        m.sat_b.release(4);
-        // Let the zombie job and the rest finish.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_held(&m.sat_b, 3).await; // first stability read
+        // The Fix's 160 MHz write lands late.
+        m.sat_b.set_radio("wl0", "bandwidth", "160");
         m.sat_b.release_all();
-        task.await.unwrap();
+        assert_eq!(task.await.unwrap(), 1);
         let open = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
         assert_eq!(open.status, changes::STATUS_PENDING, "{}", open.result);
         assert_eq!(open.restore_state.as_deref(), Some(changes::RESTORE_FAILED));
@@ -3978,6 +3956,12 @@ mod tests {
             "{:?}",
             open.restore_error
         );
+        // Without the late write, the same restore needs two stable reads:
+        // the retry then closes it.
+        let later = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(changes::expire_due(&state, later).await, 1);
+        let done = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(done.status, changes::STATUS_ROLLED_BACK, "{}", done.result);
     }
 
     /// r5 #8: the login method that worked is kept across a restart: a
