@@ -1,5 +1,6 @@
 //! Human-readable diff of two desired states. Lists are matched by identity
-//! (MAC, FQDN, port, ...) rather than position, so a reorder is not a change.
+//! (MAC, FQDN, port, ...) rather than position, so a reorder is not a change;
+//! outbound mappings, whose order matters, are compared by position.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +17,9 @@ fn identity(list: &str, v: &Value) -> Option<String> {
         "reservations" => Some(s("mac")),
         "host_overrides" | "aliases" => Some(fq(s("host"), s("domain"))),
         "port_forwards" => Some(format!("{} {}", s("protocol"), s("external_port"))),
-        "outbound_mappings" => Some(format!("{} {}", s("source"), s("protocol"))),
+        // Outbound mappings are evaluated in order (first match wins) and
+        // may repeat: they are compared by position.
+        "outbound_mappings" => None,
         "ddns" => Some(fq(s("host"), s("domain"))),
         "local_zones" => Some(s("name")),
         _ => None,
@@ -93,4 +96,47 @@ pub fn diff(a: &DesiredState, b: &DesiredState) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{OutboundMapping, Protocol};
+
+    fn golden() -> DesiredState {
+        serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+    }
+
+    /// Re-review #4 of #961: removing one of two identical outbound
+    /// mappings, or reordering them, is a change (first match wins).
+    #[test]
+    fn outbound_mappings_are_compared_by_position() {
+        let a = OutboundMapping {
+            source: "10.99.0.44/32".into(),
+            protocol: Some(Protocol::Udp),
+            source_port: Some(51820),
+            static_port: true,
+            description: Some("dup".into()),
+        };
+        let b = OutboundMapping {
+            source: "10.99.0.32/27".into(),
+            protocol: None,
+            source_port: None,
+            static_port: false,
+            description: Some("broad".into()),
+        };
+        let mut before = golden();
+        before
+            .nat
+            .outbound_mappings
+            .extend([a.clone(), b.clone(), a.clone()]);
+        let mut removed = before.clone();
+        removed.nat.outbound_mappings.pop();
+        assert!(!diff(&before, &removed).is_empty());
+        let mut reordered = before.clone();
+        let n = reordered.nat.outbound_mappings.len();
+        reordered.nat.outbound_mappings.swap(n - 3, n - 2);
+        assert!(!diff(&before, &reordered).is_empty());
+        assert!(diff(&before, &before.clone()).is_empty());
+    }
 }
