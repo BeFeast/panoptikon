@@ -107,13 +107,31 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Report runner memory
+        id: runner-memory
         run: |
+          set -euo pipefail
           free -m
           for metric in memory.max memory.current; do
             if [[ -r "/sys/fs/cgroup/$metric" ]]; then
               printf 'cgroup %s (bytes): %s\n' "$metric" "$(cat "/sys/fs/cgroup/$metric")"
             fi
           done
+          mem_max=""
+          if [[ -r /sys/fs/cgroup/memory.max ]]; then
+            mem_max="$(tr -d '[:space:]' < /sys/fs/cgroup/memory.max)"
+          fi
+          # 8 GiB in bytes (8 * 1024^3). Runners with cgroup memory.max < 8 GiB
+          # (e.g. 5 GiB) SIGKILL rustc while compiling panoptikon_server tests
+          # with --jobs 2 and debuginfo (#1000).
+          if [[ "$mem_max" =~ ^[0-9]+$ ]] && (( mem_max < 8589934592 )); then
+            echo "low_memory=true" >> "$GITHUB_OUTPUT"
+            echo "test_jobs=1" >> "$GITHUB_OUTPUT"
+            echo "Runner cgroup memory.max (${mem_max} bytes) < 8 GiB: using --jobs 1 and debuginfo=0 for test builds"
+          else
+            echo "low_memory=false" >> "$GITHUB_OUTPUT"
+            echo "test_jobs=2" >> "$GITHUB_OUTPUT"
+            echo "Runner cgroup memory.max (${mem_max:-unknown}) >= 8 GiB or unbounded: using --jobs 2 and default test debuginfo"
+          fi
 
       - name: Check out repository
         uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -326,11 +344,31 @@ jobs:
       # Canonical test split: the Caddy suite mutates shared Caddy state and
       # must run separately and sequentially.
       - name: Test (unit + other integration)
-        # Limit concurrent rustc processes while compiling the server lib test (#993).
-        run: cargo test --jobs 2 --lib --bins --test integration
+        # Limit concurrent rustc processes while compiling the server lib test
+        # (#993); on runners with cgroup memory.max < 8 GiB, drop to --jobs 1
+        # and disable dev/test debuginfo to avoid rustc OOM (#1000).
+        env:
+          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
+          TEST_JOBS: ${{ steps.runner-memory.outputs.test_jobs }}
+        run: |
+          set -euo pipefail
+          if [[ "$LOW_MEMORY" == "true" ]]; then
+            export CARGO_PROFILE_DEV_DEBUG=0
+            export CARGO_PROFILE_TEST_DEBUG=0
+          fi
+          cargo test --jobs "$TEST_JOBS" --lib --bins --test integration
 
       - name: Test (Caddy integration, sequential — shared Caddy state)
-        run: cargo test --test caddy_integration -- --test-threads=1
+        env:
+          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
+        run: |
+          set -euo pipefail
+          if [[ "$LOW_MEMORY" == "true" ]]; then
+            export CARGO_BUILD_JOBS=1
+            export CARGO_PROFILE_DEV_DEBUG=0
+            export CARGO_PROFILE_TEST_DEBUG=0
+          fi
+          cargo test --test caddy_integration -- --test-threads=1
 
       - name: Show Caddy log on failure
         if: failure()
@@ -340,11 +378,27 @@ jobs:
       # Golden, semantic and CLI tests. The unit tests already ran above with
       # --lib --bins; this adds gateway/tests/gateway.rs.
       - name: Test gateway renderer (panoptikon-gw)
-        run: cargo test -p panoptikon-gw
-
-      - name: Package isolated fixtures for Gateway Playwright tests
+        env:
+          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
         run: |
           set -euo pipefail
+          if [[ "$LOW_MEMORY" == "true" ]]; then
+            export CARGO_BUILD_JOBS=1
+            export CARGO_PROFILE_DEV_DEBUG=0
+            export CARGO_PROFILE_TEST_DEBUG=0
+          fi
+          cargo test -p panoptikon-gw
+
+      - name: Package isolated fixtures for Gateway Playwright tests
+        env:
+          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
+        run: |
+          set -euo pipefail
+          if [[ "$LOW_MEMORY" == "true" ]]; then
+            export CARGO_BUILD_JOBS=1
+            export CARGO_PROFILE_DEV_DEBUG=0
+            export CARGO_PROFILE_TEST_DEBUG=0
+          fi
           fixture=$(cargo test -p panoptikon-gw --test api --no-run --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "api" and .executable) | .executable')
           install -D "$fixture" gateway-e2e/gateway-api-test
