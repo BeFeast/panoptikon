@@ -1,7 +1,7 @@
 import { test, expect, login } from "../../e2e/fixtures";
 import { applyFromDialog, changeBanner, confirmFromBanner, waitForNoPendingChange, searchHosts } from "../../e2e/changes";
 import type { APIRequestContext, Page } from "@playwright/test";
-import type { Change, PendingResponse } from "../../src/lib/changes";
+import type { Change } from "../../src/lib/changes";
 
 /**
  * Ingress change workflow on the Hosts list: plan → Apply dialog → global
@@ -143,19 +143,7 @@ test.describe("Ingress change workflow", () => {
     const probe = await context.newPage();
     expect(await hostEnabled(probe, host.id)).toBe(true);
 
-    // Keep the global banner on this host while other Playwright workers
-    // start and resolve their own changes. This host's state stays server-backed.
-    await probe.route("**/api/v1/changes/pending", async (route) => {
-      const response = await route.fetch();
-      if (response.ok()) {
-        const pending = await response.json() as PendingResponse;
-        if (pending.change && !pending.change.host_ids.includes(host.id)) {
-          await route.fulfill({ response, json: { ...pending, change: null } });
-          return;
-        }
-      }
-      await route.fulfill({ response });
-    });
+    // A tab that stays open sees the rollback in the banner.
     await openFiltered(probe, tag);
     await waitForNoPendingChange(probe);
     await selectAndDisable(probe, [host.domain]);
