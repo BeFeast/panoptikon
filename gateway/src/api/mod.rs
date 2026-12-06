@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tokio::time::{timeout_at, Instant};
 
 use crate::changes::{self, ChangeRequest, Reply};
 use crate::model::DesiredState;
@@ -217,6 +218,7 @@ pub struct AppState {
     helper: Priv,
     read_slots: Arc<Semaphore>,
     submit_slots: Arc<Semaphore>,
+    audit_slots: Arc<Semaphore>,
     decision_slots: Arc<Semaphore>,
     sync_slots: Arc<Semaphore>,
     pub allowed_cns: BTreeSet<String>,
@@ -227,10 +229,11 @@ impl AppState {
         Arc::new(AppState {
             root,
             helper,
-            // Reserve one slot each for submissions/audit, decisions, and
+            // Reserve one slot each for submissions, audit, decisions, and
             // reconciliation. Leave one spare for systemd to reap helpers.
-            read_slots: Arc::new(Semaphore::new(privileged::MAX_CONNECTIONS - 4)),
+            read_slots: Arc::new(Semaphore::new(privileged::MAX_CONNECTIONS - 5)),
             submit_slots: Arc::new(Semaphore::new(1)),
+            audit_slots: Arc::new(Semaphore::new(1)),
             decision_slots: Arc::new(Semaphore::new(1)),
             sync_slots: Arc::new(Semaphore::new(1)),
             allowed_cns,
@@ -238,14 +241,20 @@ impl AppState {
     }
 
     async fn call_helper(&self, req: Request) -> Result<Value, StoreError> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(180);
+        let timeout = || StoreError::new(504, "timeout", "privileged helper timed out");
         let (slots, shed_load) = match &req {
             Request::Observe
             | Request::Ruleset
             | Request::Logs { .. }
-            | Request::Conntrack { .. }
-            | Request::ExportPage { .. } => (&self.read_slots, true),
+            | Request::Conntrack { .. } => (&self.read_slots, true),
+            // GET /exports is sheddable even though preparing the export
+            // page acquires the store writer lock to reconcile the queue.
+            Request::ExportPage { .. } => (&self.read_slots, true),
             Request::DryRun { .. } => (&self.read_slots, false),
-            Request::SubmitChange { .. } | Request::Audit { .. } => (&self.submit_slots, false),
+            Request::SubmitChange { .. } => (&self.submit_slots, false),
+            Request::Audit { .. } => (&self.audit_slots, false),
             Request::DecideChange { .. } => (&self.decision_slots, false),
             Request::Sync => (&self.sync_slots, false),
         };
@@ -258,11 +267,17 @@ impl AppState {
                 )
             })?
         } else {
-            slots
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("helper admission semaphore is never closed")
+            let acquire = slots.clone().acquire_owned();
+            // Apply and restore keep the same contention response as the
+            // protocol lock. Once admitted, they have the remaining time.
+            let permit = if matches!(&req, Request::SubmitChange { .. }) {
+                timeout_at(start + changes::LOCK_WAIT, acquire)
+                    .await
+                    .map_err(|_| changes::change_in_progress())?
+            } else {
+                timeout_at(deadline, acquire).await.map_err(|_| timeout())?
+            };
+            permit.expect("helper admission semaphore is never closed")
         };
         let helper = self.helper.clone();
         // Wait for admission with the HTTP request. Once admitted, keep the
@@ -272,9 +287,9 @@ impl AppState {
             let _permit = permit;
             helper.call(req).await
         });
-        tokio::time::timeout(Duration::from_secs(180), work)
+        timeout_at(deadline, work)
             .await
-            .map_err(|_| StoreError::new(504, "timeout", "privileged helper timed out"))?
+            .map_err(|_| timeout())?
             .map_err(|e| StoreError::internal(e.into()))?
     }
 

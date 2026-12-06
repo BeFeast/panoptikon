@@ -900,6 +900,9 @@ components:
       headers:
         X-Request-ID: { $ref: '#/components/headers/RequestId' }
         X-Panoptikon-Pending: { $ref: '#/components/headers/Pending' }
+        Retry-After:
+          description: Seconds to wait before retrying a read rejected with helper_busy.
+          schema: { type: integer, minimum: 1 }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -936,7 +939,7 @@ components:
         method_not_allowed 405, conflicts 409, etag_mismatch 412,
         json_required 415, invalid_state or protected_field 422, required
         preconditions 428, internal 500, upstream or apply failures 502,
-        unavailable 503, and timeout 504. The HTTP status is authoritative.
+        unavailable or helper_busy 503, and timeout 504. The HTTP status is authoritative.
         Clients must handle unknown codes generically.
       x-known-codes:
         - bad_request
@@ -966,6 +969,7 @@ components:
         - idempotency_key_required
         - internal
         - helper_failed
+        - helper_busy
         - apply_failed
         - rollback_failed
         - command_failed

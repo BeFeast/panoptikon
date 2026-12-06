@@ -776,16 +776,16 @@ async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
     let client = client(&pki.server, Some(&pki.client));
     let url = format!("{}/firewall/ruleset", server.base);
 
-    // Hold all four read connections open while others try to enter.
+    // Hold all three read connections open while others try to enter.
     let mut reads = tokio::task::JoinSet::new();
-    for _ in 0..4 {
+    for _ in 0..3 {
         let request = client.get(&url).timeout(Duration::from_secs(170));
         reads.spawn(async move { json_of(request.send().await.unwrap()).await });
     }
     let limit = Duration::from_secs(5);
     let held = tokio::time::timeout(limit, async {
         let mut held = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..3 {
             let (mut conn, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             conn.read_to_end(&mut request).await.unwrap();
@@ -902,6 +902,97 @@ async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
         assert_eq!(result.unwrap().0, 200);
     }
     helper.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_submit_bounds_conflicts_and_leaves_room_for_refusal_audit() {
+    use panoptikon_gw::privileged::{self, Request};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    let mut state = bootstrap(&root);
+    let socket = tmp.path().join("helper.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (server, _) = start_with_helper(&root, &pki.server, Priv::Socket(socket)).await;
+    let client = client(&pki.server, Some(&pki.client));
+    let url = format!("{}/changes", server.base);
+    let store = Store::new(&root);
+    let (generation, confirmed) = store.current().unwrap().unwrap();
+    let etag = store::etag(generation, &confirmed);
+    state.dns.host_overrides[0].description = Some("admission test".into());
+    let body = json!({"operation": "apply_desired_state", "state": state});
+    let submit = |key: &str| {
+        client
+            .post(&url)
+            .header("Idempotency-Key", key)
+            .header("If-Match", &etag)
+            .json(&body)
+    };
+
+    let first = tokio::spawn({
+        let request = submit("held-first-submit");
+        async move { json_of(request.send().await.unwrap()).await }
+    });
+    let (mut held_submit, request) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut body = Vec::new();
+        conn.read_to_end(&mut body).await.unwrap();
+        (conn, serde_json::from_slice::<Request>(&body).unwrap())
+    })
+    .await
+    .expect("first submit should reach the helper");
+    assert!(matches!(&request, Request::SubmitChange { .. }));
+
+    let audit = tokio::spawn({
+        let root = root.clone();
+        async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut body = Vec::new();
+                conn.read_to_end(&mut body).await.unwrap();
+                let request = serde_json::from_slice(&body).unwrap();
+                assert!(matches!(&request, Request::Audit { .. }));
+                let reply = privileged::handle(&root, request);
+                conn.write_all(&serde_json::to_vec(&reply).unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let (status, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = client.post(&url).body("{").send().await.unwrap();
+        json_of(response).await
+    })
+    .await
+    .expect("the invalid write should be refused while the submit is stalled");
+    assert_eq!(status, 400, "{error}");
+    assert!(store.audit_tail(10).iter().any(|record| {
+        record.by == CN && record.op == "POST /api/v1/changes" && record.result == "bad_request"
+    }));
+
+    let (status, error) = tokio::time::timeout(Duration::from_secs(13), async {
+        json_of(submit("overlapping-submit").send().await.unwrap()).await
+    })
+    .await
+    .expect("the concurrent submit should be refused within the protocol lock wait");
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["code"], "change_in_progress");
+    assert_eq!(error["retryable"], true);
+    assert!(!first.is_finished());
+
+    let reply = tokio::task::spawn_blocking(move || privileged::handle(&root, request))
+        .await
+        .unwrap();
+    held_submit
+        .write_all(&serde_json::to_vec(&reply).unwrap())
+        .await
+        .unwrap();
+    drop(held_submit);
+    let (status, change) = first.await.unwrap();
+    assert_eq!(status, 202, "{change}");
+    audit.abort();
 }
 
 fn pin_refusal_records(root: &Path) -> Vec<Value> {
