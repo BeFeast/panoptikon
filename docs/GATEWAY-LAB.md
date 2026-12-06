@@ -138,18 +138,23 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 
 ## Failure and recovery matrix
 
-- **Current (slice 1, Gateway v0):** `lab/lab scenario NAME|all` exercises the
+- **Current (slices 1–2, Gateway v0):** `lab/lab scenario NAME|all` exercises the
   shipped Gateway v0 (`panoptikon-gw`) management API through the lab Controller
   over mTLS (using a persistent scratch root `/var/lib/panoptikon-lab-api`
-  seeded with a TEST-NET desired state) and toggles the Gateway VM's isolated
-  WAN NIC (`net0` on `vmbr20`). Every run starts from `baseline`, verifies real
-  fault and recovery probes, emits JSON, and restores `baseline` on exit.
+  seeded with a TEST-NET desired state), toggles the Gateway VM's isolated WAN
+  NIC (`net0` on `vmbr20`), verifies Gateway v0's explicitly-disabled IPv6
+  posture, and collects a cross-Gateway performance baseline. Every run starts
+  from `baseline`, verifies real fault and recovery probes, emits JSON, and
+  restores `baseline` on exit.
+- **Planned:** IPv6 forwarding/RA/DHCPv6, static routes, VLANs, API-driven
+  interface/link changes, and WireGuard are not shipped in Gateway v0 and are
+  tracked as **planned** rows below.
 - **Blocked:** live-root (`--root /`) daemon apply with
   `panoptikon-gw-boot.service`, systemd watcher/backstop timers, separate
-  `panoptikon-gw-priv.socket` helper crashes, native forwarding,
-  `panoptikon-routerd`, and production commit-confirm claims remain **blocked**
-  until live-root lab coverage and the architecture's packet-path and recovery
-  gates pass.
+  `panoptikon-gw-priv.socket` helper crashes, live-root management lockout and
+  out-of-band recovery, native forwarding, `panoptikon-routerd`, and production
+  commit-confirm claims remain **blocked** until live-root lab coverage and the
+  architecture's packet-path and recovery gates pass.
 
 | Scenario | Command | Fault and probes | Status |
 | --- | --- | --- | --- |
@@ -158,8 +163,15 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 | Hard power-off while pending | `lab/lab scenario poweroff_while_pending` | Submit `apply_desired_state` (180 s window), verify kernel `boot_id` recorded in `state.json`, execute `qm stop` + `qm start`, verify new `boot_id`; assert change reverts and `verify` passes. | **pass** (#1002, fixed in #1004: the first read after a boot_id change reconciles the pending change) |
 | Gateway API crash while pending | `lab/lab scenario api_crash_while_pending` | Submit `apply_desired_state` (16 s window), `kill -9` `panoptikon-lab-api.service` PID; assert systemd restarts with a new PID, pending state survives crash, and automatic rollback to previous gen completes after deadline with packet-path pass. | **pass** (in-process scratch helper; separate `panoptikon-gw-priv.socket` helper crash is **blocked** on live-root mode) |
 | WAN loss, recovery, and link flap | `lab/lab scenario wan_loss_and_flap` | Set `link_down=1` on Gateway `net0` (`vmbr20`) only; assert WAN carrier 0 and WAN HTTP fails while LAN DNS, LAN HTTP, `client2` DHCP renewal, and Controller mTLS stay healthy; restore link, run 2 down/up flap cycles, assert full packet-path resumes. | **pass** |
+| Invalid policy rejection | `lab/lab scenario invalid_policy` | Submit three invalid desired states (DHCP range outside `192.0.2.0/24`, overlapping DHCP reservation IP, malformed port forward `external_port=0` with off-LAN target); assert `dry-run` returns `valid=false` with matching errors, `POST /changes` is refused (HTTP 409 `plan_changed`), generation/ETag/disk symlink and packet-path stay unchanged. | **pass** |
+| Management lockout attempt (API protected fields) | `lab/lab scenario management_lockout_attempt` | Submit desired states changing `management.api` (port/Controller IP/CN), `lan.address`, and `host.interfaces.lan_nic`; assert `dry-run` flags `protected_fields`, `POST /changes` is refused (HTTP 409), Controller mTLS and management API survive every attempt, generation/ETag/disk and packet-path stay unchanged. | **pass** (API protected-field guard; live-root firewall lockout & out-of-band recovery remain **blocked**) |
+| IPv6 disabled-by-design policy | `lab/lab scenario ipv6_disabled_policy` | Verify rendered `90-panoptikon-gw.conf` (`disable_ipv6=1`, `forwarding=0`, `accept_ra=0`), `nftables.conf` (`meta nfproto ipv6 drop`), and `ppp/peers/wan` (`noipv6`); verify live Gateway `forwarding=0`, no global IPv6 or default route on LAN clients, and RFC 3849 wire probe from fault CT shows `Ip6InReceives` +3 with `Ip6OutForwDatagrams` +0 (100% loss). | **pass** (Gateway v0 shipped policy; IPv6 forwarding/RA/DHCPv6 is **planned**) |
+| Performance baseline | `lab/lab scenario performance_baseline` | Install `iperf3` from Debian packages in lab CTs (`client`, `server`) only; run TCP (8 s) and UDP (50 Mbps, 5 s) `client -> gateway (198.51.100.2:5201 DNAT+SNAT) -> server` with concurrent cross-Gateway ICMP ping (`client -> 198.51.100.1`), Gateway `/proc/stat` CPU, and NIC/nftables drop counters; prove Gateway `perf_fwd` counter matches forwarded bytes. | **baseline** (no pass/fail threshold yet; recorded: TCP ~16.2 Gbps, 2 retransmits, UDP 0.02 ms jitter / 0% loss, ICMP avg 0.70 ms idle -> 1.23 ms under load, Gateway CPU 11.9%, 0 NIC/nft drops) |
+| IPv6 forwarding, RA, and DHCPv6 | — | Dual-stack forwarding, Router Advertisements, and DHCPv6 delegation. | **planned** (Gateway v0 explicitly disables IPv6 in sysctl, nftables, and pppd) |
+| Static routes, VLANs, and API interface/link changes | — | Static route CRUD, 802.1Q VLAN subinterfaces, and remote interface/link state changes. | **planned** (not in Gateway v0 `DesiredState`/OpenAPI; VLAN NICs are rejected by validation and `host`/`lan`/`wan.*_nic` are CLI-only protected fields) |
+| WireGuard | — | WireGuard interface, peers, and forwarding rules managed by Gateway. | **planned** (not modeled or rendered by Gateway v0 `panoptikon-gw`) |
 | Live-root boot recovery (`panoptikon-gw-boot.service`) & separate privileged helper crash | — | Early-boot rollback before gated daemons start and `kill -9` on `panoptikon-gw-priv.socket` helper under `--root /`. | **blocked** (static-WAN lab fixture runs scratch mode; requires live-root lab profile) |
-| Core / `panoptikon-routerd` crashes, management lockout, out-of-band recovery | — | Split-process crash, invalid policy, and production commit-confirm gates. | **blocked** (planned architecture; see [GATEWAY-ARCHITECTURE.md](GATEWAY-ARCHITECTURE.md#blocking-safety-invariants)) |
+| Core / `panoptikon-routerd` crashes, live-root management lockout, out-of-band recovery | — | Split-process crash, live-root firewall lockout, and production commit-confirm gates. | **blocked** (planned architecture; see [GATEWAY-ARCHITECTURE.md](GATEWAY-ARCHITECTURE.md#blocking-safety-invariants)) |
 
 ## Planned coverage
 
