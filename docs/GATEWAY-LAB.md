@@ -70,7 +70,8 @@ The VMs need Bash, iproute2 and systemd. The Gateway needs nftables, dnsmasq,
 OpenSSL and the Gateway CLI with `serve` support. The clients need `dhclient`,
 `curl`, and `getent`; the fault CT needs IPv4/IPv6 `ping`. The ISP and Proxmox
 host need `curl` for probes. The host also needs Python 3.11 or newer, iproute2,
-nftables, and ifupdown2 with its hook scripts enabled. Resolve any pending
+nftables 1.0.7 or newer (for `destroy table`; Proxmox VE 9 ships it), and
+ifupdown2 with its hook scripts enabled. Resolve any pending
 Proxmox network configuration before running the lab commands. Cache a Debian container template
 on the host before provisioning. The script uses it to create the server and
 fault guests without package downloads. Build the compatible Gateway CLI

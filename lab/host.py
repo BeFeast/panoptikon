@@ -713,7 +713,7 @@ NoNewPrivileges=yes
         command = ("nft", "-j", "list", "counter", "bridge", HOST_TABLE, "host_ipv4")
         before = self.read_counter(run(*command))
         self.guest("fault", f"""
-            ip -4 neigh add {target} lladdr {mac} nud permanent dev eth0
+            ip -4 neigh replace {target} lladdr {mac} nud permanent dev eth0
             trap 'ip -4 neigh del {target} dev eth0' EXIT
             rc=0
             ping -4 -n -c 1 -W 2 {target} >/dev/null 2>&1 || rc=$?
