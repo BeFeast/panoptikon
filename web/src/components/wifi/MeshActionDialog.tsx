@@ -16,6 +16,7 @@ export type MeshActionKind = "fix" | "reboot";
 /** Why the action cannot start now, or null. Budget first: it is the hard limit. */
 export function actionBlock(kind: MeshActionKind, node: MeshManagedNode, state: MeshManageState): string | null {
   if (writesOff(state)) return WRITES_DISABLED_NOTE;
+  if (!node.auth_mac) return "The node has no authenticated MAC in the latest observation.";
   const need = kind === "fix" ? state.fix_logins_needed ?? 2 : state.reboot_logins_needed ?? 6;
   const budget = budgetCheck(node, need);
   if (!budget.enough) return `Login budget too low: needs ${need}, ${budget.left} left today.`;
@@ -59,11 +60,11 @@ export function MeshActionDialog({
   const [sending, setSending] = useState(false);
   // The node (MAC), the plan and the poll the confirmation is for. A refresh
   // that shows another device or another plan resets the confirmation.
-  const pin = useRef<{ mac: string | null; plan: string; polledAt: string | null } | null>(null);
+  const pin = useRef<{ authMac: string | null; plan: string; polledAt: string | null } | null>(null);
   const [nodeChanged, setNodeChanged] = useState(false);
   const change = useOptionalChange();
 
-  const seenMac = node?.mac ?? null;
+  const seenMac = node?.auth_mac ?? null;
   const seenPlan = kind === "fix" ? JSON.stringify(node?.fix_plan ?? []) : "";
   const seenPoll = state?.polled_at ?? null;
   useEffect(() => {
@@ -73,9 +74,9 @@ export function MeshActionDialog({
       setNodeChanged(false);
       return;
     }
-    const seen = { mac: seenMac, plan: seenPlan, polledAt: seenPoll };
+    const seen = { authMac: seenMac, plan: seenPlan, polledAt: seenPoll };
     const prev = pin.current;
-    if (prev && (prev.mac !== seen.mac || prev.plan !== seen.plan)) {
+    if (prev && (prev.authMac !== seen.authMac || prev.plan !== seen.plan)) {
       // Another device or another plan: the confirmation does not carry over.
       setTyped("");
       setNodeChanged(true);
@@ -107,14 +108,17 @@ export function MeshActionDialog({
   const run = async () => {
     const shown = pin.current;
     const polledAt = shown?.polledAt;
-    if (!matches || blocked || !polledAt || !shown) return;
+    if (
+      sending || !matches || blocked || !polledAt || !shown?.authMac
+      || shown.authMac !== seenMac || shown.plan !== seenPlan || polledAt !== seenPoll
+    ) return;
     setSending(true);
     setError(null);
     try {
       const res =
         kind === "fix"
-          ? await fixMeshDrift(node.ip, polledAt, node.target, node.fix_plan ?? [], shown.mac)
-          : await rebootMeshNode(node.ip, polledAt, shown.mac);
+          ? await fixMeshDrift(node.ip, polledAt, node.target, node.fix_plan ?? [], shown.authMac)
+          : await rebootMeshNode(node.ip, polledAt, shown.authMac);
       toast.success(res.message);
       onStarted?.(res.message);
       close(false);

@@ -1,7 +1,7 @@
 "use client";
 
 import { ChangeFieldsTable } from "@/components/changes";
-import { fixPlanRows } from "@/components/wifi/mesh";
+import { confirmWord, fixPlanRows } from "@/components/wifi/mesh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
@@ -191,7 +191,8 @@ export default function MeshHealthPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
-  const [fixNode, setFixNode] = useState<string | null>(null);
+  const [fixNode, setFixNode] = useState<MeshManagedNode | null>(null);
+  const [fixTyped, setFixTyped] = useState("");
   const [pendingReboot, setPendingReboot] = useState<MeshManagedNode | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmationPoll, setConfirmationPoll] = useState<string | null>(null);
@@ -236,6 +237,17 @@ export default function MeshHealthPage() {
   const actionRunning = data?.running_action != null;
   const manageEnabled = data?.config.manage_enabled ?? false;
   const confirmationCurrent = confirmationPoll !== null && confirmationPoll === data?.polled_at;
+  const fixWord = fixNode ? confirmWord(fixNode, {}) : "";
+  const fixCurrent = confirmationCurrent && !!fixNode?.auth_mac
+    && data?.nodes.find((node) => node.ip === fixNode.ip)?.auth_mac === fixNode.auth_mac;
+  const fixConfirmed = fixCurrent && fixTyped.trim().toLowerCase() === fixWord.toLowerCase();
+  const rebootCurrent = confirmationCurrent && !!pendingReboot?.auth_mac
+    && data?.nodes.find((node) => node.ip === pendingReboot.ip)?.auth_mac === pendingReboot.auth_mac;
+
+  function selectFixNode(node: MeshManagedNode | null) {
+    setFixNode(node);
+    setFixTyped("");
+  }
 
   const latencyStats = useMemo(() => {
     const out: Record<string, { series: number[]; max: number | null; med: number | null; fails: number }> = {};
@@ -254,14 +266,12 @@ export default function MeshHealthPage() {
   async function handleFix() {
     // The target and every field shown for this node; the server writes
     // exactly these or refuses.
-    const shown = data?.nodes.find((n) => n.ip === fixNode);
-    const target = shown?.target;
-    const writes = shown?.fix_plan ?? [];
-    if (!fixNode || !target || writes.length === 0 || !confirmationCurrent || !confirmationPoll) return;
+    const writes = fixNode?.fix_plan ?? [];
+    if (!fixNode?.target || !fixNode.auth_mac || writes.length === 0 || !fixConfirmed || !confirmationPoll) return;
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fixMeshDrift(fixNode, confirmationPoll, target, writes, shown?.mac ?? null);
+      const res = await fixMeshDrift(fixNode.ip, confirmationPoll, fixNode.target, writes, fixNode.auth_mac);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {
@@ -274,11 +284,11 @@ export default function MeshHealthPage() {
   async function handleReboot() {
     const node = pendingReboot;
     setPendingReboot(null);
-    if (!node || !confirmationCurrent || !confirmationPoll) return;
+    if (!node?.auth_mac || !rebootCurrent || !confirmationPoll) return;
     setBusy(true);
     setNotice(null);
     try {
-      const res = await rebootMeshNode(node.ip, confirmationPoll, node.mac);
+      const res = await rebootMeshNode(node.ip, confirmationPoll, node.auth_mac);
       setNotice({ kind: "ok", text: res.message });
       await load(false);
     } catch (err) {
@@ -476,7 +486,7 @@ export default function MeshHealthPage() {
               title={fixDisabledReason ?? "Reapply radio settings to one node"}
               onClick={() => {
                 setConfirmationPoll(data.polled_at);
-                setFixNode(fixableNodes[0]?.ip ?? null);
+                selectFixNode(fixableNodes[0] ?? null);
               }}
             >
               <Wrench className="mr-1.5 h-3.5 w-3.5" />
@@ -899,7 +909,7 @@ export default function MeshHealthPage() {
         )}
       </div>
 
-      <AlertDialog open={fixNode !== null} onOpenChange={(open) => !open && setFixNode(null)}>
+      <AlertDialog open={fixNode !== null} onOpenChange={(open) => !open && selectFixNode(null)}>
         <AlertDialogContent className="bg-mesh-surface-1/95 border-mesh-border-strong">
           <AlertDialogHeader>
             <AlertDialogTitle className="t-h2">Reapply radio settings?</AlertDialogTitle>
@@ -911,7 +921,11 @@ export default function MeshHealthPage() {
           </AlertDialogHeader>
           <div className="space-y-2">
             <Label htmlFor="fix-node">Node</Label>
-            <Select value={fixNode ?? undefined} onValueChange={setFixNode}>
+            <Select
+              value={fixNode?.ip}
+              onValueChange={(ip) => selectFixNode(fixableNodes.find((node) => node.ip === ip) ?? null)}
+              disabled={!confirmationCurrent}
+            >
               <SelectTrigger id="fix-node" className="w-full">
                 <SelectValue placeholder="Select a node" />
               </SelectTrigger>
@@ -924,23 +938,34 @@ export default function MeshHealthPage() {
               </SelectContent>
             </Select>
           </div>
-          {(() => {
-            const selected = fixableNodes.find((node) => node.ip === fixNode);
-            if (!selected) return null;
-            return (
-              <div className="space-y-1" data-testid="fix-plan">
-                <p className="t-small">Every field the Fix writes, unchanged ones included:</p>
-                <ChangeFieldsTable fields={fixPlanRows(selected, selected.name ?? selected.ip)} />
-              </div>
-            );
-          })()}
+          {fixNode && (
+            <div className="space-y-1" data-testid="fix-plan">
+              <p className="t-small">Every field the Fix writes, unchanged ones included:</p>
+              <ChangeFieldsTable fields={fixPlanRows(fixNode, nodeLabel(fixNode))} />
+            </div>
+          )}
+          {fixNode?.auth_mac ? (
+            <div className="space-y-2">
+              <Label htmlFor="fix-confirm">Type <b className="font-mono">{fixWord}</b> to confirm</Label>
+              <Input
+                id="fix-confirm"
+                data-testid="mesh-health-fix-confirm"
+                autoComplete="off"
+                value={fixTyped}
+                disabled={!fixCurrent || busy}
+                onChange={(event) => setFixTyped(event.target.value)}
+              />
+            </div>
+          ) : (
+            <p role="alert" className="t-small">The node has no authenticated MAC in the latest observation.</p>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel className="btn">Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="btn"
               disabled={
-                !confirmationCurrent || busy || actionRunning || !data.fix.allowed
-                || !fixableNodes.some((node) => node.ip === fixNode && (node.fix_plan ?? []).length > 0)
+                !fixConfirmed || busy || actionRunning || !data.fix.allowed
+                || (fixNode?.fix_plan ?? []).length === 0
               }
               onClick={handleFix}
             >
@@ -959,7 +984,7 @@ export default function MeshHealthPage() {
           <AlertDialogHeader>
             <AlertDialogTitle className="t-h2">Reboot {pendingReboot ? nodeLabel(pendingReboot) : ""}?</AlertDialogTitle>
             <AlertDialogDescription className="t-small">
-              {confirmationCurrent
+              {rebootCurrent
                 ? "Clients on this node lose Wi-Fi while it restarts. The node cannot be rebooted again for 12 hours."
                 : "Mesh health refreshed. Close this dialog and select the node again."}
             </AlertDialogDescription>
@@ -969,7 +994,7 @@ export default function MeshHealthPage() {
             <AlertDialogAction
               onClick={handleReboot}
               disabled={
-                !confirmationCurrent || busy || actionRunning
+                !rebootCurrent || busy || actionRunning
                 || !data.nodes.some((node) => node.ip === pendingReboot?.ip && node.reboot.allowed)
               }
               style={{ background: "#fb7185", borderColor: "#fb7185", color: "#ffffff" }}

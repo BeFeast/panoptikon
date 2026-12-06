@@ -40,6 +40,8 @@ const DEFAULT_CONFIG = {
   },
 };
 
+const AUTH_MAC = "02:00:00:00:01:52";
+
 const ALLOWED = { allowed: true, code: null, reason: null, cooldown_until: null };
 
 /** Every field a Fix of the drifted node writes, as the server plans it. */
@@ -101,6 +103,8 @@ function mockState(manageEnabled: boolean) {
       node({
         ip: "192.0.2.52",
         name: "Sat Drifted",
+        mac: "02:00:00:00:00:52",
+        auth_mac: AUTH_MAC,
         radio: { ...HEALTHY_RADIO, band5_bandwidth: "80" },
         drift: [{ field: "band5_bandwidth", want: "160", got: "80", fixable: true }],
         fix_plan: FIX_PLAN,
@@ -221,8 +225,7 @@ test.describe("Mesh health page", () => {
     let posted = "";
     await page.route("**/api/v1/mesh/manage/nodes/*/reboot", (route) => {
       posted = route.request().url();
-      // The node is named by the MAC the page showed (null in this fixture).
-      expect(route.request().postDataJSON()).toEqual({ confirmed: true, observed_at: expect.any(String), expected_mac: null });
+      expect(route.request().postDataJSON()).toEqual({ confirmed: true, observed_at: expect.any(String), expected_mac: AUTH_MAC });
       return route.fulfill({
         status: 202,
         contentType: "application/json",
@@ -260,7 +263,16 @@ test.describe("Mesh health page", () => {
     // Every written field is listed, unchanged ones included.
     await expect(dialog.getByTestId("fix-plan")).toContainText("5 GHz channel");
     await expect(dialog.getByTestId("fix-plan")).toContainText("5 GHz TX power");
-    await dialog.getByRole("button", { name: "Reapply settings" }).click();
+    const submit = dialog.getByRole("button", { name: "Reapply settings" });
+    const input = dialog.getByTestId("mesh-health-fix-confirm");
+    await expect(submit).toBeDisabled();
+    await input.fill("192.0.2.53");
+    await expect(submit).toBeDisabled();
+    expect(requests).toEqual([]);
+    await input.fill("192.0.2.52");
+    await expect(submit).toBeEnabled();
+    await page.screenshot({ path: "tests/screenshots/mesh-health-fix-confirmation.png" });
+    await submit.click();
     await expect(page.getByTestId("mesh-health-notice")).toContainText("Fix started for 192.0.2.52");
     // The request carries the radio target the page showed for the node.
     expect(requests).toEqual([
@@ -270,7 +282,7 @@ test.describe("Mesh health page", () => {
         observed_at: expect.any(String),
         expected_target: RADIO_TARGET,
         expected_writes: FIX_PLAN,
-        expected_mac: null,
+        expected_mac: AUTH_MAC,
       },
     ]);
     await page.screenshot({ path: "tests/screenshots/mesh-health-fix-requested.png" });

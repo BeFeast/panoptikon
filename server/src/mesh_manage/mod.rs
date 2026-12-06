@@ -54,7 +54,21 @@ fn writes_gate_value(v: &str) -> bool {
 }
 
 fn writes_enabled_from_env() -> bool {
-    std::env::var(ENV_WRITES_EXPERIMENTAL).is_ok_and(|v| writes_gate_value(&v))
+    writes_enabled_for(std::env::var_os(ENV_WRITES_EXPERIMENTAL).as_deref())
+}
+
+fn writes_enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    match value {
+        Some(v) if v.to_str().is_some_and(writes_gate_value) => true,
+        Some(_) => {
+            tracing::warn!(
+                variable = ENV_WRITES_EXPERIMENTAL,
+                "AP writes disabled: the configured gate value must be exactly 1"
+            );
+            false
+        }
+        None => false,
+    }
 }
 
 pub const DEFAULT_POLL_MINUTES: u32 = 15;
@@ -190,8 +204,8 @@ pub struct NodeSnapshot {
     /// The Fix dialog lists these rows and sends them back; the Fix writes
     /// exactly these or nothing.
     pub fix_plan: Vec<actions::PlannedWrite>,
-    /// The node's own MAC as reported over its authenticated session (not
-    /// sent to the browser); compared again before every write.
+    /// The node's own MAC as reported over its authenticated session. The
+    /// manage API exposes it to write dialogs only when writes are enabled.
     #[serde(skip)]
     pub auth_mac: Option<String>,
     pub mlo: Option<String>,
@@ -240,6 +254,9 @@ pub struct Timing {
     pub reboot_step: Duration,
     /// Give up verifying a reboot after this long.
     pub reboot_deadline: Duration,
+    /// Bound one restore attempt's wait for the action lock. The pending
+    /// change blocks new reboots while failed restores are retried.
+    pub restore_lock_wait: Duration,
     /// Pause between two `set_wifi` calls on one node (Wi-Fi restarts).
     pub fix_band_gap: Duration,
     /// Wait after `set_wifi` before reading the result back.
@@ -258,6 +275,7 @@ impl Default for Timing {
             // Login backoff after failed logins while the node boots can
             // stretch the checks; 10 min still bounds it.
             reboot_deadline: Duration::from_secs(10 * 60),
+            restore_lock_wait: Duration::from_secs(180),
             fix_band_gap: Duration::from_secs(5),
             fix_settle: Duration::from_secs(10),
             before_write: Duration::ZERO,

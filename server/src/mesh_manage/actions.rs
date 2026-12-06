@@ -134,7 +134,7 @@ async fn live_identity(
     is_primary: bool,
     neighbour_mac: Option<&str>,
     auth_mac: Option<&str>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if is_primary && cfg.primary_ip != ip {
         return Err("node identity check failed: the primary node address changed".into());
     }
@@ -150,19 +150,20 @@ async fn live_identity(
     if !is_primary {
         neighbour_identity(manager, client, ip, neighbour_mac, false).await?;
     }
-    let live = match client.system_status().await {
-        Ok(st) => st
-            .hardware
-            .and_then(|h| h.mac)
-            .and_then(|m| normalize_mac(&m)),
+    let (status, generation) = match client.status_with_session().await {
+        Ok(answer) => answer,
         Err(e) => {
             return Err(redact(&format!(
                 "node identity check failed: could not read the node's status ({e})"
             )))
         }
     };
+    let live = status
+        .hardware
+        .and_then(|h| h.mac)
+        .and_then(|m| normalize_mac(&m));
     match live {
-        Some(mac) if mac == expected => Ok(()),
+        Some(mac) if mac == expected => Ok(generation),
         Some(mac) => Err(format!(
             "node identity check failed: the node on {ip} reports MAC {mac}, expected {expected}"
         )),
@@ -271,8 +272,8 @@ fn confirmed_node(
 /// node of the confirmed observation.
 fn check_expected_mac(node: &NodeSnapshot, expected_mac: Option<&str>) -> Result<(), Refusal> {
     let shown = expected_mac.and_then(normalize_mac);
-    let current = node.mac.as_deref().and_then(normalize_mac);
-    if shown == current {
+    let current = node.auth_mac.as_deref().and_then(normalize_mac);
+    if shown.is_some() && shown == current {
         Ok(())
     } else {
         Err(Refusal::NodeChanged)
@@ -288,7 +289,10 @@ fn check_identity(
 ) -> Result<(), Refusal> {
     let snap = check_snapshot(manager, cfg)?;
     let current = snap.node(&node.ip).ok_or(Refusal::TargetChanged)?;
-    if current.is_primary != node.is_primary || current.mac != node.mac {
+    if current.is_primary != node.is_primary
+        || current.mac != node.mac
+        || current.auth_mac != node.auth_mac
+    {
         return Err(Refusal::TargetChanged);
     }
     if !node.is_primary {
@@ -300,61 +304,21 @@ fn check_identity(
     Ok(())
 }
 
-/// Run right before each write leaves, including after a session renewal.
-/// The session on which a job verified the node's authenticated MAC. A
-/// write leaves only on that session: after any re-login the identity is
-/// checked again first ([`ensure_verified`]), and a renewal inside a write
-/// request refuses that write ([`Verified::current`] in the dispatch checks).
-#[derive(Clone)]
-struct Verified {
-    client: XiaomiClient,
-    generation: Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl Verified {
-    /// Mark the client's current session as verified.
-    fn new(client: &XiaomiClient) -> Self {
-        Self {
-            client: client.clone(),
-            generation: Arc::new(std::sync::atomic::AtomicU64::new(
-                client.session_generation(),
-            )),
-        }
-    }
-
-    fn current(&self) -> bool {
-        self.client.session_generation()
-            == self.generation.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn mark(&self) {
-        self.generation.store(
-            self.client.session_generation(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    }
-
-    fn refusal() -> DispatchRefused {
-        DispatchRefused("the router session was renewed after the node identity check".into())
-    }
-}
-
 /// Before a write: if the session changed since the identity check, check
-/// the node's authenticated MAC again on the new session.
+/// the node's authenticated MAC again. Dispatch separately checks the exact
+/// session selected for the POST, even if it renewed again in the meantime.
 async fn ensure_verified(
     manager: &MeshManager,
     cfg: &MeshConfig,
+    client: &XiaomiClient,
     ip: &str,
     is_primary: bool,
     ids: (Option<&str>, Option<&str>),
-    verified: &Verified,
+    generation: &mut u64,
 ) -> Result<(), String> {
-    if verified.current() {
-        return Ok(());
+    if client.session_generation() != *generation {
+        *generation = live_identity(manager, cfg, client, ip, is_primary, ids.0, ids.1).await?;
     }
-    live_identity(manager, cfg, &verified.client, ip, is_primary, ids.0, ids.1).await?;
-    // The status read above ran on the session now in use.
-    verified.mark();
     Ok(())
 }
 
@@ -363,22 +327,16 @@ fn dispatch_check(
     manager: &Arc<MeshManager>,
     planned: &MeshConfig,
     node: &NodeSnapshot,
-    reboot: bool,
-    verified: &Verified,
+    reboot_id: Option<i64>,
 ) -> impl Fn() -> CheckFuture + Send + Sync + 'static {
     let db = db.clone();
     let manager = manager.clone();
     let planned = planned.clone();
     let node = node.clone();
-    let verified = verified.clone();
     move || {
         let (db, manager, planned, node) =
             (db.clone(), manager.clone(), planned.clone(), node.clone());
-        let verified = verified.clone();
         Box::pin(async move {
-            if !verified.current() {
-                return Err(Verified::refusal().into());
-            }
             let cfg = MeshConfig::load(&db).await;
             let check = check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)
                 .and_then(|()| {
@@ -393,11 +351,22 @@ fn dispatch_check(
                     check_identity(&manager, &cfg, &node)
                 });
             check.map_err(|r| DispatchRefused(r.to_string()))?;
-            if reboot {
+            if let Some(id) = reboot_id {
                 check_reboot_login_capacity(&manager, &node.ip)
                     .await
                     .map_err(|r| DispatchRefused(r.to_string()))?;
-                // Keep the final time check after the capacity query.
+                peers_answer_now(&manager, &cfg, &node.ip)
+                    .await
+                    .map_err(DispatchRefused)?;
+                check_no_pending_change(&db)
+                    .await
+                    .map_err(|r| DispatchRefused(r.to_string()))?;
+                check_identity(&manager, &cfg, &node)
+                    .map_err(|r| DispatchRefused(r.to_string()))?;
+                // Record cooldown only after the live guards passed.
+                store::mark_reboot_sent(&db, id)
+                    .await
+                    .map_err(|e| DispatchRefused(format!("could not record the reboot ({e})")))?;
                 check_fix(Utc::now(), cfg.manage_enabled, false, cfg.quiet_window)
                     .map_err(|r| DispatchRefused(r.to_string()))?;
             }
@@ -447,8 +416,6 @@ pub(crate) async fn check_no_pending_change(db: &SqlitePool) -> Result<(), Refus
 /// Seconds the operator has to confirm a Fix before the previous radio
 /// settings are written back.
 pub const FIX_CONFIRM_SECS: i64 = 300;
-/// How long an automatic restore waits for a running mesh action.
-const RESTORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Start a Fix for the operator-selected node. No work is queued for healthy nodes.
 ///
@@ -592,12 +559,12 @@ pub async fn start_fix(
                 .await
                 {
                     Err(e) => Err(FixError::Stopped(format!("{e}; nothing sent"))),
-                    Ok(()) => {
+                    Ok(generation) => {
                         fix_node(
                             &db,
                             &manager,
                             &cfg,
-                            &Verified::new(&client),
+                            (&client, generation),
                             &node,
                             &mut applied,
                             &mut change_id,
@@ -939,12 +906,12 @@ async fn fix_node(
     db: &SqlitePool,
     manager: &Arc<MeshManager>,
     cfg: &MeshConfig,
-    verified: &Verified,
+    verified: (&XiaomiClient, u64),
     node: &NodeSnapshot,
     applied_out: &mut Vec<AppliedBand>,
     change_out: &mut Option<String>,
 ) -> Result<String, FixError> {
-    let client = &verified.client;
+    let (client, mut generation) = verified;
     let ip = &node.ip;
     let timing = manager.timing;
     let ifaces = client
@@ -1060,10 +1027,11 @@ async fn fix_node(
         if let Err(e) = ensure_verified(
             manager,
             cfg,
+            client,
             ip,
             node.is_primary,
             (node.mac.as_deref(), node.auth_mac.as_deref()),
-            verified,
+            &mut generation,
         )
         .await
         {
@@ -1093,7 +1061,7 @@ async fn fix_node(
                 break;
             }
         }
-        let check = dispatch_check(db, manager, cfg, node, false, verified);
+        let check = dispatch_check(db, manager, cfg, node, None);
         let res = client
             .set_wifi(
                 &SetWifiRequest {
@@ -1106,6 +1074,7 @@ async fn fix_node(
                     bandwidth: &plan.bandwidth,
                     txpwr: &plan.txpwr,
                 },
+                generation,
                 &check,
             )
             .await;
@@ -1500,11 +1469,17 @@ pub async fn restore_fix(
     change_id: &str,
     by: &str,
 ) -> Result<String, String> {
-    let lock = tokio::time::timeout(RESTORE_LOCK_WAIT, manager.action_lock.clone().lock_owned())
-        .await
-        .map_err(|_| {
-            "another mesh action kept running; previous radio settings not restored".to_string()
-        })?;
+    let lock = tokio::time::timeout(
+        manager.timing.restore_lock_wait,
+        manager.action_lock.clone().lock_owned(),
+    )
+    .await
+    .map_err(|_| {
+        "another mesh action kept running; previous radio settings not restored".to_string()
+    })?;
+    // The change lock held by rollback_change_due serializes watchdog and
+    // operator rollbacks through resolution. Re-read here because a Fix can
+    // close its own change without that lock while this restore waits.
     match changes::load_db(db, change_id).await {
         Ok(Some(c)) if c.status == changes::STATUS_PENDING => {}
         Ok(Some(c)) => {
@@ -1573,18 +1548,12 @@ fn restore_check(
     manager: &Arc<MeshManager>,
     planned: &MeshConfig,
     snap: &FixRestore,
-    verified: &Verified,
 ) -> impl Fn() -> CheckFuture + Send + Sync + 'static {
     let (db, manager, planned, snap) = (db.clone(), manager.clone(), planned.clone(), snap.clone());
-    let verified = verified.clone();
     move || {
         let (db, manager, planned, snap) =
             (db.clone(), manager.clone(), planned.clone(), snap.clone());
-        let verified = verified.clone();
         Box::pin(async move {
-            if !verified.current() {
-                return Err(Verified::refusal().into());
-            }
             let cfg = MeshConfig::load(&db).await;
             check_restore(cfg.manage_enabled).map_err(|r| DispatchRefused(r.to_string()))?;
             if cfg.primary_ip != planned.primary_ip
@@ -1621,7 +1590,7 @@ async fn restore_node(
     let client = manager
         .client_for(&cfg, ip)
         .ok_or_else(|| "no router password configured".to_string())?;
-    live_identity(
+    let mut generation = live_identity(
         manager,
         &cfg,
         &client,
@@ -1632,7 +1601,6 @@ async fn restore_node(
     )
     .await
     .map_err(|e| format!("{e}; previous radio settings not restored"))?;
-    let verified = Verified::new(&client);
     let ifaces = client
         .wifi_radios()
         .await
@@ -1672,10 +1640,11 @@ async fn restore_node(
         if let Err(e) = ensure_verified(
             manager,
             &cfg,
+            &client,
             ip,
             snap.is_primary,
             (snap.mac.as_deref(), snap.auth_mac.as_deref()),
-            &verified,
+            &mut generation,
         )
         .await
         {
@@ -1689,7 +1658,7 @@ async fn restore_node(
                 break;
             }
         };
-        let check = restore_check(db, manager, &cfg, snap, &verified);
+        let check = restore_check(db, manager, &cfg, snap);
         let res = client
             .set_wifi(
                 &SetWifiRequest {
@@ -1702,6 +1671,7 @@ async fn restore_node(
                     bandwidth: &band.bandwidth,
                     txpwr: &band.txpwr,
                 },
+                generation,
                 &check,
             )
             .await;
@@ -1961,9 +1931,10 @@ const NO_API_REBOOT: &str = "API reboot impossible, power-cycle by hand";
 
 /// Every other node must answer right now: the last poll may be minutes old.
 async fn peers_answer_now(manager: &MeshManager, cfg: &MeshConfig, ip: &str) -> Result<(), String> {
-    let Some(snapshot) = manager.snapshot() else {
-        return Err("no observation of the mesh".into());
-    };
+    let snapshot = check_snapshot(manager, cfg).map_err(|r| r.to_string())?;
+    if snapshot.satellites_seen < snapshot.expected_satellites || !snapshot.untrusted.is_empty() {
+        return Err("not all mesh peers are present and verified; not rebooting".into());
+    }
     let mut silent = Vec::new();
     for peer in snapshot.nodes.iter().filter(|n| n.ip != ip) {
         let ok = match (
@@ -1981,6 +1952,12 @@ async fn peers_answer_now(manager: &MeshManager, cfg: &MeshConfig, ip: &str) -> 
         if !ok {
             silent.push(peer.ip.clone());
         }
+    }
+    if manager
+        .snapshot()
+        .is_none_or(|current| current.polled_at != snapshot.polled_at)
+    {
+        return Err("mesh observation changed during peer checks; not rebooting".into());
     }
     if silent.is_empty() {
         Ok(())
@@ -2008,7 +1985,7 @@ async fn reboot_job(
     if let Err(r) = check_identity(manager, cfg, node) {
         return ("refused", format!("not sent: {r}"));
     }
-    if let Err(e) = live_identity(
+    let mut generation = match live_identity(
         manager,
         cfg,
         client,
@@ -2019,13 +1996,9 @@ async fn reboot_job(
     )
     .await
     {
-        return ("refused", format!("not sent: {e}"));
-    }
-    let verified = Verified::new(client);
-
-    if let Err(note) = peers_answer_now(manager, cfg, ip).await {
-        return ("refused", note);
-    }
+        Ok(generation) => generation,
+        Err(e) => return ("refused", format!("not sent: {e}")),
+    };
 
     // Pre-check also makes sure we hold a valid token, so the reboot request
     // itself cannot fail on login.
@@ -2057,10 +2030,11 @@ async fn reboot_job(
     if let Err(e) = ensure_verified(
         manager,
         cfg,
+        client,
         ip,
         node.is_primary,
         (node.mac.as_deref(), node.auth_mac.as_deref()),
-        &verified,
+        &mut generation,
     )
     .await
     {
@@ -2096,17 +2070,10 @@ async fn reboot_job(
         }
         Ok(_) => {}
     }
-    // The cooldown must be on disk before the request leaves.
-    if let Err(e) = store::mark_reboot_sent(db, id).await {
-        return (
-            "failed",
-            format!("could not record the reboot ({e}); not sent"),
-        );
-    }
     let sent_at = Utc::now();
     let sent = Instant::now();
-    let check = dispatch_check(db, manager, cfg, node, true, &verified);
-    let answer = client.reboot(&check).await;
+    let check = dispatch_check(db, manager, cfg, node, Some(id));
+    let answer = client.reboot(generation, &check).await;
     drop(gate);
     match answer {
         Ok(v) => {
@@ -2300,6 +2267,7 @@ mod tests {
             reboot_first_check: Duration::from_millis(10),
             reboot_step: Duration::from_millis(20),
             reboot_deadline: Duration::from_secs(5),
+            restore_lock_wait: Timing::default().restore_lock_wait,
             fix_band_gap: Duration::from_millis(1),
             fix_settle: Duration::from_millis(1),
             before_write,
@@ -2363,11 +2331,11 @@ mod tests {
         .await
     }
 
-    /// The MAC the dialog shows for `ip` (the node's MAC in the last poll).
+    /// The authenticated MAC the dialog received for `ip` in the last poll.
     fn shown_mac(manager: &MeshManager, ip: &str) -> Option<String> {
         manager
             .snapshot()
-            .and_then(|s| s.node(ip).and_then(|n| n.mac.clone()))
+            .and_then(|s| s.node(ip).and_then(|n| n.auth_mac.clone()))
     }
 
     /// What the Fix dialog lists for `ip` (the node's plan in the last poll).
@@ -3162,6 +3130,7 @@ mod tests {
             reboot_first_check: Duration::from_millis(10),
             reboot_step: Duration::from_millis(20),
             reboot_deadline: Duration::from_secs(5),
+            restore_lock_wait: Timing::default().restore_lock_wait,
             fix_band_gap: Duration::from_millis(1),
             fix_settle: Duration::from_millis(1),
             before_write: Duration::ZERO,
@@ -3320,6 +3289,7 @@ mod tests {
             reboot_first_check: Duration::from_millis(10),
             reboot_step: Duration::from_millis(20),
             reboot_deadline: Duration::from_secs(3),
+            restore_lock_wait: Timing::default().restore_lock_wait,
             fix_band_gap: Duration::from_millis(1),
             fix_settle: Duration::from_millis(1),
             before_write: Duration::ZERO,
@@ -4616,6 +4586,100 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mesh_due_restore_retries_after_a_long_reboot_and_blocks_new_reboots() {
+        let mut m = mesh(true).await;
+        Arc::get_mut(&mut m.manager)
+            .unwrap()
+            .timing
+            .restore_lock_wait = Duration::from_millis(50);
+        let state = app_state(&m);
+        let fixed = fixed_and_pending(&m).await;
+        changes::confirm_change(&state, &fixed.id).await.unwrap();
+
+        m.sat_a.hold_path("xqsystem/reboot");
+        let reboot = start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .unwrap();
+        wait_held(&m.sat_a, 1).await;
+        m.sat_a.hold_path("status-response");
+        m.sat_a.release(0);
+        wait_held(&m.sat_a, 2).await;
+        assert_eq!(m.sat_a.reboots(), 1);
+
+        // Model an interrupted change whose recovery becomes due while a
+        // reboot is already verifying. A normal Fix cannot start then.
+        let before = changes::load_before_db(&m.db, &fixed.id).await;
+        let c = changes::insert_with_restore_reservation(
+            &m.db,
+            changes::NewChange {
+                module: "mesh".into(),
+                target: m.sat_b.addr.clone(),
+                op: "fix".into(),
+                title: "Recover previous radio settings".into(),
+                summary: String::new(),
+                status: changes::STATUS_PENDING.into(),
+                resolved_by: None,
+                result: String::new(),
+                host_ids: Vec::new(),
+                steps: Vec::new(),
+                fields: Vec::new(),
+                diff: String::new(),
+                before,
+                confirm_timeout_secs: 0,
+            },
+            &m.sat_b.addr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(changes::expire_due(&state, Utc::now()).await, 1);
+        let retry = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(retry.restore_attempts, 1);
+        assert!(retry.restore_error.unwrap().contains("another mesh action"));
+        let next = retry
+            .next_restore_at
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap();
+        assert_eq!(
+            changes::expire_due(&state, next - chrono::Duration::seconds(1)).await,
+            0
+        );
+        assert_eq!(reservations(&m.db).await.len(), 1);
+
+        m.sat_a.release_all();
+        wait_finished(&m, reboot).await;
+        assert!(matches!(
+            start_reboot(&m.db, &m.manager, &m.primary.addr).await,
+            Err(StartError::Refused(Refusal::ChangePending { .. }))
+        ));
+        assert_eq!(changes::expire_due(&state, next).await, 1);
+        let done = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(done.status, changes::STATUS_ROLLED_BACK, "{}", done.result);
+        assert_eq!(m.sat_b.radio("wl0", "bandwidth").as_deref(), Some("80"));
+        assert!(reservations(&m.db).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mesh_reboot_refuses_if_the_observation_changes_during_live_peer_checks() {
+        let m = mesh(true).await;
+        let mut snapshot = poll(&m).await;
+        m.sat_b.hold_path("misystem/status");
+        let id = start_reboot(&m.db, &m.manager, &m.sat_a.addr)
+            .await
+            .unwrap();
+        wait_held(&m.sat_b, 1).await;
+        snapshot.polled_at += chrono::Duration::seconds(1);
+        snapshot.nodes.retain(|node| node.ip != m.sat_b.addr);
+        snapshot.satellites_seen -= 1;
+        m.manager.set_snapshot(Some(snapshot));
+        m.sat_b.release_all();
+        let row = wait_finished(&m, id).await;
+        assert_eq!(row.state, "refused", "{:?}", row.note);
+        assert!(!row.reboot_sent);
+        assert_eq!(m.sat_a.reboots(), 0);
+    }
+
     /// r5 #10: a restart does not retry a failed restore before its time.
     #[tokio::test]
     async fn mesh_startup_keeps_the_restore_retry_time() {
@@ -4868,12 +4932,64 @@ mod tests {
         assert!(m.sat_b.set_wifi_calls().is_empty());
     }
 
+    /// Capture the MAC from the old session, then let a regular read renew
+    /// the session before the action receives that captured status answer.
+    async fn renew_while_status_is_in_flight(m: &Mesh) {
+        wait_held(&m.sat_b, 1).await;
+        let client = sat_b_client(m);
+        clear_login_events(&m.db).await;
+        m.sat_b.set_status_mac(Some("02:00:00:00:00:99"));
+        client.age_stok_for_test(Duration::from_secs(31 * 60)).await;
+        client.wifi_radios().await.expect("read renews the session");
+        m.sat_b.release_all();
+    }
+
+    #[tokio::test]
+    async fn mesh_fix_cannot_verify_a_renewed_session_with_an_old_status_answer() {
+        let m = mesh(true).await;
+        m.sat_b.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        m.sat_b.hold_path("status-response");
+        let id = start_fix(&m.db, &m.manager, &m.sat_b.addr)
+            .await
+            .unwrap()
+            .expect("fix starts");
+        renew_while_status_is_in_flight(&m).await;
+        let row = wait_finished(&m, id).await;
+        assert!(
+            row.note.as_deref().unwrap_or("").contains("identity"),
+            "{:?}",
+            row.note
+        );
+        assert!(m.sat_b.set_wifi_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mesh_restore_cannot_verify_a_renewed_session_with_an_old_status_answer() {
+        let m = mesh(true).await;
+        let state = app_state(&m);
+        let c = fixed_and_pending(&m).await;
+        m.sat_b.hold_path("status-response");
+        let rollback = tokio::spawn(async move {
+            changes::rollback_change(&state, &c.id, changes::BY_OPERATOR)
+                .await
+                .unwrap()
+        });
+        renew_while_status_is_in_flight(&m).await;
+        let c = rollback.await.unwrap();
+        assert_eq!(c.restore_state.as_deref(), Some(changes::RESTORE_FAILED));
+        assert!(c.restore_error.unwrap().contains("identity"));
+        assert_eq!(m.sat_b.set_wifi_calls().len(), 1, "only the initial Fix");
+    }
+
     /// r6 D: the dialog names the node by the MAC it showed; another
     /// device in the confirmed observation is refused (409).
     #[tokio::test]
     async fn mesh_actions_refuse_another_mac_than_the_dialog_showed() {
         let m = mesh(true).await;
         m.sat_b.set_radio("wl0", "bandwidth", "80");
+        m.sat_b.set_status_mac(Some("02:00:00:00:01:03"));
+        m.sat_a.set_status_mac(Some("02:00:00:00:01:02"));
         let snap = poll(&m).await;
         let target = MeshConfig::load(&m.db)
             .await
@@ -4887,7 +5003,7 @@ mod tests {
                 snap.polled_at,
                 &target,
                 &shown_writes(&m.manager, &m.sat_b.addr),
-                Some("02:00:00:00:00:99")
+                Some("02:00:00:00:00:03")
             )
             .await,
             Err(StartError::Refused(Refusal::NodeChanged))
@@ -4898,7 +5014,7 @@ mod tests {
                 &m.manager,
                 &m.sat_a.addr,
                 snap.polled_at,
-                Some("02:00:00:00:00:99")
+                Some("02:00:00:00:00:02")
             )
             .await,
             Err(StartError::Refused(Refusal::NodeChanged))

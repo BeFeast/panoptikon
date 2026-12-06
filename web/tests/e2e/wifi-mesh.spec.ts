@@ -31,6 +31,7 @@ type Json = Record<string, unknown>;
 function node(overrides: Json): Json {
   return {
     mac: null,
+    auth_mac: "02:00:00:00:01:51",
     name: null,
     is_primary: false,
     class: "ok",
@@ -74,7 +75,8 @@ class MeshMock {
   /** The server build's PANOPTIKON_MESH_WRITES_EXPERIMENTAL. */
   writesEnabled = true;
   /** MAC of the drifted node in the current poll. */
-  driftedMac = "02:00:00:00:00:53";
+  driftedAuthMac = "02:00:00:00:01:53";
+  rebootBody: Json | null = null;
 
   private pending(): boolean {
     if (this.change === null || this.confirmed || this.change.status !== "pending") return false;
@@ -164,7 +166,8 @@ class MeshMock {
         node({ ip: "192.0.2.52", name: "Basement", reboot: refusal }),
         node({
           ip: DRIFTED,
-          mac: this.driftedMac,
+          mac: "02:00:00:00:00:53",
+          auth_mac: this.driftedAuthMac,
           name: "Floor 2",
           radio: { ...TARGET, band5_bandwidth: this.drifted ? "80" : "160" },
           drift: this.drifted ? [{ field: "band5_bandwidth", want: "160", got: "80", fixable: true }] : [],
@@ -227,7 +230,7 @@ class MeshMock {
     await page.route("**/api/v1/mesh/manage/fix", (r) => {
       this.fixPosts += 1;
       this.fixBody = r.request().postDataJSON() as Json;
-      if (this.fixBody?.expected_mac !== this.driftedMac) {
+      if (this.fixBody?.expected_mac !== this.driftedAuthMac) {
         return r.fulfill(
           json({ code: "node_changed", message: "The node changed since this dialog was opened. Reopen it and confirm again." }, 409),
         );
@@ -248,6 +251,7 @@ class MeshMock {
     });
     await page.route("**/api/v1/mesh/manage/nodes/*/reboot", (r) => {
       this.rebootPosts += 1;
+      this.rebootBody = r.request().postDataJSON() as Json;
       return r.fulfill(json({ action_ids: [8], message: "Reboot requested." }, 202));
     });
     await page.route("**/api/v1/mesh/manage/nodes/*/clients", (r) =>
@@ -358,6 +362,7 @@ test.describe("Wi-Fi mesh pages", () => {
     // The dialog sends the target and every field it showed.
     expect(mock.fixBody?.expected_target).toEqual(TARGET);
     expect(mock.fixBody?.expected_writes).toEqual(FIX_PLAN);
+    expect(mock.fixBody?.expected_mac).toBe(mock.driftedAuthMac);
 
     const banner = page.getByTestId("change-banner");
     await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 15_000 });
@@ -443,7 +448,7 @@ test.describe("Wi-Fi mesh pages", () => {
     await input.fill(DRIFTED);
     await expect(dialog.getByTestId("mesh-action-submit")).toBeEnabled();
     // The next poll (the page refreshes every 15 s) sees another device.
-    mock.driftedMac = "02:00:00:00:00:99";
+    mock.driftedAuthMac = "02:00:00:00:01:99";
     await expect(dialog.getByTestId("mesh-node-changed")).toBeVisible({ timeout: 25_000 });
     await expect(input).toHaveValue("");
     await expect(dialog.getByTestId("mesh-action-submit")).toBeDisabled();
@@ -454,7 +459,24 @@ test.describe("Wi-Fi mesh pages", () => {
     await dialog.getByTestId("mesh-action-submit").click();
     await expect(dialog).toBeHidden();
     expect(mock.fixPosts).toBe(1);
-    expect(mock.fixBody?.expected_mac).toBe("02:00:00:00:00:99");
+    expect(mock.fixBody?.expected_mac).toBe("02:00:00:00:01:99");
+  });
+
+  test("Reboot submits the authenticated MAC from the dialog", async ({ page }, info) => {
+    const mock = new MeshMock();
+    await mock.install(page);
+    await login(page);
+    await page.goto(`/wifi/node/?ip=${DRIFTED}&tab=radio`);
+    await page.getByTestId("node-reboot").click();
+    const dialog = page.getByTestId("mesh-reboot-dialog");
+    const submit = dialog.getByTestId("mesh-action-submit");
+    await expect(submit).toBeDisabled();
+    await dialog.getByTestId("mesh-confirm-input").fill(DRIFTED);
+    await expect(submit).toBeEnabled();
+    await shot(page, info, "wifi-mesh-reboot-auth-mac");
+    await submit.click();
+    await expect(dialog).toBeHidden();
+    expect(mock.rebootBody?.expected_mac).toBe(mock.driftedAuthMac);
   });
 
   test("Fix is refused with a conflict when the desired settings changed", async ({ page }, info) => {

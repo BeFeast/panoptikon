@@ -3097,6 +3097,7 @@ export interface MeshGuardView {
 export interface MeshManagedNode {
   ip: string;
   mac: string | null;
+  auth_mac?: string | null;
   name: string | null;
   is_primary: boolean;
   class: MeshNodeClass;

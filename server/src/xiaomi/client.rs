@@ -175,6 +175,7 @@ fn ensure_app_ok(val: &Value, what: &str) -> Result<()> {
 #[derive(Debug, Clone)]
 struct StokToken {
     token: String,
+    generation: u64,
     obtained_at: Instant,
 }
 
@@ -499,13 +500,13 @@ impl XiaomiClient {
     }
 
     /// Return the cached token if it is still fresh.
-    async fn cached_stok(&self) -> Option<String> {
+    async fn cached_stok(&self) -> Option<StokToken> {
         self.stok
             .read()
             .await
             .as_ref()
             .filter(|tok| tok.is_valid())
-            .map(|tok| tok.token.clone())
+            .cloned()
     }
 
     /// Session generation: changes with every successful login.
@@ -524,7 +525,7 @@ impl XiaomiClient {
     /// Concurrent callers that find no valid token wait for a single login
     /// instead of each logging in. After a failed login, further attempts are
     /// refused until the backoff delay has passed.
-    async fn get_stok(&self) -> Result<String> {
+    async fn get_stok(&self) -> Result<StokToken> {
         if let Some(token) = self.cached_stok().await {
             return Ok(token);
         }
@@ -551,12 +552,14 @@ impl XiaomiClient {
         match self.login().await {
             Ok(token) => {
                 backoff.reset();
-                *self.stok.write().await = Some(StokToken {
-                    token: token.clone(),
+                let mut cached = self.stok.write().await;
+                let stok = StokToken {
+                    token,
+                    generation: self.generation.fetch_add(1, Ordering::SeqCst) + 1,
                     obtained_at: Instant::now(),
-                });
-                self.generation.fetch_add(1, Ordering::SeqCst);
-                Ok(token)
+                };
+                *cached = Some(stok.clone());
+                Ok(stok)
             }
             // A refused permit is not a router failure: no backoff, so the
             // caller sees "budget exhausted", not "login suspended".
@@ -667,6 +670,7 @@ impl XiaomiClient {
     async fn get_authed(&self, api_path: &str) -> Result<Value> {
         self.request_authed(reqwest::Method::GET, api_path, None, None)
             .await
+            .map(|(value, _)| value)
     }
 
     /// POST a form to an authenticated endpoint. `check` runs right before
@@ -676,10 +680,17 @@ impl XiaomiClient {
         &self,
         api_path: &str,
         form: &[(&str, &str)],
+        verified_generation: u64,
         check: DispatchCheck<'_>,
     ) -> Result<Value> {
-        self.request_authed(reqwest::Method::POST, api_path, Some(form), Some(check))
-            .await
+        self.request_authed(
+            reqwest::Method::POST,
+            api_path,
+            Some(form),
+            Some((verified_generation, check)),
+        )
+        .await
+        .map(|(value, _)| value)
     }
 
     /// Call an authenticated endpoint (uses stok token in URL path).
@@ -693,8 +704,8 @@ impl XiaomiClient {
         method: reqwest::Method,
         api_path: &str,
         form: Option<&[(&str, &str)]>,
-        check: Option<DispatchCheck<'_>>,
-    ) -> Result<Value> {
+        check: Option<(u64, DispatchCheck<'_>)>,
+    ) -> Result<(Value, u64)> {
         // Writes (they carry a dispatch check) mark failures that prove the
         // request never reached the router; reads keep their plain errors.
         let mark = |e: anyhow::Error| {
@@ -705,12 +716,13 @@ impl XiaomiClient {
             }
         };
         let stok = self.get_stok().await.map_err(mark)?;
-        if let Some(check) = check {
-            check().await?;
-        }
-        if let Sent::Answer(v) = self.send_once(&method, api_path, form, &stok, 0).await? {
+        Self::check_dispatch(check, &stok).await?;
+        if let Sent::Answer(v) = self
+            .send_once(&method, api_path, form, &stok.token, 0)
+            .await?
+        {
             self.set_path_rejects_tokens(api_path, false);
-            return Ok(v);
+            return Ok((v, stok.generation));
         }
         // Under `without_login` a rejection leaves the shared session alone:
         // the endpoint may refuse sessions as such, and dropping the token
@@ -730,24 +742,45 @@ impl XiaomiClient {
             return Err(mark(anyhow::anyhow!("MiWiFi {api_path}: session rejected")));
         }
         // Renew only if nobody did since this token was used.
-        if self.cached_stok().await.as_deref() == Some(stok.as_str()) {
+        if self
+            .cached_stok()
+            .await
+            .is_some_and(|cached| cached.token == stok.token)
+        {
             tracing::warn!(path = api_path, "MiWiFi token rejected, refreshing token");
-            self.invalidate_stok(&stok).await;
+            self.invalidate_stok(&stok.token).await;
         }
         let fresh = self.get_stok().await.map_err(mark)?;
-        if let Some(check) = check {
-            check().await?;
-        }
-        match self.send_once(&method, api_path, form, &fresh, 1).await? {
+        Self::check_dispatch(check, &fresh).await?;
+        match self
+            .send_once(&method, api_path, form, &fresh.token, 1)
+            .await?
+        {
             Sent::Answer(v) => {
                 self.set_path_rejects_tokens(api_path, false);
-                Ok(v)
+                Ok((v, fresh.generation))
             }
             Sent::Rejected => {
                 self.set_path_rejects_tokens(api_path, true);
                 Err(mark(anyhow::anyhow!("MiWiFi {api_path}: session rejected")))
             }
         }
+    }
+
+    async fn check_dispatch(
+        check: Option<(u64, DispatchCheck<'_>)>,
+        stok: &StokToken,
+    ) -> Result<()> {
+        if let Some((verified_generation, check)) = check {
+            if stok.generation != verified_generation {
+                return Err(DispatchRefused(
+                    "the router session was renewed after the node identity check".into(),
+                )
+                .into());
+            }
+            check().await?;
+        }
+        Ok(())
     }
 
     /// Send one authenticated request with `stok`.
@@ -820,10 +853,16 @@ impl XiaomiClient {
 
     /// Fetch system status (CPU, memory, temp, WAN speeds, device counts).
     pub async fn system_status(&self) -> Result<SystemStatus> {
-        let val = self.get_authed("misystem/status").await?;
+        self.status_with_session().await.map(|(status, _)| status)
+    }
+
+    /// Return the generation of the session that answered this status read.
+    pub(crate) async fn status_with_session(&self) -> Result<(SystemStatus, u64)> {
+        let (val, generation) = self
+            .request_authed(reqwest::Method::GET, "misystem/status", None, None)
+            .await?;
         ensure_app_ok(&val, "misystem/status")?;
-        let res: SystemStatus = decode(val, "system status")?;
-        Ok(res)
+        Ok((decode(val, "system status")?, generation))
     }
 
     /// Fetch all connected devices.
@@ -921,7 +960,12 @@ impl XiaomiClient {
 
     /// Apply radio settings to one band (`xqnetwork/set_wifi`).
     /// `check` runs right before the request leaves (see [`DispatchCheck`]).
-    pub async fn set_wifi(&self, req: &SetWifiRequest<'_>, check: DispatchCheck<'_>) -> Result<()> {
+    pub async fn set_wifi(
+        &self,
+        req: &SetWifiRequest<'_>,
+        verified_generation: u64,
+        check: DispatchCheck<'_>,
+    ) -> Result<()> {
         let index = req.wifi_index.to_string();
         let on = if req.on { "1" } else { "0" };
         let form = [
@@ -934,7 +978,9 @@ impl XiaomiClient {
             ("bandwidth", req.bandwidth),
             ("txpwr", req.txpwr),
         ];
-        let val = self.post_authed("xqnetwork/set_wifi", &form, check).await?;
+        let val = self
+            .post_authed("xqnetwork/set_wifi", &form, verified_generation, check)
+            .await?;
         match val.get("code").and_then(Value::as_i64) {
             Some(0) => Ok(()),
             Some(code) => anyhow::bail!("set_wifi answered code {code}"),
@@ -946,9 +992,18 @@ impl XiaomiClient {
     ///
     /// The router may drop the connection before answering; callers verify
     /// the reboot separately (uptime reset).
-    pub async fn reboot(&self, check: DispatchCheck<'_>) -> Result<Value> {
-        self.post_authed("xqsystem/reboot", &[("client", "web")], check)
-            .await
+    pub async fn reboot(
+        &self,
+        verified_generation: u64,
+        check: DispatchCheck<'_>,
+    ) -> Result<Value> {
+        self.post_authed(
+            "xqsystem/reboot",
+            &[("client", "web")],
+            verified_generation,
+            check,
+        )
+        .await
     }
 }
 

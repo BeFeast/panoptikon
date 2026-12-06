@@ -12,7 +12,9 @@
 //! `mesh_login_events` written **before** the POST, by one atomic
 //! check-and-insert. A crash right after the POST therefore still counts, a
 //! restart cannot reset the budget, and an unavailable store refuses the
-//! login (fail closed). Without a store (unit tests) the count is in memory.
+//! login (fail closed). A pending row occupies its rolling-hour and daily
+//! slots because the controller cannot know whether its POST reached the
+//! router. It counts until it ages out even if no outcome was recorded. Without a store (unit tests) the count is in memory.
 //!
 //! A mesh Fix holds a **restore reservation** (`mesh_restore_reservations`,
 //! keyed by its change): one login slot of the node, daily and hourly, that
@@ -599,6 +601,9 @@ impl LoginLedger {
 
 /// Reserve one login slot of `node` for the restore of `change_id`, inside
 /// the caller's transaction (the one that inserts the pending change).
+/// The existing reservations are counted before inserting this new row;
+/// `+ 1` accounts for the prospective slot exactly once. This check is
+/// authoritative even if a login has used the slot since admission.
 /// `Ok(false)`: no room in the day or the rolling hour.
 pub async fn reserve_restore_slot(
     conn: &mut sqlx::SqliteConnection,
@@ -714,6 +719,28 @@ mod tests {
         assert!(!err.hourly);
         assert_eq!((err.used, err.limit), (10, 10));
         restarted.reserve("other").await.unwrap();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn pending_login_holds_one_hourly_slot_until_it_ages_out() {
+        let (db, path) = store().await;
+        let ledger = LoginLedger::new(60);
+        let at = "2026-01-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        with_write_login(ledger.reserve_durable(&db, "n", at))
+            .await
+            .unwrap();
+        with_write_login(ledger.reserve_durable(&db, "n", at + chrono::Duration::minutes(30)))
+            .await
+            .unwrap();
+        let err =
+            with_write_login(ledger.reserve_durable(&db, "n", at + chrono::Duration::minutes(59)))
+                .await
+                .unwrap_err();
+        assert!(err.hourly);
+        with_write_login(ledger.reserve_durable(&db, "n", at + chrono::Duration::minutes(61)))
+            .await
+            .unwrap();
         cleanup(&path);
     }
 
