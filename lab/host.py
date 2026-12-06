@@ -569,33 +569,40 @@ NoNewPrivileges=yes
             content = (self.guest("gateway", f"cat {GUEST_DIR}/tls/{name}") + "\n").encode()
             self.write("controller", f"{CONTROLLER_DIR}/tls/{name}", content, mode)
 
-    def controller_api(self, method, path, payload=None):
-        script = f"""python3 - {shlex.quote(method)} {shlex.quote(path)} {shlex.quote("" if payload is None else json.dumps(payload))} <<'PY'
+    def controller_api(self, method, path, payload=None, *, headers=None):
+        extra = headers or {}
+        script = f"""python3 - {shlex.quote(method)} {shlex.quote(path)} {shlex.quote("" if payload is None else json.dumps(payload))} {shlex.quote(json.dumps(extra))} <<'PY'
 import http.cookiejar, json, sys, urllib.error, urllib.request
-method, path, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+method, path, raw, raw_headers = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 base = "http://127.0.0.1:8080"
 password = open("{CONTROLLER_DIR}/admin.pass", encoding="utf-8").read().strip()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-def req(m, p, body=None):
+def req(m, p, body=None, extra_headers=None):
     data = None if body is None else json.dumps(body).encode()
-    headers = {{"Content-Type": "application/json"}} if data is not None else {{}}
-    r = urllib.request.Request(base + p, data=data, headers=headers, method=m)
+    hdrs = {{}}
+    if data is not None or m in ("POST", "PUT", "PATCH", "DELETE"):
+        hdrs["Content-Type"] = "application/json"
+    if extra_headers:
+        hdrs.update(extra_headers)
+    if data is None and m in ("POST", "PUT", "PATCH"):
+        data = b""
+    r = urllib.request.Request(base + p, data=data, headers=hdrs, method=m)
     try:
-        with opener.open(r, timeout=15) as resp:
-            return resp.status, resp.read().decode()
+        with opener.open(r, timeout=20) as resp:
+            return resp.status, {{k.lower(): v for k, v in resp.headers.items()}}, resp.read().decode()
     except urllib.error.HTTPError as err:
-        return err.code, err.read().decode(errors="replace")
-code, text = req("GET", "/api/v1/auth/status")
+        return err.code, {{k.lower(): v for k, v in err.headers.items()}}, err.read().decode(errors="replace")
+code, _, text = req("GET", "/api/v1/auth/status")
 if code != 200:
     sys.exit(f"auth status failed: {{code}} {{text}}")
 auth_path = "/api/v1/setup" if json.loads(text).get("needs_setup") else "/api/v1/auth/login"
-code, text = req("POST", auth_path, {{"password": password}})
+code, _, text = req("POST", auth_path, {{"password": password}})
 if code not in (200, 201, 204):
     sys.exit(f"auth failed on {{auth_path}}: {{code}} {{text}}")
-code, text = req(method, path, json.loads(raw) if raw else None)
-print(json.dumps({{"status": code, "body": text}}))
+code, resp_headers, text = req(method, path, json.loads(raw) if raw else None, json.loads(raw_headers))
+print(json.dumps({{"status": code, "headers": resp_headers, "body": text}}))
 PY"""
-        return json.loads(self.guest("controller", script, timeout=30))
+        return json.loads(self.guest("controller", script, timeout=45))
 
     def wait_controller(self):
         for attempt in range(20):
@@ -729,7 +736,7 @@ WantedBy=multi-user.target
                 timeout 30 dhclient -1 -pf /run/dhclient.panoptikon-lab.pid \
                     -lf /var/lib/dhcp/panoptikon-lab.leases eth0""")
 
-    def restore(self, name):
+    def restore(self, name, *, quiet=False):
         self.fabric(complete=False)
         isolated_bridge(MGMT)
         check_host_firewall()
@@ -756,7 +763,7 @@ WantedBy=multi-user.target
         self.sync_controller_tls()
         self.configure_controller()
         self.renew_clients()
-        self.verify()
+        return self.verify(quiet=quiet)
 
     def teardown(self):
         self.fabric(complete=False, hardened=False)
@@ -946,7 +953,7 @@ WantedBy=multi-user.target
         check_host_firewall()
         self.addresses()
 
-    def verify(self):
+    def verify(self, *, quiet=False):
         tests = {
             "wan_lan_mgmt_distinct": self.topology,
             "gateway_off_lab_destination_drop": self.isolation,
@@ -968,8 +975,10 @@ WantedBy=multi-user.target
             except (LabError, ValueError, LookupError, TypeError, OSError, StopIteration, subprocess.SubprocessError) as error:
                 print(f"{name}: {error}", file=sys.stderr)
                 results[name] = "fail"
-        print(json.dumps({"schema_version": 2, "checks": results}, indent=2), flush=True)
+        if not quiet:
+            print(json.dumps({"schema_version": 2, "checks": results}, indent=2), flush=True)
         require(all(result == "pass" for result in results.values()), "Packet-path smoke failed")
+        return results
 
 
 def main():
@@ -989,6 +998,10 @@ def main():
                 lab.checkpoint(name, lab.gateway_digest())
             else:
                 lab.restore(name)
+        elif action == "scenario" and len(args) == 1:
+            sys.modules.setdefault("host", sys.modules[__name__])
+            import scenarios
+            scenarios.run_cli(lab, args[0])
         elif action in ("create", "verify", "teardown") and not args:
             getattr(lab, action)()
         else:

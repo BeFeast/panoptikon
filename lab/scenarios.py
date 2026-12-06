@@ -1,0 +1,621 @@
+"""Failure and recovery test scenarios for the isolated Proxmox Gateway lab.
+
+Every scenario starts from a verified baseline restore, runs real faults and
+probes against the isolated lab guests (VMIDs 9100-9199 on vmbr20-vmbr22),
+emits structured JSON results, and restores the baseline on exit.
+"""
+
+import copy
+import json
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+
+from host import GUEST_DIR, LabError, WAN, bridge_for, require, run
+
+PERSISTENT_ROOT = "/var/lib/panoptikon-lab-api"
+DROPIN_DIR = "/etc/systemd/system/panoptikon-lab-api.service.d"
+DROPIN_PATH = f"{DROPIN_DIR}/10-matrix-persistent.conf"
+SEED_STATE_PATH = f"{GUEST_DIR}/matrix-seed-state.json"
+
+
+def seed_state():
+    """Minimal TEST-NET-only DesiredState matching the lab topology."""
+    return {
+        "schema_version": 1,
+        "source": {
+            "kind": "pfsense-config-xml",
+            "pfsense_config_version": "24.0",
+            "config_sha256": "0" * 64,
+            "api_cross_checked": [],
+            "warnings": [],
+        },
+        "system": {
+            "hostname": "gw-lab",
+            "domain": "lab.test",
+        },
+        "wan": {
+            "pfsense_nic": "vtnet0",
+            "ppp_ifname": "ppp0",
+            "pppoe": {
+                "username_ref": "infisical://infrastructure/prod/pfsense/pppoe-user",
+                "password_ref": "infisical://infrastructure/prod/pfsense/pppoe-password",
+                "service_name": None,
+            },
+            "mtu": 1492,
+            "mss_clamp": True,
+            "block_private": True,
+            "block_bogons": True,
+            "monitor": {
+                "ip": "198.51.100.1",
+                "disabled": False,
+            },
+        },
+        "lan": {
+            "pfsense_nic": "vtnet1",
+            "address": "192.0.2.1",
+            "prefix": 24,
+        },
+        "firewall": {
+            "lan_to_wan_allowed": True,
+            "log_drops": True,
+        },
+        "dhcp": {
+            "range_start": "192.0.2.100",
+            "range_end": "192.0.2.119",
+            "default_lease_secs": 3600,
+            "max_lease_secs": 7200,
+            "gateway": "192.0.2.1",
+            "dns_servers": ["192.0.2.1"],
+            "domain": "lab.test",
+            "reservations": [],
+        },
+        "dns": {
+            "dnssec": True,
+            "hide_identity": True,
+            "hide_version": True,
+            "harden_dnssec_stripped": True,
+            "forwarding": True,
+            "forward_tls_upstream": False,
+            "register_dhcp": True,
+            "register_dhcp_static": True,
+            "register_system_host": True,
+            "rebind_protection": True,
+            "system_domain_local_zone_type": "transparent",
+            "upstream_servers": ["198.51.100.1"],
+            "host_overrides": [
+                {
+                    "host": "server",
+                    "domain": "lab.test",
+                    "ips": ["192.0.2.10"],
+                    "description": "Lab HTTP server",
+                    "aliases": [],
+                }
+            ],
+            "custom_options": None,
+        },
+        "nat": {
+            "outbound_mode": "automatic",
+            "outbound_mappings": [],
+            "port_forwards": [
+                {
+                    "protocol": "tcp",
+                    "external_port": 18080,
+                    "target": "192.0.2.10",
+                    "target_port": 8080,
+                    "description": "Lab HTTP forward",
+                    "filter": "associated_rule",
+                }
+            ],
+            "reflection": False,
+        },
+        "ddns": [],
+    }
+
+
+def wait_gateway_api(lab, *, expect_state=True, attempts=25):
+    """Wait until Controller can query live Gateway status (and desired state)."""
+    path = "/api/v1/gateway/desired-state" if expect_state else "/api/v1/gateway/status"
+    last = None
+    for _ in range(attempts):
+        try:
+            reply = lab.controller_api("GET", path)
+            last = reply
+            if reply["status"] == 200:
+                return reply
+        except (LabError, ValueError, OSError, subprocess.SubprocessError) as err:
+            last = str(err)
+        time.sleep(1)
+    raise LabError(f"Gateway API did not become ready on {path}: {last}")
+
+
+def prepare_persistent_api(lab):
+    """Switch the lab Gateway API to a persistent scratch root seeded with a confirmed generation.
+
+    Uses StateDirectory=panoptikon-lab-api (persistent ext4 under /var/lib/private)
+    and Restart=on-failure so pending transactions survive process crashes and
+    hard VM power-offs and are reconciled by Gateway v0's boot_id/deadline rules.
+    """
+    lab.write("gateway", SEED_STATE_PATH, json.dumps(seed_state(), indent=2).encode(), "0644")
+    seed_cmd = (
+        f"if [ ! -f {PERSISTENT_ROOT}/var/lib/panoptikon-gw/state.json ]; then "
+        f"{GUEST_DIR}/panoptikon-gw apply-state --root {PERSISTENT_ROOT} "
+        f"--state {SEED_STATE_PATH} --confirm-timeout 30 >/dev/null && "
+        f"{GUEST_DIR}/panoptikon-gw confirm --root {PERSISTENT_ROOT} >/dev/null; "
+        f"fi"
+    )
+    dropin = f"""[Service]
+ExecStart=
+ExecStartPre=/bin/bash -ec {shlex.quote(seed_cmd)}
+ExecStart={GUEST_DIR}/panoptikon-gw serve --root {PERSISTENT_ROOT} --listen 127.0.0.1:18443 --tls-dir %d --allow-cn panoptikon-lab-client --allow-cn panoptikon-lab-controller
+StateDirectory=panoptikon-lab-api
+Restart=on-failure
+RestartSec=1
+"""
+    lab.guest("gateway", f"install -d -m 0755 {DROPIN_DIR}")
+    lab.write("gateway", DROPIN_PATH, dropin.encode(), "0644")
+    lab.guest(
+        "gateway",
+        "systemctl daemon-reload; "
+        "systemctl stop panoptikon-lab-api.service || true; "
+        "rm -rf /var/lib/private/panoptikon-lab-api /var/lib/panoptikon-lab-api; "
+        "systemctl start panoptikon-lab-api.service",
+    )
+    return wait_gateway_api(lab, expect_state=True)
+
+
+def disk_state(lab):
+    """Read active symlink target and apply state.json from the persistent root."""
+    script = f"""python3 - {shlex.quote(PERSISTENT_ROOT)} <<'PY'
+import json, os, sys
+root = sys.argv[1]
+active = os.readlink(root + "/etc/panoptikon-gw/active")
+with open(root + "/var/lib/panoptikon-gw/state.json", encoding="utf-8") as fh:
+    st = json.load(fh)
+print(json.dumps({{"active": active, "state": st}}))
+PY"""
+    return json.loads(lab.guest("gateway", script))
+
+
+def submit_host_change(lab, scenario_tag, host_label, host_ip, timeout_seconds):
+    """Run GET desired-state -> POST dry-run -> POST changes via Controller."""
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']}): {cur['body'][:200]}")
+    etag_before = cur["headers"].get("etag")
+    require(etag_before, "GET desired-state returned no ETag")
+    gen_before = int(cur["headers"]["x-panoptikon-generation"])
+    state = json.loads(cur["body"])
+
+    candidate = copy.deepcopy(state)
+    candidate["dns"]["host_overrides"].append({
+        "host": host_label,
+        "domain": "lab.test",
+        "ips": [host_ip],
+        "description": f"Matrix probe ({scenario_tag})",
+        "aliases": [],
+    })
+
+    dry = lab.controller_api(
+        "POST",
+        "/api/v1/gateway/dry-run",
+        candidate,
+        headers={"If-Match": etag_before},
+    )
+    require(dry["status"] == 200, f"POST dry-run failed ({dry['status']}): {dry['body'][:300]}")
+    dry_body = json.loads(dry["body"])
+    require(dry_body.get("valid") is True, f"dry-run invalid: {dry_body.get('errors')}")
+    require(dry_body.get("files_changed"), "dry-run reported no changed files")
+    plan_digest = dry_body["plan_digest"]
+
+    idem = f"matrix-{scenario_tag}-{uuid.uuid4().hex[:12]}"
+    submit = lab.controller_api(
+        "POST",
+        "/api/v1/gateway/changes",
+        {
+            "operation": "apply_desired_state",
+            "state": candidate,
+            "plan_digest": plan_digest,
+            "confirm_timeout_seconds": timeout_seconds,
+        },
+        headers={"If-Match": etag_before, "Idempotency-Key": idem},
+    )
+    require(submit["status"] == 202, f"POST changes failed ({submit['status']}): {submit['body'][:300]}")
+    submit_body = json.loads(submit["body"])
+    change_id = submit_body["id"]
+    gen_pending = int(submit_body["generation"])
+    require(submit_body.get("status") in ("applying", "pending"),
+            f"Expected applying/pending status on 202, got {submit_body.get('status')}")
+    require(gen_pending > gen_before, f"Expected new generation > {gen_before}, got {gen_pending}")
+
+    # Poll GET /changes/{id} until it settles in pending (applied=true).
+    chg_status = None
+    for _ in range(10):
+        chg = lab.controller_api("GET", f"/api/v1/gateway/changes/{change_id}")
+        require(chg["status"] == 200, f"GET change {change_id} failed ({chg['status']})")
+        chg_status = json.loads(chg["body"]).get("status")
+        if chg_status == "pending":
+            break
+        time.sleep(0.5)
+    require(chg_status == "pending", f"Change {change_id} did not reach pending status (got {chg_status})")
+
+    # Prove the pending change is actually live on both API and disk.
+    status = lab.controller_api("GET", "/api/v1/gateway/status")
+    require(status["status"] == 200, f"GET status failed ({status['status']})")
+    status_body = json.loads(status["body"])
+    require(status_body.get("pending_change_id") == change_id, "status does not report pending_change_id")
+    require(status_body["applied"]["generation"] == gen_pending, "applied.generation is not gen_pending")
+    require(status_body["desired"]["generation"] == gen_before, "desired.generation advanced before confirm")
+
+    hosts = lab.controller_api("GET", "/api/v1/gateway/dns/hosts")
+    require(hosts["status"] == 200, f"GET dns/hosts failed ({hosts['status']})")
+    require(hosts["headers"].get("x-panoptikon-generation") == str(gen_pending),
+            "dns/hosts did not serve the pending generation")
+    require(any(h["host"] == host_label for h in json.loads(hosts["body"])),
+            f"Pending host override {host_label} missing from dns/hosts")
+
+    on_disk = disk_state(lab)
+    require(on_disk["active"].endswith(f"/gen/{gen_pending}"), f"active symlink not at gen/{gen_pending}: {on_disk['active']}")
+    require(on_disk["state"].get("pending") == gen_pending and on_disk["state"].get("prev") == gen_before,
+            f"Unexpected on-disk state.json while pending: {on_disk['state']}")
+
+    return {
+        "change_id": change_id,
+        "etag_before": etag_before,
+        "gen_before": gen_before,
+        "gen_pending": gen_pending,
+        "host_label": host_label,
+        "disk_boot_id": on_disk["state"].get("boot_id"),
+    }
+
+
+def assert_packet_path(lab):
+    """Run core packet-path probes (forwarding, DHCP/DNS, port-forward, firewall)."""
+    lab.ipv4()
+    lab.dhcp_dns()
+    lab.port_forward()
+    lab.firewall()
+
+
+def assert_reverted(lab, ctx):
+    """Assert that a pending change rolled back cleanly on API, disk, and packet path."""
+    chg = lab.controller_api("GET", f"/api/v1/gateway/changes/{ctx['change_id']}")
+    require(chg["status"] == 200, f"GET change failed ({chg['status']})")
+    chg_body = json.loads(chg["body"])
+    require(chg_body.get("status") == "rolled_back",
+            f"Expected change status rolled_back, got {chg_body.get('status')}")
+
+    status = lab.controller_api("GET", "/api/v1/gateway/status")
+    require(status["status"] == 200, f"GET status failed ({status['status']})")
+    status_body = json.loads(status["body"])
+    require(status_body.get("pending_change_id") is None, "pending_change_id not cleared after rollback")
+    require(status_body["applied"]["generation"] == ctx["gen_before"],
+            f"applied.generation did not revert to {ctx['gen_before']}")
+    require(status_body["desired"]["generation"] == ctx["gen_before"],
+            f"desired.generation changed from {ctx['gen_before']}")
+
+    hosts = lab.controller_api("GET", "/api/v1/gateway/dns/hosts")
+    require(hosts["status"] == 200, f"GET dns/hosts failed ({hosts['status']})")
+    require(hosts["headers"].get("x-panoptikon-generation") == str(ctx["gen_before"]),
+            "dns/hosts generation did not revert")
+    require(not any(h["host"] == ctx["host_label"] for h in json.loads(hosts["body"])),
+            f"Reverted host override {ctx['host_label']} still present in dns/hosts")
+
+    on_disk = disk_state(lab)
+    require(on_disk["active"].endswith(f"/gen/{ctx['gen_before']}"),
+            f"active symlink did not revert to gen/{ctx['gen_before']}: {on_disk['active']}")
+    require(on_disk["state"].get("confirmed") == ctx["gen_before"] and "pending" not in on_disk["state"],
+            f"state.json not reverted: {on_disk['state']}")
+
+    # Late confirm must be refused with 409.
+    late = lab.controller_api(
+        "POST",
+        f"/api/v1/gateway/changes/{ctx['change_id']}/confirm",
+        headers={"Idempotency-Key": f"matrix-late-{uuid.uuid4().hex[:12]}"},
+    )
+    require(late["status"] == 409, f"Expected 409 on late confirm, got {late['status']}: {late['body'][:200]}")
+
+    return {
+        "change_status": chg_body["status"],
+        "applied_generation": status_body["applied"]["generation"],
+        "desired_generation": status_body["desired"]["generation"],
+        "active_symlink": on_disk["active"],
+        "late_confirm_http_status": late["status"],
+    }
+
+
+def scenario_commit_confirm_timeout(lab):
+    prepare_persistent_api(lab)
+    timeout_secs = 12
+    ctx = submit_host_change(lab, "timeout", "matrix-timeout", "192.0.2.50", timeout_secs)
+    time.sleep(timeout_secs + 3)
+    reverted = assert_reverted(lab, ctx)
+    assert_packet_path(lab)
+    return {**ctx, "timeout_seconds": timeout_secs, **reverted, "packet_path": "pass"}
+
+
+def scenario_commit_confirm_persist(lab):
+    prepare_persistent_api(lab)
+    timeout_secs = 12
+    ctx = submit_host_change(lab, "confirm", "matrix-confirm", "192.0.2.51", timeout_secs)
+
+    confirm = lab.controller_api(
+        "POST",
+        f"/api/v1/gateway/changes/{ctx['change_id']}/confirm",
+        headers={"Idempotency-Key": f"matrix-confirm-{uuid.uuid4().hex[:12]}"},
+    )
+    require(confirm["status"] == 200, f"POST confirm failed ({confirm['status']}): {confirm['body'][:300]}")
+    confirm_body = json.loads(confirm["body"])
+    require(confirm_body.get("status") == "confirmed",
+            f"Expected confirmed status, got {confirm_body.get('status')}")
+
+    # Wait past the original deadline to prove the confirmed change does not roll back.
+    time.sleep(timeout_secs + 2)
+
+    status = lab.controller_api("GET", "/api/v1/gateway/status")
+    require(status["status"] == 200, f"GET status failed ({status['status']})")
+    status_body = json.loads(status["body"])
+    require(status_body.get("pending_change_id") is None, "pending_change_id remained after confirm")
+    require(status_body["applied"]["generation"] == ctx["gen_pending"], "applied.generation did not persist")
+    require(status_body["desired"]["generation"] == ctx["gen_pending"], "desired.generation did not persist")
+
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
+    etag_after = cur["headers"].get("etag")
+    require(etag_after and etag_after != ctx["etag_before"], "ETag did not advance after confirm")
+    require(any(h["host"] == ctx["host_label"] for h in json.loads(cur["body"])["dns"]["host_overrides"]),
+            "Confirmed host override missing from desired-state")
+
+    on_disk = disk_state(lab)
+    require(on_disk["active"].endswith(f"/gen/{ctx['gen_pending']}"),
+            f"active symlink not at gen/{ctx['gen_pending']}: {on_disk['active']}")
+    require(on_disk["state"].get("confirmed") == ctx["gen_pending"] and "pending" not in on_disk["state"],
+            f"state.json not confirmed: {on_disk['state']}")
+
+    assert_packet_path(lab)
+    return {
+        **ctx,
+        "etag_after": etag_after,
+        "confirm_status": confirm_body["status"],
+        "applied_generation": status_body["applied"]["generation"],
+        "desired_generation": status_body["desired"]["generation"],
+        "active_symlink": on_disk["active"],
+        "packet_path": "pass",
+    }
+
+
+def scenario_poweroff_while_pending(lab):
+    prepare_persistent_api(lab)
+    boot_id_before = lab.guest("gateway", "cat /proc/sys/kernel/random/boot_id")
+    # Use a long confirm window so rollback is proven to come from boot_id mismatch, not timeout.
+    ctx = submit_host_change(lab, "poweroff", "matrix-poweroff", "192.0.2.52", 180)
+    require(ctx["disk_boot_id"] == boot_id_before,
+            f"state.json boot_id {ctx['disk_boot_id']} != kernel boot_id {boot_id_before}")
+
+    # Hard power-off (qm stop, NOT graceful shutdown).
+    run("qm", "stop", lab.ids["gateway"], "--timeout", "30")
+    require(run("qm", "status", lab.ids["gateway"]).strip() == "status: stopped",
+            "Gateway VM did not reach stopped state after qm stop")
+
+    lab.start("gateway")
+    boot_id_after = lab.guest("gateway", "cat /proc/sys/kernel/random/boot_id")
+    require(boot_id_after != boot_id_before, "Gateway kernel boot_id did not change after hard power-off")
+
+    wait_gateway_api(lab, expect_state=False)
+    # Inspect on-disk state before triggering API reconciliation to record exact shipped behaviour.
+    before_sync = disk_state(lab)
+    reverted = assert_reverted(lab, ctx)
+    lab.renew_clients()
+    verify_checks = lab.verify(quiet=True)
+
+    return {
+        **ctx,
+        "boot_id_before": boot_id_before,
+        "boot_id_after": boot_id_after,
+        "pre_sync_pending_on_disk": before_sync["state"].get("pending"),
+        **reverted,
+        "verify_checks": verify_checks,
+    }
+
+
+def scenario_api_crash_while_pending(lab):
+    prepare_persistent_api(lab)
+    timeout_secs = 16
+    ctx = submit_host_change(lab, "apicrash", "matrix-crash", "192.0.2.53", timeout_secs)
+
+    pid_before = int(lab.guest("gateway", "systemctl show -p MainPID --value panoptikon-lab-api.service"))
+    require(pid_before > 0, "API service MainPID was 0 before kill")
+    lab.guest("gateway", f"kill -9 {pid_before}")
+
+    # Wait for systemd Restart=on-failure to spawn a fresh API process.
+    pid_after = 0
+    for _ in range(15):
+        out = lab.guest("gateway", "systemctl show -p MainPID --value panoptikon-lab-api.service")
+        pid_after = int(out) if out.isdigit() else 0
+        if pid_after > 0 and pid_after != pid_before:
+            active = lab.guest("gateway", "systemctl is-active panoptikon-lab-api.service || true")
+            if active == "active":
+                break
+        time.sleep(0.5)
+    require(pid_after > 0 and pid_after != pid_before,
+            f"API service did not restart with a new PID (before={pid_before}, after={pid_after})")
+
+    wait_gateway_api(lab, expect_state=False)
+    mid = lab.controller_api("GET", "/api/v1/gateway/status")
+    require(mid["status"] == 200, f"GET status after API crash failed ({mid['status']})")
+    mid_body = json.loads(mid["body"])
+    require(mid_body.get("pending_change_id") == ctx["change_id"],
+            "Pending change was lost across API SIGKILL restart")
+    require(mid_body["applied"]["generation"] == ctx["gen_pending"],
+            "Applied pending generation did not survive API SIGKILL restart")
+
+    # Wait past the confirm deadline and prove automatic rollback still completes.
+    time.sleep(timeout_secs + 2)
+    reverted = assert_reverted(lab, ctx)
+    assert_packet_path(lab)
+
+    return {
+        **ctx,
+        "pid_before": pid_before,
+        "pid_after": pid_after,
+        "pending_preserved_after_restart": True,
+        **reverted,
+        "packet_path": "pass",
+    }
+
+
+def wan_interface_name(lab):
+    cfg = lab.cfg("gateway", "--current")
+    mac = cfg["net0"].split(",", 1)[0].split("=", 1)[1].lower()
+    links = json.loads(lab.guest("gateway", "ip -j link show"))
+    for link in links:
+        if link.get("address", "").lower() == mac:
+            return link["ifname"]
+    raise LabError(f"Could not find Gateway WAN interface for MAC {mac}")
+
+
+def wait_carrier(lab, ifname, expected, *, attempts=20):
+    for _ in range(attempts):
+        val = lab.guest("gateway", f"cat /sys/class/net/{shlex.quote(ifname)}/carrier 2>/dev/null || echo 0")
+        if val == str(expected):
+            return
+        time.sleep(0.5)
+    raise LabError(f"Gateway WAN {ifname} carrier did not reach {expected}")
+
+
+def scenario_wan_loss_and_flap(lab):
+    cfg = lab.cfg("gateway", "--current")
+    net0_orig = cfg["net0"]
+    require(bridge_for(net0_orig) == WAN, f"Refusing to toggle non-WAN NIC: {net0_orig}")
+    net0_base = re.sub(r",link_down=[01]", "", net0_orig)
+    wan_if = wan_interface_name(lab)
+
+    # Confirm baseline forwarding and LAN services work before fault injection.
+    assert_packet_path(lab)
+    wait_carrier(lab, wan_if, 1)
+
+    try:
+        # 1. Sustained WAN link loss on Gateway net0 (vmbr20) only.
+        run("qm", "set", lab.ids["gateway"], "--net0", f"{net0_base},link_down=1")
+        wait_carrier(lab, wan_if, 0)
+
+        # Prove WAN forwarding actually fails while link is down.
+        wan_rc = int(lab.guest(
+            "client",
+            "rc=0; curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 "
+            "http://198.51.100.1:18080 >/dev/null 2>&1 || rc=$?; echo $rc",
+        ))
+        require(wan_rc != 0, "Client unexpectedly reached WAN emulator while WAN link was down")
+
+        # Prove LAN DNS, LAN server reachability, DHCP renewal, and Management API are unaffected.
+        dns_answer = lab.guest("client", "getent ahostsv4 server.lab.test | awk '{print $1}' | sort -u")
+        require(dns_answer == "192.0.2.10", f"LAN DNS failed during WAN outage: {dns_answer!r}")
+        lan_http = lab.curl("client", "http://192.0.2.10:8080")
+        require(lan_http.startswith("server 192.0.2."), f"LAN HTTP failed during WAN outage: {lan_http!r}")
+        lab.guest(
+            "client2",
+            "pkill -x dhclient || true; "
+            "ip -4 addr flush dev eth0 scope global; "
+            "rm -f /run/dhclient.panoptikon-lab.pid /var/lib/dhcp/panoptikon-lab.leases; "
+            "timeout 20 dhclient -1 -pf /run/dhclient.panoptikon-lab.pid "
+            "-lf /var/lib/dhcp/panoptikon-lab.leases eth0",
+        )
+        c2_addr = lab.guest("client2", "ip -4 -o addr show dev eth0 scope global")
+        require("192.0.2.101/24" in c2_addr, f"client2 DHCP renewal failed during WAN outage: {c2_addr}")
+        lab.controller_mtls()
+
+        # 2. Restore WAN and verify forwarding + port-forward resume.
+        run("qm", "set", lab.ids["gateway"], "--net0", net0_base)
+        wait_carrier(lab, wan_if, 1)
+        # Allow brief neighbor/route re-convergence after link up.
+        for attempt in range(10):
+            try:
+                lab.ipv4()
+                break
+            except LabError:
+                if attempt == 9:
+                    raise
+                time.sleep(1)
+        lab.port_forward()
+
+        # 3. Link flap (2 rapid down/up cycles) and verify recovery.
+        flap_cycles = 2
+        for _ in range(flap_cycles):
+            run("qm", "set", lab.ids["gateway"], "--net0", f"{net0_base},link_down=1")
+            wait_carrier(lab, wan_if, 0)
+            time.sleep(1)
+            run("qm", "set", lab.ids["gateway"], "--net0", net0_base)
+            wait_carrier(lab, wan_if, 1)
+            time.sleep(1)
+
+        for attempt in range(10):
+            try:
+                assert_packet_path(lab)
+                break
+            except LabError:
+                if attempt == 9:
+                    raise
+                time.sleep(1)
+
+        return {
+            "wan_interface": wan_if,
+            "wan_curl_exit_during_outage": wan_rc,
+            "lan_dns_during_outage": dns_answer,
+            "lan_http_during_outage": lan_http,
+            "dhcp_renew_during_outage": "192.0.2.101/24",
+            "controller_mtls_during_outage": "pass",
+            "flap_cycles": flap_cycles,
+            "post_recovery_packet_path": "pass",
+        }
+    finally:
+        run("qm", "set", lab.ids["gateway"], "--net0", net0_base)
+
+
+SCENARIOS = {
+    "commit_confirm_timeout": scenario_commit_confirm_timeout,
+    "commit_confirm_persist": scenario_commit_confirm_persist,
+    "poweroff_while_pending": scenario_poweroff_while_pending,
+    "api_crash_while_pending": scenario_api_crash_while_pending,
+    "wan_loss_and_flap": scenario_wan_loss_and_flap,
+}
+
+
+def run_cli(lab, target):
+    if target == "all":
+        selected = list(SCENARIOS)
+    elif target in SCENARIOS:
+        selected = [target]
+    else:
+        known = ", ".join(SCENARIOS)
+        raise LabError(f"Unknown scenario {target!r} (expected one of: {known}, all)")
+
+    results = {}
+    all_passed = True
+    print("scenarios: resetting baseline before run...", file=sys.stderr, flush=True)
+    lab.restore("lab_baseline", quiet=True)
+    for name in selected:
+        started = time.monotonic()
+        try:
+            print(f"scenario {name}: running...", file=sys.stderr, flush=True)
+            details = SCENARIOS[name](lab)
+            results[name] = {
+                "status": "pass",
+                "duration_seconds": round(time.monotonic() - started, 2),
+                "details": details,
+            }
+        except (LabError, ValueError, LookupError, TypeError, OSError, StopIteration, subprocess.SubprocessError) as err:
+            print(f"scenario {name}: FAIL: {err}", file=sys.stderr, flush=True)
+            results[name] = {
+                "status": "fail",
+                "duration_seconds": round(time.monotonic() - started, 2),
+                "error": str(err),
+            }
+            all_passed = False
+        finally:
+            print(f"scenario {name}: restoring baseline...", file=sys.stderr, flush=True)
+            lab.restore("lab_baseline", quiet=True)
+
+    print(json.dumps({"schema_version": 1, "scenarios": results}, indent=2), flush=True)
+    require(all_passed, "One or more Gateway lab scenarios failed")

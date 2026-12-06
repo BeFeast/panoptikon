@@ -106,6 +106,7 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 | `lab/lab verify` | Emits schema-versioned JSON with pass/fail per check (including `controller_gateway_mtls`). A failure returns a nonzero exit code. Diagnostics go to stderr. Packet drops require matching counter increments or unresolved neighbor discovery. Authentication refusals require the matching TLS alert or HTTP 403 error. |
 | `lab/lab snapshot NAME` | Records a named disk checkpoint of the two isolated router VMs. Take one before destructive experiments. |
 | `lab/lab restore NAME`, `lab/lab reset NAME` | Validate both snapshot layouts and the expected Gateway binary digest, roll back both VMs, confirm the restored binary digest, re-sync the Controller CT's baseline TLS material and Gateway settings, renew client leases, and rerun the checks. CT disks are outside the VM checkpoint. |
+| `lab/lab scenario NAME\|all` | Reset to `baseline`, run one named failure/recovery scenario (or `all` sequentially), emit schema-versioned JSON with per-scenario status and probe evidence, and restore `baseline` on exit. Returns nonzero if any scenario fails. |
 | `lab/lab teardown` | Shuts down the lab guests, removes only the three owned CTs, detaches the lab management NIC, removes the `vmbr22` stanza and host-plane hook/rules, and restores the prior WAN/LAN bridge sysctls. The adopted guests, WAN/LAN bridges, and snapshots are retained. |
 
 ## Recover a failed run
@@ -134,6 +135,31 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 - The CA and leaf keys are generated inside the Gateway VM. The temporary
   management probe stages the client identity in a root-only directory and
   deletes it when the SSH command exits. Keep that material out of evidence.
+
+## Failure and recovery matrix
+
+- **Current (slice 1, Gateway v0):** `lab/lab scenario NAME|all` exercises the
+  shipped Gateway v0 (`panoptikon-gw`) management API through the lab Controller
+  over mTLS (using a persistent scratch root `/var/lib/panoptikon-lab-api`
+  seeded with a TEST-NET desired state) and toggles the Gateway VM's isolated
+  WAN NIC (`net0` on `vmbr20`). Every run starts from `baseline`, verifies real
+  fault and recovery probes, emits JSON, and restores `baseline` on exit.
+- **Blocked:** live-root (`--root /`) daemon apply with
+  `panoptikon-gw-boot.service`, systemd watcher/backstop timers, separate
+  `panoptikon-gw-priv.socket` helper crashes, native forwarding,
+  `panoptikon-routerd`, and production commit-confirm claims remain **blocked**
+  until live-root lab coverage and the architecture's packet-path and recovery
+  gates pass.
+
+| Scenario | Command | Fault and probes | Status |
+| --- | --- | --- | --- |
+| Commit-confirm timeout | `lab/lab scenario commit_confirm_timeout` | Submit `apply_desired_state` via Controller (12 s window), verify pending gen on API + disk symlink, wait past deadline without confirming; assert `rolled_back`, previous gen restored on API + disk, late confirm HTTP 409, packet-path checks pass. | **pass** |
+| Commit-confirm persist | `lab/lab scenario commit_confirm_persist` | Submit `apply_desired_state` via Controller (12 s window), confirm within window (HTTP 200), wait past original deadline; assert new gen + ETag persist on API + disk, packet-path checks pass. | **pass** |
+| Hard power-off while pending | `lab/lab scenario poweroff_while_pending` | Submit `apply_desired_state` (180 s window), verify kernel `boot_id` recorded in `state.json`, execute `qm stop` + `qm start`, verify new `boot_id`; assert change reverts and `verify` passes. | **fails** ([#1002](https://git.oklabs.uk/BeFeast/panoptikon/issues/1002): `AppState::synced()` omits `boot_id` mismatch check so reads keep reporting `pending` until wall-clock deadline) |
+| Gateway API crash while pending | `lab/lab scenario api_crash_while_pending` | Submit `apply_desired_state` (16 s window), `kill -9` `panoptikon-lab-api.service` PID; assert systemd restarts with a new PID, pending state survives crash, and automatic rollback to previous gen completes after deadline with packet-path pass. | **pass** (in-process scratch helper; separate `panoptikon-gw-priv.socket` helper crash is **blocked** on live-root mode) |
+| WAN loss, recovery, and link flap | `lab/lab scenario wan_loss_and_flap` | Set `link_down=1` on Gateway `net0` (`vmbr20`) only; assert WAN carrier 0 and WAN HTTP fails while LAN DNS, LAN HTTP, `client2` DHCP renewal, and Controller mTLS stay healthy; restore link, run 2 down/up flap cycles, assert full packet-path resumes. | **pass** |
+| Live-root boot recovery (`panoptikon-gw-boot.service`) & separate privileged helper crash | — | Early-boot rollback before gated daemons start and `kill -9` on `panoptikon-gw-priv.socket` helper under `--root /`. | **blocked** (static-WAN lab fixture runs scratch mode; requires live-root lab profile) |
+| Core / `panoptikon-routerd` crashes, management lockout, out-of-band recovery | — | Split-process crash, invalid policy, and production commit-confirm gates. | **blocked** (planned architecture; see [GATEWAY-ARCHITECTURE.md](GATEWAY-ARCHITECTURE.md#blocking-safety-invariants)) |
 
 ## Planned coverage
 
