@@ -3205,8 +3205,8 @@ mod tests {
         start_reboot(&m.db, &m.manager, &m.sat_a.addr)
             .await
             .expect("admitted outside the window");
-        // Let the peer check and pre-check finish; the job then waits before
-        // the write gate.
+        // Let the target pre-check finish; the job then waits before the
+        // write gate.
         tokio::time::sleep(Duration::from_millis(100)).await;
         // The session expires and the renewal login will be held.
         m.sat_a.revoke_token();
@@ -4930,6 +4930,37 @@ mod tests {
             Some(changes::BY_APPLY_FAILED)
         );
         assert!(m.sat_b.set_wifi_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mesh_timer_and_operator_cannot_restore_the_same_change_twice() {
+        let m = mesh(true).await;
+        let state = app_state(&m);
+        let c = fixed_and_pending(&m).await;
+        m.sat_b.hold_path("xqnetwork/set_wifi");
+        let timer = {
+            let state = state.clone();
+            tokio::spawn(async move { changes::expire_due(&state, due_after_window()).await })
+        };
+        wait_held(&m.sat_b, 1).await;
+        assert_eq!(reservations(&m.db).await.len(), 1);
+        let manual = {
+            let state = state.clone();
+            let id = c.id.clone();
+            tokio::spawn(async move {
+                changes::rollback_change(&state, &id, changes::BY_OPERATOR).await
+            })
+        };
+        m.sat_b.release_all();
+        assert_eq!(timer.await.unwrap(), 1);
+        assert!(matches!(
+            manual.await.unwrap(),
+            Err(crate::api::AppError::Conflict(_))
+        ));
+        let done = changes::load_db(&m.db, &c.id).await.unwrap().unwrap();
+        assert_eq!(done.status, changes::STATUS_ROLLED_BACK);
+        assert!(reservations(&m.db).await.is_empty());
+        assert_eq!(m.sat_b.set_wifi_calls().len(), 2, "Fix and one restore");
     }
 
     /// Capture the MAC from the old session, then let a regular read renew

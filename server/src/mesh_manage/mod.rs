@@ -485,9 +485,34 @@ pub fn redact(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_arp_table, redact, writes_gate_value};
+    use super::{parse_arp_table, redact, writes_enabled_for, writes_gate_value};
 
     /// Gate review #6: only the exact value "1" opens the AP writes gate.
+    #[test]
+    fn mesh_writes_gate_warns_when_set_to_an_invalid_value() {
+        use std::{
+            ffi::OsStr,
+            io::{Read, Seek},
+        };
+
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!writes_enabled_for(None));
+            assert!(writes_enabled_for(Some(OsStr::new("1"))));
+            assert_eq!(output.metadata().unwrap().len(), 0);
+            assert!(!writes_enabled_for(Some(OsStr::new("true"))));
+        });
+        output.rewind().unwrap();
+        let mut log = String::new();
+        output.read_to_string(&mut log).unwrap();
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains(super::ENV_WRITES_EXPERIMENTAL), "{log}");
+    }
+
     #[test]
     fn writes_gate_accepts_only_one() {
         assert!(writes_gate_value("1"));

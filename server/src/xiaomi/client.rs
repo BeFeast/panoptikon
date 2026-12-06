@@ -1129,6 +1129,32 @@ mod tests {
     use crate::xiaomi::ledger::BudgetExhausted;
     use crate::xiaomi::mock::MockMiwifi;
 
+    #[tokio::test]
+    async fn mesh_post_refuses_to_use_a_renewed_session() {
+        for expired_locally in [true, false] {
+            let mock = MockMiwifi::start().await;
+            let clients = XiaomiClients::new();
+            let client = clients.client_for(&mock.addr, "pw", None);
+            let (_, verified_generation) = client.status_with_session().await.unwrap();
+            if expired_locally {
+                client.age_stok_for_test(STOK_TTL).await;
+            } else {
+                mock.revoke_token();
+            }
+
+            let check = || -> CheckFuture { Box::pin(async { Ok(()) }) };
+            let err = client
+                .reboot(verified_generation, &check)
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<DispatchRefused>().is_some(), "{err:#}");
+            assert_eq!(mock.logins(), 2);
+            assert_eq!(mock.reboots(), 0);
+            // The rejected POST, if any, was only sent using the old stok.
+            assert_eq!(mock.authed_calls(), if expired_locally { 1 } else { 2 });
+        }
+    }
+
     // ── stok reuse against a mock router ───────────────────────
 
     #[tokio::test]
