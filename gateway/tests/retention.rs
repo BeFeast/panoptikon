@@ -156,10 +156,13 @@ fn receipts_from_an_earlier_boot_or_without_a_stamp_are_kept() {
     assert!(!exists(&f.receipt_path(&old)));
 }
 
+/// Breaks one input of a pass.
+type Setup = dyn Fn(&Fixture);
+
 #[test]
 fn any_read_failure_skips_the_whole_pass() {
     let old = id(1);
-    let setups: Vec<(&str, Box<dyn Fn(&Fixture)>)> = vec![
+    let setups: Vec<(&str, Box<Setup>)> = vec![
         (
             "corrupt receipt",
             Box::new(|f| std::fs::write(f.receipt_path(&id(9)), b"{\"fingerp").unwrap()),
