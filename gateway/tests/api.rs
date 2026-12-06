@@ -862,10 +862,11 @@ async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
     )
     .await
     .expect("rollback should complete while reads are saturated");
-    assert_eq!(status, 200, "{change}");
+    assert_eq!(status, 202, "{change}");
     assert_eq!(change["status"], "rolled_back");
 
     // Expire both deadlines to exercise the read-triggered rollback backstop.
+    let confirmed_generation = Store::new(&root).current_generation();
     let change = submit_configuration(&client, &server, "helper-capacity-expired-submit").await;
     let id = change["id"].as_str().unwrap();
     update_apply_state(&root, |state| state.deadline = Some(apply::uptime() - 1.0));
@@ -886,6 +887,7 @@ async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
     let (status, change) = json_of(response).await;
     assert_eq!(status, 200, "{change}");
     assert_eq!(change["status"], "rolled_back");
+    assert_eq!(apply::active_gen(&root), confirmed_generation);
 
     assert!(
         reads.try_join_next().is_none(),
