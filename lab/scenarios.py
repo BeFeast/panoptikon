@@ -623,7 +623,7 @@ def scenario_invalid_policy(lab):
 
     # Case 2: Overlapping DHCP reservation (duplicate IP across two MACs).
     bad_res = copy.deepcopy(base_state)
-    bad_res["dhcp"]["reservations"] = [
+    bad_res["dhcp"]["reservations"].extend([
         {
             "mac": "02:00:00:00:00:55",
             "ip": "192.0.2.55",
@@ -640,8 +640,12 @@ def scenario_invalid_policy(lab):
             "default_lease_secs": None,
             "max_lease_secs": None,
         },
-    ]
-    cases.append(("overlapping_reservation", bad_res, "already reserved"))
+    ])
+    cases.append((
+        "overlapping_reservation",
+        bad_res,
+        "dhcp reservation 02:00:00:00:00:56 (192.0.2.55): IP already reserved for 02:00:00:00:00:55",
+    ))
 
     # Case 3: Malformed port forward (external_port 0 and target outside LAN).
     bad_pf = copy.deepcopy(base_state)
@@ -828,24 +832,6 @@ def guest_nic_by_slot(lab, role, slot):
     raise LabError(f"Could not find {role} interface for {slot} MAC {mac}")
 
 
-def gateway_snmp6_counters(lab):
-    """Read Ip6InReceives and Ip6OutForwDatagrams from /proc/net/snmp6 on Gateway VM."""
-    out = lab.guest(
-        "gateway",
-        "awk '$1==\"Ip6InReceives\" || $1==\"Ip6OutForwDatagrams\" {print $1, $2}' /proc/net/snmp6",
-    )
-    vals = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 2:
-            vals[parts[0]] = int(parts[1])
-    require(
-        "Ip6InReceives" in vals and "Ip6OutForwDatagrams" in vals,
-        f"Missing expected /proc/net/snmp6 counters on gateway: {vals}",
-    )
-    return vals
-
-
 def scenario_ipv6_disabled_policy(lab):
     """Prove Gateway v0's shipped IPv6-disabled policy on rendered artifacts and live dataplane."""
     prepare_persistent_api(lab)
@@ -900,6 +886,8 @@ PY""",
     gw_wan_if, _ = guest_nic_by_slot(lab, "gateway", "net0")
     gw_lan_if, gw_lan_mac = guest_nic_by_slot(lab, "gateway", "net1")
     isp_wan_if, _ = guest_nic_by_slot(lab, "isp", "net1")
+    probe_table = "panoptikon_lab_ipv6_probe"
+    probe_added = False
 
     try:
         lab.guest("gateway", f"ip -6 addr replace 2001:db8:1::1/64 dev {shlex.quote(gw_lan_if)} nodad")
@@ -912,16 +900,34 @@ PY""",
             "ip -6 route replace 2001:db8:2::/64 via 2001:db8:1::1 dev eth0",
         )
 
-        before = gateway_snmp6_counters(lab)
-        ping_rc = int(lab.guest("fault", "rc=0; ping -6 -c 3 -W 1 2001:db8:2::1 >/dev/null 2>&1 || rc=$?; echo $rc"))
-        after = gateway_snmp6_counters(lab)
-        rx_delta = after["Ip6InReceives"] - before["Ip6InReceives"]
-        fwd_delta = after["Ip6OutForwDatagrams"] - before["Ip6OutForwDatagrams"]
+        probe_match = "ip6 saddr 2001:db8:1::20 ip6 daddr 2001:db8:2::1 icmpv6 type echo-request"
+        lab.guest("gateway", f"""nft -f - <<'NFT'
+add table netdev {probe_table}
+add counter netdev {probe_table} received
+add counter netdev {probe_table} forwarded
+add chain netdev {probe_table} lan_in {{ type filter hook ingress device {json.dumps(gw_lan_if)} priority 0; policy accept; }}
+add chain netdev {probe_table} wan_out {{ type filter hook egress device {json.dumps(gw_wan_if)} priority 0; policy accept; }}
+add rule netdev {probe_table} lan_in {probe_match} counter name received
+add rule netdev {probe_table} wan_out {probe_match} counter name forwarded
+NFT""")
+        probe_added = True
+        ping_rc = int(lab.guest(
+            "fault",
+            "rc=0; ping -6 -I 2001:db8:1::20 -c 3 -W 1 2001:db8:2::1 >/dev/null 2>&1 || rc=$?; echo $rc",
+        ))
+        output = json.loads(lab.guest("gateway", f"nft -j list table netdev {probe_table}"))
+        counts = {
+            counter["name"]: counter["packets"]
+            for item in output["nftables"]
+            if (counter := item.get("counter")) is not None
+        }
 
-        require(ping_rc != 0, "IPv6 ping across Gateway unexpectedly succeeded")
-        require(rx_delta >= 3, f"Gateway did not receive the 3 IPv6 probe packets (Ip6InReceives delta={rx_delta})")
-        require(fwd_delta == 0, f"Gateway unexpectedly forwarded IPv6 packets (Ip6OutForwDatagrams delta={fwd_delta})")
+        require(ping_rc == 1, f"Expected IPv6 ping to receive no replies, got exit {ping_rc}")
+        require(counts.get("received") == 3, f"Expected 3 probe requests on Gateway LAN ingress: {counts}")
+        require(counts.get("forwarded") == 0, f"Expected 0 probe requests on Gateway WAN egress: {counts}")
     finally:
+        if probe_added:
+            lab.guest("gateway", f"nft delete table netdev {probe_table}")
         lab.guest(
             "fault",
             "ip -6 route del 2001:db8:2::/64 dev eth0 2>/dev/null || true; "
@@ -944,8 +950,8 @@ PY""",
         "lan_clients_global_ipv6": False,
         "lan_client_ipv6_default_route": False,
         "ipv6_forward_probe_ping_rc": ping_rc,
-        "gateway_ip6_in_receives_delta": rx_delta,
-        "gateway_ip6_forw_datagrams_delta": fwd_delta,
+        "gateway_ipv6_probe_lan_ingress": counts["received"],
+        "gateway_ipv6_probe_wan_egress": counts["forwarded"],
         "packet_path": "pass",
     }
 
