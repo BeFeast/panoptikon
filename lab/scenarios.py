@@ -6,11 +6,14 @@ emits structured JSON results, and restores the baseline on exit.
 """
 
 import copy
+import glob
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -573,12 +576,683 @@ def scenario_wan_loss_and_flap(lab):
         run("qm", "set", lab.ids["gateway"], "--net0", net0_base)
 
 
+def assert_unchanged_confirmed_state(lab, gen_before, etag_before):
+    """Assert that API status, desired-state ETag, and on-disk state are unchanged."""
+    status = lab.controller_api("GET", "/api/v1/gateway/status")
+    require(status["status"] == 200, f"GET status failed ({status['status']})")
+    status_body = json.loads(status["body"])
+    require(status_body.get("pending_change_id") is None,
+            f"Unexpected pending_change_id: {status_body.get('pending_change_id')}")
+    require(status_body["applied"]["generation"] == gen_before,
+            f"applied.generation changed from {gen_before} to {status_body['applied']['generation']}")
+    require(status_body["desired"]["generation"] == gen_before,
+            f"desired.generation changed from {gen_before} to {status_body['desired']['generation']}")
+
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
+    etag_after = cur["headers"].get("etag")
+    require(etag_after == etag_before, f"ETag changed from {etag_before} to {etag_after}")
+
+    on_disk = disk_state(lab)
+    require(on_disk["active"].endswith(f"/gen/{gen_before}"),
+            f"active symlink changed: {on_disk['active']}")
+    require(on_disk["state"].get("confirmed") == gen_before and "pending" not in on_disk["state"],
+            f"state.json changed: {on_disk['state']}")
+    return on_disk
+
+
+def scenario_invalid_policy(lab):
+    """Submit invalid desired states; assert dry-run rejects, submit refused, dataplane unchanged."""
+    prepare_persistent_api(lab)
+    assert_packet_path(lab)
+
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
+    etag_before = cur["headers"].get("etag")
+    require(etag_before, "GET desired-state returned no ETag")
+    gen_before = int(cur["headers"]["x-panoptikon-generation"])
+    base_state = json.loads(cur["body"])
+
+    cases = []
+
+    # Case 1: DHCP range outside LAN prefix (192.0.2.0/24).
+    bad_dhcp = copy.deepcopy(base_state)
+    bad_dhcp["dhcp"]["range_start"] = "198.51.100.100"
+    bad_dhcp["dhcp"]["range_end"] = "198.51.100.119"
+    cases.append(("dhcp_range_outside_lan", bad_dhcp, "outside LAN"))
+
+    # Case 2: Overlapping DHCP reservation (duplicate IP across two MACs).
+    bad_res = copy.deepcopy(base_state)
+    bad_res["dhcp"]["reservations"].extend([
+        {
+            "mac": "02:00:00:00:00:55",
+            "ip": "192.0.2.55",
+            "hostname": "dup-a",
+            "description": "Matrix invalid reservation A",
+            "default_lease_secs": None,
+            "max_lease_secs": None,
+        },
+        {
+            "mac": "02:00:00:00:00:56",
+            "ip": "192.0.2.55",
+            "hostname": "dup-b",
+            "description": "Matrix invalid reservation B",
+            "default_lease_secs": None,
+            "max_lease_secs": None,
+        },
+    ])
+    cases.append((
+        "overlapping_reservation",
+        bad_res,
+        "dhcp reservation 02:00:00:00:00:56 (192.0.2.55): IP already reserved for 02:00:00:00:00:55",
+    ))
+
+    # Case 3: Malformed port forward (external_port 0 and target outside LAN).
+    bad_pf = copy.deepcopy(base_state)
+    bad_pf["nat"]["port_forwards"].append({
+        "protocol": "tcp",
+        "external_port": 0,
+        "target": "198.51.100.10",
+        "target_port": 0,
+        "description": "Matrix malformed port forward",
+        "filter": "associated_rule",
+    })
+    cases.append(("malformed_port_forward", bad_pf, "port 0"))
+
+    probe_results = {}
+    for case_name, candidate, expected_substr in cases:
+        dry = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/dry-run",
+            candidate,
+            headers={"If-Match": etag_before},
+        )
+        require(dry["status"] == 200, f"{case_name}: POST dry-run returned {dry['status']}: {dry['body'][:300]}")
+        dry_body = json.loads(dry["body"])
+        require(dry_body.get("valid") is False, f"{case_name}: dry-run unexpectedly reported valid=true")
+        errors = dry_body.get("errors") or []
+        require(errors, f"{case_name}: dry-run reported valid=false with empty errors")
+        require(
+            any(expected_substr in err for err in errors),
+            f"{case_name}: expected {expected_substr!r} in dry-run errors, got {errors}",
+        )
+
+        # Attempt submit with the dry-run plan_digest: must be refused (no valid dry-run ticket).
+        submit = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/changes",
+            {
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": dry_body.get("plan_digest"),
+                "confirm_timeout_seconds": 30,
+            },
+            headers={
+                "If-Match": etag_before,
+                "Idempotency-Key": f"matrix-invalid-{case_name}-{uuid.uuid4().hex[:10]}",
+            },
+        )
+        require(
+            submit["status"] in (409, 422),
+            f"{case_name}: expected 409/422 on invalid submit, got {submit['status']}: {submit['body'][:300]}",
+        )
+        submit_body = json.loads(submit["body"])
+        probe_results[case_name] = {
+            "dry_run_http_status": dry["status"],
+            "dry_run_valid": dry_body["valid"],
+            "dry_run_errors": errors,
+            "submit_http_status": submit["status"],
+            "submit_error_code": submit_body.get("code"),
+        }
+
+    on_disk = assert_unchanged_confirmed_state(lab, gen_before, etag_before)
+    assert_packet_path(lab)
+    return {
+        "gen_before": gen_before,
+        "etag_before": etag_before,
+        "cases": probe_results,
+        "active_symlink": on_disk["active"],
+        "packet_path": "pass",
+    }
+
+
+def scenario_management_lockout_attempt(lab):
+    """Attempt desired-state changes that would drop management API or LAN/mgmt interface access."""
+    prepare_persistent_api(lab)
+    assert_packet_path(lab)
+    lab.controller_mtls()
+
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
+    etag_before = cur["headers"].get("etag")
+    require(etag_before, "GET desired-state returned no ETag")
+    gen_before = int(cur["headers"]["x-panoptikon-generation"])
+    base_state = json.loads(cur["body"])
+
+    attempts = []
+
+    # 1. Drop Controller access / move API port via management.api.
+    drop_mgmt = copy.deepcopy(base_state)
+    drop_mgmt["management"] = {
+        "api": {
+            "listen": "192.0.2.1",
+            "port": 9443,
+            "controller_ips": ["192.0.2.99"],
+            "allowed_client_cns": ["lockout-only"],
+        }
+    }
+    attempts.append(("change_management_api", drop_mgmt, "management"))
+
+    # 2. Move the Gateway LAN address (keeping DHCP coherent so protected_fields is the blocker).
+    move_lan = copy.deepcopy(base_state)
+    move_lan["lan"]["address"] = "192.0.2.254"
+    move_lan["dhcp"]["gateway"] = "192.0.2.254"
+    move_lan["dhcp"]["dns_servers"] = ["192.0.2.254"]
+    attempts.append(("change_lan_address", move_lan, "lan"))
+
+    # 3. Reassign the host LAN NIC to a non-existent interface.
+    drop_nic = copy.deepcopy(base_state)
+    drop_nic["host"] = {
+        "interfaces": {
+            "wan_nic": "ens18",
+            "lan_nic": "ens99",
+        }
+    }
+    attempts.append(("change_host_lan_nic", drop_nic, "host"))
+
+    probe_results = {}
+    for attempt_name, candidate, expected_protected in attempts:
+        dry = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/dry-run",
+            candidate,
+            headers={"If-Match": etag_before},
+        )
+        require(dry["status"] == 200, f"{attempt_name}: POST dry-run returned {dry['status']}: {dry['body'][:300]}")
+        dry_body = json.loads(dry["body"])
+        require(dry_body.get("valid") is False, f"{attempt_name}: dry-run unexpectedly reported valid=true")
+        protected = dry_body.get("protected_fields") or []
+        require(
+            expected_protected in protected,
+            f"{attempt_name}: expected {expected_protected!r} in protected_fields, got {protected}",
+        )
+
+        submit = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/changes",
+            {
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": dry_body.get("plan_digest"),
+                "confirm_timeout_seconds": 30,
+            },
+            headers={
+                "If-Match": etag_before,
+                "Idempotency-Key": f"matrix-lockout-{attempt_name}-{uuid.uuid4().hex[:10]}",
+            },
+        )
+        require(
+            submit["status"] in (409, 422),
+            f"{attempt_name}: expected 409/422 on protected lockout submit, got {submit['status']}: {submit['body'][:300]}",
+        )
+        submit_body = json.loads(submit["body"])
+
+        # Prove management access survived immediately after each attempt.
+        lab.controller_mtls()
+        probe_results[attempt_name] = {
+            "dry_run_http_status": dry["status"],
+            "dry_run_valid": dry_body["valid"],
+            "protected_fields": protected,
+            "submit_http_status": submit["status"],
+            "submit_error_code": submit_body.get("code"),
+            "controller_mtls_after": "pass",
+        }
+
+    on_disk = assert_unchanged_confirmed_state(lab, gen_before, etag_before)
+    lab.management_api()
+    assert_packet_path(lab)
+    return {
+        "gen_before": gen_before,
+        "etag_before": etag_before,
+        "attempts": probe_results,
+        "active_symlink": on_disk["active"],
+        "management_api_after": "pass",
+        "packet_path": "pass",
+    }
+
+
+def guest_nic_by_slot(lab, role, slot):
+    """Return (ifname, mac) inside a VM for a Proxmox net slot (e.g. 'net0', 'net1')."""
+    cfg = lab.cfg(role, "--current")
+    mac = cfg[slot].split(",", 1)[0].split("=", 1)[1].lower()
+    links = json.loads(lab.guest(role, "ip -j link show"))
+    for link in links:
+        if link.get("address", "").lower() == mac:
+            return link["ifname"], mac
+    raise LabError(f"Could not find {role} interface for {slot} MAC {mac}")
+
+
+def scenario_ipv6_disabled_policy(lab):
+    """Prove Gateway v0's shipped IPv6-disabled policy on rendered artifacts and live dataplane."""
+    prepare_persistent_api(lab)
+    assert_packet_path(lab)
+
+    # 1. Verify rendered Gateway v0 artifacts explicitly disable IPv6.
+    rendered = json.loads(lab.guest(
+        "gateway",
+        f"""python3 - {shlex.quote(PERSISTENT_ROOT)} <<'PY'
+import json, os, sys
+root = sys.argv[1]
+base = os.path.realpath(root + "/etc/panoptikon-gw/active")
+out = {{}}
+for rel in (
+    "etc/sysctl.d/90-panoptikon-gw.conf",
+    "etc/nftables.conf",
+    "etc/ppp/peers/wan",
+):
+    with open(os.path.join(base, rel), encoding="utf-8") as fh:
+        out[rel] = fh.read()
+print(json.dumps(out))
+PY""",
+    ))
+    sysctl_conf = rendered["etc/sysctl.d/90-panoptikon-gw.conf"]
+    for needle in (
+        "net.ipv6.conf.all.disable_ipv6 = 1",
+        "net.ipv6.conf.all.forwarding = 0",
+        "net.ipv6.conf.all.accept_ra = 0",
+        "net.ipv6.conf.default.disable_ipv6 = 1",
+    ):
+        require(needle in sysctl_conf, f"Rendered sysctl missing {needle!r}")
+    require(
+        "meta nfproto ipv6 drop" in rendered["etc/nftables.conf"],
+        "Rendered nftables.conf missing IPv6 forward drop rule",
+    )
+    require(
+        "noipv6" in rendered["etc/ppp/peers/wan"].splitlines(),
+        "Rendered ppp peer config missing noipv6",
+    )
+
+    # 2. Verify live Gateway kernel forwarding=0 and no RA/DHCPv6 addresses on LAN clients.
+    gw_v6_fwd = lab.guest("gateway", "sysctl -n net.ipv6.conf.all.forwarding")
+    require(gw_v6_fwd == "0", f"Expected gateway net.ipv6.conf.all.forwarding=0, got {gw_v6_fwd!r}")
+
+    c1_v6 = lab.guest("client", "ip -6 -o addr show dev eth0 scope global || true")
+    c2_v6 = lab.guest("client2", "ip -6 -o addr show dev eth0 scope global || true")
+    c1_v6_def = lab.guest("client", "ip -6 route show default || true")
+    require(not c1_v6 and not c2_v6, f"Unexpected global IPv6 address on LAN clients: c1={c1_v6!r} c2={c2_v6!r}")
+    require(not c1_v6_def, f"Unexpected IPv6 default route on client: {c1_v6_def!r}")
+
+    # 3. Live wire probe: send RFC 3849 IPv6 packets from fault CT toward WAN via Gateway LAN MAC.
+    gw_wan_if, _ = guest_nic_by_slot(lab, "gateway", "net0")
+    gw_lan_if, gw_lan_mac = guest_nic_by_slot(lab, "gateway", "net1")
+    isp_wan_if, _ = guest_nic_by_slot(lab, "isp", "net1")
+    probe_table = "panoptikon_lab_ipv6_probe"
+    probe_added = False
+
+    try:
+        lab.guest("gateway", f"ip -6 addr replace 2001:db8:1::1/64 dev {shlex.quote(gw_lan_if)} nodad")
+        lab.guest("gateway", f"ip -6 addr replace 2001:db8:2::2/64 dev {shlex.quote(gw_wan_if)} nodad")
+        lab.guest("isp", f"ip -6 addr replace 2001:db8:2::1/64 dev {shlex.quote(isp_wan_if)} nodad")
+        lab.guest(
+            "fault",
+            "ip -6 addr replace 2001:db8:1::20/64 dev eth0 nodad && "
+            f"ip -6 neigh replace 2001:db8:1::1 lladdr {shlex.quote(gw_lan_mac)} dev eth0 nud permanent && "
+            "ip -6 route replace 2001:db8:2::/64 via 2001:db8:1::1 dev eth0",
+        )
+
+        probe_match = "ip6 saddr 2001:db8:1::20 ip6 daddr 2001:db8:2::1 icmpv6 type echo-request"
+        lab.guest("gateway", f"""nft -f - <<'NFT'
+add table netdev {probe_table}
+add counter netdev {probe_table} received
+add counter netdev {probe_table} forwarded
+add chain netdev {probe_table} lan_in {{ type filter hook ingress device {json.dumps(gw_lan_if)} priority 0; policy accept; }}
+add chain netdev {probe_table} wan_out {{ type filter hook egress device {json.dumps(gw_wan_if)} priority 0; policy accept; }}
+add rule netdev {probe_table} lan_in {probe_match} counter name received
+add rule netdev {probe_table} wan_out {probe_match} counter name forwarded
+NFT""")
+        probe_added = True
+        ping_rc = int(lab.guest(
+            "fault",
+            "rc=0; ping -6 -I 2001:db8:1::20 -c 3 -W 1 2001:db8:2::1 >/dev/null 2>&1 || rc=$?; echo $rc",
+        ))
+        output = json.loads(lab.guest("gateway", f"nft -j list table netdev {probe_table}"))
+        counts = {
+            counter["name"]: counter["packets"]
+            for item in output["nftables"]
+            if (counter := item.get("counter")) is not None
+        }
+
+        require(ping_rc == 1, f"Expected IPv6 ping to receive no replies, got exit {ping_rc}")
+        require(counts.get("received") == 3, f"Expected 3 probe requests on Gateway LAN ingress: {counts}")
+        require(counts.get("forwarded") == 0, f"Expected 0 probe requests on Gateway WAN egress: {counts}")
+    finally:
+        if probe_added:
+            lab.guest("gateway", f"nft delete table netdev {probe_table}")
+        lab.guest(
+            "fault",
+            "ip -6 route del 2001:db8:2::/64 dev eth0 2>/dev/null || true; "
+            "ip -6 neigh del 2001:db8:1::1 dev eth0 2>/dev/null || true; "
+            "ip -6 addr del 2001:db8:1::20/64 dev eth0 2>/dev/null || true",
+        )
+        lab.guest("isp", f"ip -6 addr del 2001:db8:2::1/64 dev {shlex.quote(isp_wan_if)} 2>/dev/null || true")
+        lab.guest(
+            "gateway",
+            f"ip -6 addr del 2001:db8:1::1/64 dev {shlex.quote(gw_lan_if)} 2>/dev/null || true; "
+            f"ip -6 addr del 2001:db8:2::2/64 dev {shlex.quote(gw_wan_if)} 2>/dev/null || true",
+        )
+
+    assert_packet_path(lab)
+    return {
+        "rendered_sysctl_disable_ipv6": True,
+        "rendered_nftables_ipv6_drop": True,
+        "rendered_ppp_noipv6": True,
+        "gateway_ipv6_forwarding_sysctl": int(gw_v6_fwd),
+        "lan_clients_global_ipv6": False,
+        "lan_client_ipv6_default_route": False,
+        "ipv6_forward_probe_ping_rc": ping_rc,
+        "gateway_ipv6_probe_lan_ingress": counts["received"],
+        "gateway_ipv6_probe_wan_egress": counts["forwarded"],
+        "packet_path": "pass",
+    }
+
+
+def ensure_ct_iperf3(lab, roles=("client", "server")):
+    """Install iperf3 from Debian packages inside isolated lab CTs only (no host install)."""
+    missing = []
+    for role in roles:
+        has_it = lab.guest(role, "command -v iperf3 >/dev/null 2>&1 && echo yes || echo no")
+        if has_it != "yes":
+            missing.append(role)
+    if not missing:
+        return []
+
+    installed = []
+    with tempfile.TemporaryDirectory(prefix="panoptikon-lab-iperf3-") as tmpdir:
+        subprocess.run(
+            ["apt-get", "download", "iperf3", "libiperf0", "libsctp1"],
+            cwd=tmpdir,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        debs = sorted(glob.glob(os.path.join(tmpdir, "*.deb")))
+        require(debs, "apt-get download produced no .deb packages for iperf3")
+        for role in missing:
+            vmid = lab.ids[role]
+            ct_dir = lab.guest(role, "mktemp -d")
+            try:
+                for deb in debs:
+                    run("pct", "push", vmid, deb, f"{ct_dir}/{os.path.basename(deb)}")
+                lab.guest(role, f"DEBIAN_FRONTEND=noninteractive dpkg -i {shlex.quote(ct_dir)}/*.deb >/dev/null")
+                installed.append(role)
+            finally:
+                lab.guest(role, f"rm -rf {shlex.quote(ct_dir)}")
+    for role in roles:
+        require(
+            lab.guest(role, "command -v iperf3 >/dev/null 2>&1 && echo yes || echo no") == "yes",
+            f"iperf3 missing in {role} after package installation",
+        )
+    return installed
+
+
+def parse_ping_summary(output):
+    """Extract loss percent, received count, and rtt min/avg/max/mdev (ms) from ping output."""
+    pkt_match = re.search(
+        r"(\d+)\s+packets transmitted,\s+(\d+)\s+received.*?(\d+(?:\.\d+)?)%\s+packet loss",
+        output,
+    )
+    rtt_match = re.search(
+        r"rtt min/avg/max/mdev = ([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+)\s+ms",
+        output,
+    )
+    require(pkt_match and rtt_match, f"Could not parse ping output:\n{output}")
+    return {
+        "transmitted": int(pkt_match.group(1)),
+        "received": int(pkt_match.group(2)),
+        "loss_percent": float(pkt_match.group(3)),
+        "rtt_min_ms": float(rtt_match.group(1)),
+        "rtt_avg_ms": float(rtt_match.group(2)),
+        "rtt_max_ms": float(rtt_match.group(3)),
+        "rtt_mdev_ms": float(rtt_match.group(4)),
+    }
+
+
+PERFORMANCE_COUNTERS = ("off_lab", "wan_drop", "api_drop", "perf_fwd")
+PERFORMANCE_RULE_COMMENT = "panoptikon-perf-baseline"
+
+
+def read_gateway_perf_counters(lab, wan_if, lan_if):
+    """Read Gateway CPU ticks, NIC drop counters, and nftables counters."""
+    counters = shlex.join(PERFORMANCE_COUNTERS)
+    script = f"""python3 - {shlex.quote(wan_if)} {shlex.quote(lan_if)} {counters} <<'PY'
+import json, subprocess, sys
+wan_if, lan_if, *counters = sys.argv[1:]
+with open("/proc/stat", encoding="utf-8") as fh:
+    cpu_fields = [int(x) for x in fh.readline().split()[1:]]
+cpu_total = sum(cpu_fields)
+cpu_idle = cpu_fields[3] + (cpu_fields[4] if len(cpu_fields) > 4 else 0)
+nic = {{}}
+for label, ifname in (("wan", wan_if), ("lan", lan_if)):
+    for metric in ("rx_dropped", "tx_dropped"):
+        with open(f"/sys/class/net/{{ifname}}/statistics/{{metric}}", encoding="utf-8") as fh:
+            nic[f"{{label}}_{{metric}}"] = int(fh.read().strip())
+nft = {{}}
+for name in counters:
+    proc = subprocess.run(
+        ["nft", "-j", "list", "counter", "inet", "panoptikon_lab", name],
+        capture_output=True, text=True,
+    )
+    if proc.returncode == 0:
+        for item in json.loads(proc.stdout).get("nftables", []):
+            if "counter" in item:
+                nft[name] = {{
+                    "packets": int(item["counter"]["packets"]),
+                    "bytes": int(item["counter"]["bytes"]),
+                }}
+print(json.dumps({{"cpu_total": cpu_total, "cpu_idle": cpu_idle, "nic": nic, "nft": nft}}))
+PY"""
+    snapshot = json.loads(lab.guest("gateway", script))
+    missing = [name for name in PERFORMANCE_COUNTERS if name not in snapshot["nft"]]
+    require(not missing, f"Gateway nftables counters missing or unreadable: {', '.join(missing)}")
+    return snapshot
+
+
+def cleanup_performance_baseline(lab, gw_lan_if, send_redirects):
+    """Remove every rule/counter/sysctl change performance_baseline makes."""
+    script = f"""python3 - {shlex.quote(PERFORMANCE_RULE_COMMENT)} <<'PY'
+import json, subprocess, sys
+comment = sys.argv[1]
+
+def delete_tagged_rules(family, table, chain):
+    proc = subprocess.run(["nft", "-j", "list", "chain", family, table, chain],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return
+    for item in json.loads(proc.stdout).get("nftables", []):
+        rule = item.get("rule")
+        if rule and "handle" in rule and rule.get("comment") == comment:
+            subprocess.run(["nft", "delete", "rule", family, table, chain,
+                            "handle", str(rule["handle"])],
+                           capture_output=True, text=True)
+
+delete_tagged_rules("inet", "panoptikon_lab", "forward")
+delete_tagged_rules("ip", "panoptikon_lab_nat", "prerouting")
+delete_tagged_rules("ip", "panoptikon_lab_nat", "postrouting")
+subprocess.run(["nft", "delete", "counter", "inet", "panoptikon_lab", "perf_fwd"],
+               capture_output=True, text=True)
+PY"""
+    lab.guest("gateway", script)
+    lab.guest(
+        "gateway",
+        f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects={shlex.quote(send_redirects)}",
+    )
+    isp_script = f"""python3 - {shlex.quote(PERFORMANCE_RULE_COMMENT)} <<'PY'
+import json, subprocess, sys
+proc = subprocess.run(["nft", "-j", "list", "chain", "inet", "panoptikon_lab_isp", "input"],
+                      capture_output=True, text=True)
+if proc.returncode == 0:
+    for item in json.loads(proc.stdout).get("nftables", []):
+        rule = item.get("rule")
+        if rule and "handle" in rule and rule.get("comment") == sys.argv[1]:
+            subprocess.run(["nft", "delete", "rule", "inet", "panoptikon_lab_isp",
+                            "input", "handle", str(rule["handle"])],
+                           capture_output=True, text=True)
+PY"""
+    lab.guest("isp", isp_script)
+
+
+def scenario_performance_baseline(lab):
+    """Measure client->server throughput across Gateway, latency/jitter under load, CPU and drops."""
+    installed_in = ensure_ct_iperf3(lab, ("client", "server"))
+    gw_wan_if, _ = guest_nic_by_slot(lab, "gateway", "net0")
+    gw_lan_if, _ = guest_nic_by_slot(lab, "gateway", "net1")
+    isp_wan_if, _ = guest_nic_by_slot(lab, "isp", "net1")
+    # run_cli restores and boots the baseline before entering any scenario,
+    # including after an interrupted run that could not execute cleanup.
+    send_redirects_before = lab.guest(
+        "gateway", f"sysctl -n net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects"
+    )
+
+    rule_comment = "comment " + shlex.quote(json.dumps(PERFORMANCE_RULE_COMMENT))
+    try:
+        # Route client (192.0.2.100) -> Gateway WAN IP (198.51.100.2:5201) -> DNAT+SNAT -> server (192.0.2.10:5201)
+        # so 100% of iperf3 traffic traverses Gateway L3 forwarding, conntrack, and nftables.
+        # Also allow ICMP echo client -> Gateway -> ISP (198.51.100.1) for cross-Gateway latency/jitter.
+        lab.guest(
+            "gateway",
+            f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects=0 && "
+            "nft add counter inet panoptikon_lab perf_fwd && "
+            f"nft insert rule inet panoptikon_lab forward iifname {shlex.quote(gw_lan_if)} oifname {shlex.quote(gw_lan_if)} "
+            f"ip saddr 192.0.2.100 ip daddr 192.0.2.10 meta l4proto {{ tcp, udp }} th dport 5201 counter name perf_fwd accept {rule_comment} && "
+            f"nft insert rule inet panoptikon_lab forward iifname {shlex.quote(gw_lan_if)} oifname {shlex.quote(gw_wan_if)} "
+            f"ip daddr 198.51.100.1 icmp type echo-request accept {rule_comment} && "
+            f"nft add rule ip panoptikon_lab_nat prerouting iifname {shlex.quote(gw_lan_if)} "
+            f"ip saddr 192.0.2.100 ip daddr 198.51.100.2 tcp dport 5201 dnat to 192.0.2.10:5201 {rule_comment} && "
+            f"nft add rule ip panoptikon_lab_nat prerouting iifname {shlex.quote(gw_lan_if)} "
+            f"ip saddr 192.0.2.100 ip daddr 198.51.100.2 udp dport 5201 dnat to 192.0.2.10:5201 {rule_comment} && "
+            f"nft add rule ip panoptikon_lab_nat postrouting oifname {shlex.quote(gw_lan_if)} "
+            f"ip saddr 192.0.2.100 ip daddr 192.0.2.10 tcp dport 5201 snat to 192.0.2.1 {rule_comment} && "
+            f"nft add rule ip panoptikon_lab_nat postrouting oifname {shlex.quote(gw_lan_if)} "
+            f"ip saddr 192.0.2.100 ip daddr 192.0.2.10 udp dport 5201 snat to 192.0.2.1 {rule_comment}",
+        )
+        lab.guest(
+            "isp",
+            f"nft add rule inet panoptikon_lab_isp input iifname {shlex.quote(isp_wan_if)} "
+            f"ip saddr 198.51.100.2 ip daddr 198.51.100.1 icmp type echo-request accept {rule_comment}",
+        )
+
+        # 1. Idle cross-Gateway latency/jitter baseline (client -> Gateway -> ISP).
+        idle_ping_raw = lab.guest("client", "ping -n -c 20 -i 0.1 -W 1 198.51.100.1")
+        idle_ping = parse_ping_summary(idle_ping_raw)
+        require(idle_ping["received"] > 0, f"Idle cross-Gateway ping received 0 packets: {idle_ping}")
+
+        # 2. Start iperf3 server on server CT.
+        lab.guest("server", "pkill -x iperf3 2>/dev/null || true; iperf3 -s -B 192.0.2.10 -p 5201 -D -I /run/iperf3-lab.pid")
+        time.sleep(0.5)
+
+        # 3. TCP throughput across Gateway + concurrent ICMP latency under load + Gateway CPU/drops.
+        before = read_gateway_perf_counters(lab, gw_wan_if, gw_lan_if)
+        tcp_and_ping = lab.guest(
+            "client",
+            """python3 - <<'PY'
+import json, subprocess
+ping_p = subprocess.Popen(
+    ["ping", "-n", "-c", "30", "-i", "0.2", "-W", "1", "198.51.100.1"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+iperf_p = subprocess.run(
+    ["iperf3", "-c", "198.51.100.2", "-p", "5201", "-t", "8", "-J"],
+    capture_output=True, text=True, check=True,
+)
+ping_out, _ = ping_p.communicate(timeout=20)
+print(json.dumps({"iperf_tcp": json.loads(iperf_p.stdout), "ping_out": ping_out}))
+PY""",
+            timeout=60,
+        )
+        after = read_gateway_perf_counters(lab, gw_wan_if, gw_lan_if)
+
+        parsed_tcp_run = json.loads(tcp_and_ping)
+        tcp_end = parsed_tcp_run["iperf_tcp"]["end"]
+        tcp_sent_mbps = round(tcp_end["sum_sent"]["bits_per_second"] / 1_000_000, 2)
+        tcp_recv_mbps = round(tcp_end["sum_received"]["bits_per_second"] / 1_000_000, 2)
+        tcp_retransmits = int(tcp_end["sum_sent"].get("retransmits", 0))
+        loaded_ping = parse_ping_summary(parsed_tcp_run["ping_out"])
+
+        # 4. UDP jitter/loss across Gateway (50 Mbps target, 5 s).
+        udp_raw = lab.guest("client", "iperf3 -c 198.51.100.2 -p 5201 -u -b 50M -t 5 -J", timeout=45)
+        udp_sum = json.loads(udp_raw)["end"]["sum"]
+        udp_mbps = round(udp_sum["bits_per_second"] / 1_000_000, 2)
+        udp_jitter_ms = round(float(udp_sum["jitter_ms"]), 4)
+        udp_packets = int(udp_sum["packets"])
+        udp_lost = int(udp_sum["lost_packets"])
+        udp_lost_pct = round(float(udp_sum["lost_percent"]), 4)
+
+        after_udp = read_gateway_perf_counters(lab, gw_wan_if, gw_lan_if)
+
+        # Compute Gateway CPU % during the TCP load window and counter deltas.
+        cpu_total_delta = after["cpu_total"] - before["cpu_total"]
+        cpu_idle_delta = after["cpu_idle"] - before["cpu_idle"]
+        require(cpu_total_delta > 0, "Gateway /proc/stat CPU ticks did not advance")
+        gw_cpu_pct = round((1.0 - (cpu_idle_delta / cpu_total_delta)) * 100.0, 2)
+
+        perf_fwd_pkts = after["nft"]["perf_fwd"]["packets"] - before["nft"]["perf_fwd"]["packets"]
+        perf_fwd_bytes = after["nft"]["perf_fwd"]["bytes"] - before["nft"]["perf_fwd"]["bytes"]
+        nic_drops_delta = {k: after_udp["nic"][k] - before["nic"][k] for k in before["nic"]}
+        nft_drops_delta = {
+            k: after_udp["nft"][k]["packets"] - before["nft"][k]["packets"]
+            for k in ("off_lab", "wan_drop", "api_drop")
+        }
+
+        require(tcp_sent_mbps > 0 and tcp_recv_mbps > 0, f"Invalid TCP throughput: sent={tcp_sent_mbps}, recv={tcp_recv_mbps}")
+        require(perf_fwd_pkts > 0 and perf_fwd_bytes > 0, f"Gateway forward counter did not increment: pkts={perf_fwd_pkts}")
+        require(loaded_ping["received"] > 0, f"Loaded cross-Gateway ping received 0 packets: {loaded_ping}")
+        require(udp_packets > 0, f"UDP iperf3 sent 0 packets: {udp_sum}")
+
+        return {
+            "baseline_only": True,
+            "iperf3_installed_in_cts": installed_in,
+            "path": "client(192.0.2.100) -> gateway(198.51.100.2:5201 DNAT+SNAT) -> server(192.0.2.10:5201)",
+            "tcp": {
+                "duration_seconds": 8,
+                "sent_mbps": tcp_sent_mbps,
+                "received_mbps": tcp_recv_mbps,
+                "retransmits": tcp_retransmits,
+                "gateway_forwarded_packets": perf_fwd_pkts,
+                "gateway_forwarded_bytes": perf_fwd_bytes,
+            },
+            "udp": {
+                "duration_seconds": 5,
+                "target_mbps": 50,
+                "achieved_mbps": udp_mbps,
+                "jitter_ms": udp_jitter_ms,
+                "packets": udp_packets,
+                "lost_packets": udp_lost,
+                "lost_percent": udp_lost_pct,
+            },
+            "icmp_latency_idle": idle_ping,
+            "icmp_latency_under_tcp_load": loaded_ping,
+            "gateway_cpu_percent_during_tcp": gw_cpu_pct,
+            "gateway_nic_drops_delta": nic_drops_delta,
+            "gateway_nft_drops_delta": nft_drops_delta,
+        }
+    finally:
+        lab.guest("server", "pkill -x iperf3 2>/dev/null || true; rm -f /run/iperf3-lab.pid")
+        cleanup_performance_baseline(
+            lab, gw_lan_if, send_redirects=send_redirects_before
+        )
+
+
 SCENARIOS = {
     "commit_confirm_timeout": scenario_commit_confirm_timeout,
     "commit_confirm_persist": scenario_commit_confirm_persist,
     "poweroff_while_pending": scenario_poweroff_while_pending,
     "api_crash_while_pending": scenario_api_crash_while_pending,
     "wan_loss_and_flap": scenario_wan_loss_and_flap,
+    "invalid_policy": scenario_invalid_policy,
+    "management_lockout_attempt": scenario_management_lockout_attempt,
+    "ipv6_disabled_policy": scenario_ipv6_disabled_policy,
+    "performance_baseline": scenario_performance_baseline,
 }
 
 
