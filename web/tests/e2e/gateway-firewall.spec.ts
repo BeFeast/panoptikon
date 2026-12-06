@@ -45,8 +45,11 @@ test.describe("Gateway firewall", () => {
     await expect(banner).toContainText("log dropped WAN traffic");
     await expect(page.getByTestId("change-countdown")).toHaveText(/^[45]:\d\d$/);
     await expect(page.getByTestId("gateway-generation-pill")).toContainText("awaiting confirm");
+    const dry = gw.requests.find((r) => r.method === "POST" && r.path === "/dry-run");
+    expect(dry?.headers["if-match"]).toBe('"g5"');
     const post = gw.requests.find((r) => r.method === "POST" && r.path === "/changes");
     expect(post?.headers["if-match"]).toBe('"g5"');
+    expect(post?.body).toMatchObject({ plan_digest: "a".repeat(64) });
     expect((post?.body as { operation: string; state: { firewall: { log_drops: boolean } }; confirm_timeout_seconds: number }).operation).toBe("apply_desired_state");
     expect((post?.body as { state: { firewall: { log_drops: boolean } } }).state.firewall.log_drops).toBe(true);
     expect((post?.body as { confirm_timeout_seconds: number }).confirm_timeout_seconds).toBe(300);
@@ -61,4 +64,27 @@ test.describe("Gateway firewall", () => {
     await page.getByTestId("tab-ruleset").click();
     await expect(page.getByTestId("firewall-ruleset")).toContainText('log prefix "pgw-drop "');
   });
+});
+
+test("Gateway v1.1 supports Apply without a dry-run digest", async ({ authenticatedPage: page }, info) => {
+  const gw = await mockGateway(page, { legacyPlan: true });
+  await page.goto("/gateway/firewall/#logging");
+  await page.getByTestId("log-drops-toggle").click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  await expect(dialog.getByText("Gateway is older — plan binding off")).toBeVisible();
+  const apply = dialog.getByTestId("gateway-apply-submit");
+  await expect(apply).toBeEnabled();
+  await page.screenshot({ path: info.outputPath("gateway-legacy-plan.png") });
+  await apply.click();
+
+  const banner = page.getByTestId("change-banner");
+  await expect(banner).toHaveAttribute("data-state", "pending");
+  const submit = gw.requests.find((r) => r.method === "POST" && r.path === "/changes");
+  expect(submit?.headers["if-match"]).toBe('"g5"');
+  expect(submit?.headers["idempotency-key"]).toBeTruthy();
+  expect(submit?.body).not.toHaveProperty("plan_digest");
+  await banner.getByRole("button", { name: "Confirm" }).click();
+  await expect(banner).toHaveAttribute("data-state", "confirmed");
+  await page.reload();
+  await expect(page.getByTestId("kpi-log-drops")).toContainText("on");
 });

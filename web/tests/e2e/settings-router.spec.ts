@@ -1,13 +1,20 @@
-import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
 
 test.describe("Router Settings — MikroTik", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
-    await page.goto("/settings/router/");
+    await loginViaApi(page);
+    const [settings] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/v1/settings" && r.request().method() === "GET"),
+      page.goto("/settings/router/", { waitUntil: "domcontentloaded" }),
+    ]);
+    expect(settings.ok()).toBeTruthy();
+    const values = await settings.json();
     // MikroTik tab is active by default
-    await expect(page.locator("#mt-url")).toBeVisible({ timeout: 15000 });
-    // Wait for the settings API call to complete so toggle state is loaded
-    await page.waitForLoadState("networkidle");
+    await expect(page.locator("#mt-url")).toHaveValue(values.mikrotik_url ?? "");
+    await expect(page.locator("#mt-enabled")).toHaveAttribute(
+      "aria-checked",
+      String(values.mikrotik_enabled),
+    );
   });
 
   test("default URL placeholder shows 10.10.0.125", async ({ page }) => {

@@ -8,7 +8,7 @@
  * then submits it with `submitGatewayChange` (If-Match + Idempotency-Key)
  * and the shared banner tracks the 5-minute confirm.
  */
-import { GatewayApiError, gatewayCall, gatewayGet, newGatewayIdempotencyKey, type DryRunResult } from "./gateway-ops";
+import { checkGatewayState, GatewayApiError, gatewayCall, gatewayGet, newGatewayIdempotencyKey, type DryRunResult } from "./gateway-ops";
 import type { FieldChange } from "./changes";
 
 export interface GwLease {
@@ -94,6 +94,7 @@ export interface GatewayLeaseReview {
 export interface GatewayPlan {
   idempotencyKey: string;
   leaseReview?: GatewayLeaseReview;
+  recheck?: () => Promise<GatewayPlan>;
   meta: GatewayChangeMeta;
   etag: string;
   state: GwDesiredState;
@@ -109,6 +110,6 @@ export async function planGatewayChange(
   if (!etag) throw new GatewayApiError(500, "no_etag", "The Gateway did not return an ETag for the desired state.");
   const state = structuredClone(data);
   edit(state);
-  const { data: dryRun } = await gatewayCall<GwDryRun>("/dry-run", { method: "POST", body: state });
+  const dryRun = await checkGatewayState(state, etag);
   return { meta, etag, state, dryRun, idempotencyKey: newGatewayIdempotencyKey() };
 }
