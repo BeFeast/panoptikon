@@ -511,6 +511,88 @@ fn validate_dns(s: &DesiredState, i: &mut Issues) {
     }
 }
 
+/// Warning code for host-override addresses that are not host addresses.
+pub const DNS_OVERRIDE_UNUSUAL_ADDRESS: &str = "dns_override_unusual_address";
+
+/// Host-override records whose address is not a host address, as warnings.
+///
+/// Never an error (project decision, as for lease conflicts): imported
+/// pfSense states hold blackhole overrides (`0.0.0.0`, `127.0.0.1`) and the
+/// Gateway must keep applying and restoring them. Each (name, address)
+/// record the renderer emits, aliases included, is compared with the
+/// applied generation (`baseline`) only to say whether it is new. The
+/// Controller UI refuses non-host addresses an operator types.
+pub fn dns_override_addresses(s: &DesiredState, baseline: Option<&DesiredState>) -> Issues {
+    let mut i = Issues::default();
+    let old: Option<BTreeSet<(String, IpAddr)>> =
+        baseline.map(|b| dns_records(b).into_iter().collect());
+    for (name, ip) in dns_records(s) {
+        let Some(why) = non_host_address(ip, &s.lan) else {
+            continue;
+        };
+        let new = old
+            .as_ref()
+            .is_some_and(|o| !o.contains(&(name.clone(), ip)));
+        i.warn(format!(
+            "{DNS_OVERRIDE_UNUSUAL_ADDRESS}: dns host override {name}: {ip} is {why}{}",
+            if new { " (new record)" } else { "" }
+        ));
+    }
+    i
+}
+
+/// Every (name, address) record the renderer emits for the host overrides:
+/// the primary name and each alias, for each address.
+fn dns_records(s: &DesiredState) -> Vec<(String, IpAddr)> {
+    let mut v = Vec::new();
+    for h in &s.dns.host_overrides {
+        let names = std::iter::once(h.fqdn()).chain(h.aliases.iter().map(|a| a.fqdn()));
+        for name in names {
+            v.extend(h.ips.iter().map(|ip| (name.clone(), *ip)));
+        }
+    }
+    v
+}
+
+/// Why `ip` cannot be the address of a host a DNS name points at, or None.
+/// The LAN network and broadcast addresses count only for a supported prefix
+/// (`validate_lan` reports the others).
+pub fn non_host_address(ip: IpAddr, lan: &crate::model::Lan) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                Some("the unspecified address")
+            } else if v4.is_loopback() {
+                Some("a loopback address")
+            } else if v4.is_multicast() {
+                Some("a multicast address")
+            } else if v4.is_broadcast() {
+                Some("the broadcast address")
+            } else if (8..=30).contains(&lan.prefix) && v4 == lan.network() {
+                Some("the LAN network address")
+            } else if (8..=30).contains(&lan.prefix) && v4 == lan.broadcast() {
+                Some("the LAN broadcast address")
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(v6) => {
+            // `::ffff:a.b.c.d` would bypass the IPv4 rules and render as AAAA.
+            if v6.to_ipv4_mapped().is_some() {
+                Some("an IPv4-mapped IPv6 address (use the IPv4 address)")
+            } else if v6.is_unspecified() {
+                Some("the unspecified address")
+            } else if v6.is_loopback() {
+                Some("a loopback address")
+            } else if v6.is_multicast() {
+                Some("a multicast address")
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// A client certificate CN as accepted in `management.api.allowed_client_cns`
 /// (it ends up in a systemd ExecStart line).
 pub fn is_client_cn(s: &str) -> bool {
@@ -968,6 +1050,88 @@ mod tests {
         assert!(!is_secret_ref("infisical://a\"b"));
         assert!(!is_secret_ref("infisical://"));
         assert!(!is_secret_ref("vault://x"));
+    }
+
+    #[test]
+    fn dns_override_addresses_only_warn() {
+        let golden = || -> DesiredState {
+            serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+        };
+        let base = golden();
+        assert_eq!(
+            dns_override_addresses(&base, Some(&base)),
+            Issues::default()
+        );
+        // The golden LAN is 10.99.0.1/24.
+        for (ip, why) in [
+            ("0.0.0.0", "unspecified"),
+            ("127.0.0.1", "loopback"),
+            ("224.0.0.251", "multicast"),
+            ("255.255.255.255", "the broadcast address"),
+            ("10.99.0.0", "LAN network"),
+            ("10.99.0.255", "LAN broadcast"),
+            ("::", "unspecified"),
+            ("::1", "loopback"),
+            ("ff02::1", "multicast"),
+            ("::ffff:127.0.0.1", "IPv4-mapped"),
+            ("::ffff:10.99.0.255", "IPv4-mapped"),
+        ] {
+            let mut s = golden();
+            s.dns.host_overrides[0].ips = vec![ip.parse().unwrap()];
+            for (baseline, new) in [(Some(&base), true), (Some(&s), false), (None, false)] {
+                let issues = dns_override_addresses(&s, baseline);
+                assert!(issues.errors.is_empty(), "{ip}: {:?}", issues.errors);
+                assert_eq!(issues.warnings.len(), 1, "{ip}: {:?}", issues.warnings);
+                let w = &issues.warnings[0];
+                assert!(
+                    w.starts_with(DNS_OVERRIDE_UNUSUAL_ADDRESS)
+                        && w.contains(ip)
+                        && w.contains(why),
+                    "{w}"
+                );
+                assert_eq!(w.ends_with("(new record)"), new, "{w}");
+            }
+        }
+        let mut s = golden();
+        s.dns.host_overrides[0].ips = vec![
+            "10.99.0.254".parse().unwrap(),
+            "198.51.100.7".parse().unwrap(),
+        ];
+        assert_eq!(dns_override_addresses(&s, Some(&base)), Issues::default());
+    }
+
+    /// Each alias is its own record: a new alias on an existing loopback
+    /// override is a new record and is named in the warning.
+    #[test]
+    fn dns_override_aliases_are_warned_as_records() {
+        let golden = || -> DesiredState {
+            serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+        };
+        let alias = |host: &str| HostAlias {
+            host: host.into(),
+            domain: "example.test".into(),
+            description: None,
+        };
+        let mut base = golden();
+        base.dns.host_overrides[0].ips = vec!["127.0.0.1".parse().unwrap()];
+        base.dns.host_overrides[0].aliases = vec![alias("old")];
+
+        let issues = dns_override_addresses(&base, Some(&base));
+        assert!(issues.errors.is_empty());
+        assert_eq!(issues.warnings.len(), 2, "{:?}", issues.warnings);
+        assert!(issues.warnings.iter().all(|w| !w.ends_with("(new record)")));
+
+        let mut s = base.clone();
+        s.dns.host_overrides[0].aliases.push(alias("new"));
+        let issues = dns_override_addresses(&s, Some(&base));
+        assert!(issues.errors.is_empty());
+        let new: Vec<_> = issues
+            .warnings
+            .iter()
+            .filter(|w| w.ends_with("(new record)"))
+            .collect();
+        assert_eq!(new.len(), 1, "{:?}", issues.warnings);
+        assert!(new[0].contains("new.example.test") && new[0].contains("127.0.0.1"));
     }
 
     #[test]
