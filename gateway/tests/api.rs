@@ -242,16 +242,15 @@ async fn decision(
     .await
 }
 
-fn history_record(root: &Path, number: u64, created: u64) -> String {
+fn history_record(root: &Path, number: u64, created: u64) {
     let id = format!("chg-{number:064x}");
-    let dir = Store::new(root).dir().join("changes");
+    let dir = root.join(store::STORE_REL).join("changes");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join(format!("{id}.json")),
         json!({"id": id, "created_at": created, "status": "confirmed"}).to_string(),
     )
     .unwrap();
-    id
 }
 
 #[tokio::test]
@@ -340,8 +339,8 @@ async fn confirming_does_not_wait_for_history_io() {
     // Pause the directory scan on one file. Opening the write end only
     // succeeds once the listing has reached the FIFO.
     let slow_id = format!("chg-{:064x}", 999);
-    let fifo = Store::new(&root)
-        .dir()
+    let fifo = root
+        .join(store::STORE_REL)
         .join("changes")
         .join(format!("{slow_id}.json"));
     assert!(std::process::Command::new("mkfifo")
