@@ -780,18 +780,15 @@ test.describe("Network catalog", () => {
     expect((await page.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "Alex", tags: "server" } })).ok()).toBeTruthy();
     await page.goto(`/network/devices/detail/?id=${dev.id}`);
     await expect(page.locator("#dev-owner")).toHaveValue("Alex", { timeout: 15000 });
-    // Another client changes the owner and adds a tag; the catalog refreshes (window focus).
+    // Another client changes the owner and adds a tag. The catalog refreshes on an
+    // in-app round trip to the list (SWR revalidates on mount; focus revalidation is off).
     expect((await page.request.patch(`/api/v1/devices/${dev.id}`, { data: { owner: "Sam" } })).ok()).toBeTruthy();
     expect((await page.request.post(`/api/v1/devices/${dev.id}/tags`, { data: { tag: "iot" } })).ok()).toBeTruthy();
-    await expect
-      .poll(async () => {
-        await page.evaluate(() => {
-          document.dispatchEvent(new Event("visibilitychange"));
-          window.dispatchEvent(new Event("focus"));
-        });
-        return page.getByTestId("owner-tags").innerText();
-      }, { timeout: 30000, intervals: [1000] })
-      .toContain("iot");
+    await page.getByRole("link", { name: "Devices" }).first().click();
+    await expect(page.getByRole("heading", { name: "Devices", level: 1 })).toBeVisible();
+    await page.getByTestId("catalog-row").filter({ hasText: dev.name }).getByTestId("catalog-name").click();
+    await expect(page.getByTestId("owner-tags")).toContainText("iot", { timeout: 15000 });
+    await expect(page.locator("#dev-owner")).toHaveValue("Sam");
     const writes: unknown[] = [];
     page.on("request", (r) => {
       if (r.method() === "PATCH" && r.url().endsWith(`/api/v1/devices/${dev.id}`)) writes.push(r.postDataJSON());
