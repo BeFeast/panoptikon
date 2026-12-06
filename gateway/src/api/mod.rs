@@ -470,7 +470,7 @@ async fn status(State(st): S) -> ApiResult {
     }
     body["desired"] = json!({
         "generation": engine.confirmed.or(engine.prev),
-        "etag": cur.as_ref().filter(|(n, _)| engine.confirmed.or(engine.prev) == Some(*n)).map(|(_, s)| store::etag(s)),
+        "etag": cur.as_ref().filter(|(n, _)| engine.confirmed.or(engine.prev) == Some(*n)).map(|(n, s)| store::etag(*n, s)),
     });
     body["applied"] = json!({
         "generation": applied,
@@ -484,7 +484,7 @@ async fn status(State(st): S) -> ApiResult {
 
 async fn get_state(State(st): S) -> ApiResult {
     let (n, s) = current(&st).await?;
-    let headers = [header("etag", &store::etag(&s))];
+    let headers = [header("etag", &store::etag(n, &s))];
     Ok(mark(
         (headers, Json(store::redact(&s))).into_response(),
         n,
@@ -492,15 +492,23 @@ async fn get_state(State(st): S) -> ApiResult {
     ))
 }
 
-async fn dry_run(State(st): S, body: Bytes) -> ApiResult {
+async fn dry_run(State(st): S, headers: HeaderMap, body: Bytes) -> ApiResult {
     let state: DesiredState = parse(&body)?;
+    let tag = if_match(&headers);
+    if headers.contains_key(axum::http::header::IF_MATCH) {
+        store::require_strong_etag(tag.as_deref())?;
+    }
     let v = st
         .helper
         .call(Request::DryRun {
             state: Box::new(state),
+            if_match: tag,
         })
         .await?;
-    Ok(Json(v).into_response())
+    let tag = v["base_etag"]
+        .as_str()
+        .ok_or_else(|| StoreError::new(502, "helper_failed", "dry run returned no base ETag"))?;
+    Ok(([header("etag", tag)], Json(v)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -837,7 +845,7 @@ async fn out_get(State(st): S) -> ApiResult {
     // edits send it back as If-Match. While a transaction is pending that
     // is the pending generation (writes are refused until it is decided;
     // after a rollback the tag no longer matches and the client reloads).
-    let headers = [header("etag", &store::etag(&s))];
+    let headers = [header("etag", &store::etag(n, &s))];
     Ok(mark(
         (headers, Json(edit::outbound(&s.nat))).into_response(),
         n,
