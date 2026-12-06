@@ -1012,11 +1012,16 @@ def parse_ping_summary(output):
     }
 
 
+PERFORMANCE_COUNTERS = ("off_lab", "wan_drop", "api_drop", "perf_fwd")
+PERFORMANCE_RULE_COMMENT = "panoptikon-perf-baseline"
+
+
 def read_gateway_perf_counters(lab, wan_if, lan_if):
     """Read Gateway CPU ticks, NIC drop counters, and nftables counters."""
-    script = f"""python3 - {shlex.quote(wan_if)} {shlex.quote(lan_if)} <<'PY'
+    counters = shlex.join(PERFORMANCE_COUNTERS)
+    script = f"""python3 - {shlex.quote(wan_if)} {shlex.quote(lan_if)} {counters} <<'PY'
 import json, subprocess, sys
-wan_if, lan_if = sys.argv[1], sys.argv[2]
+wan_if, lan_if, *counters = sys.argv[1:]
 with open("/proc/stat", encoding="utf-8") as fh:
     cpu_fields = [int(x) for x in fh.readline().split()[1:]]
 cpu_total = sum(cpu_fields)
@@ -1027,7 +1032,7 @@ for label, ifname in (("wan", wan_if), ("lan", lan_if)):
         with open(f"/sys/class/net/{{ifname}}/statistics/{{metric}}", encoding="utf-8") as fh:
             nic[f"{{label}}_{{metric}}"] = int(fh.read().strip())
 nft = {{}}
-for name in ("off_lab", "wan_drop", "api_drop", "perf_fwd"):
+for name in counters:
     proc = subprocess.run(
         ["nft", "-j", "list", "counter", "inet", "panoptikon_lab", name],
         capture_output=True, text=True,
@@ -1041,13 +1046,13 @@ for name in ("off_lab", "wan_drop", "api_drop", "perf_fwd"):
                 }}
 print(json.dumps({{"cpu_total": cpu_total, "cpu_idle": cpu_idle, "nic": nic, "nft": nft}}))
 PY"""
-    return json.loads(lab.guest("gateway", script))
+    snapshot = json.loads(lab.guest("gateway", script))
+    missing = [name for name in PERFORMANCE_COUNTERS if name not in snapshot["nft"]]
+    require(not missing, f"Gateway nftables counters missing or unreadable: {', '.join(missing)}")
+    return snapshot
 
 
-PERFORMANCE_RULE_COMMENT = "panoptikon-perf-baseline"
-
-
-def cleanup_performance_baseline(lab, gw_lan_if, send_redirects=None):
+def cleanup_performance_baseline(lab, gw_lan_if, send_redirects):
     """Remove every rule/counter/sysctl change performance_baseline makes."""
     script = f"""python3 - {shlex.quote(PERFORMANCE_RULE_COMMENT)} <<'PY'
 import json, subprocess, sys
@@ -1072,11 +1077,10 @@ subprocess.run(["nft", "delete", "counter", "inet", "panoptikon_lab", "perf_fwd"
                capture_output=True, text=True)
 PY"""
     lab.guest("gateway", script)
-    if send_redirects is not None:
-        lab.guest(
-            "gateway",
-            f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects={shlex.quote(send_redirects)}",
-        )
+    lab.guest(
+        "gateway",
+        f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects={shlex.quote(send_redirects)}",
+    )
     isp_script = f"""python3 - {shlex.quote(PERFORMANCE_RULE_COMMENT)} <<'PY'
 import json, subprocess, sys
 proc = subprocess.run(["nft", "-j", "list", "chain", "inet", "panoptikon_lab_isp", "input"],
@@ -1098,13 +1102,14 @@ def scenario_performance_baseline(lab):
     gw_wan_if, _ = guest_nic_by_slot(lab, "gateway", "net0")
     gw_lan_if, _ = guest_nic_by_slot(lab, "gateway", "net1")
     isp_wan_if, _ = guest_nic_by_slot(lab, "isp", "net1")
+    # run_cli restores and boots the baseline before entering any scenario,
+    # including after an interrupted run that could not execute cleanup.
     send_redirects_before = lab.guest(
         "gateway", f"sysctl -n net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects"
     )
 
     rule_comment = "comment " + shlex.quote(json.dumps(PERFORMANCE_RULE_COMMENT))
     try:
-        cleanup_performance_baseline(lab, gw_lan_if)
         # Route client (192.0.2.100) -> Gateway WAN IP (198.51.100.2:5201) -> DNAT+SNAT -> server (192.0.2.10:5201)
         # so 100% of iperf3 traffic traverses Gateway L3 forwarding, conntrack, and nftables.
         # Also allow ICMP echo client -> Gateway -> ISP (198.51.100.1) for cross-Gateway latency/jitter.
