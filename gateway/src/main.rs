@@ -665,6 +665,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 store::ApplyRequest {
                     state: s,
                     if_match,
+                    plan_digest: None,
                     confirm_timeout,
                     source: store::ChangeSource::Cli,
                     restored_from: None,

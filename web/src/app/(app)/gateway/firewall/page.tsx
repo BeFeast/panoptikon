@@ -26,6 +26,9 @@ import {
 } from "@/components/gateway-ops/GatewayUi";
 import {
   canonicalJson,
+  checkGatewayState,
+  LEGACY_PLAN_NOTE,
+  gatewayErrorText,
   gatewayCall,
   gatewayGet,
   submitGatewayChange,
@@ -332,22 +335,31 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
   const { allowed, reason } = useCanWrite("apply_desired_state");
   const { pending } = useChange();
   const [open, setOpen] = useState(false);
-  const [plan, setPlan] = useState<{ state: DesiredState; diff: string; dry: DryRunResult | null } | null>(null);
+  const [plan, setPlan] = useState<{ state: DesiredState; etag: string; diff: string; dry: DryRunResult } | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const on = desired?.data.firewall?.log_drops ?? null;
+  const check = async (snapshot: NonNullable<typeof desired>, target: boolean) => {
+    if (!snapshot.etag || !snapshot.data.firewall) throw new Error("The Gateway did not return a firewall snapshot.");
+    const state: DesiredState = { ...snapshot.data, firewall: { ...snapshot.data.firewall, log_drops: target } };
+    const dry = await checkGatewayState(state, snapshot.etag);
+    if (!dry.valid) setPlanError(dry.errors.join(" ") || "The Gateway rejected the state.");
+    setPlan({
+      state,
+      etag: snapshot.etag,
+      dry,
+      diff: dry.rendered_diff || dry.state_diff || unifiedDiff(canonicalJson(snapshot.data), canonicalJson(state), "confirmed", "proposed"),
+    });
+    return dry.valid;
+  };
   const prepare = async () => {
     if (!desired || on === null) return;
     setPlan(null);
     setPlanError(null);
     setOpen(true);
-    const state: DesiredState = { ...desired.data, firewall: { ...desired.data.firewall!, log_drops: !on } };
     try {
-      const dry = await gatewayCall<DryRunResult>("/dry-run", { method: "POST", body: state });
-      if (!dry.data.valid) setPlanError(dry.data.errors.join("; ") || "The Gateway rejected the state.");
-      setPlan({ state, dry: dry.data, diff: dry.data.rendered_diff || dry.data.state_diff || unifiedDiff(canonicalJson(desired.data), canonicalJson(state), "confirmed", "proposed") });
+      await check(desired, !on);
     } catch (e) {
-      setPlanError(e instanceof Error ? e.message : String(e));
-      setPlan({ state, dry: null, diff: unifiedDiff(canonicalJson(desired.data), canonicalJson(state), "confirmed", "proposed") });
+      setPlanError(gatewayErrorText(e));
     }
   };
   return (
@@ -394,9 +406,28 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
         description={`firewall.log_drops ${on ? "on → off" : "off → on"}`}
         diff={plan ? plan.diff : null}
         diffLabel="Rendered diff (dry run)"
-        disabled={!!planError || !desired?.etag}
-        notes={planError ? <p className={cn("text-sm text-status-offline")}>{planError}</p> : null}
-        submit={() => submitGatewayChange({ operation: "apply_desired_state", state: plan!.state }, `Firewall: ${on ? "stop logging" : "log"} dropped WAN traffic`, desired?.etag)}
+        disabled={!!planError || !plan}
+        notes={
+          <>
+            {planError && <p className={cn("text-sm text-status-offline")}>{planError}</p>}
+            {plan && !plan.dry.plan_digest && <p className="text-xs text-mesh-text-dim">{LEGACY_PLAN_NOTE}</p>}
+          </>
+        }
+        onPlanChanged={async () => {
+          const target = plan!.state.firewall!.log_drops!;
+          setPlan(null);
+          setPlanError(null);
+          const snapshot = await gatewayCall<DesiredState>("/desired-state");
+          if (Boolean(snapshot.data.firewall?.log_drops) === target) {
+            throw new Error("The Gateway already has the requested setting.");
+          }
+          return check(snapshot, target);
+        }}
+        submit={() => submitGatewayChange(
+          { operation: "apply_desired_state", state: plan!.state, plan_digest: plan!.dry.plan_digest },
+          `Firewall: ${plan!.state.firewall?.log_drops ? "log" : "stop logging"} dropped WAN traffic`,
+          plan!.etag,
+        )}
       />
     </div>
   );

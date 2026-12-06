@@ -16,13 +16,15 @@ use crate::store::{
     self, ApplyRequest, ChangeSource, Decision, GenStatus, SResult, Store, StoreError,
 };
 
-const CONTRACT_VERSION: &str = "1.1.0";
+const CONTRACT_VERSION: &str = "1.2.0";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChangeRequest {
     ApplyDesiredState {
         state: Box<DesiredState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_digest: Option<String>,
         confirm_timeout_seconds: Option<u64>,
     },
     RestoreGeneration {
@@ -513,19 +515,8 @@ pub fn submit(
                 }
             };
         }
-        if request.modifies_state()
-            && !tag.as_ref().is_some_and(|s| {
-                s.len() > 2
-                    && s.starts_with('"')
-                    && s.ends_with('"')
-                    && !s[1..s.len() - 1].contains(['"', ','])
-            })
-        {
-            return Err(StoreError::new(
-                428,
-                "if_match_required",
-                "Supply one strong ETag from GET /desired-state.",
-            ));
+        if request.modifies_state() {
+            store::require_strong_etag(tag.as_deref())?;
         }
         let mut caller = caller.clone();
         caller.op = "submitChange".into();
@@ -543,21 +534,30 @@ pub fn submit(
         let result = match request {
             ChangeRequest::ApplyDesiredState {
                 state,
+                plan_digest,
                 confirm_timeout_seconds,
-            } => store
-                .apply_state(
-                    ApplyRequest {
-                        state: *state,
-                        if_match: tag,
-                        confirm_timeout: confirm_timeout_seconds
-                            .unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
-                        source: ChangeSource::Api,
-                        restored_from: None,
-                        enforce_protected: true,
-                    },
-                    &caller,
-                )
-                .map(Some),
+            } => {
+                if plan_digest.is_none() {
+                    eprintln!(
+                        "panoptikon-gw: apply_desired_state submitted without plan_digest ({id})"
+                    );
+                }
+                store
+                    .apply_state(
+                        ApplyRequest {
+                            state: *state,
+                            if_match: tag,
+                            plan_digest,
+                            confirm_timeout: confirm_timeout_seconds
+                                .unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
+                            source: ChangeSource::Api,
+                            restored_from: None,
+                            enforce_protected: true,
+                        },
+                        &caller,
+                    )
+                    .map(Some)
+            }
             ChangeRequest::RestoreGeneration {
                 generation,
                 confirm_timeout_seconds,

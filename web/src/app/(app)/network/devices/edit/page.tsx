@@ -293,6 +293,7 @@ function DeviceForm({ device }: { device: CatalogDevice | null }) {
         </div>
         <GatewayApplyDialog
           plan={plan}
+          onRechecked={setPlan}
           onOpenChange={(o) => {
             if (!o) {
               setPlan(null);

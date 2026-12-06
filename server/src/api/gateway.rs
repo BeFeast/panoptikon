@@ -651,7 +651,7 @@ mod tests {
                     .map(str::to_string)
             };
             if uri.path() == "/api/v1/capabilities" {
-                return Json(json!({"contract_version":"1.1.0","modules":[{"id":"gateway","operations":["apply_desired_state","confirmChange"]}]})).into_response();
+                return Json(json!({"contract_version":"1.2.0","modules":[{"id":"gateway","operations":["apply_desired_state","confirmChange"]}]})).into_response();
             }
             let status = if uri.path() == "/api/v1/changes/chg-test/confirm" {
                 StatusCode::CONFLICT
@@ -814,7 +814,7 @@ mod tests {
             .header("if-match", "\"abc123\"")
             .header("content-type", "application/json")
             .header("Idempotency-Key", "gateway-controller-test")
-            .body(r#"{"operation":"apply_desired_state","state":{"schema_version":1}}"#)
+            .body(r#"{"operation":"apply_desired_state","state":{"schema_version":1},"plan_digest":"example-digest"}"#)
             .send()
             .await
             .unwrap();
@@ -826,7 +826,7 @@ mod tests {
         assert_eq!(v["if_match"], "\"abc123\"");
         assert_eq!(
             v["body"],
-            r#"{"operation":"apply_desired_state","state":{"schema_version":1}}"#
+            r#"{"operation":"apply_desired_state","state":{"schema_version":1},"plan_digest":"example-digest"}"#
         );
         assert_eq!(v["actor"], "name-op-tok");
 

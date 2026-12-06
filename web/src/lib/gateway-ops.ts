@@ -1,6 +1,6 @@
 /**
  * Gateway operator pages (Overview, Firewall, DDNS, Diagnostics, Logs,
- * History): types of the Gateway API v1.1 (`gateway/api/openapi.yaml`) and
+ * History): types of the Gateway API v1.2 (`gateway/api/openapi.yaml`) and
  * calls through the Controller proxy `/api/v1/gateway/*`. The browser never
  * talks to the Gateway itself.
  *
@@ -142,6 +142,8 @@ export type DesiredState = Record<string, unknown> & {
 };
 
 export interface DryRunResult {
+  plan_digest?: string;
+  base_etag?: string;
   valid: boolean;
   errors: string[];
   warnings: string[];
@@ -315,7 +317,14 @@ export async function gatewayGet<T>(path: string): Promise<T> {
 /** A 412 on a change: the state moved since the page read it. */
 export const STALE_VIEW_TEXT = "The list changed on the Gateway since this page loaded. Reload and try again.";
 
+export const PLAN_CHANGED_TEXT = "The configuration changed. Run Check again.";
+
+export function isPlanChanged(e: unknown): boolean {
+  return e instanceof GatewayApiError && e.status === 409 && e.code === "plan_changed";
+}
+
 export function gatewayErrorText(e: unknown): string {
+  if (isPlanChanged(e)) return PLAN_CHANGED_TEXT;
   if (e instanceof GatewayApiError) {
     if (e.code === "gateway_not_configured") return "The Gateway API is not configured on this Controller.";
     if (e.code === "gateway_unreachable") return "The Controller cannot reach the Gateway.";
@@ -343,10 +352,29 @@ const fieldsOf = new Map<string, FieldChange[]>();
 const rolledBackByOperator = new Set<string>();
 
 export type GatewayChangeRequest =
-  | { operation: "apply_desired_state"; state: DesiredState; confirm_timeout_seconds?: number }
+  | { operation: "apply_desired_state"; state: DesiredState; plan_digest?: string; confirm_timeout_seconds?: number }
   | { operation: "restore_generation"; generation: number; confirm_timeout_seconds?: number }
   | { operation: "restart_service"; service: string }
   | { operation: "update_ddns" };
+
+export const LEGACY_PLAN_NOTE = "Gateway is older — plan binding off";
+
+/** Check this payload against an explicitly named confirmed revision. */
+export async function checkGatewayState(state: DesiredState, etag: string): Promise<DryRunResult> {
+  const { data } = await gatewayCall<DryRunResult>("/dry-run", { method: "POST", body: state, ifMatch: etag });
+  const { plan_digest, ...preview } = data;
+  if (!plan_digest) return preview;
+
+  const { contract_version } = await gatewayGet<GatewayCapabilities>("/capabilities");
+  const [major, minor] = contract_version.split(".").map(Number);
+  if (major === 1 && minor >= 2) {
+    if (!/^[a-f0-9]{64}$/.test(plan_digest)) {
+      throw new Error("The Gateway returned an invalid plan digest.");
+    }
+    return data;
+  }
+  return preview;
+}
 
 /**
  * Submit a change. Configuration changes need the strong ETag of the

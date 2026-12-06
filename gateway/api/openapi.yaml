@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Panoptikon Gateway API
-  version: 1.1.0
+  version: 1.2.0
   summary: Management contract for the Panoptikon Gateway.
   description: |
     This contract specifies planned Gateway behavior. The Gateway is authoritative
@@ -142,8 +142,10 @@ paths:
       description: |
         apply_desired_state and restore_generation require If-Match. Missing,
         weak, wildcard and multiple validators are refused with 428. A strong
-        ETag for an older desired state is refused with 412. Only one
-        configuration apply or command may be in progress. A protected change
+        ETag for an older desired state is refused with 412 for unbound writes.
+        Bound applies return 409 plan_changed if the payload or base revision
+        changed. Only one configuration apply or command may be in progress.
+        A protected change
         is refused with 422. An identical configuration completes without
         allocating a generation or requiring confirm. Direct commands allocate
         no generation, have no rollback step, and are opt-in capabilities.
@@ -345,7 +347,12 @@ paths:
     post:
       tags: [desired-state]
       operationId: dryRun
-      summary: Validate and render a desired state; nothing is applied.
+      summary: Validate and render the submitted desired state against the named confirmed revision.
+      parameters:
+        - name: If-Match
+          in: header
+          description: One strong ETag from GET /desired-state. Omit to check against the current confirmed revision.
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -353,10 +360,22 @@ paths:
             schema: { $ref: '#/components/schemas/DesiredState' }
       responses:
         '200':
-          description: Validation result and the diff against the current state and installed files.
+          description: Validation result, plan digest, and the diff against the selected revision and installed files.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/DryRunResult' }
+        '404':
+          description: The Gateway has no confirmed desired state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '412':
+          description: If-Match names a different revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         default: { $ref: '#/components/responses/Error' }
 
   /audit:
@@ -784,7 +803,7 @@ components:
 
   headers:
     ETag:
-      description: Strong ETag of the state represented by the response.
+      description: Strong ETag identifying the revision represented by the response.
       schema: { type: string }
     Generation:
       description: Number N of the represented apply generation gen/N. Omit when the response has no associated generation.
@@ -920,6 +939,7 @@ components:
         - local_transaction
         - state_out_of_sync
         - etag_mismatch
+        - plan_changed
         - json_required
         - invalid_state
         - protected_field
@@ -945,7 +965,7 @@ components:
         contract_version:
           type: string
           pattern: '^[0-9]+[.][0-9]+[.][0-9]+$'
-          examples: [1.1.0]
+          examples: [1.2.0]
         modules:
           type: array
           items:
@@ -1006,6 +1026,10 @@ components:
       properties:
         operation: { type: string, const: apply_desired_state }
         state: { $ref: '#/components/schemas/DesiredState' }
+        plan_digest:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Digest returned by dryRun for this state and If-Match. Omit only for legacy clients.
         confirm_timeout_seconds: { $ref: '#/components/schemas/ConfirmTimeout' }
     RestoreGeneration:
       type: object
@@ -1100,8 +1124,15 @@ components:
 
     DryRunResult:
       type: object
-      required: [valid, errors, warnings, protected_fields, state_diff, files_changed]
+      required: [valid, errors, warnings, protected_fields, state_diff, files_changed, plan_digest, base_etag]
       properties:
+        plan_digest:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 of the canonical desired state JSON (including its trailing newline) followed by the base ETag.
+        base_etag:
+          type: string
+          description: Strong ETag of the confirmed revision used for the dry run. Also returned in the ETag header.
         valid: { type: boolean }
         errors: { type: array, items: { type: string } }
         warnings: { type: array, items: { type: string } }
