@@ -1175,14 +1175,14 @@ fn scoped_custom_dns_allows_import_unrelated_apply_and_restore() {
     let first = st.current_generation().unwrap();
     let mut next = base.clone();
     next.dhcp.as_mut().unwrap().reservations[0].description = Some("Unrelated DHCP edit".into());
-    let dry = st.dry_run(next.clone(), false).unwrap();
+    let dry = st.dry_run(next.clone(), None, false).unwrap();
     assert!(dry.valid, "{dry:?}");
     assert!(dry.warnings.iter().any(zone_warning));
     cli_apply(&root, next).unwrap();
     st.confirm(&cli()).unwrap();
 
     let (_, current) = st.current().unwrap().unwrap();
-    st.restore(first, Some(store::etag(&current)), 60, &cli())
+    st.restore(first, Some(store::content_etag(&current)), 60, &cli())
         .unwrap();
     st.confirm(&cli()).unwrap();
     let (_, restored) = st.current().unwrap().unwrap();
