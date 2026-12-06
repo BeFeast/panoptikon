@@ -4,9 +4,6 @@
 //! loopback port and counts logins, so tests can assert how often a caller
 //! really authenticates against the router.
 
-// Shared test infrastructure: not every helper is used by every test set.
-#![allow(dead_code)]
-
 use axum::{
     body::Bytes,
     http::{Method, Uri},
@@ -32,6 +29,8 @@ struct MockState {
     radios: Mutex<Vec<Value>>,
     mlo_enable: Mutex<String>,
     uptime_s: Mutex<f64>,
+    /// `hardware.mac` in the authenticated `misystem/status` (absent: none).
+    status_mac: Mutex<Option<String>>,
     /// `topo_graph` payload (`graph` object); `None` answers 404.
     topo: Mutex<Option<Value>>,
     /// Decoded forms of every `set_wifi` POST.
@@ -62,6 +61,9 @@ struct MockState {
     release_all: AtomicBool,
     /// Answer login POSTs with a 307 to this URL.
     login_redirect: Mutex<Option<String>>,
+    /// Logins after a reboot that answer slowly, and how slowly.
+    slow_logins: AtomicUsize,
+    slow_login_ms: AtomicUsize,
 }
 
 fn healthy_radios() -> Vec<Value> {
@@ -93,6 +95,7 @@ impl MockMiwifi {
             let state = handler_state.clone();
             async move {
                 hold_if_requested(&state, uri.path()).await;
+                slow_login_if_requested(&state, uri.path()).await;
                 handle(&state, method, uri, body)
             }
         });
@@ -157,6 +160,11 @@ impl MockMiwifi {
         *self.state.uptime_s.lock().unwrap() = seconds;
     }
 
+    /// Report this MAC as `hardware.mac` in `misystem/status` (`None`: omit).
+    pub fn set_status_mac(&self, mac: Option<&str>) {
+        *self.state.status_mac.lock().unwrap() = mac.map(str::to_string);
+    }
+
     /// Serve `topo_graph` with this `graph` object.
     pub fn set_topology(&self, graph: Value) {
         *self.state.topo.lock().unwrap() = Some(graph);
@@ -203,7 +211,25 @@ impl MockMiwifi {
         self.state.stale_uptime_reads.store(n, Ordering::SeqCst);
     }
 
-    /// Hold every request to this authed endpoint until [`Self::release`].
+    /// Remove a radio interface from `wifi_detail_all` (partial answer).
+    pub fn remove_iface(&self, ifname: &str) {
+        self.state
+            .radios
+            .lock()
+            .unwrap()
+            .retain(|r| r["ifname"] != ifname);
+    }
+
+    /// Delay the next `n` logins after a reboot by `ms` milliseconds.
+    pub fn slow_logins_after_reboot(&self, n: usize, ms: u64) {
+        self.state.slow_logins.store(n, Ordering::SeqCst);
+        self.state
+            .slow_login_ms
+            .store(ms as usize, Ordering::SeqCst);
+    }
+
+    /// Hold every request to this endpoint (`xqsystem/login` included) until
+    /// [`Self::release`].
     pub fn hold_path(&self, endpoint: &str) {
         *self.state.hold_endpoint.lock().unwrap() = Some(endpoint.to_string());
     }
@@ -225,6 +251,11 @@ impl MockMiwifi {
         {
             let _ = tx.send(());
         }
+    }
+
+    /// Stop holding new requests; requests already held stay held.
+    pub fn stop_holding(&self) {
+        *self.state.hold_endpoint.lock().unwrap() = None;
     }
 
     /// Stop holding and release everything still waiting.
@@ -259,13 +290,26 @@ async fn hold_if_requested(state: &MockState, path: &str) {
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|e| path.starts_with("/cgi-bin/luci/;stok=") && path.ends_with(e.as_str()));
+        .is_some_and(|e| path.ends_with(e.as_str()));
     if !held || state.release_all.load(Ordering::SeqCst) {
         return;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.held.lock().unwrap().push(Some(tx));
     let _ = rx.await;
+}
+
+async fn slow_login_if_requested(state: &MockState, path: &str) {
+    if path != "/cgi-bin/luci/api/xqsystem/login" || state.reboots.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let n = state.slow_logins.load(Ordering::SeqCst);
+    if n == 0 {
+        return;
+    }
+    state.slow_logins.store(n - 1, Ordering::SeqCst);
+    let ms = state.slow_login_ms.load(Ordering::SeqCst) as u64;
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 }
 
 /// Minimal `application/x-www-form-urlencoded` decoder for test bodies.
@@ -388,6 +432,9 @@ fn handle(state: &MockState, method: Method, uri: Uri, body: Bytes) -> Response 
                 if !state.omit_uptime.load(Ordering::SeqCst) {
                     v["upTime"] = json!(format!("{up:.2}"));
                 }
+                if let Some(mac) = state.status_mac.lock().unwrap().clone() {
+                    v["hardware"] = json!({"mac": mac, "platform": "RD15"});
+                }
                 Json(v).into_response()
             }
             "xqnetwork/wifi_detail_all" => {
@@ -398,6 +445,13 @@ fn handle(state: &MockState, method: Method, uri: Uri, body: Bytes) -> Response 
                 }
                 Json(json!({"code": 0, "info": *state.radios.lock().unwrap()})).into_response()
             }
+            "xqnetwork/wifi_connect_devices" => Json(json!({
+                "code": 0,
+                "list": [
+                    {"mac": "AA:BB:CC:00:00:03", "ip": "10.0.0.23", "name": "laptop", "signal": -55, "band": "5G"}
+                ]
+            }))
+            .into_response(),
             "xqnetwork/get_hostap_mlo" => Json(json!({
                 "code": 0,
                 "mlo_enable": *state.mlo_enable.lock().unwrap()

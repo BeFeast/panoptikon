@@ -26,7 +26,7 @@ import {
   fetchCaddyOverview,
   fetchCaddyProxyHosts,
   fetchDashboardStats,
-  fetchMeshHealthState,
+  fetchMeshManageState,
   fetchRecentAlerts,
 } from "@/lib/api";
 import { fetchChanges, fetchIngressState, type Change } from "@/lib/changes";
@@ -93,7 +93,7 @@ export default function DashboardPage() {
   const hostsR = useApiFetch(`dashboard:caddy-hosts:${revision}`, () => checked(fetchCaddyProxyHosts(), (v): v is CaddyProxyHost[] => Array.isArray(v), "hosts"), { refreshInterval: 60_000, keepPreviousData: true });
   const overviewR = useApiFetch("dashboard:caddy-overview", () => checked(fetchCaddyOverview(), shapes.overview, "Caddy overview"), { refreshInterval: 60_000 });
   const certsR = useApiFetch("dashboard:caddy-certificates", () => checked(fetchCaddyCertificates(), shapes.certificates, "certificates"), { refreshInterval: 300_000 });
-  const meshR = useApiFetch("dashboard:mesh-state", () => checked(fetchMeshHealthState(), shapes.meshState, "mesh state"), { refreshInterval: 60_000 });
+  const meshR = useApiFetch("dashboard:mesh-state", () => checked(fetchMeshManageState(), shapes.meshState, "mesh state"), { refreshInterval: 60_000 });
   const statsR = useApiFetch("dashboard:stats", () => checked(fetchDashboardStats(), shapes.stats, "stats"), { refreshInterval: 30_000 });
   const agentsR = useApiFetch("dashboard:agents", () => fetchAgents().then((a) => (Array.isArray(a) ? a : [])), { refreshInterval: 60_000 });
   const alertsR = useApiFetch("dashboard:alerts", () => fetchRecentAlerts(5).then((a) => (Array.isArray(a) ? a : [])), { refreshInterval: 30_000 });

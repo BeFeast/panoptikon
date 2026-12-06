@@ -8,7 +8,7 @@ import {
   type DashboardInputs,
   type GatewayStatus,
 } from "@/lib/dashboard";
-import type { CaddyOverviewHost, CaddyProxyHost, MeshHealthState } from "@/lib/types";
+import type { CaddyOverviewHost, CaddyProxyHost, MeshManageState } from "@/lib/types";
 import { certificatesFixture } from "../../e2e/certificates-fixture";
 import { gatewayStatus, MESH_STATE } from "../../e2e/dashboard-fixture";
 
@@ -22,7 +22,7 @@ function inputs(over: Partial<DashboardInputs> = {}): DashboardInputs {
     ingress: undefined,
     ingressCounts: undefined,
     certs: undefined,
-    mesh: MESH_STATE as unknown as MeshHealthState,
+    mesh: MESH_STATE as unknown as MeshManageState,
     stats: undefined,
     agents: undefined,
     pending: null,
@@ -142,7 +142,7 @@ describe("decisions", () => {
   });
 
   it("is empty when nothing is wrong", () => {
-    const clean = { ...MESH_STATE, nodes: MESH_STATE.nodes.map((n) => ({ ...n, drift: [] })) } as unknown as MeshHealthState;
+    const clean = { ...MESH_STATE, nodes: MESH_STATE.nodes.map((n) => ({ ...n, drift: [] })) } as unknown as MeshManageState;
     expect(decisions(inputs({ mesh: clean, agents: [] }))).toEqual([]);
   });
 

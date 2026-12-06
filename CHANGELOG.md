@@ -13,6 +13,32 @@
   per node is kept for 30 days. Satellites get credentials only when their
   IP answers with the MAC the primary's topology names. Nothing writes to a
   router. See [docs/XIAOMI-MESH-MANAGEMENT.md](docs/XIAOMI-MESH-MANAGEMENT.md).
+- **Xiaomi mesh write actions** (#941, off by default) — on `/mesh/health`,
+  "Fix" re-applies radio settings on drifted nodes only and "Reboot" reboots
+  one node behind guards (one action at a time, 12 h cooldown, quiet window
+  checked at send time, every expected node present and healthy, uptime of at
+  least 30 min, verification by login latency and uptime reset). Enabled with
+  `xiaomi_mesh_manage_enabled=1` by an admin. See
+  [docs/design/mesh-write-actions.md](docs/design/mesh-write-actions.md).
+- **Wi-Fi pages** (`/wifi`, `/wifi/node`, `/wifi/topology`) — mesh overview
+  with every node's role, place, backhaul, radio and login budget; a node page
+  with Overview, Radio (desired vs observed, drift), Clients (on request),
+  Login budget and History tabs; a topology view from the primary's graph.
+  Operator place labels are stored in SQLite (migration 039). Fix opens a
+  5-minute confirm window in the shared change workflow: without Confirm the
+  node's previous radio settings are written back by the server, also after a
+  page close or a restart. Fix and Reboot are blocked while any change is
+  pending and when the node's login budget is too low. The pending change and
+  its restore snapshot are written before the first router write; a restore
+  that fails stays pending as `restore_failed` and is retried (inside the
+  quiet window too) until it succeeds or an operator confirms. Fix, Reboot and
+  restore check the node's live MAC (the primary included), a Fix is refused
+  with 409 when the desired settings changed since the dialog opened, and
+  Confirm / Roll back of any change need the operator or admin role
+  (migration 040).
+- **User administration is admin-only** — creating, changing or deleting
+  users now needs the `admin` role; before, any signed-in account could change
+  roles, including its own.
 - **Daily MiWiFi login budget** — every router client is held to a hard
   per-node daily limit of login POSTs (default 60, UTC day). Each POST is
   reserved in SQLite before it is sent, so restarts cannot reset it and a

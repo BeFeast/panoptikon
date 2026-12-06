@@ -2128,12 +2128,12 @@ export function fetchMeshTopology(): Promise<
   );
 }
 
-// ─── Mesh health (Xiaomi, read-only) ────────────────────────
+// ─── Mesh management (Xiaomi) ───────────────────────────────
 
-export function fetchMeshHealthState(): Promise<
-  import("./types").MeshHealthState
+export function fetchMeshManageState(): Promise<
+  import("./types").MeshManageState
 > {
-  return apiGet<import("./types").MeshHealthState>("/api/v1/mesh/manage/state");
+  return apiGet<import("./types").MeshManageState>("/api/v1/mesh/manage/state");
 }
 
 export function fetchMeshLatency(
@@ -2141,6 +2141,71 @@ export function fetchMeshLatency(
 ): Promise<import("./types").MeshLatencyResponse> {
   return apiGet<import("./types").MeshLatencyResponse>(
     `/api/v1/mesh/manage/latency?hours=${hours}`
+  );
+}
+
+export function updateMeshManageConfig(
+  body: Partial<import("./types").MeshManageConfig>
+): Promise<import("./types").MeshManageConfig> {
+  return apiPut<import("./types").MeshManageConfig>(
+    "/api/v1/mesh/manage/config",
+    body
+  );
+}
+
+/**
+ * Start a Fix. `expectedTarget` and `expectedWrites` are the radio target and
+ * every field the dialog showed: the server writes exactly those or answers
+ * 409 `desired_changed`.
+ */
+export function fixMeshDrift(
+  node: string,
+  observedAt: string,
+  expectedTarget: import("./types").MeshRadioTarget,
+  expectedWrites: import("./types").MeshPlannedWrite[],
+  expectedMac: string | null
+): Promise<import("./types").MeshActionStarted> {
+  return apiPost<import("./types").MeshActionStarted>(
+    "/api/v1/mesh/manage/fix",
+    {
+      node,
+      confirmed: true,
+      observed_at: observedAt,
+      expected_target: expectedTarget,
+      expected_writes: expectedWrites,
+      expected_mac: expectedMac,
+    }
+  );
+}
+
+/** Reboot one node. `expectedMac` is the node's MAC the dialog showed. */
+export function rebootMeshNode(
+  ip: string,
+  observedAt: string,
+  expectedMac: string | null
+): Promise<import("./types").MeshActionStarted> {
+  return apiPost<import("./types").MeshActionStarted>(
+    `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/reboot`,
+    { confirmed: true, observed_at: observedAt, expected_mac: expectedMac }
+  );
+}
+
+export function fetchMeshLabels(): Promise<{ labels: Record<string, string> }> {
+  return apiGet<{ labels: Record<string, string> }>("/api/v1/mesh/manage/labels");
+}
+
+export function saveMeshLabel(ip: string, place: string): Promise<{ ip: string; place: string }> {
+  return apiPut<{ ip: string; place: string }>(
+    `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/label`,
+    { place }
+  );
+}
+
+export function fetchMeshClients(
+  ip: string
+): Promise<import("./types").MeshClientsResponse> {
+  return apiGet<import("./types").MeshClientsResponse>(
+    `/api/v1/mesh/manage/nodes/${encodeURIComponent(ip)}/clients`
   );
 }
 

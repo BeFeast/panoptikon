@@ -113,9 +113,24 @@ const CADDY_UPSTREAM_TIMEOUTS_MIGRATION: &str =
 /// Migration 038: change workflow (pending change, confirm, auto-rollback).
 const CHANGES_MIGRATION: &str = include_str!("migrations/038_changes.sql");
 const CATALOG_INTEGRITY_MIGRATION: &str = include_str!("migrations/039_catalog_integrity.sql");
+/// Migration 040: place labels of Xiaomi mesh nodes.
+const MESH_NODE_LABELS_MIGRATION: &str = include_str!("migrations/040_mesh_node_labels.sql");
+
+/// Migration 041: retry state of a failed change rollback.
+const CHANGE_RESTORE_RETRY_MIGRATION: &str =
+    include_str!("migrations/041_change_restore_retry.sql");
+
+/// Migration 043: restore login reservations and the login method per node.
+/// (Number 042 is skipped on purpose: an earlier draft of this branch used it
+/// on build-host databases, which would never run the current version.)
+const MESH_LOGIN_RESERVATIONS_MIGRATION: &str =
+    include_str!("migrations/043_mesh_login_reservations.sql");
 
 /// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
+
+/// Migration 036: Xiaomi mesh write actions (audit trail, reboot cooldown).
+const MESH_ACTIONS_MIGRATION: &str = include_str!("migrations/036_mesh_actions.sql");
 
 /// Initialize the SQLite database pool and run migrations.
 pub async fn init(database_url: &str) -> Result<SqlitePool> {
@@ -166,6 +181,20 @@ async fn apply_versioned(pool: &SqlitePool, version: i64, sql: &str) -> Result<(
         if stmt.is_empty() {
             continue;
         }
+        // `ALTER TABLE t ADD COLUMN c …` is skipped when the column exists,
+        // so a migration renumbered or re-run on a database that already has
+        // it does not fail with "duplicate column".
+        if let Some((table, column)) = added_column(stmt) {
+            let exists: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                    .bind(&table)
+                    .bind(&column)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if exists > 0 {
+                continue;
+            }
+        }
         sqlx::query(stmt).execute(&mut *tx).await?;
     }
     sqlx::query("INSERT INTO _migrations (version) VALUES (?)")
@@ -173,6 +202,25 @@ async fn apply_versioned(pool: &SqlitePool, version: i64, sql: &str) -> Result<(
         .execute(&mut *tx)
         .await?;
     tx.commit().await
+}
+
+/// Table and column of an `ALTER TABLE <t> ADD [COLUMN] <c> …` statement.
+fn added_column(stmt: &str) -> Option<(String, String)> {
+    let words: Vec<&str> = stmt.split_whitespace().collect();
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    if upper.len() < 5 || upper[0] != "ALTER" || upper[1] != "TABLE" || upper[3] != "ADD" {
+        return None;
+    }
+    let column = if upper[4] == "COLUMN" {
+        words.get(5)?
+    } else {
+        words.get(4)?
+    };
+    let clean = |w: &str| {
+        w.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
+            .to_string()
+    };
+    Some((clean(words[2]), clean(column)))
 }
 
 pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
@@ -880,9 +928,18 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
 
     apply_versioned(pool, 34, CADDY_PROXY_HOSTS_V2_MIGRATION).await?;
     apply_versioned(pool, 35, CADDY_CERTIFICATES_MIGRATION).await?;
+    apply_versioned(pool, 36, MESH_ACTIONS_MIGRATION).await?;
     apply_versioned(pool, 37, CADDY_UPSTREAM_TIMEOUTS_MIGRATION).await?;
     apply_versioned(pool, 38, CHANGES_MIGRATION).await?;
     apply_versioned(pool, 39, CATALOG_INTEGRITY_MIGRATION).await?;
+    apply_versioned(pool, 40, MESH_NODE_LABELS_MIGRATION).await?;
+    apply_versioned(pool, 41, CHANGE_RESTORE_RETRY_MIGRATION).await?;
+    apply_versioned(pool, 43, MESH_LOGIN_RESERVATIONS_MIGRATION).await?;
+    // Migration 044 re-runs 039 (idempotent): databases of an earlier draft
+    // of the mesh branch recorded version 39 (and possibly an early 043) for
+    // other migrations and never ran the catalog MAC normalisation or created
+    // idx_alerts_open_groups.
+    apply_versioned(pool, 44, CATALOG_INTEGRITY_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
@@ -1000,6 +1057,120 @@ mod tests {
                 ("legacy".to_owned(), "02:00:5e:00:00:01".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_add_column_migration_is_idempotent() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE _migrations (version INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (a TEXT, b TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // `b` exists already (e.g. the migration ran under another number).
+        apply_versioned(
+            &pool,
+            900,
+            "ALTER TABLE t ADD COLUMN b TEXT;\nALTER TABLE t ADD COLUMN c INTEGER NOT NULL DEFAULT 0;",
+        )
+        .await
+        .expect("existing column skipped");
+        let cols: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('t')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cols, 3);
+        assert_eq!(
+            added_column("ALTER TABLE changes ADD COLUMN restore_state TEXT"),
+            Some(("changes".into(), "restore_state".into()))
+        );
+        assert_eq!(added_column("CREATE TABLE x (a TEXT)"), None);
+    }
+
+    /// A build-host database that ran the draft 042 (old reservation table,
+    /// version 42 recorded) still gets the current reservation table: it
+    /// ships as 043.
+    #[tokio::test]
+    async fn test_stale_draft_042_database_gets_the_reservation_table() {
+        let path = std::env::temp_dir().join(format!("panoptikon-mig-{}.db", uuid::Uuid::new_v4()));
+        let pool = init(path.to_str().unwrap()).await.unwrap();
+        sqlx::query("DROP TABLE mesh_restore_reservations")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE mesh_login_reservations (node_ip TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _migrations WHERE version = 43")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT OR IGNORE INTO _migrations (version) VALUES (42)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_migrations(&pool).await.unwrap();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'mesh_%reservations'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tables, vec!["mesh_restore_reservations".to_string()]);
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Gate review #5: a draft database that recorded version 39 (and an
+    /// early 043) for other migrations, so the catalog migration never ran,
+    /// converges at 044: the alerts index exists and legacy MACs are
+    /// normalised.
+    #[tokio::test]
+    async fn test_draft_039_database_converges_at_044() {
+        let pool = init(":memory:").await.unwrap();
+        // Draft state: 39 and an early 043 recorded, the index and MAC
+        // normalisation missing, 044 not applied yet.
+        sqlx::query("DROP INDEX idx_alerts_open_groups")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at) VALUES \
+                ('legacy', '02-00-5E-00-00-01', datetime('now'), datetime('now'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM _migrations WHERE version = 44")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let recorded_39: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM _migrations WHERE version IN (39, 43)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(recorded_39, 2);
+
+        run_migrations(&pool).await.unwrap();
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_alerts_open_groups'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+        let mac: String = sqlx::query_scalar("SELECT mac FROM devices WHERE id = 'legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(mac, "02:00:5e:00:00:01");
+        // Running again changes nothing.
+        run_migrations(&pool).await.unwrap();
     }
 
     #[tokio::test]

@@ -16,7 +16,8 @@ test("current navigation, Lab settings round trip, and guarded routes", async ({
     ["Devices", "/network/devices"],
     ["Services", "/network/services"],
     ["Scanner", "/devices"],
-    ["Mesh topology", "/mesh"],
+    ["Mesh", "/wifi"],
+    ["Mesh topology", "/wifi/topology"],
     ["Mesh health", "/mesh/health"],
     ["NPM", "/npm"],
   ]) {

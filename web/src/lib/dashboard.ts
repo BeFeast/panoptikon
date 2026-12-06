@@ -6,7 +6,7 @@
  * endpoint. A module without a backend yields an empty state, never numbers
  * made up on the client.
  */
-import type { CaddyCertificate, CaddyOverviewHost, CaddyProxyHost, DashboardStats, Agent, MeshHealthState } from "./types";
+import type { CaddyCertificate, CaddyOverviewHost, CaddyProxyHost, DashboardStats, Agent, MeshManageState } from "./types";
 import type { Change, IngressState } from "./changes";
 import { laneVerdict, type Verdict } from "@/components/ingress/hostState";
 import { modules, navGroups, moduleAvailability, type ModuleConfiguration } from "@/modules/registry";
@@ -110,7 +110,7 @@ export const shapes = {
   ingressState: (v: unknown): v is IngressState =>
     isObj(v) && typeof v.status === "string" && isObj(v.desired) && isObj(v.applied) && isObj(v.observed) &&
     Array.isArray((v.observed as Record<string, unknown>).added_hosts),
-  meshState: (v: unknown): v is MeshHealthState => isObj(v) && typeof v.configured === "boolean" && Array.isArray(v.nodes) && isObj(v.config),
+  meshState: (v: unknown): v is MeshManageState => isObj(v) && typeof v.configured === "boolean" && Array.isArray(v.nodes) && isObj(v.config),
   certificates: (v: unknown): v is { certificates: CaddyCertificate[]; threshold_days: number } =>
     isObj(v) && Array.isArray(v.certificates) && typeof v.threshold_days === "number",
   overview: (v: unknown): v is { hosts: CaddyOverviewHost[] } => isObj(v) && Array.isArray(v.hosts),
@@ -289,7 +289,7 @@ export interface DashboardInputs {
   ingress: Loaded<IngressState>;
   ingressCounts: Loaded<IngressCounts>;
   certs: Loaded<CertSummary>;
-  mesh: Loaded<MeshHealthState>;
+  mesh: Loaded<MeshManageState>;
   stats: Loaded<DashboardStats>;
   agents: Loaded<Agent[]>;
   pending: Change | null;

@@ -1,7 +1,7 @@
 import {
   Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive, Filter, Flame,
   Gauge, GitBranch, Globe, History, KeyRound, Layers, LayoutDashboard, Lock, MonitorSmartphone, Network, Plus, Radar, Route, Router,
-  ScrollText, Search, Server, Settings, Share2, Shield, Stethoscope, Workflow,
+  ScrollText, Search, Server, Settings, Share2, Shield, Stethoscope, Wifi, Workflow,
   type LucideIcon,
 } from "lucide-react";
 
@@ -78,8 +78,11 @@ export const modules: readonly ModuleEntry[] = [
   { id: "ingress-cutover", title: "Cutover", route: "/ingress/cutover", icon: ArrowRightLeft, group: "ingress", backend: "caddy", status: "current" },
   { id: "cloudflare-tunnel", title: "Cloudflare tunnel", route: "/cloudflare-tunnel", icon: Cloud, group: "ingress", backend: "cloudflare", status: "current" },
   { id: "npm", title: "NPM", route: "/npm", icon: Server, group: "ingress", backend: "npm", status: "current" },
+  { id: "wifi", title: "Mesh", route: "/wifi", icon: Wifi, group: "wifi", backend: "xiaomi", status: "current", exact: true },
+  { id: "wifi-node", title: "Mesh node", route: "/wifi/node", icon: Wifi, group: "wifi", backend: "xiaomi", status: "current", menu: false },
+  { id: "wifi-topology", title: "Mesh topology", route: "/wifi/topology", icon: Share2, group: "wifi", backend: "xiaomi", status: "current" },
   { id: "mesh-health", title: "Mesh health", route: "/mesh/health", icon: Activity, group: "wifi", backend: "xiaomi", status: "current" },
-  { id: "mesh", title: "Mesh topology", route: "/mesh", icon: Network, group: "wifi", backend: "xiaomi", status: "current", exact: true },
+  { id: "mesh", title: "Mesh client map", route: "/mesh", icon: Network, group: "wifi", backend: "xiaomi", status: "current", exact: true, menu: false },
   { id: "xiaomi", title: "Xiaomi", route: "/router/xiaomi", icon: Router, group: "wifi", backend: "xiaomi", status: "current", menu: false },
 
   { id: "network-devices", title: "Devices", route: "/network/devices", icon: MonitorSmartphone, group: "network", backend: "controller", status: "current" },

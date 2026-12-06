@@ -164,7 +164,7 @@ test.describe("Dashboard overview", () => {
     await mockDashboard(page, "full", { pending: false });
     await openDashboard(page);
 
-    await expect(tile(page, "wifi")).toHaveAttribute("href", /\/mesh\/health\/?$/);
+    await expect(tile(page, "wifi")).toHaveAttribute("href", /\/wifi\/?$/);
     await expect(tile(page, "fleet")).toHaveAttribute("href", /\/agents\/?$/);
 
     await tile(page, "ingress").click();

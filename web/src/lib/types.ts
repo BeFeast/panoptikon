@@ -3034,7 +3034,7 @@ export interface SnmpStatus {
   config: SnmpConfig;
 }
 
-// ─── Xiaomi mesh health (#941, read-only) ───────────────────
+// ─── Xiaomi mesh management (#941) ──────────────────────────
 
 export type MeshNodeClass = "ok" | "slow" | "alive" | "dead" | "unknown";
 
@@ -3071,10 +3071,12 @@ export interface MeshDesiredState {
   exceptions: Record<string, MeshNodeException>;
 }
 
-export interface MeshHealthConfig {
+export interface MeshManageConfig {
+  manage_enabled: boolean;
   monitor_enabled: boolean;
   poll_interval_minutes: number;
   login_budget_per_day: number;
+  quiet_window: string;
   desired: MeshDesiredState;
 }
 
@@ -3082,9 +3084,17 @@ export interface MeshDriftItem {
   field: string;
   want: string;
   got: string;
+  fixable: boolean;
 }
 
-export interface MeshHealthNode {
+export interface MeshGuardView {
+  allowed: boolean;
+  code: string | null;
+  reason: string | null;
+  cooldown_until: string | null;
+}
+
+export interface MeshManagedNode {
   ip: string;
   mac: string | null;
   name: string | null;
@@ -3098,27 +3108,92 @@ export interface MeshHealthNode {
   backhaul: string | null;
   radio: MeshRadioActual | null;
   target: MeshRadioTarget;
+  /** Every field a Fix of this node writes (empty: nothing to fix). */
+  fix_plan?: MeshPlannedWrite[];
   mlo: string | null;
   drift: MeshDriftItem[];
   ignored: boolean;
   last_login_s: number | null;
   last_login_at: string | null;
   error: string | null;
-  login_budget: { used: number; limit: number; remaining: number; refused: number };
+  login_budget: MeshLoginBudget;
+  reboot: MeshGuardView;
+  last_reboot_at: string | null;
 }
 
-export interface MeshHealthState {
+/** One field a Fix writes to one band; the dialog lists and sends back all of them. */
+export interface MeshPlannedWrite {
+  band: "5g" | "24g";
+  field: "on" | "channel" | "bandwidth" | "txpwr";
+  before: string;
+  after: string;
+}
+
+export interface MeshLoginBudget {
+  /** Login POSTs today (UTC day) and the daily limit. */
+  used: number;
+  limit: number;
+  remaining: number;
+  refused: number;
+  /** Login POSTs in the rolling hour (null: unknown) and the hourly cap. */
+  hourly_used?: number | null;
+  hourly_limit?: number;
+}
+
+export interface MeshAction {
+  id: number;
+  kind: "fix" | "reboot";
+  node_ip: string;
+  requested_at: string;
+  finished_at: string | null;
+  state: "running" | "ok" | "failed" | "skipped" | "refused";
+  reboot_sent: boolean;
+  note: string | null;
+}
+
+export interface MeshManageState {
+  /** Server build allows AP writes (PANOPTIKON_MESH_WRITES_EXPERIMENTAL). */
+  writes_enabled?: boolean;
   configured: boolean;
-  config: MeshHealthConfig;
+  config: MeshManageConfig;
   polled_at: string | null;
   topology_ok: boolean | null;
   topology_error: string | null;
   expected_satellites: number;
   satellites_seen: number | null;
   mesh_drift: MeshDriftItem[];
-  nodes: MeshHealthNode[];
+  nodes: MeshManagedNode[];
+  fixable_nodes: string[];
   /** Topology entries that failed the identity check (never polled). */
   untrusted_nodes?: { ip: string; reason: string }[];
+  fix: MeshGuardView;
+  running_action: { kind: string; nodes: string[]; started_at: string } | null;
+  recent_actions: MeshAction[];
+  /** Logins of today's budget a Fix / Reboot of one node needs. */
+  fix_logins_needed?: number;
+  reboot_logins_needed?: number;
+  /** Seconds to confirm a Fix before the previous radio settings return. */
+  fix_confirm_secs?: number;
+  /** The change (any module) waiting for Confirm; actions wait for it. */
+  pending_change?: import("./changes").Change | null;
+}
+
+export interface MeshClient {
+  mac: string | null;
+  ip: string | null;
+  name: string | null;
+  signal: number | null;
+  band: string | null;
+}
+
+export interface MeshClientsResponse {
+  node: string;
+  fetched_at: string;
+  cached: boolean;
+  /** False when the poller holds no session for the node: never logs in. */
+  available?: boolean;
+  note?: string;
+  clients: MeshClient[];
 }
 
 export interface MeshLoginSample {
@@ -3130,4 +3205,9 @@ export interface MeshLoginSample {
 export interface MeshLatencyResponse {
   hours: number;
   nodes: Record<string, MeshLoginSample[]>;
+}
+
+export interface MeshActionStarted {
+  action_ids: number[];
+  message: string;
 }
