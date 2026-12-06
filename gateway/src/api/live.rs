@@ -108,7 +108,9 @@ pub fn parse_leases(
     v
 }
 
-pub fn leases(root: &Path, state: Option<&DesiredState>) -> Vec<Lease> {
+/// The current leases. A missing lease file means no leases yet; any other
+/// read error is returned, so callers never mistake it for "no leases".
+pub fn leases(root: &Path, state: Option<&DesiredState>) -> Result<Vec<Lease>, String> {
     let lan_nic = state
         .map(|s| s.interfaces().lan_nic)
         .unwrap_or_else(|| crate::model::DEFAULT_LAN_NIC.into());
@@ -116,12 +118,13 @@ pub fn leases(root: &Path, state: Option<&DesiredState>) -> Vec<Lease> {
         .and_then(|s| s.dhcp.as_ref())
         .map(|d| d.reservations.iter().map(|r| r.mac.clone()).collect())
         .unwrap_or_default();
-    parse_leases(
-        &read(root, render::DNSMASQ_LEASES.trim_start_matches('/')).unwrap_or_default(),
-        &arp(root),
-        &lan_nic,
-        &reserved,
-    )
+    let path = root.join(render::DNSMASQ_LEASES.trim_start_matches('/'));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", render::DNSMASQ_LEASES)),
+    };
+    Ok(parse_leases(&text, &arp(root), &lan_nic, &reserved))
 }
 
 // ---------------------------------------------------------------- status
@@ -647,6 +650,18 @@ duid 00:01:00:01\n";
         assert_eq!(l[0].hostname.as_deref(), Some("laptop"));
         assert!(!l[1].online && l[1].reserved);
         assert_eq!(l[1].hostname, None);
+    }
+
+    #[test]
+    fn unreadable_lease_file_is_an_error_and_missing_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(leases(tmp.path(), None).unwrap(), Vec::new());
+        let path = tmp
+            .path()
+            .join(render::DNSMASQ_LEASES.trim_start_matches('/'));
+        std::fs::create_dir_all(&path).unwrap(); // a directory cannot be read as the file
+        let e = leases(tmp.path(), None).unwrap_err();
+        assert!(e.contains("dnsmasq.leases"), "{e}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { CONFIRM_WINDOW_SECS } from "@/lib/changes";
 import { leaseConflictWarnings } from "@/lib/catalog";
-import { fetchGwLeases, type GatewayPlan } from "@/lib/gateway-client";
+import { readGwLeasesForReview, type GatewayPlan } from "@/lib/gateway-client";
 import { gatewayErrorText, isPlanChanged, LEGACY_PLAN_NOTE, submitGatewayChange, type DesiredState } from "@/lib/gateway-ops";
 import { useChange } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
@@ -22,6 +22,12 @@ import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
  * Apply modal for a Gateway change planned with `planGatewayChange`: the
  * fields, the dry-run result (desired-state diff and rendered files) and
  * the 5-minute confirm window. After Apply the shared banner takes over.
+ *
+ * Lease conflicts are warnings, never Gateway blocks: the dialog re-reads
+ * the leases when it opens and again on every Apply click. Apply stays
+ * clickable; it submits when a successful read finds no conflict, or when
+ * "Apply anyway" covers exactly the current state (conflicts, or leases that
+ * could not be read), and otherwise shows the fresh state.
  */
 export function GatewayApplyDialog({
   plan,
@@ -39,30 +45,69 @@ export function GatewayApplyDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [invalidated, setInvalidated] = useState<GatewayPlan | null>(null);
-  const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[] } | null>(null);
+  const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[]; unreadable: boolean } | null>(null);
   const [acknowledgment, setAcknowledgment] = useState<string | null>(null);
-  const warnings = (leaseReview?.plan === plan ? leaseReview?.warnings : plan?.leaseReview?.warnings) ?? [];
-  const warningKey = JSON.stringify([plan?.idempotencyKey, warnings]);
+  const review = leaseReview?.plan === plan ? leaseReview : null;
+  const warnings = (review ? review.warnings : plan?.leaseReview?.warnings) ?? [];
+  const leasesUnreadable = review ? review.unreadable : !!plan?.leaseReview?.leasesUnreadable;
+  // Unknown leases need the same explicit "Apply anyway" as a known conflict.
+  const ackKey = (p: GatewayPlan | null, w: string[], unreadable: boolean) => JSON.stringify([p?.idempotencyKey, w, unreadable]);
+  const needsAck = warnings.length > 0 || leasesUnreadable;
+  const warningKey = ackKey(plan, warnings, leasesUnreadable);
   const acknowledged = acknowledgment === warningKey;
   const blocked = pending !== null;
   const dry = plan?.dryRun;
   const invalid = !!dry && (!dry.valid || dry.protected_fields.length > 0);
   const mins = CONFIRM_WINDOW_SECS.gateway / 60;
 
+  // Each lease read takes a token; only the newest read may update the
+  // review, so a slow open-time read cannot overwrite the Apply-time result.
+  const readToken = useRef(0);
+
+  /**
+   * Re-read the leases for this plan; null when the plan has no lease review.
+   * A failed read is never "no conflict": the last known warnings (`known`)
+   * stay and still need "Apply anyway".
+   */
+  const recheck = useCallback(async (p: GatewayPlan, known: string[]) => {
+    if (!p.leaseReview) return null;
+    const token = ++readToken.current;
+    const { addresses, mac, reservedFor = [] } = p.leaseReview;
+    const leases = await readGwLeasesForReview();
+    // Reservation conflicts come from the planned state and do not change with the leases.
+    const next = {
+      plan: p,
+      warnings: leases ? [...reservedFor, ...leaseConflictWarnings(leases, addresses, mac)] : known,
+      unreadable: !leases,
+    };
+    if (token === readToken.current) setLeaseReview(next);
+    return next;
+  }, []);
+
+  // The plan-time review may be stale by the time the dialog opens: read again on every open.
+  useEffect(() => {
+    if (plan?.leaseReview) void recheck(plan, plan.leaseReview.warnings);
+  }, [plan, recheck]);
+
+  // A second click while the lease re-read runs must not submit twice.
+  const inFlight = useRef(false);
+
   const run = async () => {
-    if (!plan || (warnings.length > 0 && !acknowledged)) return;
+    if (!plan || inFlight.current) return;
+    inFlight.current = true;
     setError(null);
     setSubmitting(true);
     try {
-      if (plan.leaseReview) {
-        const { addresses, mac } = plan.leaseReview;
-        const currentWarnings = leaseConflictWarnings(await fetchGwLeases(), addresses, mac);
-        setLeaseReview({ plan, warnings: currentWarnings });
-        if (currentWarnings.length && JSON.stringify([plan.idempotencyKey, currentWarnings]) !== acknowledgment) {
+      const current = await recheck(plan, warnings);
+      if (current) {
+        // A new or changed conflict, or leases that could not be re-checked,
+        // need a fresh "Apply anyway" for exactly this state.
+        const unclear = current.warnings.length > 0 || current.unreadable;
+        if (unclear && ackKey(plan, current.warnings, current.unreadable) !== acknowledgment) {
           setAcknowledgment(null);
           return;
         }
-        if (!currentWarnings.length) setAcknowledgment(null);
+        if (!unclear) setAcknowledgment(null);
       }
       const c = await submitGatewayChange(
         { operation: "apply_desired_state", state: plan.state as DesiredState, plan_digest: plan.dryRun.plan_digest },
@@ -88,6 +133,7 @@ export function GatewayApplyDialog({
         }
       }
     } finally {
+      inFlight.current = false;
       setSubmitting(false);
     }
   };
@@ -134,14 +180,23 @@ export function GatewayApplyDialog({
           {dry && !dry.plan_digest && <p className="text-xs text-mesh-text-dim">{LEGACY_PLAN_NOTE}</p>}
           <ChangeJsonDiff diff={[dry?.state_diff, dry?.rendered_diff].filter(Boolean).join("\n")} maxHeight="18rem" />
         </section>
-        {warnings.length > 0 && (
+        {needsAck && (
           <div className="grid gap-2 rounded-md border border-status-warning/40 p-3 text-sm text-status-warning">
-            <div role="alert" data-testid="gateway-lease-warning">
-              <p className="font-semibold">Warning: DHCP lease conflict</p>
-              <ul className="list-disc pl-5">
-                {warnings.map((warning) => <li key={warning}>{warning}</li>)}
-              </ul>
-            </div>
+            {leasesUnreadable && (
+              <p role="alert" data-testid="gateway-lease-unreadable">
+                {warnings.length
+                  ? "Warning: could not re-check the DHCP leases. The conflicts below are the last known ones."
+                  : "Warning: could not re-check the DHCP leases, so lease conflicts are unknown."}
+              </p>
+            )}
+            {warnings.length > 0 && (
+              <div role="alert" data-testid="gateway-lease-warning">
+                <p className="font-semibold">Warning: DHCP lease or reservation conflict</p>
+                <ul className="list-disc pl-5">
+                  {warnings.map((warning) => <li key={warning}>{warning}</li>)}
+                </ul>
+              </div>
+            )}
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
@@ -174,7 +229,7 @@ export function GatewayApplyDialog({
           <Button variant="outline" disabled={submitting} onClick={() => { setError(null); onOpenChange(false); }}>
             Cancel
           </Button>
-          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalidated === plan || invalid || (warnings.length > 0 && !acknowledged)}>
+          <Button onClick={run} disabled={busy || submitting || blocked || !plan || invalidated === plan || invalid}>
             Apply
           </Button>
         </DialogFooter>

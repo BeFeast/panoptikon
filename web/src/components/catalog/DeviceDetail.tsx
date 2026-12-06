@@ -16,18 +16,18 @@ import { apiGet, fetchDeviceEvents, type DeviceEvent } from "@/lib/api";
 import {
   catalogConflicts,
   catalogOwners,
+  hostIpv4Problem,
   hostLabel,
   isDnsLabel,
-  isIpv4,
   mdnsServiceName,
   networkAddressChoices,
-  splitTags,
+  catalogEditsEmpty,
   type CatalogDevice,
 } from "@/lib/catalog";
 import type { GatewayPlan } from "@/lib/gateway-client";
 import type { Alert } from "@/lib/types";
 import { Badge, GatewayNotice, PageHead, SeenCell, SourceBadges, Tags, cx } from "./Bits";
-import { planNetworkChange, saveCatalogFields } from "./actions";
+import { catalogEdits, planNetworkChange, saveCatalogFields } from "./actions";
 import { useCatalog, type GatewayState } from "./useCatalog";
 import s from "./catalog.module.css";
 
@@ -60,7 +60,7 @@ export function DeviceDetail({ id }: { id: string }) {
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
-  const { catalog, loading, gateway, gatewayError, gatewayWritable, reload } = useCatalog();
+  const { catalog, loading, gateway, gatewayError, gatewayWritable, scanFreshMs, reload } = useCatalog();
   const d = catalog.find((x) => x.key === id || x.deviceIds.includes(id)) ?? null;
   const tabParam = params.get("tab");
   const tab: Tab = (TABS as readonly string[]).includes(tabParam ?? "") ? (tabParam as Tab) : "overview";
@@ -173,7 +173,7 @@ export function DeviceDetail({ id }: { id: string }) {
             <OverviewTab key={`${d.owner ?? ""}|${d.tags.join(",")}`} d={d} catalog={catalog} openAlerts={openAlerts} onSaved={reload} onFollow={(newId) => newId !== d.key && router.replace(`/network/devices/detail/?id=${encodeURIComponent(newId)}`)} />
           </TabsContent>
           <TabsContent value="network" className="mt-4">
-            <NetworkTab d={d} gateway={gateway} writable={gatewayWritable} gatewayError={gatewayError} catalog={catalog} pending={pending !== null} onPlan={apply} />
+            <NetworkTab d={d} scanFreshMs={scanFreshMs} gateway={gateway} writable={gatewayWritable} gatewayError={gatewayError} catalog={catalog} pending={pending !== null} onPlan={apply} />
           </TabsContent>
           <TabsContent value="services" className="mt-4">
             <ServicesTab d={d} />
@@ -211,12 +211,20 @@ function OverviewTab({
   const [saving, setSaving] = useState(false);
   const owners = useMemo(() => catalogOwners(catalog), [catalog]);
   const editable = !!(d.deviceId || d.mac);
-  const dirty = owner.trim() !== (d.owner ?? "") || splitTags(tags).join(",") !== d.tags.join(",");
+  // What the form started from. A catalog refresh must not move it, or an untouched
+  // field would look edited and overwrite a concurrent change made elsewhere.
+  const [initial, setInitial] = useState(() => ({ owner: d.owner ?? "", tags: d.tags.join(", ") }));
+  const edits = catalogEdits(initial, { owner, tags });
+  const dirty = !catalogEditsEmpty(edits);
 
   const save = async () => {
     setSaving(true);
     try {
-      const newId = await saveCatalogFields(d, { owner, tags: splitTags(tags) });
+      // One PATCH, one server transaction. Tags go as a diff against what the
+      // form started from, so a tag added elsewhere meanwhile (bulk Add tag) is kept.
+      // Only fields the operator changed go out, so a concurrent edit of the others is kept.
+      const newId = await saveCatalogFields(d, edits);
+      setInitial({ owner, tags });
       toast.success("Saved to the Controller");
       await onSaved();
       onFollow(newId);
@@ -367,6 +375,7 @@ function mostCommonDomain(catalog: CatalogDevice[]): string {
 
 function NetworkTab({
   d,
+  scanFreshMs,
   gateway,
   writable,
   gatewayError,
@@ -375,6 +384,7 @@ function NetworkTab({
   onPlan,
 }: {
   d: CatalogDevice;
+  scanFreshMs: number;
   gateway: GatewayState;
   writable: boolean;
   gatewayError: string | null;
@@ -385,7 +395,8 @@ function NetworkTab({
   const [customIp, setCustomIp] = useState<string | null>(null);
   const [choosing, setChoosing] = useState<"reserve" | "dns" | null>(null);
   const [chosenIp, setChosenIp] = useState("");
-  const addresses = networkAddressChoices(d);
+  const [dnsIp, setDnsIp] = useState("");
+  const addresses = networkAddressChoices(d, undefined, scanFreshMs);
   const multiple = addresses.length > 1;
   const singleIp = addresses.length === 1 ? addresses[0] : "";
   const ip = customIp ?? singleIp;
@@ -394,12 +405,14 @@ function NetworkTab({
   const [domain, setDomain] = useState(() => mostCommonDomain(catalog));
   const [busy, setBusy] = useState(false);
   const gwOk = writable;
-  const ipOk = isIpv4(ip);
-  const reserveError = !d.mac ? "No MAC address to reserve." : !multiple && !ipOk ? "Enter an IPv4 address." : hostname && !isDnsLabel(hostname) ? "Hostname: letters, digits and dashes." : null;
-  const dnsError = !addresses.length ? "No current IPv4 address to point at." : !isDnsLabel(label) ? "Name: letters, digits and dashes, e.g. printer-office." : null;
+  const ipProblem = hostIpv4Problem(ip);
+  const reserveError = !d.mac ? "No MAC address to reserve." : !multiple && ipProblem ? ipProblem : hostname && !isDnsLabel(hostname) ? "Hostname: letters, digits and dashes." : null;
+  // No current address: the operator types one (a lease conflict shows as a warning on Apply).
+  const dnsIpProblem = !addresses.length && dnsIp ? hostIpv4Problem(dnsIp) : null;
+  const dnsError = !addresses.length && !dnsIp ? "No current IPv4 address: enter the address to point at." : dnsIpProblem ? dnsIpProblem : !isDnsLabel(label) ? "Name: letters, digits and dashes, e.g. printer-office." : null;
 
   const review = async (action: "reserve" | "dns", address: string, explicit = false) => {
-    if (!explicit && !networkAddressChoices(d).includes(address)) {
+    if (!explicit && !networkAddressChoices(d, undefined, scanFreshMs).includes(address)) {
       toast.error("This address is no longer current. Choose an address again.");
       setChoosing(null);
       return;
@@ -422,6 +435,8 @@ function NetworkTab({
     if (multiple) {
       setChosenIp("");
       setChoosing(action);
+    } else if (action === "dns" && !addresses.length) {
+      void review("dns", dnsIp, true);
     } else {
       void review(action, action === "reserve" ? ip : singleIp, action === "reserve" && customIp !== null);
     }
@@ -449,7 +464,7 @@ function NetworkTab({
           <DialogFooter>
             <Button variant="outline" onClick={() => setChoosing(null)}>Cancel</Button>
             <Button
-              disabled={!choosing || (chosenIp === "custom" ? !isIpv4(customIp ?? "") : !addresses.includes(chosenIp))}
+              disabled={!choosing || (chosenIp === "custom" ? !!hostIpv4Problem(customIp ?? "") : !addresses.includes(chosenIp))}
               onClick={() => choosing && void review(choosing, chosenIp === "custom" ? customIp! : chosenIp, chosenIp === "custom")}
             >
               Review change
@@ -558,6 +573,11 @@ function NetworkTab({
                 <label className={s.input} style={{ flex: "1 1 140px" }}>
                   <input aria-label="DNS domain" className={s.mono} value={domain} onChange={(e) => setDomain(e.target.value.toLowerCase())} placeholder="system domain" />
                 </label>
+                {!addresses.length && (
+                  <label className={s.input} style={{ flex: "1 1 140px" }}>
+                    <input aria-label="DNS address" className={s.mono} value={dnsIp} onChange={(e) => setDnsIp(e.target.value.trim())} placeholder="IPv4 address" />
+                  </label>
+                )}
                 <button
                   type="button"
                   className={s.btn}
@@ -569,7 +589,7 @@ function NetworkTab({
                 </button>
               </div>
               {dnsError && label && <p className={s.err}>{dnsError}</p>}
-              <div className={s.help}>Host override (A record and PTR){singleIp ? ` to ${singleIp}` : ""}. Gateway change with a 5-minute confirm.</div>
+              <div className={s.help}>Host override (A record and PTR){singleIp ? ` to ${singleIp}` : !addresses.length && dnsIp && !dnsIpProblem ? ` to ${dnsIp}` : ""}. Gateway change with a 5-minute confirm.</div>
             </>
           )}
         </Card>

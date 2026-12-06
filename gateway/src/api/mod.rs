@@ -871,7 +871,17 @@ async fn leases(State(st): S) -> ApiResult {
     st.synced().await?;
     let state = st.store().current()?.map(|(_, s)| s);
     let root = st.root.clone();
-    let l = blocking(move || live::leases(&root, state.as_ref())).await?;
+    // An unreadable lease file is 503, never an empty list: the Controller
+    // must not read it as "no lease conflicts".
+    let l = blocking(move || live::leases(&root, state.as_ref()))
+        .await?
+        .map_err(|e| {
+            StoreError::new(
+                503,
+                "leases_unreadable",
+                format!("the DHCP leases could not be read: {e}"),
+            )
+        })?;
     Ok(Json(json!({ "leases": l })).into_response())
 }
 

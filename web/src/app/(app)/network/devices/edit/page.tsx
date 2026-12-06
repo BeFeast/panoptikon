@@ -9,7 +9,7 @@ import { Switch } from "@/components/ui/switch";
 import { PageTransition } from "@/components/PageTransition";
 import { GatewayApplyDialog } from "@/components/changes";
 import { GatewayNotice, PageHead, cx, deviceHref } from "@/components/catalog/Bits";
-import { createCatalogDevice, planNetworkChange, saveCatalogFields } from "@/components/catalog/actions";
+import { catalogEdits, createCatalogDevice, planNetworkChange, saveCatalogFields } from "@/components/catalog/actions";
 import { useCatalog } from "@/components/catalog/useCatalog";
 import s from "@/components/catalog/catalog.module.css";
 import { catalogOwners, hostLabel, isDnsLabel, isIpv4, isMac, isRandomizedMac, normMac, splitTags, type CatalogDevice } from "@/lib/catalog";
@@ -64,6 +64,14 @@ function DeviceForm({ device }: { device: CatalogDevice | null }) {
   const [tags, setTags] = useState(device?.tags.join(", ") ?? "");
   const [notes, setNotes] = useState(device?.notes ?? "");
   const [known, setKnown] = useState(device?.known ?? true);
+  // What the form started from (a later catalog refresh must not move the baseline).
+  const [initial] = useState(() => ({
+    name: device?.names.custom ?? "",
+    owner: device?.owner ?? "",
+    notes: device?.notes ?? "",
+    known: device?.known ?? true,
+    tags: device?.tags.join(", ") ?? "",
+  }));
   const [reserveWanted, setReserve] = useState(false);
   const [dnsWanted, setDns] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -107,7 +115,8 @@ function DeviceForm({ device }: { device: CatalogDevice | null }) {
     setSaving(true);
     try {
       if (device) {
-        const id = await saveCatalogFields(device, { name, owner, tags: splitTags(tags), notes, known });
+        // Only changed fields, tags as a diff: a concurrent owner or tag change elsewhere survives.
+        const id = await saveCatalogFields(device, catalogEdits(initial, { name, owner, notes, known, tags }));
         toast.success("Saved to the Controller");
         await reload();
         router.push(deviceHref(device.deviceId ? device.key : id));
