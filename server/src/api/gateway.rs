@@ -15,6 +15,10 @@
 //!
 //! Both surfaces use the Gateway v1.1 error envelope.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::{
     body::Bytes,
     extract::{rejection::BytesRejection, OriginalUri, Query, State},
@@ -22,13 +26,210 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::auth::{session_user, SessionUser};
 use super::AppState;
 use crate::gateway_api::{
     CallError, GatewayError, GatewayRequest, GENERATION_HEADER, PENDING_HEADER,
 };
+
+/// Default lifetime of a proxy-side dry-run binding ticket.
+const DEFAULT_DRY_RUN_TTL_SECS: u64 = 300;
+/// Cap in-memory dry-run tickets to bound memory use.
+const MAX_DRY_RUN_ENTRIES: usize = 512;
+const DEFAULT_MIN_CONFIRM_TIMEOUT: u64 = 10;
+const DEFAULT_MAX_CONFIRM_TIMEOUT: u64 = 1800;
+const RESTARTABLE_SERVICES: &[&str] = &[
+    "ppp@wan",
+    "unbound",
+    "dnsmasq",
+    "chrony",
+    "systemd-resolved",
+];
+
+#[derive(Debug, Clone)]
+struct DryRunEntry {
+    payload_hash: String,
+    base_etag: String,
+    expires_at: Instant,
+}
+
+/// Short-lived proxy-side cache binding successful Gateway dry-runs to
+/// `(plan_digest, actor, payload_hash, base_etag)` so `apply_desired_state`
+/// order is enforced server-side before forwarding.
+#[derive(Debug, Default)]
+pub struct GatewayDryRunCache {
+    entries: Mutex<HashMap<(String, String), DryRunEntry>>,
+}
+
+impl GatewayDryRunCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &self,
+        plan_digest: String,
+        actor: String,
+        payload_hash: String,
+        base_etag: String,
+        ttl: Duration,
+    ) {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, v| now <= v.expires_at);
+        if entries.len() >= MAX_DRY_RUN_ENTRIES {
+            if let Some(oldest_key) = entries
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                entries.remove(&oldest_key);
+            }
+        }
+        entries.insert(
+            (plan_digest, actor),
+            DryRunEntry {
+                payload_hash,
+                base_etag,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    pub fn verify(
+        &self,
+        plan_digest: &str,
+        actor: &str,
+        payload_hash: &str,
+        if_match: &str,
+    ) -> Result<(), (StatusCode, &'static str, &'static str)> {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (plan_digest.to_owned(), actor.to_owned());
+        let Some(entry) = entries.get(&key) else {
+            return Err((
+                StatusCode::CONFLICT,
+                "plan_changed",
+                "No matching dry-run found for this change and actor. Run Check again.",
+            ));
+        };
+        if entry.payload_hash != payload_hash || entry.base_etag != if_match {
+            return Err((
+                StatusCode::CONFLICT,
+                "plan_changed",
+                "The configuration changed. Run Check again.",
+            ));
+        }
+        if now > entry.expires_at {
+            entries.remove(&key);
+            return Err((
+                StatusCode::CONFLICT,
+                "dry_run_expired",
+                "The dry-run expired. Run Check again.",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn expire_all(&self) {
+        let past = Instant::now() - Duration::from_secs(1);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries.values_mut() {
+            entry.expires_at = past;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum ChangePayload {
+    ApplyDesiredState {
+        state: serde_json::Map<String, Value>,
+        #[serde(default)]
+        plan_digest: Option<String>,
+        #[serde(default)]
+        confirm_timeout_seconds: Option<u64>,
+    },
+    RestoreGeneration {
+        generation: u64,
+        #[serde(default)]
+        confirm_timeout_seconds: Option<u64>,
+    },
+    RestartService {
+        service: String,
+    },
+    UpdateDdns {},
+}
+
+fn is_strong_etag(tag: &str) -> bool {
+    tag.len() > 2
+        && tag.starts_with('"')
+        && tag.ends_with('"')
+        && !tag[1..tag.len() - 1].contains(['"', ','])
+}
+
+fn is_valid_plan_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn canonical_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                sorted.insert(k.clone(), canonical_value(&map[k]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn payload_hash(value: &Value) -> String {
+    let canonical = canonical_value(value).to_string();
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn gateway_caps_supports_plan_binding(caps: &Value) -> bool {
+    let Some(version) = caps["contract_version"].as_str() else {
+        return false;
+    };
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|v| v.parse::<u64>().ok());
+    let minor = parts.next().and_then(|v| v.parse::<u64>().ok());
+    major == Some(1) && minor.is_some_and(|m| m >= 2)
+}
+
+fn confirm_timeout_bounds(caps: &Value) -> (u64, u64) {
+    let limits = caps["modules"]
+        .as_array()
+        .and_then(|mods| mods.iter().find(|m| m["id"] == "gateway"))
+        .and_then(|m| m.get("limits"));
+    let min = limits
+        .and_then(|l| l["confirm_timeout_min_seconds"].as_u64())
+        .unwrap_or(DEFAULT_MIN_CONFIRM_TIMEOUT);
+    let max = limits
+        .and_then(|l| l["confirm_timeout_max_seconds"].as_u64())
+        .unwrap_or(DEFAULT_MAX_CONFIRM_TIMEOUT);
+    (min, max)
+}
 
 /// Prefix of the proxy routes below `/api/v1`.
 const PREFIX: &str = "/api/v1/gateway";
@@ -342,6 +543,44 @@ pub async fn proxy(
         Ok(c) => c,
         Err(e) => return gateway_error_response(&e),
     };
+    let if_match = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut dry_run_payload_hash: Option<String> = None;
+    if method == Method::POST && path == "/dry-run" {
+        if headers.get_all(header::IF_MATCH).iter().count() > 1 {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Use a single If-Match header.",
+            );
+        }
+        if let Some(tag) = if_match.as_deref() {
+            if !is_strong_etag(tag) {
+                return err(
+                    StatusCode::PRECONDITION_REQUIRED,
+                    "if_match_required",
+                    "Supply one strong ETag from GET /desired-state.",
+                );
+            }
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Dry-run body must be a valid JSON object.",
+            );
+        };
+        if !value.as_object().is_some_and(|m| !m.is_empty()) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Dry-run body must be a non-empty desired-state object.",
+            );
+        }
+        dry_run_payload_hash = Some(payload_hash(&value));
+    }
     if method == Method::POST && (path == "/changes" || path.starts_with("/changes/")) {
         if headers.get_all("idempotency-key").iter().count() > 1
             || headers.get_all(header::IF_MATCH).iter().count() > 1
@@ -381,29 +620,183 @@ pub async fn proxy(
                 "The gateway change protocol major version is incompatible.",
             );
         }
-        let operation = if path.ends_with("/confirm") {
-            Some("confirmChange".to_string())
-        } else if path.ends_with("/rollback") {
-            Some("rollbackChange".to_string())
+        let is_decision = path.ends_with("/confirm") || path.ends_with("/rollback");
+        let parsed_body = if is_decision {
+            if !body.is_empty() {
+                let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Invalid gateway decision request body.",
+                    );
+                };
+                if !value.as_object().is_some_and(|m| m.is_empty()) {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Confirm and rollback requests take no body fields.",
+                    );
+                }
+            }
+            None
         } else {
-            serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v["operation"].as_str().map(str::to_owned))
-        };
-        if let Some(operation) = operation {
-            let allowed = caps["modules"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|module| module["id"] == "gateway")
-                .flat_map(|module| module["operations"].as_array().into_iter().flatten())
-                .any(|available| available.as_str() == Some(operation.as_str()));
-            if !allowed {
+            let Ok(value) = serde_json::from_slice::<Value>(&body) else {
                 return err(
-                    StatusCode::CONFLICT,
-                    "operation_unsupported",
-                    "The gateway does not advertise that operation.",
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Change request body must be a valid JSON object.",
                 );
+            };
+            if !value.is_object() {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Change request body must be a JSON object.",
+                );
+            }
+            Some(value)
+        };
+        let operation = if path.ends_with("/confirm") {
+            "confirmChange".to_string()
+        } else if path.ends_with("/rollback") {
+            "rollbackChange".to_string()
+        } else {
+            let Some(op) = parsed_body
+                .as_ref()
+                .and_then(|v| v.get("operation"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Change request requires an operation string.",
+                );
+            };
+            op.to_owned()
+        };
+        let allowed = caps["modules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|module| module["id"] == "gateway")
+            .flat_map(|module| module["operations"].as_array().into_iter().flatten())
+            .any(|available| available.as_str() == Some(operation.as_str()));
+        if !allowed {
+            return err(
+                StatusCode::CONFLICT,
+                "operation_unsupported",
+                "The gateway does not advertise that operation.",
+            );
+        }
+        if let Some(raw_value) = parsed_body {
+            let payload: ChangePayload = match serde_json::from_value(raw_value) {
+                Ok(p) => p,
+                Err(e) => {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("Invalid gateway change payload: {e}"),
+                    )
+                }
+            };
+            let (min_timeout, max_timeout) = confirm_timeout_bounds(&caps);
+            match payload {
+                ChangePayload::ApplyDesiredState {
+                    state: desired_state,
+                    plan_digest,
+                    confirm_timeout_seconds,
+                } => {
+                    if desired_state.is_empty() {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "apply_desired_state requires a non-empty state object.",
+                        );
+                    }
+                    if let Some(timeout) = confirm_timeout_seconds {
+                        if !(min_timeout..=max_timeout).contains(&timeout) {
+                            return err(
+                                StatusCode::BAD_REQUEST,
+                                "bad_request",
+                                format!(
+                                    "confirm_timeout_seconds {timeout} out of range ({min_timeout}..={max_timeout})."
+                                ),
+                            );
+                        }
+                    }
+                    let Some(tag) = if_match.as_deref().filter(|t| is_strong_etag(t)) else {
+                        return err(
+                            StatusCode::PRECONDITION_REQUIRED,
+                            "if_match_required",
+                            "Supply one strong ETag from GET /desired-state.",
+                        );
+                    };
+                    if gateway_caps_supports_plan_binding(&caps) {
+                        let Some(digest) = plan_digest.as_deref() else {
+                            return err(
+                                StatusCode::PRECONDITION_REQUIRED,
+                                "dry_run_required",
+                                "Run dry-run before applying a desired state.",
+                            );
+                        };
+                        if !is_valid_plan_digest(digest) {
+                            return err(
+                                StatusCode::CONFLICT,
+                                "plan_changed",
+                                "The configuration changed. Run Check again.",
+                            );
+                        }
+                        let hash = payload_hash(&Value::Object(desired_state));
+                        if let Err((status, code, msg)) =
+                            state
+                                .gateway_dry_runs
+                                .verify(digest, &user.username, &hash, tag)
+                        {
+                            return err(status, code, msg);
+                        }
+                    }
+                }
+                ChangePayload::RestoreGeneration {
+                    generation,
+                    confirm_timeout_seconds,
+                } => {
+                    if generation == 0 {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "restore_generation requires a positive generation number.",
+                        );
+                    }
+                    if let Some(timeout) = confirm_timeout_seconds {
+                        if !(min_timeout..=max_timeout).contains(&timeout) {
+                            return err(
+                                StatusCode::BAD_REQUEST,
+                                "bad_request",
+                                format!(
+                                    "confirm_timeout_seconds {timeout} out of range ({min_timeout}..={max_timeout})."
+                                ),
+                            );
+                        }
+                    }
+                    if !if_match.as_deref().is_some_and(is_strong_etag) {
+                        return err(
+                            StatusCode::PRECONDITION_REQUIRED,
+                            "if_match_required",
+                            "Supply one strong ETag from GET /desired-state.",
+                        );
+                    }
+                }
+                ChangePayload::RestartService { service } => {
+                    if !RESTARTABLE_SERVICES.contains(&service.as_str()) {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            format!("Unsupported service for restart_service: {service}"),
+                        );
+                    }
+                }
+                ChangePayload::UpdateDdns {} => {}
             }
         }
     }
@@ -441,10 +834,6 @@ pub async fn proxy(
     } else {
         raw_query.map(|q| filter_query(q.0)).unwrap_or_default()
     };
-    let if_match = headers
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
     let mut req = GatewayRequest::new(method.clone(), path.clone())
         .if_match(if_match)
         .actor(Some(user.username.clone()));
@@ -476,6 +865,31 @@ pub async fn proxy(
         } else if resp.status.is_server_error() {
             if let Some(stale) = client.stale_status().await {
                 return ([("cache-control", "no-store")], Json(stale)).into_response();
+            }
+        }
+    }
+    if method == Method::POST && path == "/dry-run" && resp.status.is_success() {
+        if let (Some(hash), Ok(dry)) = (dry_run_payload_hash, resp.json::<Value>()) {
+            let valid = dry["valid"].as_bool().unwrap_or(false);
+            let plan_digest = dry["plan_digest"]
+                .as_str()
+                .filter(|d| is_valid_plan_digest(d))
+                .map(str::to_owned);
+            let base_etag = dry["base_etag"]
+                .as_str()
+                .or(resp.etag.as_deref())
+                .filter(|t| is_strong_etag(t))
+                .map(str::to_owned);
+            if valid {
+                if let (Some(digest), Some(etag)) = (plan_digest, base_etag) {
+                    state.gateway_dry_runs.record(
+                        digest,
+                        user.username.clone(),
+                        hash,
+                        etag,
+                        Duration::from_secs(DEFAULT_DRY_RUN_TTL_SECS),
+                    );
+                }
             }
         }
     }
@@ -682,7 +1096,50 @@ mod tests {
                     .map(str::to_string)
             };
             if uri.path() == "/api/v1/capabilities" {
-                return Json(json!({"contract_version":"1.2.0","modules":[{"id":"gateway","operations":["apply_desired_state","confirmChange"]}]})).into_response();
+                return Json(json!({
+                    "contract_version": "1.3.0",
+                    "modules": [{
+                        "id": "gateway",
+                        "operations": [
+                            "dryRun",
+                            "apply_desired_state",
+                            "restore_generation",
+                            "restart_service",
+                            "update_ddns",
+                            "confirmChange",
+                            "rollbackChange"
+                        ],
+                        "limits": {
+                            "confirm_timeout_min_seconds": 10,
+                            "confirm_timeout_max_seconds": 1800
+                        }
+                    }]
+                }))
+                .into_response();
+            }
+            if uri.path() == "/api/v1/dry-run" && method == Method::POST {
+                let tag = h("if-match").unwrap_or_else(|| "\"abc123\"".into());
+                let digest =
+                    payload_hash(&json!({"body": String::from_utf8_lossy(&body), "etag": &tag}));
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .header("etag", &tag)
+                    .body(axum::body::Body::from(
+                        json!({
+                            "valid": true,
+                            "plan_digest": digest,
+                            "base_etag": tag,
+                            "errors": [],
+                            "warnings": [],
+                            "protected_fields": [],
+                            "state_diff": "~ change",
+                            "files_changed": [],
+                            "rendered_diff": ""
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
             }
             if uri.path() == "/api/v1/conntrack" {
                 return (
@@ -737,12 +1194,12 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn spawn_controller() -> (String, sqlx::SqlitePool) {
+    async fn spawn_controller_with_state() -> (String, sqlx::SqlitePool, AppState) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let pool = crate::db::init(":memory:").await.unwrap();
         let state = AppState::new(pool.clone(), crate::config::AppConfig::default());
-        let app = super::super::router(state);
+        let app = super::super::router(state.clone());
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -751,7 +1208,12 @@ mod tests {
             .await
             .unwrap();
         });
-        (format!("http://{addr}"), pool)
+        (format!("http://{addr}"), pool, state)
+    }
+
+    async fn spawn_controller() -> (String, sqlx::SqlitePool) {
+        let (base, pool, _) = spawn_controller_with_state().await;
+        (base, pool)
     }
 
     async fn session(pool: &sqlx::SqlitePool, token: &str, role: Option<&str>) {
@@ -893,14 +1355,29 @@ mod tests {
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["error"], "forbidden");
 
-        // Write by an operator: If-Match, body, actor and the status pass through.
+        // Write by an operator: dry-run first, then If-Match, body, actor and status pass through.
+        let dry = http
+            .post(format!("{base}/api/v1/gateway/dry-run"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("content-type", "application/json")
+            .body(r#"{"schema_version":1}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dry.status(), 200);
+        let dry_v: serde_json::Value = dry.json().await.unwrap();
+        let digest = dry_v["plan_digest"].as_str().unwrap().to_string();
+        let expected_body = format!(
+            r#"{{"operation":"apply_desired_state","state":{{"schema_version":1}},"plan_digest":"{digest}"}}"#
+        );
         let r = http
             .post(format!("{base}/api/v1/gateway/changes"))
             .header("cookie", cookie("op-tok"))
             .header("if-match", "\"abc123\"")
             .header("content-type", "application/json")
             .header("Idempotency-Key", "gateway-controller-test")
-            .body(r#"{"operation":"apply_desired_state","state":{"schema_version":1},"plan_digest":"example-digest"}"#)
+            .body(expected_body.clone())
             .send()
             .await
             .unwrap();
@@ -910,10 +1387,7 @@ mod tests {
         assert_eq!(v["method"], "POST");
         assert_eq!(v["idempotency_key"], "gateway-controller-test");
         assert_eq!(v["if_match"], "\"abc123\"");
-        assert_eq!(
-            v["body"],
-            r#"{"operation":"apply_desired_state","state":{"schema_version":1},"plan_digest":"example-digest"}"#
-        );
+        assert_eq!(v["body"], expected_body);
         assert_eq!(v["actor"], "name-op-tok");
 
         // Gateway errors keep their status and body.
@@ -1161,5 +1635,198 @@ mod tests {
                 "gateway:diagnostics"
             ])
         );
+    }
+
+    /// Issue #969: Controller proxy enforces dry-run binding (payload hash,
+    /// base ETag, actor, TTL) and validates full `gateway:write` payloads.
+    #[tokio::test]
+    async fn proxy_enforces_dry_run_binding_and_validates_write_payloads() {
+        let (base, pool, state) = spawn_controller_with_state().await;
+        session(&pool, "admin-tok", None).await;
+        session(&pool, "op-tok", Some("operator")).await;
+        let gw = spawn_mock_gateway().await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('gateway_api_url', ?)")
+            .bind(&gw)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+
+        // 1. Missing plan_digest -> 428 dry_run_required.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", "proxy-no-token-001")
+            .json(&json!({"operation": "apply_desired_state", "state": {"schema_version": 1}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 428);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "dry_run_required");
+        assert_eq!(v["source"], "controller");
+
+        // 2. Fabricated plan_digest without prior dry-run -> 409 plan_changed.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", "proxy-forged-token-001")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": {"schema_version": 1},
+                "plan_digest": "a".repeat(64)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "plan_changed");
+
+        // 3. Operator runs dry-run; admin cannot reuse operator's token.
+        let dry = http
+            .post(format!("{base}/api/v1/gateway/dry-run"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .json(&json!({"schema_version": 1, "marker": "v1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dry.status(), 200);
+        let digest = dry.json::<Value>().await.unwrap()["plan_digest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("admin-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("Idempotency-Key", "proxy-wrong-actor-001")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": {"schema_version": 1, "marker": "v1"},
+                "plan_digest": digest
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "plan_changed");
+
+        // 4. Mismatched payload or ETag -> 409 plan_changed.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("Idempotency-Key", "proxy-wrong-payload-001")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": {"schema_version": 1, "marker": "v2"},
+                "plan_digest": digest
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "plan_changed");
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"other-etag\"")
+            .header("Idempotency-Key", "proxy-wrong-etag-001")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": {"schema_version": 1, "marker": "v1"},
+                "plan_digest": digest
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "plan_changed");
+
+        // 5. Expired dry-run -> 409 dry_run_expired.
+        state.gateway_dry_runs.expire_all();
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("Idempotency-Key", "proxy-expired-001")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": {"schema_version": 1, "marker": "v1"},
+                "plan_digest": digest
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "dry_run_expired");
+
+        // 6. Full payload validation rejects unknown fields, empty state, bad service, bad generation, bad confirm body.
+        for bad_body in [
+            json!({"operation": "apply_desired_state", "state": {}, "plan_digest": digest}),
+            json!({"operation": "apply_desired_state", "state": {"schema_version": 1}, "plan_digest": digest, "extra": true}),
+            json!({"operation": "apply_desired_state", "state": {"schema_version": 1}, "plan_digest": digest, "confirm_timeout_seconds": 5}),
+            json!({"operation": "restore_generation", "generation": 0}),
+            json!({"operation": "restart_service", "service": "sshd"}),
+            json!({"operation": "update_ddns", "unexpected": 1}),
+        ] {
+            let r = http
+                .post(format!("{base}/api/v1/gateway/changes"))
+                .header("cookie", cookie("op-tok"))
+                .header("if-match", "\"abc123\"")
+                .header("Idempotency-Key", "proxy-bad-payload-001")
+                .json(&bad_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400, "expected 400 for {bad_body}");
+        }
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes/chg-test/confirm"))
+            .header("cookie", cookie("admin-tok"))
+            .json(&json!({"unexpected": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+
+        // 7. Confirm, rollback, update_ddns, restart_service, restore_generation never require a dry-run token.
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes/chg-test/rollback"))
+            .header("cookie", cookie("admin-tok"))
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("op-tok"))
+            .header("Idempotency-Key", "proxy-ddns-001")
+            .json(&json!({"operation": "update_ddns"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202);
+
+        let r = http
+            .post(format!("{base}/api/v1/gateway/changes"))
+            .header("cookie", cookie("op-tok"))
+            .header("if-match", "\"abc123\"")
+            .header("Idempotency-Key", "proxy-restore-001")
+            .json(&json!({"operation": "restore_generation", "generation": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202);
     }
 }

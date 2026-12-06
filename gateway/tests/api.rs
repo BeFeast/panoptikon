@@ -208,11 +208,26 @@ async fn submit_configuration(c: &reqwest::Client, server: &Server, key: &str) -
     let tag = r.headers()["etag"].clone();
     let mut state: Value = r.json().await.unwrap();
     state["dns"]["host_overrides"][0]["description"] = json!(key);
+    let (dry_status, dry) = json_of(
+        c.post(format!("{}/dry-run", server.base))
+            .header("If-Match", tag.clone())
+            .json(&state)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dry_status, 200, "{dry}");
+    assert_eq!(dry["valid"], true, "{dry}");
     let (status, change) = json_of(
         c.post(format!("{}/changes", server.base))
             .header("Idempotency-Key", key)
             .header("If-Match", tag)
-            .json(&json!({"operation": "apply_desired_state", "state": state}))
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": state,
+                "plan_digest": dry["plan_digest"],
+            }))
             .send()
             .await
             .unwrap(),
@@ -922,7 +937,23 @@ async fn stalled_submit_bounds_conflicts_and_leaves_room_for_refusal_audit() {
     let (generation, confirmed) = store.current().unwrap().unwrap();
     let etag = store::etag(generation, &confirmed);
     state.dns.host_overrides[0].description = Some("admission test".into());
-    let body = json!({"operation": "apply_desired_state", "state": state});
+    let dry = panoptikon_gw::changes::dry_run(
+        &store,
+        state.clone(),
+        Some(&etag),
+        &Caller {
+            by: CN.into(),
+            actor: None,
+            op: "dryRun".into(),
+            target: None,
+        },
+    )
+    .unwrap();
+    let body = json!({
+        "operation": "apply_desired_state",
+        "state": state,
+        "plan_digest": dry.plan_digest,
+    });
     let submit = |key: &str| {
         client
             .post(&url)
@@ -1637,24 +1668,23 @@ async fn unsupported_and_stale_writes_are_rejected() {
             .unwrap(),
     )
     .await;
-    assert_eq!(http, 412);
-    assert_eq!(error["code"], "etag_mismatch");
+    assert_eq!(http, 428);
+    assert_eq!(error["code"], "dry_run_required");
     assert_eq!(error["source"], "gateway");
     assert_eq!(error["retryable"], false);
     assert!(error["request_id"].is_string());
-    // A client that cached a content-only ETag before upgrading can still submit.
-    let (_, current) = Store::new(&root).current().unwrap().unwrap();
-    let (http, result) = json_of(
-        c.post(format!("{base}/changes"))
-            .header("Idempotency-Key", "legacy-tag-gateway-001")
-            .header("If-Match", store::content_etag(&current))
-            .json(&json!({"operation":"apply_desired_state","state":state}))
+    // Stale If-Match on dry-run returns 412 etag_mismatch.
+    let (http, error) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .header("If-Match", "\"stale\"")
+            .json(&state)
             .send()
             .await
             .unwrap(),
     )
     .await;
-    assert_eq!(http, 202, "{result}");
+    assert_eq!(http, 412, "{error}");
+    assert_eq!(error["code"], "etag_mismatch");
     assert!(Store::new(&root).pending().is_none());
 }
 
@@ -2308,4 +2338,191 @@ async fn dry_run_aba_rejects_stale_plan_and_surfaces_lease_warning() {
     )
     .await;
     assert_eq!(status, 202, "{accepted}");
+}
+
+/// Issue #969: Gateway enforces server-side dry-run binding to (payload hash,
+/// base ETag, actor) and expiry; confirm/rollback never require a dry-run token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_desired_state_requires_matching_unexpired_dry_run_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let _ = bootstrap(&root);
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let base = &s.base;
+
+    let read = c.get(format!("{base}/desired-state")).send().await.unwrap();
+    let etag = read.headers()["etag"].to_str().unwrap().to_string();
+    let mut candidate: Value = read.json().await.unwrap();
+    candidate["dns"]["host_overrides"][0]["description"] = json!("issue-969");
+
+    // 1. Submitting without plan_digest is refused with 428 dry_run_required.
+    let (status, err) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "no-dry-run-token-001")
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 428, "{err}");
+    assert_eq!(err["code"], "dry_run_required");
+
+    // 2. Submitting a fabricated plan_digest without a prior dry-run is refused.
+    let (status, err) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "forged-dry-run-token-001")
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": "a".repeat(64),
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["code"], "plan_changed");
+
+    // 3. Alice runs dry-run; Bob cannot reuse Alice's dry-run token.
+    let (status, dry) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&candidate)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{dry}");
+    let digest = dry["plan_digest"].as_str().unwrap().to_string();
+
+    let (status, err) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "wrong-actor-token-001")
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "bob")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": digest,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["code"], "plan_changed");
+
+    // 4. Alice submitting a different payload or different ETag is refused.
+    let mut modified = candidate.clone();
+    modified["dns"]["host_overrides"][0]["description"] = json!("issue-969-tampered");
+    let (status, err) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "wrong-payload-token-001")
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": modified,
+                "plan_digest": digest,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["code"], "plan_changed");
+
+    let (status, err) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "wrong-etag-token-001")
+            .header("If-Match", "\"999-wrong\"")
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": digest,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["code"], "plan_changed");
+
+    // 5. Expiring Alice's dry-run ticket causes 409 dry_run_expired.
+    let dry_dir = root.join(store::STORE_REL).join("dry-runs");
+    for entry in std::fs::read_dir(&dry_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let mut ticket: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        ticket["expires_at"] = json!(1);
+        std::fs::write(&path, serde_json::to_vec(&ticket).unwrap()).unwrap();
+    }
+    let (status, err) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "expired-dry-run-token-001")
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": digest,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["code"], "dry_run_expired");
+
+    // 6. Fresh dry-run by Alice succeeds with 202, and confirm/rollback need no dry-run token.
+    let (status, fresh_dry) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&candidate)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{fresh_dry}");
+    let (status, accepted) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "valid-dry-run-token-001")
+            .header("If-Match", &etag)
+            .header("X-Panoptikon-Actor", "alice")
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": fresh_dry["plan_digest"],
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    drop(protocol_lock(&root));
+    let id = accepted["id"].as_str().unwrap();
+    let (status, confirmed) = decision(&c, &s, id, "confirm", "confirm-without-dry-run-001").await;
+    assert_eq!(status, 200, "{confirmed}");
+    assert_eq!(confirmed["status"], "confirmed");
 }

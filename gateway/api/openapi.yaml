@@ -161,9 +161,11 @@ paths:
       description: |
         apply_desired_state and restore_generation require If-Match. Missing,
         weak, wildcard and multiple validators are refused with 428. A strong
-        ETag for an older desired state is refused with 412 for unbound writes.
-        Bound applies return 409 plan_changed if the payload or base revision
-        changed. Only one configuration apply or command may be in progress.
+        ETag for an older desired state is refused with 412 for restore_generation.
+        apply_desired_state requires a matching, unexpired plan_digest from a prior
+        dryRun by the same actor: missing returns 428 dry_run_required, expired
+        returns 409 dry_run_expired, and mismatched payload, base revision or actor
+        returns 409 plan_changed. Only one configuration apply or command may be in progress.
         A protected change
         is refused with 422. An identical configuration completes without
         allocating a generation or requiring confirm. Direct commands allocate
@@ -962,6 +964,8 @@ components:
         - state_out_of_sync
         - etag_mismatch
         - plan_changed
+        - dry_run_required
+        - dry_run_expired
         - json_required
         - invalid_state
         - protected_field
@@ -1045,14 +1049,14 @@ components:
     ApplyDesiredState:
       type: object
       additionalProperties: false
-      required: [operation, state]
+      required: [operation, state, plan_digest]
       properties:
         operation: { type: string, const: apply_desired_state }
         state: { $ref: '#/components/schemas/DesiredState' }
         plan_digest:
           type: string
           pattern: '^[0-9a-f]{64}$'
-          description: Digest returned by dryRun for this state and If-Match. Omit only for legacy clients.
+          description: Short-lived digest returned by dryRun for this exact state, If-Match, and actor.
         confirm_timeout_seconds: { $ref: '#/components/schemas/ConfirmTimeout' }
     RestoreGeneration:
       type: object

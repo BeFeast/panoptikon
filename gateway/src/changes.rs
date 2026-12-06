@@ -21,6 +21,8 @@ use crate::store::{
 const CONTRACT_VERSION: &str = "1.3.0";
 pub const HISTORY_DEFAULT_LIMIT: usize = 50;
 pub const HISTORY_MAX_LIMIT: usize = 200;
+/// Short-lived lifetime for a server-side dry-run binding ticket.
+pub const DRY_RUN_TTL_SECONDS: u64 = 300;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -72,6 +74,17 @@ struct Receipt {
     reply: Option<Reply>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DryRunTicket {
+    plan_digest: String,
+    payload_hash: String,
+    base_etag: String,
+    by: String,
+    actor: Option<String>,
+    created_at: u64,
+    expires_at: u64,
+}
+
 pub fn capabilities() -> Value {
     json!({
         "contract_version": CONTRACT_VERSION,
@@ -87,6 +100,7 @@ pub fn capabilities() -> Value {
                 "apply_desired_state", "restore_generation", "restart_service", "update_ddns"],
             "limits": {
                 "idempotency_retention_seconds": 86400,
+                "dry_run_ttl_seconds": DRY_RUN_TTL_SECONDS,
                 "confirm_timeout_min_seconds": store::MIN_CONFIRM_TIMEOUT,
                 "confirm_timeout_max_seconds": store::MAX_CONFIRM_TIMEOUT,
                 "confirm_timeout_default_seconds": store::DEFAULT_CONFIRM_TIMEOUT,
@@ -304,6 +318,140 @@ pub fn stage(store: &Store, caller: &store::Caller, pending: &store::Pending) ->
 
 fn receipt_path(store: &Store, id: &str) -> PathBuf {
     store.dir().join("receipts").join(format!("{id}.json"))
+}
+
+fn dry_run_dir(store: &Store) -> PathBuf {
+    store.dir().join("dry-runs")
+}
+
+fn payload_hash(state: &DesiredState) -> String {
+    sha256_hex(crate::render::canonical_json(state).as_bytes())
+}
+
+fn valid_plan_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn dry_run_id(caller: &store::Caller, plan_digest: &str) -> SResult<String> {
+    let key = serde_json::to_vec(&(&caller.by, &caller.actor, plan_digest))
+        .map_err(|e| StoreError::internal(e.into()))?;
+    Ok(format!("dry-{}", sha256_hex(&key)))
+}
+
+fn dry_run_file(store: &Store, id: &str) -> PathBuf {
+    dry_run_dir(store).join(format!("{id}.json"))
+}
+
+fn load_dry_run_ticket(store: &Store, id: &str) -> SResult<Option<DryRunTicket>> {
+    read(dry_run_file(store, id))?
+        .map(|value| serde_json::from_value(value).map_err(|e| StoreError::internal(e.into())))
+        .transpose()
+}
+
+fn prune_expired_dry_runs(store: &Store, now: u64) {
+    let Ok(entries) = std::fs::read_dir(dry_run_dir(store)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(ticket) = serde_json::from_slice::<DryRunTicket>(&bytes) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        if now > ticket.expires_at {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Run dry-run validation and record a short-lived server-side ticket bound to
+/// `(payload_hash, base_etag, caller.by, caller.actor)` when valid.
+pub fn dry_run(
+    store: &Store,
+    state: DesiredState,
+    if_match: Option<&str>,
+    caller: &store::Caller,
+) -> SResult<store::DryRun> {
+    let hash = payload_hash(&state);
+    let out = store.dry_run(state, if_match, true)?;
+    let now = store::now();
+    prune_expired_dry_runs(store, now);
+    if out.valid {
+        let id = dry_run_id(caller, &out.plan_digest)?;
+        let ticket = DryRunTicket {
+            plan_digest: out.plan_digest.clone(),
+            payload_hash: hash,
+            base_etag: out.base_etag.clone(),
+            by: caller.by.clone(),
+            actor: caller.actor.clone(),
+            created_at: now,
+            expires_at: now.saturating_add(DRY_RUN_TTL_SECONDS),
+        };
+        write(store, dry_run_file(store, &id), &ticket)?;
+    }
+    Ok(out)
+}
+
+fn verify_dry_run(
+    store: &Store,
+    state: &DesiredState,
+    if_match: &str,
+    plan_digest: Option<&str>,
+    caller: &store::Caller,
+    now: u64,
+) -> SResult<()> {
+    let Some(digest) = plan_digest else {
+        return Err(StoreError::new(
+            428,
+            "dry_run_required",
+            "Run dry-run before applying a desired state.",
+        ));
+    };
+    if !valid_plan_digest(digest) {
+        return Err(StoreError::new(
+            409,
+            "plan_changed",
+            "The configuration changed. Run Check again.",
+        ));
+    }
+    let id = dry_run_id(caller, digest)?;
+    let Some(ticket) = load_dry_run_ticket(store, &id)? else {
+        return Err(StoreError::new(
+            409,
+            "plan_changed",
+            "No matching dry-run found for this change and actor. Run Check again.",
+        ));
+    };
+    if ticket.plan_digest != digest
+        || ticket.by != caller.by
+        || ticket.actor != caller.actor
+        || ticket.base_etag != if_match
+        || ticket.payload_hash != payload_hash(state)
+    {
+        return Err(StoreError::new(
+            409,
+            "plan_changed",
+            "The configuration changed. Run Check again.",
+        ));
+    }
+    if now > ticket.expires_at {
+        let _ = std::fs::remove_file(dry_run_file(store, &id));
+        return Err(StoreError::new(
+            409,
+            "dry_run_expired",
+            "The dry-run expired. Run Check again.",
+        ));
+    }
+    Ok(())
 }
 
 fn load_receipt(store: &Store, id: &str) -> SResult<Option<Receipt>> {
@@ -595,10 +743,23 @@ pub fn submit(
         if request.modifies_state() {
             store::require_strong_etag(tag.as_deref())?;
         }
+        let now = store::now();
+        if let ChangeRequest::ApplyDesiredState {
+            state, plan_digest, ..
+        } = &request
+        {
+            verify_dry_run(
+                store,
+                state,
+                tag.as_deref().unwrap_or_default(),
+                plan_digest.as_deref(),
+                caller,
+                now,
+            )?;
+        }
         let mut caller = caller.clone();
         caller.op = "submitChange".into();
         caller.target = Some(id.into());
-        let now = store::now();
         let mut change = json!({
             "id": id, "operation": request.name(), "status": "validating", "source": "api",
             "actor": caller.actor, "generation": null, "base_generation": store.current_generation(),
@@ -613,28 +774,21 @@ pub fn submit(
                 state,
                 plan_digest,
                 confirm_timeout_seconds,
-            } => {
-                if plan_digest.is_none() {
-                    eprintln!(
-                        "panoptikon-gw: apply_desired_state submitted without plan_digest ({id})"
-                    );
-                }
-                store
-                    .apply_state(
-                        ApplyRequest {
-                            state: *state,
-                            if_match: tag,
-                            plan_digest,
-                            confirm_timeout: confirm_timeout_seconds
-                                .unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
-                            source: ChangeSource::Api,
-                            restored_from: None,
-                            enforce_protected: true,
-                        },
-                        &caller,
-                    )
-                    .map(Some)
-            }
+            } => store
+                .apply_state(
+                    ApplyRequest {
+                        state: *state,
+                        if_match: tag,
+                        plan_digest,
+                        confirm_timeout: confirm_timeout_seconds
+                            .unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
+                        source: ChangeSource::Api,
+                        restored_from: None,
+                        enforce_protected: true,
+                    },
+                    &caller,
+                )
+                .map(Some),
             ChangeRequest::RestoreGeneration {
                 generation,
                 confirm_timeout_seconds,

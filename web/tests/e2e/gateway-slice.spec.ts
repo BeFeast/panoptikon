@@ -147,9 +147,16 @@ async function submitChange(page: Page, edit: (state: RawState) => void): Promis
   expect(read.ok(), await read.text()).toBeTruthy();
   const state = (await read.json()) as RawState;
   edit(state);
+  const etag = read.headers()["etag"];
+  const dry = await page.request.post("/api/v1/gateway/dry-run", {
+    headers: { "If-Match": etag, "Content-Type": "application/json" },
+    data: state,
+  });
+  expect(dry.ok(), await dry.text()).toBeTruthy();
+  const { plan_digest } = (await dry.json()) as { plan_digest: string };
   const submit = await page.request.post("/api/v1/gateway/changes", {
-    headers: { "Idempotency-Key": randomUUID(), "If-Match": read.headers()["etag"], "Content-Type": "application/json" },
-    data: { operation: "apply_desired_state", state, confirm_timeout_seconds: 300 },
+    headers: { "Idempotency-Key": randomUUID(), "If-Match": etag, "Content-Type": "application/json" },
+    data: { operation: "apply_desired_state", state, plan_digest, confirm_timeout_seconds: 300 },
   });
   expect(submit.ok(), await submit.text()).toBeTruthy();
   const id = ((await submit.json()) as { id: string }).id;
