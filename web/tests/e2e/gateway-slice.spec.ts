@@ -222,14 +222,26 @@ async function expectAckRequired(page: Page, info: TestInfo, text: string, shot:
   await page.getByRole("button", { name: "Check", exact: true }).last().click();
   await expect(page.getByTestId("check-dry-run")).toHaveAttribute("data-state", "warn", { timeout: 30_000 });
   await expect(page.getByTestId("check-dry-run")).toContainText(text);
-  await page.getByTestId("apply-gateway-change").click();
+  const openApply = page.getByTestId("apply-gateway-change");
+  await openApply.click();
   const dialog = page.getByTestId("gateway-apply-dialog");
   await expect(dialog.getByTestId("confirm-warnings")).toContainText(text);
   const submit = dialog.getByTestId("gateway-apply-submit");
+  const acknowledgment = dialog.getByTestId("apply-anyway");
   await expect(submit).toBeDisabled();
-  await dialog.getByTestId("apply-anyway").check();
+  await acknowledgment.check();
   await expect(submit).toBeEnabled();
   await shoot(page, info, shot);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  await openApply.click();
+  await expect(dialog.getByTestId("confirm-warnings")).toContainText(text);
+  await expect(acknowledgment).not.toBeChecked();
+  await expect(submit).toBeDisabled();
+  await shoot(page, info, `${shot}-reopened`);
+  await acknowledgment.check();
+  await expect(submit).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
 }

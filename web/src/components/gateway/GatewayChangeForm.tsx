@@ -128,8 +128,13 @@ export function GatewayApplyDialog({
 }) {
   const blocker = plan ? planBlocker(plan) : checkError;
   const warnings = plan?.preview.confirm_warnings ?? [];
-  // The acknowledgement belongs to one plan: a new Check asks again.
+  // Acknowledgement belongs to this plan and this opening of the dialog.
   const [acked, setAcked] = useState<GatewayPlan | null>(null);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    setAcked(null);
+  }
   const ack = acked !== null && acked === plan;
   return (
     <ApplyDialog

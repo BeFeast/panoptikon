@@ -47,6 +47,13 @@ export function GatewayApplyDialog({
   const [invalidated, setInvalidated] = useState<GatewayPlan | null>(null);
   const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[]; unreadable: boolean } | null>(null);
   const [acknowledgment, setAcknowledgment] = useState<string | null>(null);
+  // "Apply anyway" belongs to one opening of the dialog: reopening asks again (#980).
+  const open = plan !== null;
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    setAcknowledgment(null);
+  }
   const review = leaseReview?.plan === plan ? leaseReview : null;
   const warnings = (review ? review.warnings : plan?.leaseReview?.warnings) ?? [];
   const leasesUnreadable = review ? review.unreadable : !!plan?.leaseReview?.leasesUnreadable;
@@ -140,7 +147,7 @@ export function GatewayApplyDialog({
 
   return (
     <Dialog
-      open={plan !== null}
+      open={open}
       onOpenChange={(o) => {
         if (!o && submitting) return;
         if (!o) setError(null);
