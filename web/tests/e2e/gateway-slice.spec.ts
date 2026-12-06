@@ -18,7 +18,7 @@ const GATEWAY_APPLY_TIMEOUT = 60_000;
 
 test.skip(!gatewayUrl || !gatewayDir, "Run with scripts/test-gateway-ui.sh and the Gateway API fixture.");
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page }, info) => {
   await login(page);
   const settings = await page.request.patch("/api/v1/settings", {
     data: {
@@ -29,26 +29,55 @@ test.beforeEach(async ({ page }) => {
     },
   });
   expect(settings.ok(), await settings.text()).toBeTruthy();
+  await clearGatewayFixture(page, info, "before test");
   await page.evaluate((k) => localStorage.removeItem(k), WINDOW_KEY);
   await page.reload();
 });
 
 test.afterEach(async ({ page }, info) => {
   if (info.status === info.expectedStatus) return;
-  // Release the shared fixture's apply lock if an assertion failed mid-change.
-  const changes = await page.request.get("/api/v1/gateway/changes?limit=1");
-  const pending = changes.headers()["x-panoptikon-pending"];
-  if (pending) {
-    const response = await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(pending)}/rollback`, {
-      headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
-    });
-    // A conflict can mean the deadline already took ownership of the rollback.
-    await expect.poll(() => changeStatus(page, pending), {
-      message: `Gateway change ${pending} did not settle after cleanup (rollback HTTP ${response.status()})`,
-      timeout: GATEWAY_APPLY_TIMEOUT,
-    }).toMatch(/^(rolled_back|confirmed|failed)$/);
-  }
+  await clearGatewayFixture(page, info, "after failed test");
 });
+
+const GATEWAY_TERMINAL_STATUS = /^(rolled_back|confirmed|failed)$/;
+
+async function clearGatewayFixture(page: Page, info: TestInfo, phase: string) {
+  const response = await page.request.get("/api/v1/gateway/changes?limit=10");
+  await expect(response).toBeOK();
+  const { changes, pending_change_id: pendingId } = await response.json() as {
+    changes: { id: string; status: string }[];
+    pending_change_id: string | null;
+  };
+  // A write can outlive the Playwright page that submitted it. The pending
+  // header only reports changes that have reached the confirmation window.
+  const change = pendingId
+    ? { id: pendingId, status: "pending" }
+    : changes.find(({ status }) => !GATEWAY_TERMINAL_STATUS.test(status));
+  if (!change) return;
+
+  info.setTimeout(info.timeout + 2 * GATEWAY_APPLY_TIMEOUT);
+  let status = change.status;
+  if (status !== "pending") {
+    console.log(`[Gateway fixture] ${phase}: waiting for ${change.id} (${status}) in "${info.title}"`);
+    await expect.poll(async () => {
+      status = await changeStatus(page, change.id);
+      return status;
+    }, {
+      timeout: GATEWAY_APPLY_TIMEOUT,
+    }).toMatch(/^(pending|rolled_back|confirmed|failed)$/);
+  }
+  if (status !== "pending") return;
+
+  console.log(`[Gateway fixture] ${phase}: rolling back ${change.id} in "${info.title}"`);
+  const rollback = await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(change.id)}/rollback`, {
+    headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
+  });
+  // A conflict can mean the deadline already took ownership of the rollback.
+  await expect.poll(() => changeStatus(page, change.id), {
+    message: `Gateway change ${change.id} did not settle after cleanup (rollback HTTP ${rollback.status()})`,
+    timeout: GATEWAY_APPLY_TIMEOUT,
+  }).toMatch(GATEWAY_TERMINAL_STATUS);
+}
 
 const banner = (page: Page) => page.getByTestId("change-banner");
 const changeBanner = (page: Page, id: string) => banner(page).and(page.locator(`[data-change-id="${id}"]`));
