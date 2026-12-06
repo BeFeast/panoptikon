@@ -573,12 +573,149 @@ def scenario_wan_loss_and_flap(lab):
         run("qm", "set", lab.ids["gateway"], "--net0", net0_base)
 
 
+def assert_unchanged_confirmed_state(lab, gen_before, etag_before):
+    """Assert that API status, desired-state ETag, and on-disk state are unchanged."""
+    status = lab.controller_api("GET", "/api/v1/gateway/status")
+    require(status["status"] == 200, f"GET status failed ({status['status']})")
+    status_body = json.loads(status["body"])
+    require(status_body.get("pending_change_id") is None,
+            f"Unexpected pending_change_id: {status_body.get('pending_change_id')}")
+    require(status_body["applied"]["generation"] == gen_before,
+            f"applied.generation changed from {gen_before} to {status_body['applied']['generation']}")
+    require(status_body["desired"]["generation"] == gen_before,
+            f"desired.generation changed from {gen_before} to {status_body['desired']['generation']}")
+
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
+    etag_after = cur["headers"].get("etag")
+    require(etag_after == etag_before, f"ETag changed from {etag_before} to {etag_after}")
+
+    on_disk = disk_state(lab)
+    require(on_disk["active"].endswith(f"/gen/{gen_before}"),
+            f"active symlink changed: {on_disk['active']}")
+    require(on_disk["state"].get("confirmed") == gen_before and "pending" not in on_disk["state"],
+            f"state.json changed: {on_disk['state']}")
+    return on_disk
+
+
+def scenario_invalid_policy(lab):
+    """Submit invalid desired states; assert dry-run rejects, submit refused, dataplane unchanged."""
+    prepare_persistent_api(lab)
+    assert_packet_path(lab)
+
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
+    etag_before = cur["headers"].get("etag")
+    require(etag_before, "GET desired-state returned no ETag")
+    gen_before = int(cur["headers"]["x-panoptikon-generation"])
+    base_state = json.loads(cur["body"])
+
+    cases = []
+
+    # Case 1: DHCP range outside LAN prefix (192.0.2.0/24).
+    bad_dhcp = copy.deepcopy(base_state)
+    bad_dhcp["dhcp"]["range_start"] = "198.51.100.100"
+    bad_dhcp["dhcp"]["range_end"] = "198.51.100.119"
+    cases.append(("dhcp_range_outside_lan", bad_dhcp, "outside LAN"))
+
+    # Case 2: Overlapping DHCP reservation (duplicate IP across two MACs).
+    bad_res = copy.deepcopy(base_state)
+    bad_res["dhcp"]["reservations"] = [
+        {
+            "mac": "02:00:00:00:00:55",
+            "ip": "192.0.2.55",
+            "hostname": "dup-a",
+            "description": "Matrix invalid reservation A",
+            "default_lease_secs": None,
+            "max_lease_secs": None,
+        },
+        {
+            "mac": "02:00:00:00:00:56",
+            "ip": "192.0.2.55",
+            "hostname": "dup-b",
+            "description": "Matrix invalid reservation B",
+            "default_lease_secs": None,
+            "max_lease_secs": None,
+        },
+    ]
+    cases.append(("overlapping_reservation", bad_res, "already reserved"))
+
+    # Case 3: Malformed port forward (external_port 0 and target outside LAN).
+    bad_pf = copy.deepcopy(base_state)
+    bad_pf["nat"]["port_forwards"].append({
+        "protocol": "tcp",
+        "external_port": 0,
+        "target": "198.51.100.10",
+        "target_port": 0,
+        "description": "Matrix malformed port forward",
+        "filter": "associated_rule",
+    })
+    cases.append(("malformed_port_forward", bad_pf, "port 0"))
+
+    probe_results = {}
+    for case_name, candidate, expected_substr in cases:
+        dry = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/dry-run",
+            candidate,
+            headers={"If-Match": etag_before},
+        )
+        require(dry["status"] == 200, f"{case_name}: POST dry-run returned {dry['status']}: {dry['body'][:300]}")
+        dry_body = json.loads(dry["body"])
+        require(dry_body.get("valid") is False, f"{case_name}: dry-run unexpectedly reported valid=true")
+        errors = dry_body.get("errors") or []
+        require(errors, f"{case_name}: dry-run reported valid=false with empty errors")
+        require(
+            any(expected_substr in err for err in errors),
+            f"{case_name}: expected {expected_substr!r} in dry-run errors, got {errors}",
+        )
+
+        # Attempt submit with the dry-run plan_digest: must be refused (no valid dry-run ticket).
+        submit = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/changes",
+            {
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": dry_body.get("plan_digest"),
+                "confirm_timeout_seconds": 30,
+            },
+            headers={
+                "If-Match": etag_before,
+                "Idempotency-Key": f"matrix-invalid-{case_name}-{uuid.uuid4().hex[:10]}",
+            },
+        )
+        require(
+            submit["status"] in (409, 422),
+            f"{case_name}: expected 409/422 on invalid submit, got {submit['status']}: {submit['body'][:300]}",
+        )
+        submit_body = json.loads(submit["body"])
+        probe_results[case_name] = {
+            "dry_run_http_status": dry["status"],
+            "dry_run_valid": dry_body["valid"],
+            "dry_run_errors": errors,
+            "submit_http_status": submit["status"],
+            "submit_error_code": submit_body.get("code"),
+        }
+
+    on_disk = assert_unchanged_confirmed_state(lab, gen_before, etag_before)
+    assert_packet_path(lab)
+    return {
+        "gen_before": gen_before,
+        "etag_before": etag_before,
+        "cases": probe_results,
+        "active_symlink": on_disk["active"],
+        "packet_path": "pass",
+    }
+
+
 SCENARIOS = {
     "commit_confirm_timeout": scenario_commit_confirm_timeout,
     "commit_confirm_persist": scenario_commit_confirm_persist,
     "poweroff_while_pending": scenario_poweroff_while_pending,
     "api_crash_while_pending": scenario_api_crash_while_pending,
     "wan_loss_and_flap": scenario_wan_loss_and_flap,
+    "invalid_policy": scenario_invalid_policy,
 }
 
 
