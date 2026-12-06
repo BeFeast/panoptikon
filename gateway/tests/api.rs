@@ -2612,6 +2612,154 @@ async fn read_reconciles_pending_generation_after_boot_id_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pki_cutover_swaps_mtls_identity_and_rejects_old_ca_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_pki = make_pki(&dir.path().join("old"));
+    let new_pki = make_pki(&dir.path().join("new"));
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+
+    let tls_dir = dir.path().join("live-tls");
+    std::fs::create_dir_all(&tls_dir).unwrap();
+    std::fs::copy(
+        old_pki.server.join(panoptikon_gw::pki::CA_CERT),
+        tls_dir.join(panoptikon_gw::pki::CA_CERT),
+    )
+    .unwrap();
+    panoptikon_gw::api::tls::install_server(&tls_dir, &old_pki.server, None, &["127.0.0.1".into()])
+        .unwrap();
+    let old_pin =
+        panoptikon_gw::pki::pin_line(&old_pki.client.join(panoptikon_gw::pki::CLIENT_CERT))
+            .unwrap();
+    let new_pin =
+        panoptikon_gw::pki::pin_line(&new_pki.client.join(panoptikon_gw::pki::CLIENT_CERT))
+            .unwrap();
+    panoptikon_gw::api::tls::install_pins(
+        &panoptikon_gw::api::tls::PinPaths::new(&tls_dir, &root),
+        None,
+        std::slice::from_ref(&old_pin),
+    )
+    .unwrap();
+
+    // Before cutover: old client connects over real mTLS.
+    let s1 = start(&root, &tls_dir).await;
+    let old_client = client(&old_pki.server, Some(&old_pki.client));
+    let (http, _) = json_of(
+        old_client
+            .get(format!("{}/status", s1.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 200);
+    drop(s1);
+
+    // Run scripted cutover to the replacement CA + server + client pin.
+    let report =
+        panoptikon_gw::api::cutover::cutover(&panoptikon_gw::api::cutover::CutoverOptions {
+            tls_dir: tls_dir.clone(),
+            root: root.clone(),
+            from: new_pki.server.clone(),
+            ca_cert: None,
+            pins: vec![new_pin],
+            pins_from: None,
+            deny_all: false,
+            expected_names: vec!["127.0.0.1".into()],
+            key_gid: None,
+            backup_root: None,
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(report.installed_pins, 1);
+    assert_eq!(report.revoked_old_keys, 1);
+
+    // After cutover: old client fails TLS handshake, new client succeeds.
+    let s2 = start(&root, &tls_dir).await;
+    assert!(
+        old_client
+            .get(format!("{}/status", s2.base))
+            .send()
+            .await
+            .is_err(),
+        "client from compromised CA must be rejected after cutover"
+    );
+    let new_client = client(&new_pki.server, Some(&new_pki.client));
+    let (http, _) = json_of(
+        new_client
+            .get(format!("{}/status", s2.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 200);
+}
+
+// Finding 5: every shell block in docs/gateway-mtls-runbook.md must parse
+// cleanly with `sh -n` (no bare `<placeholder>` syntax).
+#[test]
+fn mtls_runbook_shell_blocks_pass_sh_n() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let runbook_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/gateway-mtls-runbook.md");
+    let text = std::fs::read_to_string(&runbook_path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", runbook_path.display()));
+
+    let mut blocks: Vec<(usize, String)> = Vec::new();
+    let mut in_sh = false;
+    let mut start_line = 0usize;
+    let mut current = String::new();
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if !in_sh {
+            if trimmed == "```sh" || trimmed == "```bash" {
+                in_sh = true;
+                start_line = idx + 1;
+                current.clear();
+            }
+        } else if trimmed == "```" {
+            blocks.push((start_line, std::mem::take(&mut current)));
+            in_sh = false;
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    assert!(!in_sh, "unclosed fenced shell block in runbook");
+    assert!(
+        !blocks.is_empty(),
+        "expected at least one shell block in runbook"
+    );
+
+    for (line_no, script) in blocks {
+        let mut child = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawning sh -n");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "runbook shell block starting at line {line_no} failed `sh -n`:\n{}\n--- script ---\n{script}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_observation_coalesces_caches_and_tracks_applied_generation() {
     use panoptikon_gw::privileged::{self, Request};
     use std::sync::atomic::{AtomicUsize, Ordering};

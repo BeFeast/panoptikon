@@ -637,6 +637,23 @@ impl Store {
         self.lock()
     }
 
+    /// Non-blocking attempt to take the store writer lock. Returns `Ok(None)`
+    /// if another writer or helper operation currently holds it.
+    pub fn try_writer_lock(&self) -> Result<Option<std::fs::File>> {
+        std::fs::create_dir_all(self.dir())?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir().join("lock"))
+            .context("opening the store lock")?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking the store"),
+        }
+    }
+
     /// Exclusive writer lock (one apply/confirm/rollback at a time, across
     /// helper processes and the CLI).
     fn lock(&self) -> Result<std::fs::File> {

@@ -160,7 +160,7 @@ fn now_secs() -> i64 {
 
 /// Open without blocking (a FIFO in place of the file must not hang a
 /// worker), then require a regular file within the size cap.
-fn read_pin_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_pin_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt;
     let shown = path.display();
@@ -187,7 +187,7 @@ fn read_pin_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
     Ok(Some(buf))
 }
 
-fn parse_pin_bytes(
+pub(crate) fn parse_pin_bytes(
     path: &Path,
     b: &[u8],
 ) -> std::result::Result<BTreeSet<(String, String)>, String> {
@@ -337,7 +337,7 @@ impl ClientPins {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .with_context(|| format!("syncing {}", dir.display()))
@@ -346,7 +346,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
 /// Exclusive lock held by every command that changes the pins (install,
 /// revoke, revoke-all, disable) for its whole read-modify-write, so two
 /// concurrent changes cannot overwrite each other.
-fn pins_write_lock(paths: &PinPaths) -> Result<std::fs::File> {
+fn open_pins_lock_file(paths: &PinPaths) -> Result<(PathBuf, std::fs::File)> {
     let dir = paths
         .pins
         .parent()
@@ -366,14 +366,30 @@ fn pins_write_lock(paths: &PinPaths) -> Result<std::fs::File> {
             .with_context(|| format!("setting the mode of {}", path.display()))?;
         f
     };
+    Ok((path, f))
+}
+
+fn pins_write_lock(paths: &PinPaths) -> Result<std::fs::File> {
+    let (path, f) = open_pins_lock_file(paths)?;
     f.lock()
         .with_context(|| format!("locking {}", path.display()))?;
     Ok(f)
 }
 
+pub(crate) fn try_pins_write_lock(paths: &PinPaths) -> Result<Option<std::fs::File>> {
+    let (path, f) = open_pins_lock_file(paths)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
 /// A key may be pinned under one CN only: revoking it by key must not leave
 /// it valid under another name.
-fn check_unique_keys(set: &BTreeSet<(String, String)>, what: &str) -> Result<()> {
+pub(crate) fn check_unique_keys(set: &BTreeSet<(String, String)>, what: &str) -> Result<()> {
     let mut owner: std::collections::BTreeMap<&str, &str> = Default::default();
     for (cn, pin) in set {
         if let Some(other) = owner.insert(pin.as_str(), cn.as_str()) {
@@ -589,7 +605,7 @@ pub fn unrevoke_pin(paths: &PinPaths, spki: &str) -> Result<()> {
 
 /// Parse the revoked list: one `sha256/<base64>` per line; blank lines and
 /// text after `#` are ignored.
-fn parse_revoked(text: &str) -> Result<BTreeSet<String>> {
+pub(crate) fn parse_revoked(text: &str) -> Result<BTreeSet<String>> {
     let mut set = BTreeSet::new();
     for (n, line) in text.lines().enumerate() {
         let body = line.split('#').next().unwrap_or_default().trim();
@@ -611,7 +627,7 @@ fn parse_revoked(text: &str) -> Result<BTreeSet<String>> {
 /// [`MAX_PIN_FILE`] bytes, without blocking); empty when there is no file.
 /// A list that cannot be read or parsed is an error (fail closed). Callers
 /// hold [`pins_write_lock`].
-fn read_revoked(paths: &PinPaths) -> Result<(String, BTreeSet<String>)> {
+pub(crate) fn read_revoked(paths: &PinPaths) -> Result<(String, BTreeSet<String>)> {
     let shown = paths.revoked.display();
     let text = match read_pin_file(&paths.revoked).map_err(|e| anyhow!(e))? {
         Some(b) => String::from_utf8(b).with_context(|| format!("{shown} is not UTF-8"))?,
@@ -653,7 +669,7 @@ fn add_revoked(paths: &PinPaths, spkis: &[&str]) -> Result<()> {
 }
 
 /// Replace `path` with `bytes` in one rename (file and directory synced).
-fn replace_small_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+pub(crate) fn replace_small_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("{} has no directory", path.display()))?;
@@ -713,7 +729,11 @@ fn write_pins_file(paths: &PinPaths, bytes: &[u8]) -> Result<()> {
 type ServerIdentity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
 /// Certificate chain and key from PEM bytes, checked to form a usable pair.
-fn identity_from_pem(cert_pem: &[u8], key_pem: &[u8], what: &str) -> Result<ServerIdentity> {
+pub(crate) fn identity_from_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    what: &str,
+) -> Result<ServerIdentity> {
     let chain = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("{what}: parsing the certificate chain"))?;
@@ -756,7 +776,7 @@ fn server_identity(dir: &Path) -> Result<ServerIdentity> {
 
 /// Does the leaf certificate's SAN cover `name` (an IP address or a DNS
 /// name; `*.example` covers one label)?
-fn san_covers(leaf: &CertificateDer<'_>, name: &str) -> Result<bool> {
+pub(crate) fn san_covers(leaf: &CertificateDer<'_>, name: &str) -> Result<bool> {
     use x509_parser::extensions::GeneralName;
     let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
         .map_err(|e| anyhow!("parsing the server certificate: {e}"))?;
@@ -1110,7 +1130,10 @@ fn pem_block(out: &mut String, label: &str, der: &[u8]) {
 
 /// `server.pem` content: the certificate chain, then the key, re-encoded
 /// from their parsed DER.
-fn assemble_identity(chain: &[CertificateDer<'_>], key: &PrivateKeyDer<'_>) -> Result<Vec<u8>> {
+pub(crate) fn assemble_identity(
+    chain: &[CertificateDer<'_>],
+    key: &PrivateKeyDer<'_>,
+) -> Result<Vec<u8>> {
     let label = match key {
         PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
         PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
@@ -1128,7 +1151,7 @@ fn assemble_identity(chain: &[CertificateDer<'_>], key: &PrivateKeyDer<'_>) -> R
 /// Write `bytes` to a temporary file in `tls_dir` and rename it to `name`.
 /// `before_switch` runs between the two (tests use it to fail there,
 /// standing in for a crash).
-fn stage_and_switch(
+pub(crate) fn stage_and_switch(
     tls_dir: &Path,
     name: &str,
     bytes: &[u8],

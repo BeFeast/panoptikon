@@ -5,6 +5,7 @@
 //! live data itself and sends every privileged operation to the root
 //! helper ([`crate::privileged`]) over a Unix socket.
 
+pub mod cutover;
 pub mod edit;
 pub mod live;
 pub mod tls;

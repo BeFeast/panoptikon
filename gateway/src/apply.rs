@@ -333,6 +333,32 @@ pub fn lock(root: &Path) -> Result<File> {
     Ok(f)
 }
 
+/// Non-blocking attempt to take the exclusive apply lock. Returns `Ok(None)`
+/// if another apply/confirm/rollback/guard operation currently holds it.
+pub fn try_lock(root: &Path) -> Result<Option<File>> {
+    let p = root.join(LOCK);
+    ensure_dir(p.parent().unwrap())?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&p)
+        .context("opening the apply lock")?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("taking the apply lock"),
+    }
+}
+
+/// Units recorded for generation `n`, if present.
+pub(crate) fn gen_units(root: &Path, n: u64) -> Vec<String> {
+    std::fs::read(gen_path(root, n).join(GEN_UNITS))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 pub fn read_state(root: &Path) -> Result<State> {
     match std::fs::read(root.join(STATE)) {
         Ok(b) => serde_json::from_slice(&b).context("state.json is not valid"),

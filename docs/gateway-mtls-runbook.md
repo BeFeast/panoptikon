@@ -8,10 +8,9 @@ including Controller (`panoptikon-server`) access surviving planned client-key
 rotation (overlap, switch, cutover revoke, and service restarts). Never
 rehearse them on a production router.
 
-This page covers the `panoptikon-gw pki …` commands only. **Planned** in
-[#977](https://git.oklabs.uk/BeFeast/panoptikon/issues/977): the full
-procedures for CA compromise, planned CA rotation and complete local recovery,
-plus a scripted, verified cutover.
+This page covers the `panoptikon-gw pki …` commands and the scripted, verified
+CA cutover (`panoptikon-gw pki cutover`) for CA compromise, planned CA
+rotation, and recovery ([#977](https://git.oklabs.uk/BeFeast/panoptikon/issues/977)).
 
 Shell blocks start with variable assignments marked `# set this`. Replace those
 values, and only those, before you run a block.
@@ -240,10 +239,171 @@ Keep pins overlapping on every server-key rotation:
 5. **Remove the old pin** from `gateway_api_server_pins`, save, and verify
    Gateway status again.
 
-On **CA compromise**: issue a replacement CA and server key, remove the
-compromised CA from `gateway_api_ca_cert_path` at cutover, and remove any
-compromised key pin from `gateway_api_server_pins`.
+On **CA compromise**: use the scripted cutover below to replace the CA, server
+identity, and client pins in one verified step, then remove the compromised CA
+from `gateway_api_ca_cert_path` and any compromised key pin from
+`gateway_api_server_pins`.
 
 See also [Rotate the Gateway API server key](../gateway/README.md#rotate-the-gateway-api-server-key).
 Before any `--restore-previous` rollback, make sure the pin of the key you go
 back to is still listed in `gateway_api_server_pins`.
+
+## CA compromise (scripted, verified cutover)
+
+Use `panoptikon-gw pki cutover` to replace `ca.crt`, `server.pem`, and
+`clients.pins` in one command under full gateway exclusion. Never chain manual
+`cp`/`rm -rf`/`systemctl` commands for a CA cutover, and never use
+`openssl ... | base64` pipelines to compute pins (use `panoptikon-gw pki pin`
+exclusively, which fails closed on read or parse errors).
+
+### 1. Immediate containment (if the CA key is actively abused)
+
+On the gateway, revoke every client key immediately:
+
+```sh
+sudo panoptikon-gw pki pins-revoke-all
+```
+
+### 2. Inventory every client
+
+On the gateway, list every allowed client CN and currently pinned key so no
+secondary client (backup controller, automation host) is left behind:
+
+```sh
+sudo panoptikon-gw pki pins-list
+```
+
+Record every client CN from `management.api.allowed_client_cns` in the active
+desired state as well.
+
+### 3. Issue the replacement CA, server, and client certificates
+
+On the offline CA host (never on the gateway), initialize a new CA, issue the
+replacement server certificate with the gateway's API IP/DNS SAN, and issue a
+new client certificate for **every** client in your inventory. Build the
+replacement pins file strictly from the freshly issued client certificates
+(never from an old master pin list):
+
+```sh
+NEW_CA=/srv/gw-ca-v2                        # set this: new CA directory (must not exist)
+NEW_SRV=/srv/gw-ca-v2/server                # set this: empty output directory for server cert
+GW_API_IP=192.0.2.1                         # set this: gateway management API listen IP
+NEW_CLI_CTRL=/srv/gw-ca-v2/clients/ctrl     # set this: empty output directory for Controller
+NEW_PINS=/srv/gw-ca-v2/replacement.pins     # set this: output file for replacement client pins
+
+panoptikon-gw pki init --dir "$NEW_CA" --cn "Panoptikon Gateway API CA v2"
+panoptikon-gw pki issue-server --ca-dir "$NEW_CA" --out-dir "$NEW_SRV" --cn "panoptikon-gw" --ip "$GW_API_IP"
+panoptikon-gw pki issue-client --ca-dir "$NEW_CA" --out-dir "$NEW_CLI_CTRL" --cn "panoptikon-controller"
+
+# Repeat `issue-client` for every other client in your inventory, then collect pins:
+panoptikon-gw pki pin --cert "$NEW_CLI_CTRL/client.crt" > "$NEW_PINS"
+```
+
+Derive the new server SPKI pin for the Controller's `gateway_api_server_pins`:
+
+```sh
+NEW_SRV=/srv/gw-ca-v2/server                # set this: directory with new server.crt
+panoptikon-gw pki pin --cert "$NEW_SRV/server.crt" | awk '{print $2}'
+```
+
+### 4. Deliver replacement credentials to every client before cutover
+
+Copy each client's new `client.crt`, `client.key`, and `ca.crt` to its host
+(Controller and every other client from step 2) into a staged path before
+stopping the gateway API. Do **not** clear `gateway_api_url` or try to use
+Gateway pages in the Controller while the gateway API is stopped during
+cutover. If `gateway_api_server_pins` is configured on the Controller, add the
+new server SPKI pin alongside the old one before cutover (overlap).
+
+Copy `NEW_SRV` (`ca.crt`, `server.crt`, `server.key`) and `NEW_PINS` to a
+root-only staging directory on the gateway.
+
+### 5. Preflight dry-run on the gateway
+
+Run `--dry-run` first. It validates the new CA, checks that `server.crt` +
+`server.key` match, cover the configured API SAN, and chain to the new CA,
+verifies no helper request is running, checks the store/apply/pins locks, and
+checks that no transaction, failed rollback (`state.json.restore`), or failed
+gateway unit is open — without stopping the API or changing any file:
+
+```sh
+NEW_SRV=/root/gw-cutover-v2/server          # set this: staged directory with ca.crt, server.crt, server.key
+NEW_PINS=/root/gw-cutover-v2/replacement.pins  # set this: staged file of replacement client pins
+sudo panoptikon-gw pki cutover --from "$NEW_SRV" --pins-from "$NEW_PINS" --dry-run
+```
+
+If `--dry-run` reports a pending generation, an incomplete/failed rollback
+(`state.json.restore`), or a failed gateway unit, resolve that first (confirm
+or roll back the pending change, or retry the failed service restore) before
+proceeding.
+
+### 6. Execute the scripted cutover on the gateway
+
+```sh
+NEW_SRV=/root/gw-cutover-v2/server          # set this: staged directory with ca.crt, server.crt, server.key
+NEW_PINS=/root/gw-cutover-v2/replacement.pins  # set this: staged file of replacement client pins
+sudo panoptikon-gw pki cutover --from "$NEW_SRV" --pins-from "$NEW_PINS"
+```
+
+In one command under exclusion, `pki cutover`:
+
+1. Stops `panoptikon-gw-api.service` and `panoptikon-gw-priv.socket` and
+   verifies both are inactive (no new helper requests can be accepted).
+2. Verifies zero `panoptikon-gw-priv@*.service` helper instances are running.
+3. Takes the store writer lock, the apply lock, and the pins lock
+   non-blockingly (canonical order) and re-checks gateway clearness
+   (`store.pending`, `state.json.pending`, `state.json.restore`, active ==
+   confirmed generation, no failed gateway units or inactive gated services).
+4. Writes and read-back-verifies a complete pre-cutover backup under
+   `/var/lib/panoptikon-gw/pki-backups/cutover-<UTC timestamp>` before
+   modifying any file in `/etc/panoptikon-gw/api`.
+5. Atomically replaces `ca.crt`, `server.pem`, `clients.pins.revoked`
+   (recording all replaced client keys so stale pin lists cannot re-add them),
+   `clients.pins`, and ensures `/var/lib/panoptikon-gw/pins-enforced` exists.
+6. Verifies the on-disk TLS config with the API's own loader and starts
+   `panoptikon-gw-priv.socket` and `panoptikon-gw-api.service`, verifying the
+   API stays active.
+7. On **any** failure in steps 5–6, automatically stops the API, restores
+   every file atomically from the verified backup (never `rm -rf`), verifies
+   the restored config, and restarts the API in its pre-cutover state.
+
+### 7. Switch clients to the new CA and verify
+
+1. On the Controller and every other client, switch `ca.crt`, `client.crt`,
+   and `client.key` to the new files staged in step 4.
+2. On the Controller (**Settings → Gateway API**), remove the compromised
+   server pin from `gateway_api_server_pins` (leaving only the new server
+   pin) and save.
+3. Verify that Gateway status loads from the Controller and from every other
+   client, and that a request presenting a certificate from the old CA fails
+   the TLS handshake.
+
+## Planned CA rotation
+
+Follow the same `panoptikon-gw pki cutover` procedure as above, skipping step 1
+(`pins-revoke-all`). Because `pki cutover` verifies the replacement CA, server
+chain, SAN, and client pins before stopping the API, downtime is limited to
+the single atomic swap and API restart.
+
+## Local recovery from a verified cutover backup
+
+`pki cutover` rolls back automatically on any swap or restart error and prints
+the verified backup path (`/var/lib/panoptikon-gw/pki-backups/cutover-<UTC timestamp>`).
+If you ever need to restore manually (for example, if clients were not ready
+for the new CA), restore individual files atomically without deleting
+`/etc/panoptikon-gw/api`:
+
+```sh
+BACKUP=/var/lib/panoptikon-gw/pki-backups/cutover-20270101T120000.000000000Z  # set this: backup directory printed by cutover
+TLS_DIR=/etc/panoptikon-gw/api                                                # set this: gateway API TLS directory
+
+sudo systemctl stop panoptikon-gw-api.service
+sudo install -m 0644 -o root -g root "$BACKUP/ca.crt" "$TLS_DIR/ca.crt"
+sudo install -m 0640 -o root -g panoptikon-gw-api "$BACKUP/server.pem" "$TLS_DIR/server.pem"
+sudo install -m 0644 -o root -g root "$BACKUP/clients.pins" "$TLS_DIR/clients.pins"
+if [ -f "$BACKUP/clients.pins.revoked" ]; then
+  sudo install -m 0600 -o root -g root "$BACKUP/clients.pins.revoked" "$TLS_DIR/clients.pins.revoked"
+fi
+sudo systemctl start panoptikon-gw-priv.socket panoptikon-gw-api.service
+sudo systemctl is-active panoptikon-gw-api.service
+```
