@@ -284,13 +284,21 @@ test.describe("Network catalog", () => {
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
 
+    // Apply stays clickable (it re-reads the leases), but without a fresh
+    // "Apply anyway" for this opening nothing is submitted.
+    let submitted = 0;
+    page.on("request", (r) => {
+      if (r.method() === "POST" && /\/api\/v1\/gateway\/changes(\?|$)/.test(r.url())) submitted += 1;
+    });
     await reserve.click();
     await expect(warning).toContainText(holder);
     await expect(acknowledgment).not.toBeChecked();
-    await expect(apply).toBeDisabled();
     await page.screenshot({ path: info.outputPath("catalog-lease-warning-reopened.png") });
-    await acknowledgment.check();
-    await expect(apply).toBeEnabled();
+    await apply.click();
+    await expect(dialog).toBeVisible();
+    await expect(warning).toContainText(holder);
+    await expect(acknowledgment).not.toBeChecked();
+    expect(submitted).toBe(0);
   });
 
   test("Apply rechecks lease ownership, requires acknowledgment and reuses the plan key", async ({ page }) => {
