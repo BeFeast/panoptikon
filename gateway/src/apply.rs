@@ -98,6 +98,13 @@ pub struct State {
     pub restore: Option<Restore>,
 }
 
+impl State {
+    /// Whether this apply state was recorded during the current kernel boot.
+    pub fn is_current_boot(&self) -> bool {
+        self.boot_id.is_some() && self.boot_id == boot_id()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restore {
     pub paths: BTreeSet<String>,
