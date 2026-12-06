@@ -242,6 +242,159 @@ async fn decision(
     .await
 }
 
+fn history_record(root: &Path, number: u64, created: u64) {
+    let id = format!("chg-{number:064x}");
+    let dir = root.join(store::STORE_REL).join("changes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.json")),
+        json!({"id": id, "created_at": created, "status": "confirmed"}).to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn change_history_limits_and_cursor() {
+    let temp = tempfile::tempdir().unwrap();
+    let pki = make_pki(temp.path());
+    let root = temp.path().join("root");
+    for n in 0..205 {
+        history_record(&root, n, 10);
+    }
+    let server = start(&root, &pki.server).await;
+    let c = client(&temp.path().join("ca"), Some(&pki.client));
+    let url = format!("{}/changes", server.base);
+
+    let (status, first) = json_of(c.get(&url).send().await.unwrap()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["changes"].as_array().unwrap().len(), 50);
+    assert_eq!(first["changes"][0]["id"], format!("chg-{:064x}", 0));
+    assert_eq!(first["changes"][49]["id"], format!("chg-{:064x}", 49));
+    assert!(first["pending_change_id"].is_null());
+    let cursor = first["next"].as_str().unwrap();
+
+    // Insert a newer change after the first read. The prior boundary still
+    // starts at the next ID even though the first page has shifted.
+    history_record(&root, 205, 11);
+    let (status, second) = json_of(
+        c.get(&url)
+            .query(&[("limit", "200"), ("before", cursor)])
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{second}");
+    let ids: Vec<_> = second["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        (50..205)
+            .map(|n| format!("chg-{n:064x}"))
+            .collect::<Vec<_>>()
+    );
+    assert!(second.get("next").is_none());
+
+    let (status, max) = json_of(c.get(&url).query(&[("limit", 200)]).send().await.unwrap()).await;
+    assert_eq!(status, 200, "{max}");
+    assert_eq!(max["changes"].as_array().unwrap().len(), 200);
+    assert!(max["next"].is_string());
+
+    for query in [
+        "limit=0",
+        "limit=201",
+        "before=",
+        "before=bad",
+        "before=10.local-../etc",
+        "before=18446744073709551616.local-1",
+    ] {
+        let (status, body) = json_of(c.get(format!("{url}?{query}")).send().await.unwrap()).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        assert_eq!(body["code"], "bad_request");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirming_does_not_wait_for_history_io() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let pki = make_pki(temp.path());
+    let root = temp.path().join("root");
+    bootstrap(&root);
+    for n in 0..250 {
+        history_record(&root, n, 10);
+    }
+    let server = start(&root, &pki.server).await;
+    let c = client(&temp.path().join("ca"), Some(&pki.client));
+    let change = submit_configuration(&c, &server, "history-list-confirm-apply").await;
+    let id = change["id"].as_str().unwrap();
+
+    // Pause the directory scan on one file. Opening the write end only
+    // succeeds once the listing has reached the FIFO.
+    let slow_id = format!("chg-{:064x}", 999);
+    let fifo = root
+        .join(store::STORE_REL)
+        .join("changes")
+        .join(format!("{slow_id}.json"));
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let listing = tokio::spawn({
+        let request = c.get(format!("{}/changes?before=11.local-1", server.base));
+        async move { json_of(request.send().await.unwrap()).await }
+    });
+    let mut writer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("opening stalled history fixture: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("listing did not reach the stalled history file");
+
+    let confirmed = tokio::time::timeout(
+        Duration::from_secs(5),
+        decision(&c, &server, id, "confirm", "history-list-confirm-decision"),
+    )
+    .await;
+    let still_listing = !listing.is_finished();
+    // Put the FIFO outside this page's boundary so resolution only opens it once.
+    write!(
+        writer,
+        "{}",
+        json!({"created_at": 12, "id": slow_id, "status": "confirmed"})
+    )
+    .unwrap();
+    drop(writer);
+
+    let (status, body) = confirmed.expect("confirm waited for the history read");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "confirmed");
+    assert!(still_listing);
+    let (status, page) = listing.await.unwrap();
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["changes"].as_array().unwrap().len(), 50);
+    assert!(page["next"].is_string());
+}
+
 async fn export_ids(c: &reqwest::Client, server: &Server, after: u64, limit: usize) -> Vec<u64> {
     let (status, page) = json_of(
         c.get(format!(
@@ -641,7 +794,7 @@ async fn change_retry_confirm_and_export_share_the_apply_generation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(capabilities["contract_version"], "1.2.0");
+    assert_eq!(capabilities["contract_version"], "1.3.0");
     let r = c.get(format!("{base}/desired-state")).send().await.unwrap();
     let tag = r.headers()["etag"].clone();
     let mut state: Value = r.json().await.unwrap();

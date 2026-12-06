@@ -123,6 +123,7 @@ export interface GatewayChange {
 export interface GatewayChangeList {
   changes: GatewayChange[];
   pending_change_id: string | null;
+  next?: string;
 }
 
 export interface Generation {

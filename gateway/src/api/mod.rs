@@ -551,13 +551,39 @@ fn bounded_limit(value: Option<usize>) -> ApiResult<usize> {
     Ok(value)
 }
 
-async fn list_changes(State(st): S, Query(q): Query<LimitQ>) -> ApiResult {
-    let limit = bounded_limit(q.limit)?;
+#[derive(Deserialize)]
+struct HistoryQuery {
+    limit: Option<usize>,
+    before: Option<String>,
+}
+
+async fn list_changes(State(st): S, Query(q): Query<HistoryQuery>) -> ApiResult {
+    let limit = q.limit.unwrap_or(changes::HISTORY_DEFAULT_LIMIT);
+    if !(1..=changes::HISTORY_MAX_LIMIT).contains(&limit) {
+        return Err(StoreError::bad_request("limit must be 1..200").into());
+    }
+    let before = q
+        .before
+        .as_deref()
+        .map(changes::HistoryCursor::parse)
+        .transpose()?;
     st.synced().await?;
-    Ok(pending_response(
-        Json(changes::list(&st.store(), limit)?).into_response(),
-        &st.store(),
-    ))
+    let store = st.store();
+    // Keep directory I/O, generation resolution and response serialization
+    // off the async workers that receive decisions.
+    tokio::task::spawn_blocking(move || {
+        let page = changes::list(&store, limit, before.as_ref())?;
+        let pending = page["pending_change_id"]
+            .as_str()
+            .map(|id| header(PENDING_HEADER, id));
+        let mut response = Json(page).into_response();
+        if let Some((name, value)) = pending {
+            response.headers_mut().insert(name, value);
+        }
+        Ok(response)
+    })
+    .await
+    .map_err(|e| StoreError::internal(e.into()))?
 }
 
 async fn get_change(State(st): S, UrlPath(id): UrlPath<String>) -> ApiResult {

@@ -2,6 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import useSWRInfinite from "swr/infinite";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft, History as HistoryIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -32,6 +33,7 @@ import {
   unifiedDiff,
   type DesiredState,
   type GatewayChange,
+  type GatewayChangeList,
   type Generation,
 } from "@/lib/gateway-ops";
 
@@ -178,7 +180,83 @@ function HistoryList({ list, current, applied }: { list: Generation[] | null; cu
         setA={setA}
         setB={setB}
       />
+      <ChangeHistory />
     </div>
+  );
+}
+
+const changePageKey = (index: number, previous: GatewayChangeList | null) => {
+  if (index === 0) return "/changes";
+  return previous?.next ? `/changes?before=${encodeURIComponent(previous.next)}` : null;
+};
+
+function ChangeHistory() {
+  const { revision } = useChange();
+  const { data, error, isValidating, mutate, size, setSize } = useSWRInfinite(
+    changePageKey,
+    gatewayGet<GatewayChangeList>,
+    { revalidateFirstPage: false, revalidateOnFocus: false, revalidateOnReconnect: false },
+  );
+  useEffect(() => {
+    void mutate();
+  }, [revision, mutate]);
+
+  const changes = data?.flatMap((page) => page.changes) ?? [];
+  const next = data?.at(-1)?.next;
+  const loadingOlder = isValidating && !!data && size > data.length;
+
+  return (
+    <GwCard title="Change history" testId="gateway-change-history" flush>
+      {!data && !error && <Skeleton className="m-4 h-24" />}
+      {data && changes.length === 0 && <p className="p-4 text-sm text-mesh-text-mute">No recorded changes.</p>}
+      {changes.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-mesh-border text-left text-xs text-mesh-text-mute">
+                <th className="px-4 py-2 font-medium">When</th>
+                <th className="px-4 py-2 font-medium">Operation</th>
+                <th className="px-4 py-2 font-medium">Generation</th>
+                <th className="px-4 py-2 font-medium">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {changes.map((change) => (
+                <tr key={change.id} className="border-b border-mesh-border/60">
+                  <td className="whitespace-nowrap px-4 py-2 font-mono text-xs text-mesh-text-dim">{fmtEpoch(change.created_at)}</td>
+                  <td className="px-4 py-2 text-mesh-text">{change.operation.replaceAll("_", " ")}</td>
+                  <td className="px-4 py-2 font-mono">
+                    {change.generation === null ? "—" : (
+                      <Link href={`/gateway/history/?gen=${change.generation}`} className="font-semibold text-mesh-text hover:text-mesh-accent">
+                        {change.generation}
+                      </Link>
+                    )}
+                  </td>
+                  <td className="px-4 py-2">
+                    <Pill tone={change.status === "confirmed" ? "ok" : change.status === "failed" ? "bad" : "warn"}>
+                      {change.status.replaceAll("_", " ")}
+                    </Pill>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {(error || next) && (
+        <div className="space-y-2 p-4">
+          {error && <Callout tone="bad">{error instanceof Error ? error.message : "Could not load change history."}</Callout>}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isValidating}
+            onClick={() => error ? void mutate() : void setSize(size + 1)}
+          >
+            {loadingOlder ? "Loading older changes…" : error ? "Retry" : "Load older"}
+          </Button>
+        </div>
+      )}
+    </GwCard>
   );
 }
 
