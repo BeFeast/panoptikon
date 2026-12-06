@@ -2610,3 +2610,129 @@ async fn read_reconciles_pending_generation_after_boot_id_change() {
     assert_eq!(change2["status"], "rolled_back", "{change2}");
     assert!(change2["deadline"].is_null(), "{change2}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_observation_coalesces_caches_and_tracks_applied_generation() {
+    use panoptikon_gw::privileged::{self, Request};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    bootstrap(&root);
+    let socket = tmp.path().join("helper.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+    let observe_calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let helper = tokio::spawn({
+        let root = root.clone();
+        let observe_calls = observe_calls.clone();
+        let gate = gate.clone();
+        let first_started = first_started.clone();
+        async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let root = root.clone();
+                let observe_calls = observe_calls.clone();
+                let gate = gate.clone();
+                let first_started = first_started.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    conn.read_to_end(&mut raw).await.unwrap();
+                    let req: Request = serde_json::from_slice(&raw).unwrap();
+                    if matches!(req, Request::Observe) {
+                        let n = observe_calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            first_started.notify_one();
+                            gate.notified().await;
+                        }
+                    }
+                    let reply = tokio::task::spawn_blocking(move || privileged::handle(&root, req))
+                        .await
+                        .unwrap();
+                    conn.write_all(&serde_json::to_vec(&reply).unwrap())
+                        .await
+                        .unwrap();
+                });
+            }
+        }
+    });
+
+    // Use a short TTL so expiry can be verified deterministically without long sleeps.
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = api_listener.local_addr().unwrap();
+    let st = AppState::with_observe_ttl(
+        root.clone(),
+        Priv::Socket(socket),
+        [CN.to_string()].into_iter().collect(),
+        Duration::from_millis(1500),
+    );
+    let tls = api::tls::server_config(&pki.server, &root).unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        api::tls::serve(api_listener, tls, api::router(st), async {
+            let _ = stop_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    let srv = Server {
+        base: format!("https://127.0.0.1:{}/api/v1", addr.port()),
+        root: root.clone(),
+        _stop: stop_tx,
+    };
+    let c = client(&pki.server, Some(&pki.client));
+    let url = format!("{}/status", srv.base);
+
+    // 1. Concurrent GET /status requests coalesce into a single Request::Observe.
+    let mut concurrent = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let req = c.get(&url);
+        concurrent.spawn(async move { json_of(req.send().await.unwrap()).await });
+    }
+    tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+        .await
+        .expect("first observe should reach the helper");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(observe_calls.load(Ordering::SeqCst), 1);
+    gate.notify_one();
+    while let Some(res) = concurrent.join_next().await {
+        let (code, body) = res.unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["applied"]["generation"], 2);
+        assert_eq!(body["observed"]["generation"], 2);
+    }
+    assert_eq!(
+        observe_calls.load(Ordering::SeqCst),
+        1,
+        "concurrent status polls should coalesce onto one helper Observe call"
+    );
+
+    // 2. Immediate follow-up poll within TTL hits the cache (0 new Observe calls).
+    let (code, cached) = json_of(c.get(&url).send().await.unwrap()).await;
+    assert_eq!(code, 200, "{cached}");
+    assert_eq!(cached["observed"]["generation"], 2);
+    assert_eq!(observe_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Submitting a change invalidates the cache and tracks the new applied generation.
+    let submitted = submit_configuration(&c, &srv, "observe-cache-invalidate").await;
+    let new_gen = submitted["generation"].as_u64().unwrap();
+    assert_ne!(new_gen, 2);
+    let (code, after_submit) = json_of(c.get(&url).send().await.unwrap()).await;
+    assert_eq!(code, 200, "{after_submit}");
+    assert_eq!(after_submit["applied"]["generation"], new_gen);
+    assert_eq!(after_submit["observed"]["generation"], new_gen);
+    assert_eq!(observe_calls.load(Ordering::SeqCst), 2);
+
+    // 4. After TTL expiry, a fresh Request::Observe runs.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let (code, after_ttl) = json_of(c.get(&url).send().await.unwrap()).await;
+    assert_eq!(code, 200, "{after_ttl}");
+    assert_eq!(after_ttl["observed"]["generation"], new_gen);
+    assert_eq!(observe_calls.load(Ordering::SeqCst), 3);
+
+    helper.abort();
+}
