@@ -139,7 +139,7 @@ async function dryRun(
   const read = await page.request.get("/api/v1/gateway/desired-state");
   const state = (await read.json()) as RawState;
   edit(state);
-  const r = await page.request.post("/api/v1/gateway/dry-run", { data: state, headers: { "Content-Type": "application/json" } });
+  const r = await page.request.post("/api/v1/gateway/dry-run", { data: state, headers: { "Content-Type": "application/json", "If-Match": read.headers()["etag"] } });
   expect(r.ok(), await r.text()).toBeTruthy();
   return r.json();
 }
@@ -735,4 +735,98 @@ test("Gateway entry page: Overview and Delete read the same snapshot; a changed 
   await page.reload();
   await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.31:443");
   await concurrentChange(page, (s) => (s.nat.port_forwards.find((f: RawState) => f.protocol === "tcp" && f.external_port === 443).target = "10.99.0.30"));
+});
+
+test("Gateway Check runs again after the Gateway refuses a changed plan", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const digests: string[] = [];
+  const keys: string[] = [];
+  let resumeCheck!: () => void;
+  const holdRecheck = new Promise<void>((resolve) => { resumeCheck = resolve; });
+  await page.route("**/api/v1/gateway/dry-run", async (route) => {
+    const response = await route.fetch();
+    expect(route.request().headers()["if-match"]).toBeTruthy();
+    expect(response.ok(), await response.text()).toBeTruthy();
+    digests.push((await response.json()).plan_digest);
+    if (digests.length === 2) await holdRecheck;
+    await route.fulfill({ response });
+  });
+  await page.route("**/api/v1/gateway/changes", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const body = route.request().postDataJSON();
+    expect(body.plan_digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(body.plan_digest).toBe(digests.at(-1));
+    keys.push(route.request().headers()["idempotency-key"]);
+    if (keys.length === 1) {
+      // Exercise a real Gateway 409 through the Controller proxy.
+      const response = await route.fetch({ postData: { ...body, plan_digest: "0".repeat(64) } });
+      expect(response.status()).toBe(409);
+      expect((await response.json()).code).toBe("plan_changed");
+      return route.fulfill({ response });
+    }
+    return route.continue();
+  });
+
+  await page.goto("/gateway/dns/new/");
+  await page.locator("#dns-name").fill("plan-recheck.example.test");
+  await page.locator("#dns-address").fill("10.99.0.64");
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await page.getByTestId("apply-gateway-change").click();
+  const dialog = page.getByTestId("gateway-apply-dialog");
+  const apply = dialog.getByTestId("gateway-apply-submit");
+  await apply.click();
+  const error = dialog.getByTestId("gateway-apply-error");
+  try {
+    await expect(error).toContainText("The configuration changed. Run Check again.");
+    await expect(apply).toBeDisabled();
+    await page.screenshot({ path: info.outputPath("plan-changed-rechecking.png") });
+  } finally {
+    resumeCheck();
+  }
+  await expect.poll(() => digests.length).toBe(2);
+  await expect(apply).toBeEnabled();
+  await expect(error).toHaveCount(0);
+
+  const submitted = page.waitForResponse((response) =>
+    response.url().endsWith("/api/v1/gateway/changes") && response.request().method() === "POST" && response.status() === 202,
+  );
+  await apply.click();
+  const change = await (await submitted).json();
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  expect(keys[1]).not.toBe(keys[0]);
+  await decide(page, change.id, "rollback");
+});
+
+test("Gateway entry blocks actions after a failed focus refetch and recovers on reload", async ({ page }, info) => {
+  test.setTimeout(60_000);
+  await page.goto("/gateway/port-forwards/rule/?id=tcp-443");
+  await expect(page.getByTestId("forward-settings")).toBeVisible();
+  const del = page.getByRole("button", { name: "Delete…" });
+  const edit = page.getByRole("tab", { name: "Edit" });
+  const history = page.getByRole("tab", { name: "History" });
+  await expect(del).toBeEnabled();
+  await expect(edit).toBeEnabled();
+  await expect(history).toBeEnabled();
+
+  const path = "**/api/v1/gateway/desired-state";
+  const fail = (route: Route) => route.fulfill({
+    status: 503,
+    json: { code: "unavailable", message: "Snapshot refetch unavailable" },
+  });
+  await page.route(path, fail);
+  await expect(async () => {
+    await refocus(page);
+    await expect(page.getByRole("alert").filter({ hasText: "Snapshot refetch unavailable" })).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 20_000 });
+  await expect(del).toHaveCount(0);
+  await expect(edit).toHaveCount(0);
+  await expect(history).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("gateway-snapshot-refetch-error.png") });
+
+  await page.unroute(path, fail);
+  await page.reload();
+  await expect(del).toBeEnabled();
+  await expect(edit).toBeEnabled();
+  await expect(history).toBeEnabled();
+  await expect(page.getByText("Snapshot refetch unavailable")).toHaveCount(0);
 });

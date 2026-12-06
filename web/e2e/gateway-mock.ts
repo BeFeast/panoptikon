@@ -121,7 +121,7 @@ export interface GatewayMock {
   expirePending(): void;
 }
 
-export async function mockGateway(page: Page, opts: { canWrite?: boolean } = {}): Promise<GatewayMock> {
+export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacyPlan?: boolean } = {}): Promise<GatewayMock> {
   const now = () => Math.floor(Date.now() / 1000);
   const t0 = now() - 6 * 3600;
   const gens: Gen[] = [];
@@ -187,7 +187,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean } = {})
     if (path === "/capabilities")
       return {
         status: 200,
-        json: { contract_version: "1.1.0", modules: [{ id: "gateway", operations: OPERATIONS, limits: { idempotency_retention_seconds: 86400, confirm_timeout_min_seconds: 10, confirm_timeout_max_seconds: 1800, confirm_timeout_default_seconds: 300, max_concurrent_changes: 1 } }] },
+        json: { contract_version: opts.legacyPlan ? "1.1.0" : "1.2.0", modules: [{ id: "gateway", operations: OPERATIONS, limits: { idempotency_retention_seconds: 86400, confirm_timeout_min_seconds: 10, confirm_timeout_max_seconds: 1800, confirm_timeout_default_seconds: 300, max_concurrent_changes: 1 } }] },
       };
     if (path === "/status") {
       rx += 37_500_000 + Math.floor(Math.random() * 9_000_000);
@@ -229,6 +229,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean } = {})
       return {
         status: 200,
         json: {
+          ...(opts.legacyPlan ? {} : { plan_digest: "a".repeat(64), base_etag: `"g${confirmed}"` }),
           valid: true, errors: [], warnings: [], protected_fields: [],
           state_diff: "",
           files_changed: changed ? ["etc/nftables.conf"] : [],
@@ -241,6 +242,9 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean } = {})
       return { status: 200, json: { changes: list, pending_change_id: pendingId }, headers: pendingHeader };
     }
     if (path === "/changes" && method === "POST") {
+      if (opts.legacyPlan && body && "plan_digest" in body) {
+        return errorBody(400, "bad_request", "unknown field plan_digest");
+      }
       const op = body?.operation as string;
       if (!headers["idempotency-key"]) return errorBody(400, "idempotency_key_required", "Idempotency-Key is required");
       if (pendingId) return errorBody(409, "change_in_progress", "Another change is pending");

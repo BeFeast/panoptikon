@@ -5,7 +5,6 @@ import { forwardId, normalizeMac } from "./validate";
 /** Gateway API paths (below the Controller proxy `/api/v1/gateway`). */
 export const gwPaths = {
   desiredState: "/desired-state",
-  dryRun: "/dry-run",
   generations: "/generations",
   dnsHosts: "/dns/hosts",
   dnsZones: "/dns/zones",

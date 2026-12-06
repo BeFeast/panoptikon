@@ -1,6 +1,6 @@
 import { test, expect, login } from "../../e2e/fixtures";
 import { PRINTER, gatewayData, ingressHosts, mockGateway, randomDocMac, type CatalogDeviceRef } from "../../e2e/catalog-fixture";
-import type { Device } from "../../src/lib/types";
+import type { Alert, Device } from "../../src/lib/types";
 import type { Page, Route } from "@playwright/test";
 
 /**
@@ -864,6 +864,23 @@ test.describe("Alerts grouping", () => {
   test("folds alerts by type and device", async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page);
+    await page.route("**/api/v1/alerts?limit=200", (r: Route) =>
+      r.fulfill({
+        json: [{
+          id: "a1",
+          type: "device_offline",
+          device_id: "d1",
+          agent_id: null,
+          message: "nas went offline",
+          details: null,
+          is_read: false,
+          severity: "WARNING",
+          acknowledged_at: null,
+          acknowledged_by: null,
+          created_at: "2026-12-04T10:00:00Z",
+        }] satisfies Alert[],
+      }),
+    );
     await page.route("**/api/v1/alerts/groups*", (r: Route) =>
       r.fulfill({
         json: {

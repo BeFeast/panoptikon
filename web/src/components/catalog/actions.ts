@@ -160,5 +160,10 @@ export async function planNetworkChange(req: NetworkRequest): Promise<GatewayPla
   const mac = normMac(req.reserve?.mac ?? req.dns?.mac);
   const leases = await readGwLeasesForReview();
   const warnings = [...reservedFor, ...(leases ? leaseConflictWarnings(leases, addresses, mac) : [])];
-  return { ...plan, leaseReview: { addresses, mac, warnings, reservedFor, leasesUnreadable: !leases } };
+  return {
+    ...plan,
+    leaseReview: { addresses, mac, warnings, reservedFor, leasesUnreadable: !leases },
+    // A 409 plan_changed re-plans from scratch, lease review included.
+    recheck: () => planNetworkChange(req),
+  };
 }

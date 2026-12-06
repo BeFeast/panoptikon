@@ -186,7 +186,7 @@ export function DeviceDetail({ id }: { id: string }) {
           </TabsContent>
         </Tabs>
 
-        <GatewayApplyDialog plan={plan} onOpenChange={(o) => !o && setPlan(null)} />
+        <GatewayApplyDialog plan={plan} onRechecked={setPlan} onOpenChange={(o) => !o && setPlan(null)} />
       </div>
     </PageTransition>
   );

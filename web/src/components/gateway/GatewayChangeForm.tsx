@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChangeFieldsTable, ChangeJsonDiff, useChange } from "@/components/changes";
 import { GatewayApplyDialog as ApplyDialog, useCanWrite } from "@/components/gateway-ops/GatewayUi";
-import { gatewayErrorText } from "@/lib/gateway-ops";
+import { gatewayErrorText, LEGACY_PLAN_NOTE } from "@/lib/gateway-ops";
 import { planBlocker, planGatewayChange, submitPlan, type GatewayEdit, type GatewayPlan } from "@/lib/gateway/changes";
 import { cn } from "@/lib/utils";
 
@@ -116,26 +116,31 @@ export function GatewayApplyDialog({
   open,
   onOpenChange,
   onApplied,
+  onRecheck,
+  checkError,
 }: {
   plan: GatewayPlan | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onApplied?: (changeId: string) => void;
+  onRecheck: () => Promise<boolean>;
+  checkError?: string | null;
 }) {
-  const blocker = plan ? planBlocker(plan) : null;
+  const blocker = plan ? planBlocker(plan) : checkError;
   const warnings = plan?.preview.confirm_warnings ?? [];
   // The acknowledgement belongs to one plan: a new Check asks again.
   const [acked, setAcked] = useState<GatewayPlan | null>(null);
   const ack = acked !== null && acked === plan;
   return (
     <ApplyDialog
-      open={open && !!plan}
+      open={open}
       onOpenChange={onOpenChange}
       title={plan?.edit.title ?? "Apply change"}
       description={plan ? `${plan.edit.target} · generation ${plan.generation ?? "?"} → next` : undefined}
       diff={plan ? plan.preview.rendered_diff || plan.preview.state_diff : null}
       diffLabel={plan?.preview.rendered_diff ? "Rendered config" : "Desired state"}
-      disabled={!!blocker || (warnings.length > 0 && !ack)}
+      disabled={!plan || !!blocker || (warnings.length > 0 && !ack)}
+      onPlanChanged={onRecheck}
       notes={
         blocker ? (
           <p role="alert" className="text-sm text-status-offline">
@@ -151,6 +156,7 @@ export function GatewayApplyDialog({
         return change;
       }}
     >
+      {plan && !plan.preview.plan_digest && <p className="text-xs text-mesh-text-dim">{LEGACY_PLAN_NOTE}</p>}
       {plan && plan.edit.fields.length > 0 && (
         <section className="grid gap-2">
           <h3 className="text-sm font-semibold text-mesh-text">Fields</h3>
@@ -199,12 +205,13 @@ export function useGatewayAction(onApplied?: (changeId: string) => void) {
       return true;
     } catch (e) {
       setError(gatewayErrorText(e));
+      setPlan(null);
       return false;
     } finally {
       setRunning(false);
     }
   }, []);
-  const dialog = <GatewayApplyDialog plan={plan} open={open} onOpenChange={setOpen} onApplied={onApplied} />;
+  const dialog = <GatewayApplyDialog plan={plan} open={open} onOpenChange={setOpen} onApplied={onApplied} checkError={error} onRecheck={async () => !!plan && run(plan.edit)} />;
   return { run, running, error, dialog };
 }
 
@@ -254,7 +261,7 @@ export function GatewayChangeForm({
 
   const runCheck = async () => {
     setChecked(editKey);
-    await check();
+    return (await check()) !== null;
   };
 
   const shown = checked === editKey && (plan || error || running);
@@ -368,6 +375,8 @@ export function GatewayChangeForm({
         plan={plan}
         open={open}
         onOpenChange={setOpen}
+        onRecheck={runCheck}
+        checkError={error}
         onApplied={(id) => {
           own.setId(id);
           onApplied?.(id);
