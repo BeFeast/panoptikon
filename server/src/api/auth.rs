@@ -498,6 +498,15 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
     next.run(req).await
 }
 
+/// Verify that a browser request targets the Controller's own origin.
+///
+/// Requests with neither `Origin` nor `Sec-Fetch-Site` are accepted here so
+/// CLI callers and same-origin browser GETs work; for writes on
+/// `/api/v1/gateway/*`, the gateway proxy additionally requires
+/// `Content-Type: application/json` when both headers are absent
+/// (`server/src/api/gateway.rs`), so a cross-site HTML form cannot pass.
+/// When `Origin` is present, its authority must match `Host` (or the HTTP/2
+/// `:authority` pseudo-header in `req.uri()`).
 fn same_origin_browser_request(req: &Request) -> bool {
     let headers = req.headers();
     if headers

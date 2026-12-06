@@ -366,6 +366,16 @@ pub fn resolve(method: &Method, rest: &str) -> Result<String, RouteError> {
     })
 }
 
+/// Rewrite a gateway-relative `Location` header (`/api/v1/...`) to the
+/// Controller proxy prefix after verifying the target against the `GET`
+/// allow-list in [`ROUTES`]. External URLs, malformed paths, query strings,
+/// and non-GET routes are dropped.
+fn rewrite_location(location: &str) -> Option<String> {
+    let gateway_path = location.strip_prefix("/api/v1")?;
+    let resolved = resolve(&Method::GET, gateway_path).ok()?;
+    Some(format!("{PREFIX}{resolved}"))
+}
+
 /// Keep only the contract's query parameters (bounded length, no control chars).
 pub fn filter_query(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
     pairs
@@ -946,13 +956,7 @@ pub async fn proxy(
         request_id = error["request_id"].as_str().map(str::to_owned);
         response_body = Bytes::from(error.to_string());
     }
-    let location = resp
-        .location
-        .as_deref()
-        .and_then(|loc| loc.strip_prefix("/api/v1/"))
-        .and_then(|loc| loc.strip_prefix("changes/"))
-        .filter(|id| is_name_segment(id))
-        .map(|id| format!("{PREFIX}/changes/{id}"));
+    let location = resp.location.as_deref().and_then(rewrite_location);
     if needs_write_role(&method) {
         tracing::info!(
             user = %user.username,
@@ -1019,6 +1023,32 @@ mod tests {
             ok(Method::PUT, "/desired-state"),
             Err(RouteError::MethodNotAllowed)
         );
+    }
+
+    #[test]
+    fn location_rewrite_uses_get_allow_list() {
+        assert_eq!(
+            rewrite_location("/api/v1/changes/chg-test").as_deref(),
+            Some("/api/v1/gateway/changes/chg-test")
+        );
+        assert_eq!(
+            rewrite_location("/api/v1/generations/12").as_deref(),
+            Some("/api/v1/gateway/generations/12")
+        );
+        assert_eq!(
+            rewrite_location("/api/v1/dns/hosts/nas.example.test").as_deref(),
+            Some("/api/v1/gateway/dns/hosts/nas.example.test")
+        );
+        for rejected in [
+            "https://other.example/api/v1/changes/chg-test",
+            "/changes/chg-test",
+            "/api/v1/changes/chg-test/confirm",
+            "/api/v1/changes/chg-test?foo=bar",
+            "/api/v1/dns/hosts/..",
+            "/api/v1/unknown",
+        ] {
+            assert_eq!(rewrite_location(rejected), None, "{rejected}");
+        }
     }
 
     #[test]
