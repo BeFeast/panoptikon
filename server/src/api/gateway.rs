@@ -416,6 +416,14 @@ pub fn gateway_error_response(e: &GatewayError) -> Response {
         GatewayError::InvalidServerPins(m) => {
             err(StatusCode::SERVICE_UNAVAILABLE, "gateway_misconfigured", m)
         }
+        GatewayError::ServerPinMismatch(m) => {
+            tracing::warn!(error = %m, "gateway API server SPKI pin mismatch");
+            err(
+                StatusCode::BAD_GATEWAY,
+                "gateway_server_pin_mismatch",
+                "The Gateway server certificate key does not match any configured SPKI pin. Check Settings → Gateway API.",
+            )
+        }
         GatewayError::Unreachable(m) => {
             tracing::warn!(error = %m, "gateway API unreachable");
             err(
@@ -849,7 +857,10 @@ pub async fn proxy(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, %method, %path, "gateway proxy call failed");
-            if method == Method::GET && path == "/status" {
+            if method == Method::GET
+                && path == "/status"
+                && !matches!(e, GatewayError::ServerPinMismatch(_))
+            {
                 if let Some(stale) = client.stale_status().await {
                     return ([("cache-control", "no-store")], Json(stale)).into_response();
                 }
@@ -1828,5 +1839,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 202);
+    }
+
+    #[tokio::test]
+    async fn server_pin_mismatch_returns_distinct_error_code() {
+        let resp = gateway_error_response(&GatewayError::ServerPinMismatch(
+            "Gateway server certificate SPKI does not match any configured pin".into(),
+        ));
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], "gateway_server_pin_mismatch");
+        assert_eq!(v["error"], "gateway_server_pin_mismatch");
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SPKI pin"),
+            "{v}"
+        );
     }
 }

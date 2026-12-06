@@ -79,6 +79,8 @@ pub enum GatewayError {
     Config(String),
     /// Stored server pins are malformed.
     InvalidServerPins(String),
+    /// The Gateway server certificate leaf SPKI did not match any configured pin.
+    ServerPinMismatch(String),
     /// Connection, TLS or protocol failure talking to the gateway.
     Unreachable(String),
     /// The gateway did not answer in time.
@@ -91,6 +93,9 @@ impl std::fmt::Display for GatewayError {
             GatewayError::NotConfigured => write!(f, "gateway API is not configured"),
             GatewayError::Config(m) | GatewayError::InvalidServerPins(m) => {
                 write!(f, "gateway API settings: {m}")
+            }
+            GatewayError::ServerPinMismatch(m) => {
+                write!(f, "gateway API server key pin mismatch: {m}")
             }
             GatewayError::Unreachable(m) => write!(f, "gateway API unreachable: {m}"),
             GatewayError::Timeout => write!(f, "gateway API timed out"),
@@ -598,17 +603,47 @@ impl GatewayClient {
     }
 }
 
+fn is_pin_mismatch(mut err: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if err.is::<tls::ServerPinMismatch>() {
+            return true;
+        }
+        if let Some(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other))) =
+            err.downcast_ref::<rustls::Error>()
+        {
+            let inner: &(dyn std::error::Error + 'static) = &*other.0;
+            if inner.is::<tls::ServerPinMismatch>() {
+                return true;
+            }
+        }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io_err.get_ref() {
+                err = inner;
+                continue;
+            }
+        }
+        return false;
+    }
+}
+
 fn map_reqwest(e: reqwest::Error) -> GatewayError {
     if e.is_timeout() {
         return GatewayError::Timeout;
     }
     // Include the source chain: TLS failures sit below "error sending request".
     let mut msg = e.to_string();
+    let mut pin_mismatch = false;
     let mut src = std::error::Error::source(&e);
     while let Some(s) = src {
+        if is_pin_mismatch(s) {
+            pin_mismatch = true;
+        }
         msg.push_str(": ");
         msg.push_str(&s.to_string());
         src = s.source();
+    }
+    if pin_mismatch {
+        return GatewayError::ServerPinMismatch(msg);
     }
     GatewayError::Unreachable(msg)
 }
