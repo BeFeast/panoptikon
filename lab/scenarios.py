@@ -814,6 +814,139 @@ def scenario_management_lockout_attempt(lab):
     }
 
 
+def guest_nic_by_slot(lab, role, slot):
+    """Return (ifname, mac) inside a VM for a Proxmox net slot (e.g. 'net0', 'net1')."""
+    cfg = lab.cfg(role, "--current")
+    mac = cfg[slot].split(",", 1)[0].split("=", 1)[1].lower()
+    links = json.loads(lab.guest(role, "ip -j link show"))
+    for link in links:
+        if link.get("address", "").lower() == mac:
+            return link["ifname"], mac
+    raise LabError(f"Could not find {role} interface for {slot} MAC {mac}")
+
+
+def gateway_snmp6_counters(lab):
+    """Read Ip6InReceives and Ip6OutForwDatagrams from /proc/net/snmp6 on Gateway VM."""
+    out = lab.guest(
+        "gateway",
+        "awk '$1==\"Ip6InReceives\" || $1==\"Ip6OutForwDatagrams\" {print $1, $2}' /proc/net/snmp6",
+    )
+    vals = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            vals[parts[0]] = int(parts[1])
+    require(
+        "Ip6InReceives" in vals and "Ip6OutForwDatagrams" in vals,
+        f"Missing expected /proc/net/snmp6 counters on gateway: {vals}",
+    )
+    return vals
+
+
+def scenario_ipv6_disabled_policy(lab):
+    """Prove Gateway v0's shipped IPv6-disabled policy on rendered artifacts and live dataplane."""
+    prepare_persistent_api(lab)
+    assert_packet_path(lab)
+
+    # 1. Verify rendered Gateway v0 artifacts explicitly disable IPv6.
+    rendered = json.loads(lab.guest(
+        "gateway",
+        f"""python3 - {shlex.quote(PERSISTENT_ROOT)} <<'PY'
+import json, os, sys
+root = sys.argv[1]
+base = os.path.realpath(root + "/etc/panoptikon-gw/active")
+out = {{}}
+for rel in (
+    "etc/sysctl.d/90-panoptikon-gw.conf",
+    "etc/nftables.conf",
+    "etc/ppp/peers/wan",
+):
+    with open(os.path.join(base, rel), encoding="utf-8") as fh:
+        out[rel] = fh.read()
+print(json.dumps(out))
+PY""",
+    ))
+    sysctl_conf = rendered["etc/sysctl.d/90-panoptikon-gw.conf"]
+    for needle in (
+        "net.ipv6.conf.all.disable_ipv6 = 1",
+        "net.ipv6.conf.all.forwarding = 0",
+        "net.ipv6.conf.all.accept_ra = 0",
+        "net.ipv6.conf.default.disable_ipv6 = 1",
+    ):
+        require(needle in sysctl_conf, f"Rendered sysctl missing {needle!r}")
+    require(
+        "meta nfproto ipv6 drop" in rendered["etc/nftables.conf"],
+        "Rendered nftables.conf missing IPv6 forward drop rule",
+    )
+    require(
+        "noipv6" in rendered["etc/ppp/peers/wan"].splitlines(),
+        "Rendered ppp peer config missing noipv6",
+    )
+
+    # 2. Verify live Gateway kernel forwarding=0 and no RA/DHCPv6 addresses on LAN clients.
+    gw_v6_fwd = lab.guest("gateway", "sysctl -n net.ipv6.conf.all.forwarding")
+    require(gw_v6_fwd == "0", f"Expected gateway net.ipv6.conf.all.forwarding=0, got {gw_v6_fwd!r}")
+
+    c1_v6 = lab.guest("client", "ip -6 -o addr show dev eth0 scope global || true")
+    c2_v6 = lab.guest("client2", "ip -6 -o addr show dev eth0 scope global || true")
+    c1_v6_def = lab.guest("client", "ip -6 route show default || true")
+    require(not c1_v6 and not c2_v6, f"Unexpected global IPv6 address on LAN clients: c1={c1_v6!r} c2={c2_v6!r}")
+    require(not c1_v6_def, f"Unexpected IPv6 default route on client: {c1_v6_def!r}")
+
+    # 3. Live wire probe: send RFC 3849 IPv6 packets from fault CT toward WAN via Gateway LAN MAC.
+    gw_wan_if, _ = guest_nic_by_slot(lab, "gateway", "net0")
+    gw_lan_if, gw_lan_mac = guest_nic_by_slot(lab, "gateway", "net1")
+    isp_wan_if, _ = guest_nic_by_slot(lab, "isp", "net1")
+
+    try:
+        lab.guest("gateway", f"ip -6 addr replace 2001:db8:1::1/64 dev {shlex.quote(gw_lan_if)} nodad")
+        lab.guest("gateway", f"ip -6 addr replace 2001:db8:2::2/64 dev {shlex.quote(gw_wan_if)} nodad")
+        lab.guest("isp", f"ip -6 addr replace 2001:db8:2::1/64 dev {shlex.quote(isp_wan_if)} nodad")
+        lab.guest(
+            "fault",
+            "ip -6 addr replace 2001:db8:1::20/64 dev eth0 nodad && "
+            f"ip -6 neigh replace 2001:db8:1::1 lladdr {shlex.quote(gw_lan_mac)} dev eth0 nud permanent && "
+            "ip -6 route replace 2001:db8:2::/64 via 2001:db8:1::1 dev eth0",
+        )
+
+        before = gateway_snmp6_counters(lab)
+        ping_rc = int(lab.guest("fault", "rc=0; ping -6 -c 3 -W 1 2001:db8:2::1 >/dev/null 2>&1 || rc=$?; echo $rc"))
+        after = gateway_snmp6_counters(lab)
+        rx_delta = after["Ip6InReceives"] - before["Ip6InReceives"]
+        fwd_delta = after["Ip6OutForwDatagrams"] - before["Ip6OutForwDatagrams"]
+
+        require(ping_rc != 0, "IPv6 ping across Gateway unexpectedly succeeded")
+        require(rx_delta >= 3, f"Gateway did not receive the 3 IPv6 probe packets (Ip6InReceives delta={rx_delta})")
+        require(fwd_delta == 0, f"Gateway unexpectedly forwarded IPv6 packets (Ip6OutForwDatagrams delta={fwd_delta})")
+    finally:
+        lab.guest(
+            "fault",
+            "ip -6 route del 2001:db8:2::/64 dev eth0 2>/dev/null || true; "
+            "ip -6 neigh del 2001:db8:1::1 dev eth0 2>/dev/null || true; "
+            "ip -6 addr del 2001:db8:1::20/64 dev eth0 2>/dev/null || true",
+        )
+        lab.guest("isp", f"ip -6 addr del 2001:db8:2::1/64 dev {shlex.quote(isp_wan_if)} 2>/dev/null || true")
+        lab.guest(
+            "gateway",
+            f"ip -6 addr del 2001:db8:1::1/64 dev {shlex.quote(gw_lan_if)} 2>/dev/null || true; "
+            f"ip -6 addr del 2001:db8:2::2/64 dev {shlex.quote(gw_wan_if)} 2>/dev/null || true",
+        )
+
+    assert_packet_path(lab)
+    return {
+        "rendered_sysctl_disable_ipv6": True,
+        "rendered_nftables_ipv6_drop": True,
+        "rendered_ppp_noipv6": True,
+        "gateway_ipv6_forwarding_sysctl": int(gw_v6_fwd),
+        "lan_clients_global_ipv6": False,
+        "lan_client_ipv6_default_route": False,
+        "ipv6_forward_probe_ping_rc": ping_rc,
+        "gateway_ip6_in_receives_delta": rx_delta,
+        "gateway_ip6_forw_datagrams_delta": fwd_delta,
+        "packet_path": "pass",
+    }
+
+
 SCENARIOS = {
     "commit_confirm_timeout": scenario_commit_confirm_timeout,
     "commit_confirm_persist": scenario_commit_confirm_persist,
@@ -822,6 +955,7 @@ SCENARIOS = {
     "wan_loss_and_flap": scenario_wan_loss_and_flap,
     "invalid_policy": scenario_invalid_policy,
     "management_lockout_attempt": scenario_management_lockout_attempt,
+    "ipv6_disabled_policy": scenario_ipv6_disabled_policy,
 }
 
 
