@@ -151,8 +151,8 @@ pub fn parse(text: &str) -> ParseOutcome {
             .split_once('%')
             .is_some_and(|(ip, _)| ip.parse::<Ipv6Addr>().is_ok())
         {
-            out.errors.push(format!(
-                "unbound custom_options line {lineno}: IPv6 zone IDs are not supported in {key}"
+            out.warnings.push(format!(
+                "unbound custom_options line {lineno}: the IPv6 zone ID in {key} must match an interface on the Gateway"
             ));
         }
         match key {
@@ -268,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ipv6_zone_ids_in_address_directives() {
+    fn warns_about_ipv6_zone_ids_in_address_directives() {
         for directive in [
             "forward-addr",
             "stub-addr",
@@ -278,12 +278,14 @@ mod tests {
             "control-interface",
         ] {
             let scoped = parse(&format!("{directive}: \"fe80::1%eth0\""));
-            assert_eq!(scoped.errors.len(), 1);
-            assert!(scoped.errors[0].contains("IPv6 zone IDs are not supported"));
-            assert!(parse(&format!("{directive}: fe80::1")).errors.is_empty());
+            assert!(scoped.errors.is_empty());
+            assert_eq!(scoped.warnings.len(), 1);
+            assert!(scoped.warnings[0].contains("IPv6 zone ID"));
+            let unscoped = parse(&format!("{directive}: fe80::1"));
+            assert!(unscoped.errors.is_empty() && unscoped.warnings.is_empty());
         }
         let txt = parse(r#"local-data: "example.test. TXT \"100%\"""#);
-        assert!(txt.errors.is_empty());
+        assert!(txt.errors.is_empty() && txt.warnings.is_empty());
     }
 
     #[test]

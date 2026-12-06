@@ -1079,6 +1079,48 @@ fn restore_with_existing_shadowing_and_leases_succeeds() {
     assert!(restored.dhcp.unwrap().reservations.contains(&kept));
 }
 
+#[test]
+fn scoped_custom_dns_allows_import_unrelated_apply_and_restore() {
+    use base64::Engine;
+
+    let custom = "forward-zone:\nname: \"scoped.example.test.\"\nforward-addr: fe80::1%igb0\n";
+    let xml = include_str!("fixtures/pfsense/config.xml");
+    let (prefix, rest) = xml.split_once("<custom_options>").unwrap();
+    let (_, suffix) = rest.split_once("</custom_options>").unwrap();
+    let xml = format!(
+        "{prefix}<custom_options>{}</custom_options>{suffix}",
+        base64::engine::general_purpose::STANDARD.encode(custom)
+    );
+    let (imported, issues) = import_pfsense(xml.as_bytes(), None, &ImportOptions::default())
+        .unwrap_or_else(|i| panic!("{}", i.report()));
+    let zone_warning = |warning: &String| warning.contains("IPv6 zone ID in forward-addr");
+    assert!(issues.warnings.iter().any(zone_warning));
+    let options = imported.dns.custom_options.as_ref().unwrap();
+    assert_eq!(options.verbatim, custom);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap_state(&root, imported);
+    let st = Store::new(&root);
+    let first = st.current_generation().unwrap();
+    let mut next = base.clone();
+    next.dhcp.as_mut().unwrap().reservations[0].description = Some("Unrelated DHCP edit".into());
+    let dry = st.dry_run(next.clone(), false).unwrap();
+    assert!(dry.valid, "{dry:?}");
+    assert!(dry.warnings.iter().any(zone_warning));
+    cli_apply(&root, next).unwrap();
+    st.confirm(&cli()).unwrap();
+
+    let (_, current) = st.current().unwrap().unwrap();
+    st.restore(first, Some(store::etag(&current)), 60, &cli())
+        .unwrap();
+    st.confirm(&cli()).unwrap();
+    let (_, restored) = st.current().unwrap().unwrap();
+    assert_eq!(restored.dns.custom_options, base.dns.custom_options);
+    assert_eq!(restored.dhcp, base.dhcp);
+}
+
 /// Re-review #3 of #961: an unreadable lease file is a dry-run warning; the
 /// apply goes through without reading it.
 #[test]
