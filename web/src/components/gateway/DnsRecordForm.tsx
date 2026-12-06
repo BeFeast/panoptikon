@@ -22,6 +22,7 @@ import { KIND_HELP, gwPaths, recordHref } from "@/lib/gateway/labels";
 import type { DesiredState, DnsZone, DomainOverride, HostAlias, HostOverride, Reservation } from "@/lib/gateway/types";
 import {
   coveringCarveOut,
+  dnsZoneIdError,
   hostFqdn,
   inSubnet,
   inZone,
@@ -139,11 +140,11 @@ export function DnsRecordForm({
   const parent = nameOk ? redirectParent(name, zones.filter((z) => norm(z.name) !== originalName || original?.kind !== "zone"), isZone) : null;
   const carve = nameOk ? coveringCarveOut(name, zones) : null;
   const shadowed = kind === "host" && parent && !(carve && carve.name.length > parent.name.length);
-  const badAddr = kind === "domain"
-    ? addresses.length
-      ? Object.entries(validateDomainOverride(name || "x.y", addresses, [], null)).filter(([k]) => k === "servers").map(([, m]) => m)
-      : []
-    : addresses.filter((a) => (kind === "host" ? !isIPv4(a) && !isIPv6(a) : !isIPv4(a)));
+  const zoneIdError = dnsZoneIdError(addresses);
+  const invalidAddresses = addresses.filter((a) => !isIPv4(a) && !(kind === "host" && isIPv6(a)));
+  const addressError = zoneIdError ?? (kind === "domain"
+    ? validateDomainOverride(name, addresses, [], null).servers
+    : invalidAddresses.length ? `Invalid: ${invalidAddresses.join(", ")}` : undefined);
   const needAddr = kind !== "carve_out";
   const outsideLan = lan && kind !== "domain" ? addresses.filter((a) => isIPv4(a) && !inSubnet(a, lan.address, lan.prefix)) : [];
   const known = addresses.map((a) => reservations.find((r) => r.ip === a)).filter(Boolean) as Reservation[];
@@ -183,16 +184,14 @@ export function DnsRecordForm({
   checks.push({
     key: "address",
     title: kind === "domain" ? "DNS servers" : "Address",
-    state: badAddr.length ? "bad" : needAddr && !addresses.length ? "bad" : outsideLan.length ? "warn" : addresses.length ? "ok" : "idle",
-    detail: badAddr.length
-      ? `Invalid: ${badAddr.join(", ")}`
-      : needAddr && !addresses.length
+    state: addressError || (needAddr && !addresses.length) ? "bad" : outsideLan.length ? "warn" : addresses.length ? "ok" : "idle",
+    detail: addressError ?? (needAddr && !addresses.length
         ? `At least one ${kind === "domain" ? "server" : "address"} is required.`
         : outsideLan.length
           ? `${outsideLan.join(", ")} is outside the LAN ${lan!.address}/${lan!.prefix}.`
           : addresses.length
             ? lan && kind !== "domain" ? `${addresses.join(", ")} in ${lan.address}/${lan.prefix}` : addresses.join(", ")
-            : "Empty: the public record answers.",
+            : "Empty: the public record answers."),
   });
   if (known.length) {
     checks.push({ key: "target", title: "Target known", state: "ok", detail: known.map((r) => `${r.ip} = ${r.hostname || r.mac} (DHCP reservation)`).join("; ") });
@@ -283,6 +282,7 @@ export function DnsRecordForm({
       <Field
         id="dns-address"
         label={kind === "domain" ? "DNS servers" : kind === "carve_out" ? "Address (optional)" : "Address"}
+        error={zoneIdError}
         help={
           kind === "domain"
             ? "Comma separated, ip or ip:port."

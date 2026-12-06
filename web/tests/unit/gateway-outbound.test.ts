@@ -52,3 +52,26 @@ describe("outbound delete by position", () => {
     expect(() => outboundEdit("delete", A)).toThrow(/position/);
   });
 });
+
+describe("outbound replace by position", () => {
+  it("rejects changing the match to another row's match", () => {
+    const state = stateWith([A, B]);
+    expect(() => outboundEdit("replace", B, { ...A, description: "different" }, 1).mutate(state)).toThrow(/already exists/);
+    expect(state.nat.outbound_mappings).toEqual([A, B]);
+  });
+
+  it("can edit an existing repeat without changing its match", () => {
+    const copy = { ...A };
+    const updated = { ...copy, description: "updated" };
+    const state = stateWith([A, B, copy]);
+    outboundEdit("replace", copy, updated, 2).mutate(state);
+    expect(state.nat.outbound_mappings).toEqual([A, B, updated]);
+  });
+
+  it("can change the match to an unused one", () => {
+    const updated = { ...A, source_port: 500 };
+    const state = stateWith([A, B]);
+    outboundEdit("replace", A, updated, 0).mutate(state);
+    expect(state.nat.outbound_mappings).toEqual([updated, B]);
+  });
+});

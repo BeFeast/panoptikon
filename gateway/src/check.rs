@@ -760,39 +760,49 @@ pub fn outbound_shadowers(list: &[OutboundMapping], idx: usize) -> Option<Vec<us
         if proto_set(b.protocol) & bit == 0 {
             continue;
         }
-        let mut seen: Vec<(u32, u8)> = Vec::new();
-        for (i, a) in list[..idx].iter().enumerate() {
-            // A port-specific rule covers only that port.
-            let port = a.source_port.is_none() || a.source_port == b.source_port;
-            let Some(n) = net_of(&a.source) else {
-                continue;
-            };
-            if proto_set(a.protocol) & bit == 0 || !port {
-                continue;
-            }
-            let part = if net_contains(n, target) {
-                target
-            } else if net_contains(target, n) {
-                n
-            } else {
-                continue;
-            };
-            // First match for this part unless earlier rules took all of it.
-            if !nets_cover(&seen, part) {
-                first.insert(i);
-            }
-            seen.push(n);
+        let earlier: Vec<_> = list[..idx]
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| proto_set(a.protocol) & bit != 0)
+            .filter_map(|(i, a)| {
+                let n = net_of(&a.source)?;
+                let part = if net_contains(n, target) {
+                    target
+                } else if net_contains(target, n) {
+                    n
+                } else {
+                    return None;
+                };
+                Some((i, a.source_port, part))
+            })
+            .collect();
+        // For an any-port mapping, check the unlisted ports together (None),
+        // then check each explicitly matched port for its own first matches.
+        let mut ports = BTreeSet::from([b.source_port]);
+        if b.source_port.is_none() {
+            ports.extend(earlier.iter().map(|&(_, port, _)| port));
         }
-        if !nets_cover(&seen, target) {
-            return None;
+        for port in ports {
+            let mut seen = Vec::new();
+            for &(i, rule_port, part) in &earlier {
+                if rule_port.is_some() && rule_port != port {
+                    continue;
+                }
+                if !nets_cover(&seen, part) {
+                    first.insert(i);
+                }
+                seen.push(part);
+            }
+            if !nets_cover(&seen, target) {
+                return None;
+            }
         }
     }
     Some(first.into_iter().collect())
 }
 
-/// Static-port mappings that keep no static port: earlier mappings match all
-/// of their traffic first and at least one of those first matches has no
-/// static port. Returns (index, the non-static first matches).
+/// Unreachable static-port mappings with at least one non-static first match.
+/// Returns (index, the non-static first matches).
 pub fn shadowed_static(list: &[OutboundMapping]) -> Vec<(usize, Vec<usize>)> {
     (0..list.len())
         .filter(|&i| list[i].static_port)
@@ -837,7 +847,7 @@ pub fn outbound_shadowing(current: Option<&DesiredState>, next: &DesiredState) -
         .into_iter()
         .map(|(i, by)| {
             format!(
-                "outbound mapping {}: earlier mappings without static port ({}) match its traffic first, so it keeps no static port",
+                "outbound mapping {}: earlier mappings without static port ({}) match some or all of its traffic first",
                 outbound_label(&list[i]),
                 by.iter()
                     .map(|&k| outbound_label(&list[k]))
@@ -972,6 +982,44 @@ mod tests {
 
     fn golden() -> DesiredState {
         serde_json::from_str(include_str!("../tests/golden/desired-state.json")).unwrap()
+    }
+
+    #[test]
+    fn structured_dns_addresses_reject_ipv6_zone_ids() {
+        use serde_json::json;
+
+        let scoped = json!("fe80::1%eth0");
+        let base = serde_json::to_value(golden()).unwrap();
+        for (field, value) in [
+            (
+                "host_overrides",
+                json!([{"host": "test", "domain": "example.test", "ips": [scoped]}]),
+            ),
+            (
+                "zones",
+                json!([{"kind": "redirect", "name": "example.test", "ips": [scoped]}]),
+            ),
+            (
+                "domain_overrides",
+                json!([{"domain": "example.test", "servers": [{"ip": scoped}]}]),
+            ),
+            ("upstream_servers", json!([scoped])),
+        ] {
+            let mut state = base.clone();
+            state["dns"][field] = value;
+            let text = state.to_string();
+            let ip = if field == "host_overrides" {
+                "fe80::1"
+            } else {
+                "192.0.2.1"
+            };
+            let unscoped = text.replace("fe80::1%eth0", ip);
+            assert!(serde_json::from_str::<DesiredState>(&unscoped).is_ok());
+            assert!(
+                serde_json::from_str::<DesiredState>(&text).is_err(),
+                "{field}"
+            );
+        }
     }
 
     fn mapping(

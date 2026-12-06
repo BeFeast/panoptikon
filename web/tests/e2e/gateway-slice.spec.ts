@@ -396,7 +396,22 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
   await page.evaluate((k) => localStorage.removeItem(k), WINDOW_KEY);
 
-  await deleteEntry(page, /\/gateway\/dhcp\/\?tab=reservations/);
+  await page.getByRole("tab", { name: "Edit" }).click();
+  await page.locator("#res-description").fill("Unapplied reservation draft");
+  await page.getByRole("button", { name: "Delete…" }).click();
+  await page.getByTestId("gateway-apply-submit").click();
+  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  await expect(async () => {
+    const fetched = page.waitForResponse((r) => r.url().endsWith("/api/v1/gateway/dhcp/reservations"), { timeout: 3_000 });
+    await refocus(page);
+    const rows = (await (await fetched).json()) as { mac: string }[];
+    expect(rows.some((r) => r.mac === "02:00:00:00:00:55")).toBe(false);
+  }).toPass({ timeout: 30_000 });
+  await expect(page.locator("#res-description")).toHaveValue("Unapplied reservation draft");
+  await expect(page.getByTestId("entry-missing")).toHaveCount(0);
+  await shoot(page, info, "dhcp-pending-delete-keeps-draft");
+  await confirm(page);
+  await expect(page).toHaveURL(/\/gateway\/dhcp\/\?tab=reservations/);
   await page.reload();
   await expect(page.getByTestId("reservation-row-aa:bb:cc:00:00:01")).toBeVisible();
   await expect(page.getByTestId("reservation-row-02:00:00:00:00:55")).toHaveCount(0);
@@ -490,6 +505,29 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
   await confirm(page);
   await page.reload();
   await expect(mapping).toHaveCount(0);
+});
+
+test("Gateway DNS forms explain why IPv6 addresses with zone IDs are rejected", async ({ page }, info) => {
+  await page.goto("/gateway/dns/new/");
+  await page.locator("#dns-name").fill("scoped.example.test");
+  await page.locator("#dns-address").fill("fe80::1%eth0");
+  for (const kind of ["Host override", "Redirect zone", "Carve-out", "Single name", "Domain override"]) {
+    await page.getByRole("radio", { name: kind, exact: true }).click();
+    await expect(page.getByTestId("dns-address-error")).toContainText("IPv6 zone IDs are not supported");
+    await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+  }
+  await shoot(page, info, "dns-record-zone-id");
+  await page.getByRole("radio", { name: "Host override", exact: true }).click();
+  await page.locator("#dns-address").fill("fe80::1");
+  await expect(page.getByTestId("dns-address-error")).toHaveCount(0);
+  await page.getByRole("button", { name: "Check", exact: true }).last().click();
+  await expect(page.getByTestId("check-address")).toHaveAttribute("data-state", "ok");
+
+  await page.goto("/gateway/dns/?tab=resolver");
+  await page.locator("#upstream-servers").fill("1.1.1.1, fe80::1%eth0");
+  await expect(page.getByTestId("upstream-servers-error")).toContainText("IPv6 zone IDs are not supported");
+  await expect(page.getByTestId("apply-gateway-change")).toBeDisabled();
+  await shoot(page, info, "dns-upstream-zone-id");
 });
 
 test("Gateway resolver settings: a concurrent change is never reverted; Apply, Confirm, reload", async ({ page }, info) => {

@@ -167,7 +167,7 @@ export function OutboundForm() {
   // static port. A warning, as on the Gateway (Apply asks to acknowledge it).
   const after = outbound ? [...outbound.mappings, value] : [];
   const shadow = !dup && sourceOk && outbound ? outboundShadowWarnings(outbound.mappings, after).find(([i]) => i === after.length - 1) : undefined;
-  const shadowText = shadow ? `Earlier mappings without static port (${shadow[1].map((k) => outboundId(after[k])).join(", ")}) match this traffic first, so it keeps no static port.` : null;
+  const shadowText = shadow ? `Earlier mappings without static port (${shadow[1].map((k) => outboundId(after[k])).join(", ")}) match some or all of this traffic first.` : null;
   const checks: LocalCheck[] = [
     { key: "source", title: "Source", state: !d.source ? "idle" : sourceOk ? "ok" : "bad", detail: sourceOk ? `${source} inside the LAN` : "An address or CIDR inside the LAN." },
     { key: "port", title: "Source port", state: portOk ? "ok" : "bad", detail: portOk ? (port ? `${port} keeps its port on the way out` : "every port of this source keeps its number") : "Port 1–65535." },
