@@ -106,6 +106,15 @@ jobs:
     # Tighten once the first cold run has been measured.
     timeout-minutes: 90
     steps:
+      - name: Report runner memory
+        run: |
+          free -m
+          for metric in memory.max memory.current; do
+            if [[ -r "/sys/fs/cgroup/$metric" ]]; then
+              printf 'cgroup %s (bytes): %s\n' "$metric" "$(cat "/sys/fs/cgroup/$metric")"
+            fi
+          done
+
       - name: Check out repository
         uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -317,7 +326,8 @@ jobs:
       # Canonical test split: the Caddy suite mutates shared Caddy state and
       # must run separately and sequentially.
       - name: Test (unit + other integration)
-        run: cargo test --lib --bins --test integration
+        # Limit concurrent rustc processes while compiling the server lib test (#993).
+        run: cargo test --jobs 2 --lib --bins --test integration
 
       - name: Test (Caddy integration, sequential — shared Caddy state)
         run: cargo test --test caddy_integration -- --test-threads=1
