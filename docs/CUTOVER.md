@@ -38,7 +38,7 @@ following stay **planned** or **blocked** and are not shipped:
 | # | Stage | Status |
 |---|---|---|
 | 1 | Shadow import: pfSense → desired state → rendered configs | **Current** |
-| 2 | Lab behind the production router | Ad-hoc lab used for v0 (**current**); deterministic lab [#885](https://git.oklabs.uk/BeFeast/panoptikon/issues/885) **planned** |
+| 2 | Lab behind the production router | Ad-hoc lab used for v0 and [deterministic Proxmox baseline](GATEWAY-LAB.md) (**current**) |
 | 3 | Shadow DNS on the real LAN | **Planned**, not carried out before the swap |
 | 4 | Service peel-off, router last | Not followed as written: DNS and DHCP moved together with routing. Reverse-proxy peel-off **planned** (tooling: plan and dry-run only) |
 | 5 | Routing cutover = VM swap | **Current** since 2026-12-04; one open item [#956](https://git.oklabs.uk/BeFeast/panoptikon/issues/956); commit-confirm **blocked** |
@@ -73,12 +73,14 @@ VM and client VMs, double-NATed behind the production router.
 
 - **Current:** Gateway v0 was exercised and tuned on a lab VM before the swap
   (for example the virtio `queues=2` measurement referenced in #956).
-- **Planned:** the deterministic, repeatable lab of
-  [#885](https://git.oklabs.uk/BeFeast/panoptikon/issues/885) (create, verify,
-  reset, teardown, failure injection) and verifying `panoptikon-gw apply` in it.
-- **Blocked:** the forwarding, failure and recovery gates of
-  `GATEWAY-ARCHITECTURE.md` depend on that lab. Until it exists and those gates
-  pass, routerd, native forwarding and commit-confirm are not claimed.
+- **Current:** the [deterministic Proxmox baseline](GATEWAY-LAB.md) adds a
+  dedicated management bridge, a synthetic WAN with no production uplink,
+  reproducible lifecycle commands, and IPv4 packet-path smoke checks.
+- **Planned:** the full failure matrix, including recovery under
+  `panoptikon-gw apply`.
+- **Blocked:** routerd, native forwarding and commit-confirm claims require
+  the forwarding, failure and recovery gates in
+  [the Gateway architecture](GATEWAY-ARCHITECTURE.md#blocking-safety-invariants).
 
 ## 3. Shadow DNS on the real LAN
 

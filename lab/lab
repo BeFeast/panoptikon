@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -f $here/.env ]]; then
+    # shellcheck source=/dev/null
+    source "$here/.env"
+fi
+
+usage() {
+    echo "Usage: lab/lab create|verify|teardown | snapshot|restore|reset NAME"
+    echo "Set PROXMOX_HOST, LAB_ISP, LAB_GATEWAY, LAB_CLIENT, LAB_CLIENT2, LAB_SERVER, LAB_FAULT."
+}
+
+case ${1:-} in
+    -h|--help) usage; exit 0 ;;
+    create|verify|teardown) [[ $# == 1 ]] || { usage >&2; exit 2; } ;;
+    snapshot|restore|reset)
+        [[ $# == 2 && $2 =~ ^[a-z][a-z0-9_]{0,21}$ ]] || { usage >&2; exit 2; }
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+: "${PROXMOX_HOST:?Set the SSH host or alias in the environment or lab/.env}"
+[[ $PROXMOX_HOST =~ ^[a-zA-Z0-9_@.:-]+$ && $PROXMOX_HOST != -* ]] || exit 2
+ids=("${LAB_ISP:?}" "${LAB_GATEWAY:?}" "${LAB_CLIENT:?}" "${LAB_CLIENT2:?}" "${LAB_SERVER:?}" "${LAB_FAULT:?}")
+for id in "${ids[@]}"; do
+    [[ $id =~ ^91[0-9][0-9]$ ]] || { echo "VMID outside 9100–9199" >&2; exit 2; }
+done
+
+bundle=$(mktemp -d)
+trap 'rm -rf -- "$bundle"' EXIT
+cp "$here/host.py" "$here/guest.sh" "$bundle/"
+if [[ $1 == create && -n ${LAB_GATEWAY_BINARY:-} ]]; then
+    install -m 0755 -- "$LAB_GATEWAY_BINARY" "$bundle/panoptikon-gw"
+fi
+
+# The remote Bash expands these variables.
+# shellcheck disable=SC2016
+remote='set -eu
+umask 077
+work=$(mktemp -d)
+trap '\''rm -rf -- "$work"'\'' EXIT
+tar -xf - -C "$work"
+python3 "$work/host.py" "$@"'
+printf -v command '%q ' bash -c "$remote" bash "${ids[@]}" \
+    "${LAB_CT_TEMPLATE:-}" "${LAB_CT_STORAGE:-}" "$@"
+tar -cf - -C "$bundle" . | ssh -T -o BatchMode=yes "$PROXMOX_HOST" "$command"

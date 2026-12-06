@@ -1,0 +1,675 @@
+"""Proxmox-side lifecycle and packet checks for the isolated Gateway lab."""
+
+import datetime
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+WORK = Path(__file__).resolve().parent
+INTERFACES = Path("/etc/network/interfaces")
+WAN, LAN, MGMT = "vmbr20", "vmbr21", "vmbr22"
+TAG = "panoptikon-lab"
+MANAGED_CT = "Created by Panoptikon Gateway lab"
+SNAP_DESC = "Panoptikon Gateway lab checkpoint"
+STANZA = b"""
+# BEGIN panoptikon-lab
+auto vmbr22
+iface vmbr22 inet manual
+    bridge-ports none
+    bridge-stp off
+    bridge-fd 0
+# END panoptikon-lab
+"""
+GUEST_DIR = "/usr/local/lib/panoptikon-lab"
+SERVICES = {
+    "isp": ("nftables.service",),
+    "gateway": (
+        "ppp@wan.service", "networking.service",
+        "panoptikon-gw-boot.service", "panoptikon-gw-api.service",
+        "panoptikon-gw-priv.socket", "panoptikon-gw-ddns.timer",
+        "panoptikon-gw-ddns-force.timer", "panoptikon-gw-wan-monitor.timer",
+        "nftables.service", "dnsmasq.service", "unbound.service", "chrony.service",
+    ),
+}
+
+
+class LabError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise LabError(message)
+
+
+def run(*args, data=None, timeout=180, diagnostics=False, umask=-1):
+    result = subprocess.run(
+        args, input=data, capture_output=True, timeout=timeout, umask=umask,
+        stdin=subprocess.DEVNULL if data is None else None,
+    )
+    if result.returncode and diagnostics:
+        print(result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace"), file=sys.stderr)
+    require(result.returncode == 0, f"{args[0]} {args[1]} failed (exit {result.returncode})")
+    return result.stdout.decode()
+
+
+def config(kind, vmid, *options):
+    output = run(kind, "config", vmid, *options)
+    return dict(line.split(": ", 1) for line in output.splitlines() if ": " in line)
+
+
+def bridge_for(value):
+    return next((part[7:] for part in value.split(",") if part.startswith("bridge=")), None)
+
+
+def check_nics(cfg, expected, role):
+    actual = {k: bridge_for(v) for k, v in cfg.items() if re.fullmatch(r"net\d+", k)}
+    require(actual == expected, f"Unexpected NIC assignment for {role}")
+    bypass = r"(args|hookscript|hostpci\d+|usb\d+|dev\d+|mp\d+|lxc\..*)"
+    require(not any(re.fullmatch(bypass, key) for key in cfg), f"Unsafe device or hook on {role}")
+
+
+def isolated_bridge(bridge):
+    result = run("ifquery", bridge)
+    settings = dict(line.split(maxsplit=1) for line in result.splitlines() if line[:1].isspace())
+    require(settings == {"bridge-ports": "none", "bridge-stp": "off", "bridge-fd": "0"}
+            and f"iface {bridge} inet manual" in result.splitlines(), f"{bridge} must be unnumbered and portless")
+    links = json.loads(run("ip", "-j", "-d", "address", "show", "dev", bridge))
+    require(links[0]["linkinfo"]["info_kind"] == "bridge" and "master" not in links[0]
+            and not any(addr["scope"] == "global" for addr in links[0]["addr_info"]),
+            f"Unexpected live bridge state on {bridge}")
+
+
+def other_bridges():
+    output = {}
+    for link in json.loads(run("ip", "-j", "-d", "address", "show", "type", "bridge")):
+        name = link["ifname"]
+        if name == MGMT:
+            continue
+        addresses = sorted(
+            (addr["family"], addr["local"], addr["prefixlen"])
+            for addr in link["addr_info"]
+        )
+        members = sorted(path.name for path in Path(f"/sys/class/net/{name}/brif").iterdir())
+        output[name] = (link["address"], link["mtu"], sorted(link["flags"]), addresses, members)
+    return output
+
+
+def edit_bridge(create):
+    old = INTERFACES.read_bytes()
+    if create and STANZA in old:
+        isolated_bridge(MGMT)
+        return
+    if not create and STANZA not in old:
+        return
+    if create:
+        names = run("ifquery", "--list").split()
+        require(MGMT not in names and not Path(f"/sys/class/net/{MGMT}").exists(),
+                f"{MGMT} already exists outside the lab")
+    else:
+        require(not list(Path(f"/sys/class/net/{MGMT}/brif").iterdir()), f"{MGMT} still has peers")
+
+    run("ifquery", "--check", "-a")
+    before = other_bridges()
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    backup = Path(f"/root/interfaces.bak.{timestamp}")
+    with backup.open("xb") as file:
+        file.write(old)
+    print(f"Network configuration backup: {backup}", file=sys.stderr, flush=True)
+    data = old + STANZA if create else old.replace(STANZA, b"", 1)
+    reloaded = False
+    try:
+        INTERFACES.write_bytes(data)
+        # The newly defined bridge cannot pass a live-state check until it exists.
+        run("ifquery", "--check", "-a", "-X", MGMT)
+        if create:
+            run("ifup", "--no-act", MGMT)
+        reloaded = True
+        run("ifreload", "-a")
+        run("ifquery", "--check", "-a")
+        if create:
+            isolated_bridge(MGMT)
+        else:
+            require(not Path(f"/sys/class/net/{MGMT}").exists(), f"{MGMT} remains up")
+        require(other_bridges() == before, "A bridge outside the change differed after reload")
+    except (LabError, OSError, subprocess.SubprocessError):
+        INTERFACES.write_bytes(backup.read_bytes())
+        if reloaded:
+            run("ifreload", "-a")
+            require(other_bridges() == before, "Bridge state still differs after restoring backup")
+        raise
+
+
+class Lab:
+    def __init__(self, ids, template, storage):
+        self.ids = dict(zip(("isp", "gateway", "client", "client2", "server", "fault"), ids))
+        require(len(set(ids)) == 6 and all(re.fullmatch(r"91\d\d", val) for val in ids),
+                "Use six unique VMIDs in 9100–9199")
+        self.template, self.storage = template, storage
+
+    @staticmethod
+    def kind(role):
+        return "qm" if role in ("isp", "gateway") else "pct"
+
+    def exists(self, role):
+        return Path(f"/etc/pve/lxc/{self.ids[role]}.conf").is_file()
+
+    def cfg(self, role, *options):
+        return config(self.kind(role), self.ids[role], *options)
+
+    def nic_layout(self, role, mgmt=True):
+        if role == "isp":
+            return {"net1": WAN}
+        if role == "gateway":
+            layout = {"net0": WAN, "net1": LAN}
+            if mgmt:
+                layout["net2"] = MGMT
+            return layout
+        return {"net0": LAN}
+
+    def ct_owned(self, role, cfg):
+        require(TAG in cfg.get("tags", "").split(";") and cfg.get("description", "").removesuffix("%0A") == MANAGED_CT,
+                f"Refusing to adopt {role}: container does not carry the lab ownership markers")
+        check_nics(cfg, self.nic_layout(role), role)
+
+    def fabric(self, *, adopting=False, complete=True):
+        for bridge in (WAN, LAN):
+            isolated_bridge(bridge)
+        if complete:
+            isolated_bridge(MGMT)
+        else:
+            if MGMT in run("ifquery", "--list").split():
+                require(STANZA in INTERFACES.read_bytes(), f"{MGMT} belongs to another configuration")
+                isolated_bridge(MGMT)
+        allowed_members = {WAN: set(), LAN: set(), MGMT: set()}
+        expected_taps = {}
+        for role, vmid in self.ids.items():
+            if role in ("server", "fault") and not self.exists(role) and not complete:
+                require(not Path(f"/etc/pve/qemu-server/{vmid}.conf").exists(), f"VMID for {role} is occupied")
+                continue
+            options = ("--current",) if self.kind(role) == "qm" else ()
+            cfg = self.cfg(role, *options)
+            expected = self.nic_layout(role, complete or "net2" in cfg)
+            if role == "isp" and adopting and bridge_for(cfg.get("net0", "")) == "vmbr0":
+                expected["net0"] = "vmbr0"
+            check_nics(cfg, expected, role)
+            check_nics(self.cfg(role), expected, role)
+            if role in ("server", "fault"):
+                self.ct_owned(role, cfg)
+            prefix = "tap" if self.kind(role) == "qm" else "veth"
+            for nic, bridge in expected.items():
+                tap = f"{prefix}{vmid}i{nic[3:]}"
+                expected_taps[tap] = bridge
+                if bridge in allowed_members:
+                    allowed_members[bridge].add(tap)
+        scope = "|".join(self.ids.values())
+        for link in json.loads(run("ip", "-j", "link", "show")):
+            name = link["ifname"]
+            if re.fullmatch(rf"(tap|veth)(?:{scope})i\d+", name):
+                require(name in expected_taps and link.get("master") == expected_taps[name],
+                        "A lab guest has an unexpected live uplink")
+        for bridge, peers in allowed_members.items():
+            members_dir = Path(f"/sys/class/net/{bridge}/brif")
+            if not members_dir.exists() and not complete:
+                continue
+            actual = {link.name for link in members_dir.iterdir()}
+            require(actual <= peers and (not complete or actual == peers),
+                    f"Unexpected live bridge membership on {bridge}")
+
+    def guest(self, role, script, *, timeout=45):
+        vmid = self.ids[role]
+        if self.kind(role) == "qm":
+            result = json.loads(run("qm", "guest", "exec", vmid, "--timeout", str(timeout),
+                                    "--", "bash", "-ec", script, timeout=timeout + 15))
+            require(result.get("exited") == 1 and not result.get("out-truncated"),
+                    f"{role} guest agent did not finish")
+            code, output = result.get("exitcode", 255), result.get("out-data", "")
+            if code and result.get("err-data"):
+                print(result["err-data"].rstrip(), file=sys.stderr)
+        else:
+            output = run("pct", "exec", vmid, "--", "bash", "-ec", script,
+                         timeout=timeout)
+            code = 0
+        require(code == 0, f"{role} guest command failed (exit {code}): {script.splitlines()[0][:100]}")
+        return output.strip()
+
+    def write(self, role, target, content, mode="0644", *, append=False):
+        redirect = ">>" if append else ">"
+        path = shlex.quote(target)
+        command = f"umask 077; cat {redirect} {path}; chmod {mode} {path}"
+        kind, vmid = self.kind(role), self.ids[role]
+        if kind == "pct":
+            run("pct", "exec", vmid, "--", "bash", "-ec", command, data=content)
+            return
+        output = json.loads(run("qm", "guest", "exec", vmid, "--pass-stdin", "1", "--",
+                                "bash", "-ec", command, data=content))
+        require(output.get("exitcode") == 0, f"Could not write fixture file on {role}")
+
+    def unit(self, role, name, body):
+        self.write(role, f"/etc/systemd/system/panoptikon-lab-{name}", body.encode())
+
+    def start(self, role):
+        kind, vmid = self.kind(role), self.ids[role]
+        if run(kind, "status", vmid).strip() != "status: running":
+            run(kind, "start", vmid)
+        if kind == "qm":
+            for attempt in range(30):
+                try:
+                    self.guest(role, "true", timeout=2)
+                    break
+                except LabError:
+                    if attempt == 29:
+                        raise
+                    time.sleep(2)
+
+    def make_container(self, role):
+        if self.exists(role):
+            self.ct_owned(role, self.cfg(role))
+            return
+        ip = "192.0.2.10/24,gw=192.0.2.1" if role == "server" else "192.0.2.20/24"
+        run("pct", "create", self.ids[role], self.template, "--storage", self.storage,
+            "--rootfs", f"{self.storage}:2", "--hostname", f"panoptikon-lab-{role}",
+            "--unprivileged", "1", "--cores", "1", "--memory", "128", "--swap", "0",
+            "--net0", f"name=eth0,bridge={LAN},ip={ip},type=veth",
+            "--nameserver", "192.0.2.1", "--searchdomain", "lab.test",
+            "--tags", TAG, "--description", MANAGED_CT, timeout=300, diagnostics=True, umask=0o022)
+
+    def http_service(self, role, listen):
+        self.unit(role, "http.socket", f"""[Unit]
+Description=Panoptikon lab HTTP probe listener
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+{"Requires=panoptikon-lab-network.service" if role == "isp" else ""}
+After=network-online.target {"panoptikon-lab-network.service" if role == "isp" else ""}
+Wants=network-online.target
+[Socket]
+ListenStream={listen}
+Accept=yes
+[Install]
+WantedBy=multi-user.target
+""")
+        self.unit(role, "http@.service", f"""[Service]
+ExecStart={GUEST_DIR}/guest.sh http {role}
+StandardInput=socket
+StandardOutput=socket
+DynamicUser=yes
+NoNewPrivileges=yes
+""")
+        self.guest(role, "systemctl daemon-reload; systemctl enable panoptikon-lab-http.socket; "
+                         "systemctl restart panoptikon-lab-http.socket")
+
+    def network_service(self, role):
+        cfg = self.cfg(role, "--current")
+        macs = [cfg[key].split(",", 1)[0].split("=", 1)[1] for key in self.nic_layout(role)]
+        require(all(re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac) for mac in macs),
+                "VM NIC without a MAC address")
+        services = " ".join(SERVICES[role])
+        if role == "isp":
+            # Select the optional PPPoE emulator service from the original lab.
+            services += """ $(systemctl list-unit-files '*pppoe*.service' --no-legend | awk '{print $1}')"""
+        self.guest(role, f"""systemctl mask --now systemd-networkd.service systemd-networkd.socket
+        for unit in {services}; do
+            if [[ $(systemctl show -p LoadState --value "$unit") == loaded ]]; then
+                systemctl disable --now "$unit"
+            fi
+        done""")
+        self.unit(role, "network.service", f"""[Unit]
+Description=Panoptikon lab {role} network
+After=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={GUEST_DIR}/guest.sh {role} {" ".join(macs)}
+[Install]
+WantedBy=multi-user.target
+""")
+        self.guest(role, "systemctl daemon-reload; systemctl enable panoptikon-lab-network.service; "
+                         "systemctl restart panoptikon-lab-network.service")
+
+    def gateway_services(self):
+        leases = []
+        for role, address in (("client", "192.0.2.100"), ("client2", "192.0.2.101")):
+            nic = self.cfg(role)["net0"]
+            match = re.search(r"(?:^|,)hwaddr=((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})(?:,|$)", nic)
+            require(match, f"Missing DHCP client MAC for {role}")
+            leases.append(f"dhcp-host={match[1]},{address}")
+        config_text = """no-resolv
+no-hosts
+bind-interfaces
+listen-address=192.0.2.1
+dhcp-authoritative
+dhcp-range=192.0.2.100,192.0.2.119,255.255.255.0,1h
+dhcp-option=option:router,192.0.2.1
+dhcp-option=option:dns-server,192.0.2.1
+dhcp-leasefile=/var/lib/misc/panoptikon-lab.leases
+local=/lab.test/
+host-record=server.lab.test,192.0.2.10
+""" + "\n".join(leases) + "\n"
+        self.write("gateway", f"{GUEST_DIR}/dnsmasq.conf", config_text.encode())
+        self.unit("gateway", "dnsmasq.service", f"""[Unit]
+Requires=panoptikon-lab-network.service
+After=panoptikon-lab-network.service
+[Service]
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file={GUEST_DIR}/dnsmasq.conf
+[Install]
+WantedBy=multi-user.target
+""")
+        self.guest("gateway", f"install -d -m 0700 {GUEST_DIR}/tls; {GUEST_DIR}/guest.sh pki")
+        if (WORK / "panoptikon-gw").exists():
+            self.install_binary()
+        self.guest("gateway", f"{GUEST_DIR}/panoptikon-gw serve --help >/dev/null")
+        # Scratch mode listens only on loopback. The proxy serves the real TLS
+        # connection on the dedicated management NIC without terminating TLS.
+        self.unit("gateway", "api.service", f"""[Unit]
+Requires=panoptikon-lab-network.service
+After=panoptikon-lab-network.service
+[Service]
+ExecStart={GUEST_DIR}/panoptikon-gw serve --root /run/panoptikon-lab-api --listen 127.0.0.1:18443 --tls-dir %d --allow-cn panoptikon-lab-client
+DynamicUser=yes
+RuntimeDirectory=panoptikon-lab-api
+LoadCredential=ca.crt:{GUEST_DIR}/tls/ca.crt
+LoadCredential=server.crt:{GUEST_DIR}/tls/server.crt
+LoadCredential=server.key:{GUEST_DIR}/tls/server.key
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
+""")
+        self.unit("gateway", "api-proxy.socket", """[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Requires=panoptikon-lab-network.service
+After=panoptikon-lab-network.service
+[Socket]
+ListenStream=203.0.113.1:8443
+[Install]
+WantedBy=multi-user.target
+""")
+        self.unit("gateway", "api-proxy.service", """[Unit]
+Requires=panoptikon-lab-api.service
+After=panoptikon-lab-api.service
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:18443
+DynamicUser=yes
+NoNewPrivileges=yes
+""")
+        self.guest("gateway", "systemctl daemon-reload; systemctl enable panoptikon-lab-dnsmasq.service "
+                   "panoptikon-lab-api.service panoptikon-lab-api-proxy.socket; systemctl restart "
+                   "panoptikon-lab-dnsmasq.service panoptikon-lab-api.service panoptikon-lab-api-proxy.socket")
+
+    def install_binary(self):
+        binary = WORK / "panoptikon-gw"
+        with binary.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        if self.guest("gateway", f"sha256sum {GUEST_DIR}/panoptikon-gw 2>/dev/null || true").startswith(digest):
+            return
+        archive = WORK / "gateway.gz"
+        with binary.open("rb") as source, gzip.open(archive, "wb", compresslevel=1) as compressed:
+            shutil.copyfileobj(source, compressed)
+
+        # Guest-agent stdin is bounded. Transfer chunks and check the finished
+        # binary before replacing the currently installed one.
+        incoming = f"{GUEST_DIR}/gateway.gz"
+        new = f"{GUEST_DIR}/panoptikon-gw.new"
+        self.guest("gateway", f"umask 077; : > {incoming}")
+        with archive.open("rb") as file:
+            while chunk := file.read(512 * 1024):
+                self.write("gateway", incoming, chunk, "0600", append=True)
+        self.guest("gateway", f"gzip -dc {incoming} > {new}; "
+                   f"echo '{digest}  {new}' | sha256sum --check --status; chmod 0755 {new}; "
+                   f"{new} serve --help >/dev/null; mv {new} {GUEST_DIR}/panoptikon-gw; "
+                   f"rm {incoming}")
+
+    def snapshot_exists(self, role, name):
+        return bool(re.search(rf"(^|\s){re.escape(name)}\s",
+                              run("qm", "listsnapshot", self.ids[role]), re.MULTILINE))
+
+    def checkpoint(self, name, *, adoption=False):
+        description = f"{SNAP_DESC} before adoption" if adoption else SNAP_DESC
+        for role in ("isp", "gateway"):
+            if self.snapshot_exists(role, name):
+                cfg = self.cfg(role, "--snapshot", name)
+                require(cfg.get("description", "").removesuffix("%0A") == description, f"Checkpoint name collision on {role}")
+                if not adoption:
+                    check_nics(cfg, self.nic_layout(role), role)
+        for role in ("isp", "gateway"):
+            if not self.snapshot_exists(role, name):
+                run("qm", "snapshot", self.ids[role], name, "--description", description, "--vmstate", "0", timeout=300)
+
+    def create(self):
+        self.fabric(adopting=True, complete=False)
+        if any(not self.exists(role) for role in ("server", "fault")):
+            require(re.fullmatch(r"[\w.-]+:vztmpl/debian-[\w.-]+\.tar\.(zst|gz|xz)", self.template)
+                    and re.fullmatch(r"[\w.-]+", self.storage),
+                    "Set LAB_CT_TEMPLATE to a cached Debian CT template and LAB_CT_STORAGE to snapshot-capable storage")
+        cfg = self.cfg("gateway", "--current")
+        if not (WORK / "panoptikon-gw").exists():
+            self.guest("gateway", f"{GUEST_DIR}/panoptikon-gw serve --help >/dev/null")
+        self.checkpoint("lab_pre_adoption", adoption=True)
+        isp = self.cfg("isp", "--current")
+        if "net0" in isp:
+            run("qm", "set", self.ids["isp"], "--delete", "net0")
+        self.fabric(complete=False)
+        edit_bridge(True)
+        if "net2" not in cfg:
+            run("qm", "set", self.ids["gateway"], "--net2", f"virtio,bridge={MGMT}")
+        for role in ("server", "fault"):
+            self.make_container(role)
+        self.fabric(complete=False)
+        for role in self.ids:
+            self.start(role)
+        self.fabric()
+        for role in ("isp", "gateway", "server"):
+            self.guest(role, f"install -d -m 0755 {GUEST_DIR}")
+            self.write(role, f"{GUEST_DIR}/guest.sh", (WORK / "guest.sh").read_bytes(), "0755")
+        self.network_service("isp")
+        self.network_service("gateway")
+        self.http_service("isp", "0.0.0.0:18080")
+        self.http_service("server", "192.0.2.10:8080")
+        self.gateway_services()
+        self.renew_clients()
+        self.verify()
+        self.checkpoint("lab_baseline")
+
+    def renew_clients(self):
+        for role in ("client", "client2"):
+            self.guest(role, """command -v dhclient >/dev/null
+                pkill -x dhclient || true
+                ip -4 addr flush dev eth0 scope global
+                ip -4 route flush dev eth0
+                rm -f /run/dhclient.panoptikon-lab.pid /var/lib/dhcp/panoptikon-lab.leases
+                timeout 30 dhclient -1 -pf /run/dhclient.panoptikon-lab.pid \
+                    -lf /var/lib/dhcp/panoptikon-lab.leases eth0""")
+
+    def restore(self, name):
+        self.fabric(complete=False)
+        isolated_bridge(MGMT)
+        for role in ("isp", "gateway"):
+            cfg = self.cfg(role, "--snapshot", name)
+            require(cfg.get("description", "").removesuffix("%0A") == SNAP_DESC, f"{role} checkpoint is outside the managed lab")
+            check_nics(cfg, self.nic_layout(role), role)
+            require("vmstate" not in cfg, f"{role} snapshot includes running VM state")
+        for role in ("isp", "gateway"):
+            run("qm", "rollback", self.ids[role], name, "--start", "0", timeout=300)
+        self.fabric(complete=False)
+        for role in self.ids:
+            self.start(role)
+        self.fabric()
+        self.renew_clients()
+        self.verify()
+
+    def teardown(self):
+        self.fabric(complete=False)
+        for role in ("server", "fault"):
+            if self.exists(role):
+                snapshots = run("pct", "listsnapshot", self.ids[role])
+                require(all(re.search(r"\bcurrent\b", line) for line in snapshots.splitlines() if line.strip()),
+                        f"{role} has a snapshot; preserving the container")
+        for role in ("server", "fault"):
+            if self.exists(role):
+                if run("pct", "status", self.ids[role]).strip() == "status: running":
+                    run("pct", "stop", self.ids[role])
+                run("pct", "destroy", self.ids[role])
+        if STANZA in INTERFACES.read_bytes():
+            if "net2" in self.cfg("gateway", "--current"):
+                run("qm", "set", self.ids["gateway"], "--delete", "net2")
+            edit_bridge(False)
+
+    def addresses(self):
+        for role, addresses in (("isp", ("198.51.100.1/24",)),
+                                ("gateway", ("198.51.100.2/24", "192.0.2.1/24", "203.0.113.1/24"))):
+            cfg = self.cfg(role, "--current")
+            for nic, address in zip(self.nic_layout(role), addresses):
+                mac = cfg[nic].split(",", 1)[0].split("=", 1)[1].lower()
+                links = json.loads(self.guest(role, "ip -j -4 -d address show"))
+                ips = [f"{addr['local']}/{addr['prefixlen']}"
+                       for link in links if link.get("address") == mac for addr in link["addr_info"]]
+                require(ips == [address], f"{role} has an unexpected subnet on {nic}")
+
+    def curl(self, role, url, *, denied=False):
+        cmd = f"curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 {shlex.quote(url)}"
+        if denied:
+            cmd = f"rc=0; {cmd} >/dev/null 2>&1 || rc=$?; [[ $rc == 28 ]]"
+        return self.guest(role, cmd)
+
+    def counter(self, name):
+        result = json.loads(self.guest("gateway", f"nft -j list counter inet panoptikon_lab {name}"))
+        return next(entry["counter"]["packets"] for entry in result["nftables"] if "counter" in entry)
+
+    def isolation(self):
+        require(self.guest("isp", "sysctl -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding") == "0\n0",
+                "Emulator has IP forwarding enabled")
+        require(not self.guest("isp", "ip -4 route show default; ip -6 route show default"),
+                "Emulator has an external route")
+        require(self.curl("isp", "http://203.0.113.250:18080") == "isp 203.0.113.250",
+                "Synthetic isolation target did not answer locally")
+        count = self.counter("off_lab")
+        self.curl("client", "http://203.0.113.250:18080", denied=True)
+        require(self.counter("off_lab") > count, "Isolation drop counter did not increase")
+
+    def dhcp_dns(self):
+        addr = self.guest("client", "ip -4 -o addr show dev eth0 scope global")
+        require(re.search(r"\b192\.0\.2\.(?:10\d|11\d)/24\b", addr), "Client lacks a pool address")
+        mac = self.guest("client", "cat /sys/class/net/eth0/address")
+        ip = addr.split()[3].split("/")[0]
+        lease = self.guest("gateway", f"awk '$2 == \"{mac}\" && $3 == \"{ip}\"' /var/lib/misc/panoptikon-lab.leases")
+        require(lease, "Client address is absent from DHCP lease records")
+        self.guest("client", r"ip -4 route show default | grep -q '^default via 192\.0\.2\.1 dev eth0'; "
+                   r"grep -Eq '^nameserver[[:space:]]+192\.0\.2\.1$' /etc/resolv.conf")
+        answer = self.guest("client", "getent ahostsv4 server.lab.test | awk '{print $1}' | sort -u")
+        require(answer == "192.0.2.10", "Client resolver did not return the fixture DNS address")
+
+    def ipv4(self):
+        require(self.curl("client", "http://198.51.100.1:18080") == "isp 198.51.100.2",
+                "IPv4 forwarding or source NAT failed")
+
+    def port_forward(self):
+        result = self.curl("isp", "http://198.51.100.2:18080")
+        require(result == "server 198.51.100.1", "WAN port did not reach the LAN server through DNAT")
+
+    def firewall(self):
+        count = self.counter("wan_drop")
+        self.curl("isp", "http://198.51.100.2:18081", denied=True)
+        require(self.counter("wan_drop") > count, "WAN drop counter did not increase")
+
+    def management_api(self):
+        path = "/api/v1/capabilities"
+        api = f"https://203.0.113.1:8443{path}"
+        suffix = uuid.uuid4().hex[:8]
+        ns, host_if, peer = (f"pl{prefix}{suffix}" for prefix in ("ns", "h", "p"))
+        for name in ("ca.crt", "client.crt", "client.key"):
+            (WORK / name).write_text(self.guest("gateway", f"cat {GUEST_DIR}/tls/{name}") + "\n")
+        run("ip", "netns", "add", ns)
+        try:
+            run("ip", "link", "add", host_if, "type", "veth", "peer", "name", peer, "netns", ns)
+            try:
+                run("ip", "link", "set", host_if, "master", MGMT, "up")
+                run("ip", "-n", ns, "link", "set", peer, "up")
+                run("ip", "-n", ns, "addr", "add", "203.0.113.2/24", "dev", peer)
+                output = run("ip", "netns", "exec", ns, "curl", "--noproxy", "*", "-fsS",
+                             "--connect-timeout", "3", "--max-time", "8",
+                             "--cacert", str(WORK / "ca.crt"), "--cert", str(WORK / "client.crt"),
+                             "--key", str(WORK / "client.key"), api)
+                reply = json.loads(output)
+                require("contract_version" in reply and any(m["id"] == "gateway" for m in reply["modules"]),
+                        "Management endpoint did not return Gateway capabilities")
+            finally:
+                run("ip", "link", "delete", host_if)
+        finally:
+            run("ip", "netns", "delete", ns)
+        # The fault CT is LAN-only and has no default route.
+        count = self.counter("api_drop")
+        self.guest("fault", "rc=0; timeout 2 bash -c 'exec 3<>/dev/tcp/192.0.2.1/8443' "
+                   "2>/dev/null || rc=$?; [[ $rc == 124 ]]")
+        require(self.counter("api_drop") > count, "Management drop counter did not increase from fault")
+        for role, endpoint in (("client", api), ("isp", api), ("isp", f"https://198.51.100.2:8443{path}")):
+            count = self.counter("api_drop")
+            self.curl(role, endpoint, denied=True)
+            require(self.counter("api_drop") > count, f"Management drop counter did not increase from {role}")
+
+    def topology(self):
+        self.fabric()
+        self.addresses()
+
+    def verify(self):
+        tests = {
+            "wan_lan_mgmt_distinct": self.topology,
+            "lab_to_production_isolation": self.isolation,
+            "ipv4_forwarding_and_snat": self.ipv4,
+            "dhcp_lease_and_dns": self.dhcp_dns,
+            "wan_to_server_port_forward": self.port_forward,
+            "non_forwarded_port_firewall_drop": self.firewall,
+            "gateway_api_management_only": self.management_api,
+        }
+        results = {}
+        for name, execute in tests.items():
+            try:
+                require(not results or results["wan_lan_mgmt_distinct"] == "pass",
+                        "Packet probes suppressed because the topology gate failed")
+                execute()
+                results[name] = "pass"
+            except (LabError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+                print(f"{name}: {error}", file=sys.stderr)
+                results[name] = "fail"
+        print(json.dumps({"schema_version": 1, "checks": results}, indent=2), flush=True)
+        require(all(result == "pass" for result in results.values()), "Packet-path smoke failed")
+
+
+def main():
+    isp, gateway, client, client2, server, fault, template, storage, action, *args = sys.argv[1:]
+    require(os.geteuid() == 0, "Run through a root SSH connection to the Proxmox lab node")
+    lab = Lab((isp, gateway, client, client2, server, fault), template, storage)
+    with open("/run/lock/panoptikon-lab.lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action in ("snapshot", "restore", "reset"):
+            require(len(args) == 1 and re.fullmatch(r"[a-z][a-z0-9_]{0,21}", args[0])
+                    and args[0] != "pre_adoption", "Invalid or reserved checkpoint name")
+            name = f"lab_{args[0]}"
+            if action == "snapshot":
+                lab.fabric()
+                lab.checkpoint(name)
+            else:
+                lab.restore(name)
+        elif action in ("create", "verify", "teardown") and not args:
+            getattr(lab, action)()
+        else:
+            raise LabError("Unknown action")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (LabError, ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f"lab: {error}", file=sys.stderr)
+        sys.exit(1)
