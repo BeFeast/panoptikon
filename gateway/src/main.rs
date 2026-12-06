@@ -370,6 +370,47 @@ enum PkiCmd {
         #[arg(long, default_value = "/")]
         root: PathBuf,
     },
+    /// Scripted, verified CA-compromise / CA-rotation cutover in one command.
+    /// Stops the API and helper socket, verifies zero helper requests are in
+    /// flight, acquires store writer + apply + pins locks, verifies no
+    /// pending transaction, failed rollback (`restore`), or failed gateway
+    /// unit is open, writes and verifies a pre-cutover backup, atomically
+    /// swaps ca.crt, server.pem, and clients.pins (revoking replaced keys),
+    /// verifies the on-disk TLS config, and restarts the API. Any failure
+    /// restores the verified backup and restarts the API so it is always in
+    /// the old or the new state, never a mix.
+    Cutover {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// Directory holding the replacement ca.crt, server.crt, and server.key.
+        #[arg(long)]
+        from: PathBuf,
+        /// Optional explicit path to the replacement ca.crt (default: FROM/ca.crt).
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Replacement client pin line `<cn> sha256/<base64>` (repeatable).
+        #[arg(long = "pin", value_name = "LINE")]
+        pins: Vec<String>,
+        /// File of replacement client pin lines.
+        #[arg(long)]
+        pins_from: Option<PathBuf>,
+        /// Allow installing an empty client pin set (deny-all after cutover).
+        #[arg(long)]
+        deny_all: bool,
+        /// Name or address the new server certificate's SAN must cover. Repeatable.
+        /// Default: the management API listen address of the active state.
+        #[arg(long)]
+        name: Vec<String>,
+        /// Directory where the verified pre-cutover backup is stored.
+        /// Default: ROOT/var/lib/panoptikon-gw/pki-backups.
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+        /// Validate inputs, locks, and gateway clearness without changing files or services.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// The management API listen address of the active desired state, the name
@@ -906,6 +947,71 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     eprintln!(
                         "pinning removed; restart panoptikon-gw-api to return to CA + CN checks (it refuses every client until then)"
                     );
+                }
+                PkiCmd::Cutover {
+                    tls_dir,
+                    root,
+                    from,
+                    ca_cert,
+                    pins,
+                    pins_from,
+                    deny_all,
+                    name,
+                    backup_dir,
+                    dry_run,
+                } => {
+                    let group = std::ffi::CString::new(panoptikon_gw::render::API_USER)?;
+                    // SAFETY: getgrnam returns a pointer into static storage or null.
+                    let gr = unsafe { libc::getgrnam(group.as_ptr()) };
+                    let key_gid = if !gr.is_null() {
+                        Some(unsafe { (*gr).gr_gid })
+                    } else if root == Path::new("/") {
+                        bail!(
+                            "group {} does not exist (run on the gateway)",
+                            panoptikon_gw::render::API_USER
+                        );
+                    } else {
+                        None
+                    };
+                    let expected_names = if name.is_empty() {
+                        configured_api_name(&root)
+                    } else {
+                        name
+                    };
+                    let report = api::cutover::cutover(&api::cutover::CutoverOptions {
+                        tls_dir: tls_dir.clone(),
+                        root,
+                        from,
+                        ca_cert,
+                        pins,
+                        pins_from,
+                        deny_all,
+                        expected_names,
+                        key_gid,
+                        backup_root: backup_dir,
+                        dry_run,
+                    })?;
+                    for w in &report.warnings {
+                        eprintln!("\n*** WARNING: {w} ***\n");
+                    }
+                    if report.dry_run {
+                        eprintln!(
+                            "dry-run OK: {} pin(s) ready, {} old key(s) would be revoked; nothing changed",
+                            report.installed_pins, report.revoked_old_keys
+                        );
+                    } else {
+                        let backup = report
+                            .backup_dir
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "none".into());
+                        eprintln!(
+                            "cutover complete in {}: {} pin(s) installed, {} old key(s) revoked; verified backup at {backup}",
+                            tls_dir.display(),
+                            report.installed_pins,
+                            report.revoked_old_keys
+                        );
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
