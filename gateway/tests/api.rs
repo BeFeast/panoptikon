@@ -1250,7 +1250,7 @@ fn existing_blackhole_overrides_do_not_block_other_changes() {
             max_lease_secs: None,
             from_overlay: false,
         });
-    let dry = Store::new(&root).dry_run(next.clone(), false).unwrap();
+    let dry = dry_run_current(&Store::new(&root), next.clone());
     assert!(dry.valid, "{:?}", dry.errors);
     let unusual: Vec<_> = dry
         .warnings
@@ -1271,7 +1271,7 @@ fn existing_blackhole_overrides_do_not_block_other_changes() {
     bad.dns
         .host_overrides
         .push(host_override("bcast", &domain, &broadcast));
-    let dry = Store::new(&root).dry_run(bad.clone(), false).unwrap();
+    let dry = dry_run_current(&Store::new(&root), bad.clone());
     assert!(dry.valid, "{:?}", dry.errors);
     assert!(
         dry.warnings.iter().any(|w| w.contains(&broadcast)
@@ -1323,7 +1323,7 @@ fn restore_of_a_generation_with_a_loopback_override_only_warns() {
     // A restore is a remote-style write: it needs the current ETag.
     let (_, current) = st.current().unwrap().unwrap();
     let out = st
-        .restore(with_ads, Some(store::etag(&current)), 600, &caller)
+        .restore(with_ads, Some(store::content_etag(&current)), 600, &caller)
         .unwrap();
     assert!(
         out.warnings

@@ -1236,10 +1236,7 @@ impl Store {
             unredact(&mut state, &base);
         }
         let mut issues = check::validate_state(&state);
-        issues.extend(check::dns_override_addresses(
-            &state,
-            current.as_ref().map(|(_, c)| c),
-        ));
+        issues.extend(check::dns_override_addresses(&state, Some(&base)));
         if let Some(e) = self.lan_check(&state) {
             issues.error(e);
         }
