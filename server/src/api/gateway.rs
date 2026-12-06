@@ -549,6 +549,7 @@ pub async fn proxy(
         (header::DATE.as_str(), resp.date),
         (header::LOCATION.as_str(), location),
         ("x-request-id", request_id),
+        (header::RETRY_AFTER.as_str(), resp.retry_after),
     ] {
         if let Some(v) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
             out = out.header(name, v);
@@ -682,6 +683,21 @@ mod tests {
             };
             if uri.path() == "/api/v1/capabilities" {
                 return Json(json!({"contract_version":"1.2.0","modules":[{"id":"gateway","operations":["apply_desired_state","confirmChange"]}]})).into_response();
+            }
+            if uri.path() == "/api/v1/conntrack" {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "1")],
+                    Json(json!({
+                        "code": "helper_busy",
+                        "message": "The Gateway helper is busy. Retry the read shortly.",
+                        "details": [],
+                        "source": "gateway",
+                        "retryable": true,
+                        "request_id": "helper-busy-request",
+                    })),
+                )
+                    .into_response();
             }
             let status = if uri.path() == "/api/v1/changes/chg-test/confirm" {
                 StatusCode::CONFLICT
@@ -823,6 +839,20 @@ mod tests {
         assert_eq!(v["query"], "unit=dnsmasq&lines=50");
         assert_eq!(v["actor"], "name-ro-tok");
         assert!(v["cookie"].is_null());
+
+        let r = http
+            .get(format!("{base}/api/v1/gateway/conntrack"))
+            .header("cookie", cookie("ro-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.headers()["retry-after"], "1");
+        assert_eq!(r.headers()["x-request-id"], "helper-busy-request");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "helper_busy");
+        assert_eq!(v["source"], "gateway");
+        assert_eq!(v["retryable"], true);
 
         let cursor = format!("100.chg-{}", "0".repeat(64));
         let history = format!("{base}/api/v1/gateway/changes");

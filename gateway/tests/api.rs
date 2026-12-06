@@ -761,6 +761,141 @@ async fn start_with_helper(
     )
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
+    use panoptikon_gw::privileged::{self, Request};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = make_pki(tmp.path());
+    let root = tmp.path().join("root");
+    bootstrap(&root);
+    let socket = tmp.path().join("helper.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (server, _) = start_with_helper(&root, &pki.server, Priv::Socket(socket)).await;
+    let client = client(&pki.server, Some(&pki.client));
+    let url = format!("{}/firewall/ruleset", server.base);
+
+    // Hold all four read connections open while others try to enter.
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let request = client.get(&url);
+        reads.spawn(async move { json_of(request.send().await.unwrap()).await });
+    }
+    let limit = Duration::from_secs(5);
+    let held = tokio::time::timeout(limit, async {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            conn.read_to_end(&mut request).await.unwrap();
+            assert!(matches!(
+                serde_json::from_slice(&request).unwrap(),
+                Request::Ruleset
+            ));
+            held.push(conn);
+        }
+        held
+    })
+    .await
+    .expect("all read slots should be occupied");
+
+    // Continue serving the actual helper protocol for transaction operations.
+    let helper = tokio::spawn({
+        let root = root.clone();
+        async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                conn.read_to_end(&mut request).await.unwrap();
+                let request = serde_json::from_slice(&request).unwrap();
+                assert!(
+                    !matches!(request, Request::Ruleset),
+                    "an extra read reached the helper"
+                );
+                let reply = privileged::handle(&root, request);
+                conn.write_all(&serde_json::to_vec(&reply).unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    tokio::time::timeout(limit, async {
+        let (a, b, c) = tokio::join!(
+            client.get(&url).send(),
+            client.get(&url).send(),
+            client.get(&url).send(),
+        );
+        for response in [a.unwrap(), b.unwrap(), c.unwrap()] {
+            assert_eq!(response.status(), 503);
+            assert_eq!(response.headers()["retry-after"], "1");
+            let (_, error) = json_of(response).await;
+            assert_eq!(error["code"], "helper_busy");
+            assert_eq!(error["retryable"], true);
+        }
+    })
+    .await
+    .expect("excess reads should be refused promptly");
+
+    tokio::time::timeout(limit, async {
+        let change = submit_configuration(&client, &server, "helper-capacity-submit").await;
+        let id = change["id"].as_str().unwrap();
+        let (status, change) =
+            decision(&client, &server, id, "confirm", "helper-capacity-confirm").await;
+        assert_eq!(status, 200, "{change}");
+        assert_eq!(change["status"], "confirmed");
+    })
+    .await
+    .expect("submission and confirm should complete while reads are saturated");
+
+    let change = submit_configuration(&client, &server, "helper-capacity-rollback-submit").await;
+    let id = change["id"].as_str().unwrap();
+    let (status, change) = tokio::time::timeout(
+        limit,
+        decision(&client, &server, id, "rollback", "helper-capacity-rollback"),
+    )
+    .await
+    .expect("rollback should complete while reads are saturated");
+    assert_eq!(status, 200, "{change}");
+    assert_eq!(change["status"], "rolled_back");
+
+    // Expire both deadlines to exercise the read-triggered rollback backstop.
+    let change = submit_configuration(&client, &server, "helper-capacity-expired-submit").await;
+    let id = change["id"].as_str().unwrap();
+    update_apply_state(&root, |state| state.deadline = Some(apply::uptime() - 1.0));
+    let mut pending = Store::new(&root).pending().unwrap();
+    pending.deadline = store::now() - 1;
+    std::fs::write(
+        root.join(store::STORE_REL).join("pending.json"),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let response = tokio::time::timeout(
+        limit,
+        client.get(format!("{}/changes/{id}", server.base)).send(),
+    )
+    .await
+    .expect("reconciliation should complete while reads are saturated")
+    .unwrap();
+    let (status, change) = json_of(response).await;
+    assert_eq!(status, 200, "{change}");
+    assert_eq!(change["status"], "rolled_back");
+
+    assert!(
+        reads.try_join_next().is_none(),
+        "reads should still be held"
+    );
+    for mut conn in held {
+        conn.write_all(br#"{"ok":true,"result":{"ruleset":{"nftables":[]}}}"#)
+            .await
+            .unwrap();
+    }
+    while let Some(result) = reads.join_next().await {
+        assert_eq!(result.unwrap().0, 200);
+    }
+    helper.abort();
+}
+
 fn pin_refusal_records(root: &Path) -> Vec<Value> {
     std::fs::read_to_string(root.join(store::AUDIT_REL))
         .unwrap_or_default()

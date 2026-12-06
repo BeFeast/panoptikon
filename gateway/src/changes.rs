@@ -110,7 +110,7 @@ pub fn error_body(error: &StoreError) -> Value {
         "message": error.message,
         "details": error.details,
         "source": "gateway",
-        "retryable": matches!(error.error.as_str(), "timeout" | "unavailable" | "change_in_progress"),
+        "retryable": matches!(error.error.as_str(), "timeout" | "unavailable" | "change_in_progress" | privileged::HELPER_BUSY),
         "request_id": id
     })
 }

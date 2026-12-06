@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 use crate::changes::{self, ChangeRequest, Reply};
 use crate::model::DesiredState;
@@ -62,6 +63,12 @@ impl IntoResponse for ApiError {
         );
         let mut resp = (status, Json(body)).into_response();
         resp.headers_mut().insert(name, value);
+        if self.0.error == privileged::HELPER_BUSY {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                HeaderValue::from_static("1"),
+            );
+        }
         if self.0.audited {
             // Internal marker for `audit_refusals`; removed before sending.
             resp.headers_mut()
@@ -127,8 +134,7 @@ async fn audit_refusals(State(st): State<Arc<AppState>>, req: HttpRequest, next:
     };
     let message = v["message"].as_str().unwrap_or_default().to_string();
     if let Err(e) = st
-        .helper
-        .call(Request::Audit {
+        .call_helper(Request::Audit {
             caller,
             result,
             message,
@@ -159,7 +165,7 @@ pub enum Priv {
 }
 
 impl Priv {
-    pub async fn call(&self, req: Request) -> Result<Value, StoreError> {
+    async fn call(&self, req: Request) -> Result<Value, StoreError> {
         let resp: privileged::Response = match self {
             Priv::Socket(path) => {
                 let fail = |e: std::io::Error| {
@@ -211,7 +217,11 @@ impl Priv {
 pub struct AppState {
     /// `/` on the gateway; a scratch tree in tests.
     pub root: PathBuf,
-    pub helper: Priv,
+    helper: Priv,
+    read_slots: Arc<Semaphore>,
+    submit_slots: Arc<Semaphore>,
+    decision_slots: Arc<Semaphore>,
+    sync_slots: Arc<Semaphore>,
     pub allowed_cns: BTreeSet<String>,
 }
 
@@ -220,8 +230,52 @@ impl AppState {
         Arc::new(AppState {
             root,
             helper,
+            // Reserve one slot each for submissions/audit, decisions, and
+            // reconciliation. Leave one spare for systemd to reap helpers.
+            read_slots: Arc::new(Semaphore::new(privileged::MAX_CONNECTIONS - 4)),
+            submit_slots: Arc::new(Semaphore::new(1)),
+            decision_slots: Arc::new(Semaphore::new(1)),
+            sync_slots: Arc::new(Semaphore::new(1)),
             allowed_cns,
         })
+    }
+
+    async fn call_helper(&self, req: Request) -> Result<Value, StoreError> {
+        let (slots, shed_load) = match &req {
+            Request::Observe
+            | Request::Ruleset
+            | Request::Logs { .. }
+            | Request::Conntrack { .. }
+            | Request::ExportPage { .. } => (&self.read_slots, true),
+            Request::DryRun { .. } => (&self.read_slots, false),
+            Request::SubmitChange { .. } | Request::Audit { .. } => (&self.submit_slots, false),
+            Request::DecideChange { .. } => (&self.decision_slots, false),
+            Request::Sync => (&self.sync_slots, false),
+        };
+        let permit = if shed_load {
+            slots.clone().try_acquire_owned().map_err(|_| {
+                StoreError::new(
+                    503,
+                    privileged::HELPER_BUSY,
+                    "The Gateway helper is busy. Retry the read shortly.",
+                )
+            })?
+        } else {
+            slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("helper admission semaphore is never closed")
+        };
+        let helper = self.helper.clone();
+        // Admission waits with the HTTP request, but an admitted helper may
+        // keep running after disconnect. Hold its slot until it answers.
+        tokio::spawn(async move {
+            let _permit = permit;
+            helper.call(req).await
+        })
+        .await
+        .map_err(|e| StoreError::internal(e.into()))?
     }
 
     fn store(&self) -> Store {
@@ -233,7 +287,7 @@ impl AppState {
         if let Some(pending) = self.store().pending() {
             let engine = crate::apply::read_state(&self.root)?;
             if engine.pending != Some(pending.generation) || store::now() >= pending.deadline {
-                self.helper.call(Request::Sync).await?;
+                self.call_helper(Request::Sync).await?;
             }
         }
         Ok(())
@@ -464,7 +518,7 @@ async fn status(State(st): S) -> ApiResult {
     let store = st.store();
     let cur = store.current()?;
     let pending_id = changes::visible_pending(&store).map(|p| changes::pending_id(&store, &p));
-    let mut observed = st.helper.call(Request::Observe).await?;
+    let mut observed = st.call_helper(Request::Observe).await?;
     let root = st.root.clone();
     let state = cur.as_ref().map(|(_, s)| s.clone());
     let body = blocking(move || {
@@ -520,8 +574,7 @@ async fn dry_run(State(st): S, headers: HeaderMap, body: Bytes) -> ApiResult {
         store::require_strong_etag(tag.as_deref())?;
     }
     let v = st
-        .helper
-        .call(Request::DryRun {
+        .call_helper(Request::DryRun {
             state: Box::new(state),
             if_match: tag,
         })
@@ -639,20 +692,19 @@ async fn submit_change(
     if let Some(reply) = changes::accepted_submission(&store, &request, &tag, &key, &caller)? {
         return send_change_reply(&st, reply);
     }
-    let helper = st.helper.clone();
     let submission = Request::SubmitChange {
         request: request.clone(),
         if_match: tag.clone(),
         key: key.clone(),
         caller: caller.clone(),
     };
-    // The root helper keeps working even if the HTTP caller disconnects.
-    let mut work = tokio::spawn(async move { helper.call(submission).await });
+    let work = st.call_helper(submission);
+    tokio::pin!(work);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
             result = &mut work => {
-                return change_reply(&st, result.map_err(|e| StoreError::internal(e.into()))??);
+                return change_reply(&st, result?);
             }
             _ = tick.tick() => {
                 if let Some(reply) = changes::accepted_submission(&store, &request, &tag, &key, &caller)? {
@@ -694,8 +746,7 @@ async fn decide_change(
         "rollbackChange"
     };
     let reply = st
-        .helper
-        .call(Request::DecideChange {
+        .call_helper(Request::DecideChange {
             id: id.clone(),
             key: idempotency_key(&headers),
             keep,
@@ -759,8 +810,7 @@ struct ExportQuery {
 
 async fn exports(State(st): S, Query(q): Query<ExportQuery>) -> ApiResult {
     let page = st
-        .helper
-        .call(Request::ExportPage {
+        .call_helper(Request::ExportPage {
             after: q.after_generation.unwrap_or(0),
             limit: bounded_limit(q.limit)?,
         })
@@ -903,7 +953,7 @@ async fn out_get(State(st): S) -> ApiResult {
 // ---------------------------------------------------------------- live data
 
 async fn ruleset(State(st): S) -> ApiResult {
-    Ok(Json(st.helper.call(Request::Ruleset).await?).into_response())
+    Ok(Json(st.call_helper(Request::Ruleset).await?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -916,7 +966,7 @@ async fn conntrack(State(st): S, Query(q): Query<TopQ>) -> ApiResult {
     if !(1..=100).contains(&top) {
         return Err(StoreError::bad_request("top must be 1..100").into());
     }
-    Ok(Json(st.helper.call(Request::Conntrack { top }).await?).into_response())
+    Ok(Json(st.call_helper(Request::Conntrack { top }).await?).into_response())
 }
 
 async fn arp(State(st): S) -> ApiResult {
@@ -944,8 +994,7 @@ async fn logs(State(st): S, Query(q): Query<LogsQ>) -> ApiResult {
         .unit
         .ok_or_else(|| StoreError::bad_request("unit is required"))?;
     let result = st
-        .helper
-        .call(Request::Logs {
+        .call_helper(Request::Logs {
             unit,
             since: q.since,
             lines: q.lines.unwrap_or(200),

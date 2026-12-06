@@ -76,6 +76,12 @@ info:
     supplies server_time with change state and deadline. A Controller may show
     its last Gateway status as stale, preserving the sample time and marking
     the start of staleness. Stale status cannot establish write readiness.
+    When the privileged helper is at its read limit, helper-backed reads may
+    return 503 with code helper_busy, retryable=true and Retry-After (seconds).
+    The Controller preserves Retry-After when forwarding this response.
+    Submission, confirm, rollback and transaction reconciliation have reserved
+    helper capacity. The apply engine's automatic rollback also runs independently
+    of HTTP and the helper socket.
     All HTTP errors, including unknown API routes, use the Error schema with
     application/json. TLS handshake failures occur before HTTP.
   license:
