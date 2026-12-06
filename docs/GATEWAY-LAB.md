@@ -24,14 +24,14 @@ and [cutover record](CUTOVER.md#2-lab).
                            |                     |
 WAN emulator ---- vmbr20 ---- Gateway VM ---- vmbr21 ---- clients, server, fault CT
   no uplink                   |
-                              +------ vmbr22 ------ transient management probe
+                              +------ vmbr22 ------ transient management probe, Controller CT
 ```
 
 | Network | Addressing | Checks |
 | --- | --- | --- |
 | WAN, `vmbr20` | `198.51.100.0/24`, emulator `.1`, Gateway `.2` | IPv4 and source NAT use emulator TCP 18080. Gateway WAN TCP 18080 forwards to the server and TCP 18081 is dropped. |
 | LAN, `vmbr21` | `192.0.2.0/24`, Gateway `.1`, server `.10`, fault CT `.20`, DHCP pool `.100–.119` | Clients receive router and DNS options and resolve `server.lab.test`. The server responds on TCP 8080. |
-| Management, `vmbr22` | `203.0.113.0/24`, Gateway `.1`, transient probe `.2` | A TCP relay on `.1:8443` forwards mTLS intact to the loopback scratch API. The probe must authenticate with an allowed client CN. A missing client certificate fails TLS and a trusted certificate with the wrong CN gets HTTP 403. |
+| Management, `vmbr22` | `203.0.113.0/24`, Gateway `.1`, transient probe `.2`, Controller `.10` | A TCP relay on `.1:8443` forwards mTLS intact to the loopback scratch API; the Gateway firewall allows only `.2` and `.10`. The probe and Controller (`panoptikon-server`) must authenticate with an allowed client CN. A missing client certificate fails TLS and a trusted certificate with the wrong CN gets HTTP 403. `verify` also checks that the Controller returns live Gateway capabilities and status over mTLS. |
 | Synthetic off-lab target | `203.0.113.250/32` on the emulator loopback, with a host route from the Gateway via WAN | The emulator proves the endpoint is answering locally and the client proves the Gateway drops the attempt. |
 
 All three bridges use `bridge-ports none` and accept only allow-listed virtual
@@ -68,20 +68,22 @@ layout still attaches ISP `net0` to `vmbr0`.
 
 The VMs need Bash, iproute2 and systemd. The Gateway needs nftables, dnsmasq,
 OpenSSL and the Gateway CLI with `serve` support. The clients need `dhclient`,
-`curl`, and `getent`; the fault CT needs IPv4/IPv6 `ping`. The ISP and Proxmox
+`curl`, and `getent`; the fault CT needs IPv4/IPv6 `ping`; the Controller CT
+needs `openssl`, `python3`, and `panoptikon-server`. The ISP and Proxmox
 host need `curl` for probes. The host also needs Python 3.11 or newer, iproute2,
 nftables 1.0.7 or newer (for `destroy table`; Proxmox VE 9 ships it), and
 ifupdown2 with its hook scripts enabled. Resolve any pending
 Proxmox network configuration before running the lab commands. Cache a Debian container template
-on the host before provisioning. The script uses it to create the server and
-fault guests without package downloads. Build the compatible Gateway CLI
+on the host before provisioning. The script uses it to create the server,
+fault, and Controller guests without package downloads. Build the compatible Gateway CLI
 with `cargo build --release -p panoptikon-gw` on a build host or use a
-compatible prebuilt binary.
+compatible prebuilt binary, and supply a prebuilt `panoptikon-server` binary
+(for example from the `panoptikon-server-linux-x86_64` CI artifact).
 
 Put the following assignments in the ignored `lab/.env` file or export them
-in the calling environment. Fill in the VMIDs for the adopted lab, plus two
-unused VMIDs for server and fault. All six IDs must be distinct and in
-9100–9199. The example addresses above are fixed TEST-NET addresses.
+in the calling environment. Fill in the VMIDs for the adopted lab, plus three
+unused VMIDs for server, fault, and Controller. All seven IDs must be distinct
+and in 9100–9199. The example addresses above are fixed TEST-NET addresses.
 
 ```sh
 PROXMOX_HOST=<ssh-alias>
@@ -91,18 +93,20 @@ LAB_CLIENT=<first-client-vmid>
 LAB_CLIENT2=<second-client-vmid>
 LAB_SERVER=<unused-server-vmid>
 LAB_FAULT=<unused-fault-vmid>
+LAB_CONTROLLER=<unused-controller-vmid>
 LAB_CT_TEMPLATE=<storage:vztmpl/debian-template.tar.zst>
 LAB_CT_STORAGE=<container-storage>
 LAB_GATEWAY_BINARY=<local-path-to-panoptikon-gw>
+LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 ```
 
 | Command | Effect |
 | --- | --- |
-| `lab/lab create` | Validates the lab, provisions the management bridge and owned CTs, installs the fixture, renews client leases, and verifies. After verification it points `baseline` to the VM checkpoint for the active fixture, Gateway binary, and CA. Unchanged inputs reuse the checkpoint. Changed inputs create a new checkpoint and preserve earlier snapshots. The binary can be omitted after it is installed. |
-| `lab/lab verify` | Emits schema-versioned JSON with pass/fail per check. A failure returns a nonzero exit code. Diagnostics go to stderr. Packet drops require matching counter increments or unresolved neighbor discovery. Authentication refusals require the matching TLS alert or HTTP 403 error. |
+| `lab/lab create` | Validates the lab, provisions the management bridge and owned CTs (server, fault, Controller), installs the fixture and Controller mTLS config, renews client leases, and verifies. After verification it points `baseline` to the VM checkpoint for the active fixture, Gateway binary, and CA. Unchanged inputs reuse the checkpoint. Changed inputs create a new checkpoint and preserve earlier snapshots. Both binaries can be omitted after they are installed. |
+| `lab/lab verify` | Emits schema-versioned JSON with pass/fail per check (including `controller_gateway_mtls`). A failure returns a nonzero exit code. Diagnostics go to stderr. Packet drops require matching counter increments or unresolved neighbor discovery. Authentication refusals require the matching TLS alert or HTTP 403 error. |
 | `lab/lab snapshot NAME` | Records a named disk checkpoint of the two isolated router VMs. Take one before destructive experiments. |
-| `lab/lab restore NAME`, `lab/lab reset NAME` | Validate both snapshot layouts and the expected Gateway binary digest, roll back both VMs, confirm the restored binary digest, renew client leases, and rerun the checks. CT disks are outside the VM checkpoint. |
-| `lab/lab teardown` | Shuts down the lab guests, removes only the two owned CTs, detaches the lab management NIC, removes the `vmbr22` stanza and host-plane hook/rules, and restores the prior WAN/LAN bridge sysctls. The adopted guests, WAN/LAN bridges, and snapshots are retained. |
+| `lab/lab restore NAME`, `lab/lab reset NAME` | Validate both snapshot layouts and the expected Gateway binary digest, roll back both VMs, confirm the restored binary digest, re-sync the Controller CT's baseline TLS material and Gateway settings, renew client leases, and rerun the checks. CT disks are outside the VM checkpoint. |
+| `lab/lab teardown` | Shuts down the lab guests, removes only the three owned CTs, detaches the lab management NIC, removes the `vmbr22` stanza and host-plane hook/rules, and restores the prior WAN/LAN bridge sysctls. The adopted guests, WAN/LAN bridges, and snapshots are retained. |
 
 ## Recover a failed run
 
