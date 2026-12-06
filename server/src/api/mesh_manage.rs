@@ -215,6 +215,8 @@ pub struct RebootGuardView {
 pub struct NodeView {
     #[serde(flatten)]
     pub node: NodeSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_mac: Option<String>,
     pub login_budget: LoginBudgetView,
     pub reboot: RebootGuardView,
     pub last_reboot_at: Option<DateTime<Utc>>,
@@ -309,6 +311,7 @@ pub async fn get_state(State(state): State<AppState>) -> Json<MeshManageState> {
         };
         nodes.push(NodeView {
             node: n.clone(),
+            auth_mac: n.auth_mac.clone().filter(|_| manager.writes_enabled()),
             login_budget: LoginBudgetView {
                 used: usage.attempts,
                 limit: ledger.limit(),
@@ -438,7 +441,7 @@ pub struct FixRequest {
     /// Fix writes exactly these fields or nothing.
     #[serde(default)]
     pub expected_writes: Option<Vec<actions::ExpectedWrite>>,
-    /// The node's MAC as the dialog showed it; 409 `node_changed` when the
+    /// The node's authenticated MAC as the dialog showed it; 409 `node_changed` when the
     /// confirmed observation names another device.
     #[serde(default)]
     pub expected_mac: Option<String>,
@@ -448,7 +451,7 @@ pub struct FixRequest {
 pub struct RebootRequest {
     pub confirmed: bool,
     pub observed_at: DateTime<Utc>,
-    /// The node's MAC as the dialog showed it (see [`FixRequest`]).
+    /// The node's authenticated MAC as the dialog showed it (see [`FixRequest`]).
     #[serde(default)]
     pub expected_mac: Option<String>,
 }

@@ -53,7 +53,8 @@ fn restore_is_retried(module: &str) -> bool {
     module == "mesh"
 }
 
-/// Delay before retry number `attempts + 1` of a failed rollback.
+/// Delay after `attempts` failed rollback attempts. Values below 1 use
+/// the first delay, including invalid counts loaded from storage.
 fn restore_retry_delay(attempts: i64) -> chrono::Duration {
     let shift = (attempts.max(1) - 1).min(10) as u32;
     chrono::Duration::seconds((RESTORE_RETRY_FIRST << shift).min(RESTORE_RETRY_MAX))
@@ -406,7 +407,7 @@ async fn mark_restore_failed(
     result: &str,
     steps: &[ChangeStep],
 ) -> Result<Change, AppError> {
-    let attempts = c.restore_attempts + 1;
+    let attempts = c.restore_attempts.saturating_add(1);
     // Counted from this attempt. A timer attempt that ran before the
     // deadline (an early timer in tests, clock skew) counts from the
     // deadline; an operator's Roll back always from now.
@@ -657,7 +658,7 @@ async fn rollback_change_due(
     steps.push(step);
     if let Err(e) = &restore {
         if restore_is_retried(&c.module) {
-            let attempts = c.restore_attempts + 1;
+            let attempts = c.restore_attempts.saturating_add(1);
             let result = format!(
                 "restore failed (attempt {attempts}): {e}. The previous settings are written back \
                  automatically once possible; Roll back retries now, Confirm keeps the current settings."
@@ -855,4 +856,26 @@ pub async fn rollback(
     Path(id): Path<String>,
 ) -> Result<Json<Change>, AppError> {
     rollback_change(&state, &id, BY_OPERATOR).await.map(Json)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::restore_retry_delay;
+
+    #[test]
+    fn restore_retries_double_from_one_minute_and_cap_at_thirty() {
+        for (attempts, seconds) in [
+            (i64::MIN, 60),
+            (0, 60),
+            (1, 60),
+            (2, 120),
+            (3, 240),
+            (4, 480),
+            (5, 960),
+            (6, 1800),
+            (i64::MAX, 1800),
+        ] {
+            assert_eq!(restore_retry_delay(attempts).num_seconds(), seconds);
+        }
+    }
 }

@@ -16,6 +16,7 @@ export type MeshActionKind = "fix" | "reboot";
 /** Why the action cannot start now, or null. Budget first: it is the hard limit. */
 export function actionBlock(kind: MeshActionKind, node: MeshManagedNode, state: MeshManageState): string | null {
   if (writesOff(state)) return WRITES_DISABLED_NOTE;
+  if (!node.auth_mac) return "The node has no authenticated MAC in the latest observation.";
   const need = kind === "fix" ? state.fix_logins_needed ?? 2 : state.reboot_logins_needed ?? 6;
   const budget = budgetCheck(node, need);
   if (!budget.enough) return `Login budget too low: needs ${need}, ${budget.left} left today.`;
@@ -54,67 +55,61 @@ export function MeshActionDialog({
   onOpenChange: (open: boolean) => void;
   onStarted?: (message: string) => void;
 }) {
-  const [typed, setTyped] = useState("");
+  const [typed, setTyped] = useState<{ value: string; observation: string; authMac: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  // The node (MAC), the plan and the poll the confirmation is for. A refresh
-  // that shows another device or another plan resets the confirmation.
-  const pin = useRef<{ mac: string | null; plan: string; polledAt: string | null } | null>(null);
+  const previous = useRef<string | null>(null);
   const [nodeChanged, setNodeChanged] = useState(false);
   const change = useOptionalChange();
 
-  const seenMac = node?.mac ?? null;
-  const seenPlan = kind === "fix" ? JSON.stringify(node?.fix_plan ?? []) : "";
+  const seenMac = node?.auth_mac ?? null;
+  const observation = JSON.stringify([node?.ip, seenMac, kind === "fix" ? node?.fix_plan ?? [] : null]);
   const seenPoll = state?.polled_at ?? null;
   useEffect(() => {
     if (!open || !node) {
-      // A closed dialog starts fresh next time.
-      pin.current = null;
+      previous.current = null;
       setNodeChanged(false);
       return;
     }
-    const seen = { mac: seenMac, plan: seenPlan, polledAt: seenPoll };
-    const prev = pin.current;
-    if (prev && (prev.mac !== seen.mac || prev.plan !== seen.plan)) {
-      // Another device or another plan: the confirmation does not carry over.
-      setTyped("");
+    if (previous.current !== null && previous.current !== observation) {
+      setTyped(null);
       setNodeChanged(true);
     }
-    // Same device and plan: the confirmation carries over to the new poll.
-    pin.current = seen;
-  }, [open, node, seenMac, seenPlan, seenPoll]);
+    previous.current = observation;
+  }, [open, node, observation]);
 
   if (!node || !state) return null;
   const title = nodeTitle(node, labels);
   const word = confirmWord(node, labels);
   const need = kind === "fix" ? state.fix_logins_needed ?? 2 : state.reboot_logins_needed ?? 6;
   const blocked = actionBlock(kind, node, state);
-  const matches = typed.trim().toLowerCase() === word.toLowerCase();
+  // A refresh can carry confirmation to a new poll of the same node and plan.
+  // As soon as either changes, the old typed input is ineligible.
+  const confirmation = typed?.observation === observation ? typed : null;
+  const matches = confirmation?.value.trim().toLowerCase() === word.toLowerCase();
   const plan = fixPlanRows(node, title);
   const minutes = Math.round((state.fix_confirm_secs ?? 300) / 60);
   const clients = state.nodes.length;
 
   const close = (o: boolean) => {
     if (!o) {
-      setTyped("");
+      setTyped(null);
       setError(null);
-      pin.current = null;
+      previous.current = null;
       setNodeChanged(false);
     }
     onOpenChange(o);
   };
 
   const run = async () => {
-    const shown = pin.current;
-    const polledAt = shown?.polledAt;
-    if (!matches || blocked || !polledAt || !shown) return;
+    if (sending || !matches || blocked || !seenPoll || !confirmation?.authMac) return;
     setSending(true);
     setError(null);
     try {
       const res =
         kind === "fix"
-          ? await fixMeshDrift(node.ip, polledAt, node.target, node.fix_plan ?? [], shown.mac)
-          : await rebootMeshNode(node.ip, polledAt, shown.mac);
+          ? await fixMeshDrift(node.ip, seenPoll, node.target, node.fix_plan ?? [], confirmation.authMac)
+          : await rebootMeshNode(node.ip, seenPoll, confirmation.authMac);
       toast.success(res.message);
       onStarted?.(res.message);
       close(false);
@@ -191,10 +186,10 @@ export function MeshActionDialog({
           <input
             data-testid="mesh-confirm-input"
             autoComplete="off"
-            value={typed}
+            value={confirmation?.value ?? ""}
             disabled={blocked !== null}
             onChange={(e) => {
-              setTyped(e.target.value);
+              setTyped({ value: e.target.value, observation, authMac: seenMac });
               setNodeChanged(false);
             }}
             onKeyDown={(e) => e.key === "Enter" && run()}

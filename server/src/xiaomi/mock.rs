@@ -96,7 +96,12 @@ impl MockMiwifi {
             async move {
                 hold_if_requested(&state, uri.path()).await;
                 slow_login_if_requested(&state, uri.path()).await;
-                handle(&state, method, uri, body)
+                let is_status = uri.path().ends_with("/misystem/status");
+                let response = handle(&state, method, uri, body);
+                if is_status {
+                    hold_if_requested(&state, "status-response").await;
+                }
+                response
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
