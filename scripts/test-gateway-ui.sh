@@ -5,6 +5,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 server=$(realpath "${1:?pass Controller integration test binary}")
 gateway_test=$(realpath "${2:?pass gateway API test binary}")
 output_dir=$(realpath -m "${3:-$repo/web/test-results/gateway-ui}")
+if (( $# >= 3 )); then shift 3; else shift 2; fi
 scratch=$(mktemp -d)
 gateway_pid=
 server_pid=
@@ -22,9 +23,18 @@ trap cleanup EXIT
 GATEWAY_E2E_DIR="$scratch" GATEWAY_E2E_FIXTURES="$repo/gateway/tests/fixtures" \
   "$gateway_test" --exact playwright_gateway --ignored --nocapture >"$scratch/gateway.log" 2>&1 &
 gateway_pid=$!
-for _ in {1..50}; do
-  [[ -s "$scratch/gateway-ready" ]] && break
-  kill -0 "$gateway_pid"
+gateway_deadline=$((SECONDS + 60))
+until [[ -s "$scratch/gateway-ready" ]]; do
+  if ! kill -0 "$gateway_pid" 2>/dev/null; then
+    echo "Gateway fixture exited before becoming ready" >&2
+    cat "$scratch/gateway.log" >&2
+    exit 1
+  fi
+  if (( SECONDS >= gateway_deadline )); then
+    echo "Gateway fixture did not become ready within 60 seconds" >&2
+    cat "$scratch/gateway.log" >&2
+    exit 1
+  fi
   sleep 0.2
 done
 gateway_url=$(cat "$scratch/gateway-ready")
@@ -40,4 +50,4 @@ controller_url=$(cat "$scratch/controller-ready")
 
 cd "$repo/web"
 PANOPTIKON_URL="$controller_url" GATEWAY_E2E_URL="$gateway_url" GATEWAY_E2E_DIR="$scratch" \
-  bunx playwright test gateway-slice.spec.ts --workers=1 --retries=0 --reporter=list --output "$output_dir"
+  bunx playwright test gateway-slice.spec.ts --workers="${GATEWAY_E2E_WORKERS:-1}" --retries=0 --reporter=list --output "$output_dir" "$@"
