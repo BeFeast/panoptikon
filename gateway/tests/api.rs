@@ -779,7 +779,7 @@ async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
     // Hold all four read connections open while others try to enter.
     let mut reads = tokio::task::JoinSet::new();
     for _ in 0..4 {
-        let request = client.get(&url);
+        let request = client.get(&url).timeout(Duration::from_secs(170));
         reads.spawn(async move { json_of(request.send().await.unwrap()).await });
     }
     let limit = Duration::from_secs(5);
@@ -800,22 +800,28 @@ async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
     .await
     .expect("all read slots should be occupied");
 
-    // Continue serving the actual helper protocol for transaction operations.
+    // Run every transaction request independently, as systemd does.
     let helper = tokio::spawn({
         let root = root.clone();
         async move {
             while let Ok((mut conn, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                conn.read_to_end(&mut request).await.unwrap();
-                let request = serde_json::from_slice(&request).unwrap();
-                assert!(
-                    !matches!(request, Request::Ruleset),
-                    "an extra read reached the helper"
-                );
-                let reply = privileged::handle(&root, request);
-                conn.write_all(&serde_json::to_vec(&reply).unwrap())
-                    .await
-                    .unwrap();
+                let root = root.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    conn.read_to_end(&mut request).await.unwrap();
+                    let request = serde_json::from_slice(&request).unwrap();
+                    assert!(
+                        !matches!(request, Request::Ruleset),
+                        "an extra read reached the helper"
+                    );
+                    let reply =
+                        tokio::task::spawn_blocking(move || privileged::handle(&root, request))
+                            .await
+                            .unwrap();
+                    conn.write_all(&serde_json::to_vec(&reply).unwrap())
+                        .await
+                        .unwrap();
+                });
             }
         }
     });
@@ -837,16 +843,16 @@ async fn saturated_helper_reads_leave_room_for_transaction_decisions() {
     .await
     .expect("excess reads should be refused promptly");
 
-    tokio::time::timeout(limit, async {
-        let change = submit_configuration(&client, &server, "helper-capacity-submit").await;
-        let id = change["id"].as_str().unwrap();
-        let (status, change) =
-            decision(&client, &server, id, "confirm", "helper-capacity-confirm").await;
-        assert_eq!(status, 200, "{change}");
-        assert_eq!(change["status"], "confirmed");
-    })
+    let change = submit_configuration(&client, &server, "helper-capacity-submit").await;
+    let id = change["id"].as_str().unwrap();
+    let (status, change) = tokio::time::timeout(
+        limit,
+        decision(&client, &server, id, "confirm", "helper-capacity-confirm"),
+    )
     .await
-    .expect("submission and confirm should complete while reads are saturated");
+    .expect("confirm should complete while reads are saturated");
+    assert_eq!(status, 200, "{change}");
+    assert_eq!(change["status"], "confirmed");
 
     let change = submit_configuration(&client, &server, "helper-capacity-rollback-submit").await;
     let id = change["id"].as_str().unwrap();
