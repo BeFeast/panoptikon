@@ -1,4 +1,5 @@
 import { test, expect, login } from '../../e2e/fixtures';
+import type { Alert } from '../../src/lib/types';
 
 /**
  * Alerts page — literal port of `alerts-login.jsx` ALERTS section.
@@ -94,23 +95,34 @@ test.describe('Alerts mesh layout (U6 — literal port)', () => {
   test('clicking an alert row updates the right-pane detail selection', async ({
     page,
   }) => {
+    const deviceAlert: Alert = {
+      id: '00000001-0000-4000-8000-000000000000',
+      type: 'device_offline',
+      device_id: null,
+      agent_id: null,
+      message: 'Fixture device went offline',
+      details: null,
+      is_read: false,
+      severity: 'WARNING',
+      acknowledged_at: null,
+      acknowledged_by: null,
+      created_at: new Date().toISOString(),
+    };
+    const agentAlert: Alert = {
+      ...deviceAlert,
+      id: '00000002-0000-4000-8000-000000000000',
+      type: 'agent_offline',
+      message: 'Fixture agent lost its heartbeat',
+    };
+    await page.route('**/api/v1/alerts?limit=200', (route) =>
+      route.fulfill({ json: [deviceAlert, agentAlert] }),
+    );
     await page.goto('/alerts/');
-    await expect(page.getByTestId('alerts-root')).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState('networkidle');
-
-    const rows = page.getByTestId('alert-row');
-    const count = await rows.count();
-    if (count === 0) {
-      // Empty DB — empty-state copy must render and the test bails.
-      await expect(page.getByText('All clear!')).toBeVisible();
-      return;
-    }
-
-    // First row is auto-selected on mount per source — verify the detail pane
-    // shows an ALERT-XXXX id.
-    await expect(page.getByText(/ALERT-[A-Z0-9]+/).first()).toBeVisible({
-      timeout: 5000,
-    });
+    await expect(page.getByText('ALERT-00000001', { exact: true })).toBeVisible();
+    await page.getByTestId('alert-row').filter({ hasText: 'agent · offline' }).click();
+    await expect(page.getByText('ALERT-00000002', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'agent · offline', level: 2 })).toBeVisible();
+    await expect(page.getByText(agentAlert.message, { exact: true })).toBeVisible();
 
     await page.screenshot({
       path: 'tests/screenshots/alerts-mesh-detail.png',

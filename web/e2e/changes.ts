@@ -2,8 +2,8 @@ import { expect, type Page } from "@playwright/test";
 
 /**
  * Change-workflow helpers shared by the Ingress specs. One change can be
- * pending at a time across the whole controller, and spec files run in
- * parallel, so a spec waits for the slot before it applies.
+ * pending at a time across the whole Controller. Wait for the slot in case a
+ * previous test exited before its pending change was resolved.
  */
 export async function waitForNoPendingChange(page: Page, timeoutMs = 150_000) {
   await expect

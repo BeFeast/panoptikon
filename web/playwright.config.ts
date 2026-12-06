@@ -1,5 +1,9 @@
 import { defineConfig, devices } from "@playwright/test";
 
+// These specs all create transactions in the Controller's single pending slot.
+const controllerChanges = /(?:caddy-add-host|caddy-host-page|ingress-changes|ingress-gaps)\.spec\.ts$/;
+const chrome = devices["Desktop Chrome"];
+
 export default defineConfig({
   testDir: "./tests/e2e",
   timeout: 30_000,
@@ -12,5 +16,8 @@ export default defineConfig({
     trace: "retain-on-failure",
     headless: true,
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [
+    { name: "chromium", testIgnore: controllerChanges, use: chrome },
+    { name: "chromium-controller-changes", testMatch: controllerChanges, workers: 1, use: chrome },
+  ],
 });

@@ -14,10 +14,11 @@ import { login } from "../../e2e/fixtures";
 const gatewayUrl = process.env.GATEWAY_E2E_URL;
 const gatewayDir = process.env.GATEWAY_E2E_DIR;
 const WINDOW_KEY = "panoptikon-e2e-confirm-window-secs";
+const GATEWAY_APPLY_TIMEOUT = 60_000;
 
 test.skip(!gatewayUrl || !gatewayDir, "Run with scripts/test-gateway-ui.sh and the Gateway API fixture.");
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page }, info) => {
   await login(page);
   const settings = await page.request.patch("/api/v1/settings", {
     data: {
@@ -28,23 +29,58 @@ test.beforeEach(async ({ page }) => {
     },
   });
   expect(settings.ok(), await settings.text()).toBeTruthy();
+  await clearGatewayFixture(page, info, "before test");
   await page.evaluate((k) => localStorage.removeItem(k), WINDOW_KEY);
   await page.reload();
 });
 
 test.afterEach(async ({ page }, info) => {
   if (info.status === info.expectedStatus) return;
-  // Release the shared fixture's apply lock if an assertion failed mid-change.
-  const changes = await page.request.get("/api/v1/gateway/changes?limit=1");
-  const pending = changes.headers()["x-panoptikon-pending"];
-  if (pending) {
-    await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(pending)}/rollback`, {
-      headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
-    });
-  }
+  await clearGatewayFixture(page, info, "after failed test");
 });
 
+const GATEWAY_TERMINAL_STATUS = /^(rolled_back|confirmed|failed)$/;
+
+async function clearGatewayFixture(page: Page, info: TestInfo, phase: string) {
+  const response = await page.request.get("/api/v1/gateway/changes?limit=10");
+  await expect(response).toBeOK();
+  const { changes, pending_change_id: pendingId } = await response.json() as {
+    changes: { id: string; status: string }[];
+    pending_change_id: string | null;
+  };
+  // A write can outlive the Playwright page that submitted it. The pending
+  // header only reports changes that have reached the confirmation window.
+  const change = pendingId
+    ? { id: pendingId, status: "pending" }
+    : changes.find(({ status }) => !GATEWAY_TERMINAL_STATUS.test(status));
+  if (!change) return;
+
+  info.setTimeout(info.timeout + 2 * GATEWAY_APPLY_TIMEOUT);
+  let status = change.status;
+  if (status !== "pending") {
+    console.log(`[Gateway fixture] ${phase}: waiting for ${change.id} (${status}) in "${info.title}"`);
+    await expect.poll(async () => {
+      status = await changeStatus(page, change.id);
+      return status;
+    }, {
+      timeout: GATEWAY_APPLY_TIMEOUT,
+    }).toMatch(/^(pending|rolled_back|confirmed|failed)$/);
+  }
+  if (status !== "pending") return;
+
+  console.log(`[Gateway fixture] ${phase}: rolling back ${change.id} in "${info.title}"`);
+  const rollback = await page.request.post(`/api/v1/gateway/changes/${encodeURIComponent(change.id)}/rollback`, {
+    headers: { "Idempotency-Key": randomUUID(), "Content-Type": "application/json" },
+  });
+  // A conflict can mean the deadline already took ownership of the rollback.
+  await expect.poll(() => changeStatus(page, change.id), {
+    message: `Gateway change ${change.id} did not settle after cleanup (rollback HTTP ${rollback.status()})`,
+    timeout: GATEWAY_APPLY_TIMEOUT,
+  }).toMatch(GATEWAY_TERMINAL_STATUS);
+}
+
 const banner = (page: Page) => page.getByTestId("change-banner");
+const changeBanner = (page: Page, id: string) => banner(page).and(page.locator(`[data-change-id="${id}"]`));
 const STALE_VIEW = "The list changed on the Gateway since this page loaded. Reload and try again.";
 
 /** Dark and light screenshots of the current page (same switch as the theme toggle). */
@@ -68,17 +104,30 @@ async function shoot(page: Page, info: TestInfo, name: string) {
   });
 }
 
-/** Check (dry run) and open the Apply dialog; returns once the change is pending in the banner. */
-async function checkAndApply(page: Page, expectDiff?: string) {
+/** Check (dry run), apply, and return the accepted Gateway change ID. */
+async function checkAndApply(page: Page, expectDiff?: string, { waitForPending = true } = {}): Promise<string> {
   await page.getByRole("button", { name: "Check", exact: true }).last().click();
   await expect(page.getByTestId("ready-callout")).toBeVisible({ timeout: 30_000 });
   if (expectDiff) await expect(page.getByTestId("gateway-diff")).toContainText(expectDiff);
   await page.getByTestId("apply-gateway-change").click();
   const dialog = page.getByTestId("gateway-apply-dialog");
   await expect(dialog).toContainText("5-minute confirm window");
-  await dialog.getByTestId("gateway-apply-submit").click();
-  await expect(dialog).toBeHidden({ timeout: 30_000 });
-  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  return applyGatewayDialog(page, waitForPending);
+}
+
+async function applyGatewayDialog(page: Page, waitForPending = true): Promise<string> {
+  const [response] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/api/v1/gateway/changes") && r.request().method() === "POST",
+      { timeout: GATEWAY_APPLY_TIMEOUT }),
+    page.getByTestId("gateway-apply-submit").click(),
+  ]);
+  expect(response.ok(), await response.text()).toBeTruthy();
+  const { id } = await response.json() as { id: string };
+  await expect(page.getByTestId("gateway-apply-dialog")).toBeHidden();
+  if (waitForPending) {
+    await expect(changeBanner(page, id)).toHaveAttribute("data-state", "pending", { timeout: GATEWAY_APPLY_TIMEOUT });
+  }
+  return id;
 }
 
 type RawState = Record<string, any>;
@@ -109,7 +158,8 @@ async function submitChange(page: Page, edit: (state: RawState) => void): Promis
 }
 
 async function changeStatus(page: Page, id: string): Promise<string> {
-  return ((await (await page.request.get(`/api/v1/gateway/changes/${encodeURIComponent(id)}`)).json()) as { status: string }).status;
+  const response = await page.request.get(`/api/v1/gateway/changes/${encodeURIComponent(id)}`);
+  return response.ok() ? ((await response.json()) as { status: string }).status : `HTTP ${response.status()}`;
 }
 
 /** Confirm or roll back a pending change and wait until it is decided. */
@@ -194,8 +244,7 @@ async function confirm(page: Page) {
 /** Delete… on a detail page → Apply → Confirm → back on the list. */
 async function deleteEntry(page: Page, listUrl: RegExp) {
   await page.getByRole("button", { name: "Delete…" }).click();
-  await page.getByTestId("gateway-apply-submit").click();
-  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  await applyGatewayDialog(page);
   await confirm(page);
   await expect(page).toHaveURL(listUrl);
 }
@@ -327,17 +376,20 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await expect(page.getByTestId("reservation-settings")).toContainText("Slice reservation");
   await shoot(page, info, "dhcp-reservation");
 
-  // A 10-second window (automation hook) and no Confirm: the Gateway restores the previous generation.
-  await page.evaluate((k) => localStorage.setItem(k, "10"), WINDOW_KEY);
+  // No Confirm: the Gateway restores the previous generation at the configured deadline.
+  const confirmSeconds = 15;
+  await page.evaluate(([key, seconds]) => localStorage.setItem(key, String(seconds)), [WINDOW_KEY, confirmSeconds] as const);
   await page.getByRole("tab", { name: "Edit" }).click();
   await page.locator("#res-hostname").fill("slice-expiring");
-  await checkAndApply(page, "slice-expiring");
+  const expiringId = await checkAndApply(page, "slice-expiring", { waitForPending: false });
   await page.getByRole("tab", { name: "Overview" }).click();
   // Overview shows the confirmed entry (one snapshot with Edit and Delete), not the pending value.
   await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
-  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 40_000 });
-  await expect(banner(page)).toContainText("rolled back automatically");
-  await expect(banner(page).getByTestId("change-result")).toContainText("restored generation");
+  await expect.poll(() => changeStatus(page, expiringId), {
+    timeout: confirmSeconds * 1_000 + GATEWAY_APPLY_TIMEOUT,
+  }).toBe("rolled_back");
+  await expect(changeBanner(page, expiringId)).toContainText("rolled back automatically", { timeout: 15_000 });
+  await expect(changeBanner(page, expiringId).getByTestId("change-result")).toContainText("restored generation");
   await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
   await shoot(page, info, "dhcp-after-auto-rollback");
   await page.reload();
@@ -363,6 +415,7 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
   await page.locator("#pf-target").fill("10.99.0.44");
   await page.locator("#pf-target-port").fill("55000");
   await page.locator("#pf-description").fill("Slice forward");
+  await expect(page.getByTestId("what-changes")).toContainText("55123");
   await checkAndApply(page, "55123");
   await shoot(page, info, "port-forward-pending");
   await confirm(page);
@@ -372,10 +425,15 @@ test("Gateway port forwards: add, edit with manual rollback, delete; outbound st
 
   await page.getByRole("tab", { name: "Edit" }).click();
   await page.locator("#pf-target-port").fill("55001");
-  await checkAndApply(page, "55001");
-  await banner(page).getByRole("button", { name: "Roll back", exact: true }).click();
-  await expect(banner(page)).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
-  await expect(banner(page)).toContainText("rolled back manually");
+  const editId = await checkAndApply(page, "55001");
+  await expect.poll(() => changeStatus(page, editId), { timeout: GATEWAY_APPLY_TIMEOUT }).toBe("pending");
+  const [rollback] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith(`/api/v1/gateway/changes/${editId}/rollback`) && r.request().method() === "POST"),
+    changeBanner(page, editId).getByRole("button", { name: "Roll back", exact: true }).click(),
+  ]);
+  expect(rollback.ok(), await rollback.text()).toBeTruthy();
+  await expect.poll(() => changeStatus(page, editId), { timeout: GATEWAY_APPLY_TIMEOUT }).toBe("rolled_back");
+  await expect(changeBanner(page, editId)).toContainText("rolled back manually", { timeout: 15_000 });
   await page.reload();
   await page.getByRole("tab", { name: "Overview" }).click();
   await expect(page.getByTestId("forward-settings")).toContainText("10.99.0.44:55000");
