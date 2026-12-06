@@ -182,10 +182,7 @@ impl Priv {
                         .await?;
                     Ok::<_, std::io::Error>(out)
                 };
-                let out = tokio::time::timeout(Duration::from_secs(180), io)
-                    .await
-                    .map_err(|_| StoreError::new(504, "timeout", "privileged helper timed out"))?
-                    .map_err(fail)?;
+                let out = io.await.map_err(fail)?;
                 serde_json::from_slice(&out).map_err(|e| {
                     StoreError::new(502, "helper_failed", format!("helper answer: {e}"))
                 })?
@@ -268,14 +265,17 @@ impl AppState {
                 .expect("helper admission semaphore is never closed")
         };
         let helper = self.helper.clone();
-        // Admission waits with the HTTP request, but an admitted helper may
-        // keep running after disconnect. Hold its slot until it answers.
-        tokio::spawn(async move {
+        // Wait for admission with the HTTP request. Once admitted, keep the
+        // connection and permit until the helper finishes, even if the API
+        // times out or the client disconnects while the helper is still running.
+        let work = tokio::spawn(async move {
             let _permit = permit;
             helper.call(req).await
-        })
-        .await
-        .map_err(|e| StoreError::internal(e.into()))?
+        });
+        tokio::time::timeout(Duration::from_secs(180), work)
+            .await
+            .map_err(|_| StoreError::new(504, "timeout", "privileged helper timed out"))?
+            .map_err(|e| StoreError::internal(e.into()))?
     }
 
     fn store(&self) -> Store {
