@@ -6,11 +6,14 @@ emits structured JSON results, and restores the baseline on exit.
 """
 
 import copy
+import glob
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -947,6 +950,232 @@ PY""",
     }
 
 
+def ensure_ct_iperf3(lab, roles=("client", "server")):
+    """Install iperf3 from Debian packages inside isolated lab CTs only (no host install)."""
+    missing = []
+    for role in roles:
+        has_it = lab.guest(role, "command -v iperf3 >/dev/null 2>&1 && echo yes || echo no")
+        if has_it != "yes":
+            missing.append(role)
+    if not missing:
+        return []
+
+    installed = []
+    with tempfile.TemporaryDirectory(prefix="panoptikon-lab-iperf3-") as tmpdir:
+        subprocess.run(
+            ["apt-get", "download", "iperf3", "libiperf0", "libsctp1"],
+            cwd=tmpdir,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        debs = sorted(glob.glob(os.path.join(tmpdir, "*.deb")))
+        require(debs, "apt-get download produced no .deb packages for iperf3")
+        for role in missing:
+            vmid = lab.ids[role]
+            ct_dir = lab.guest(role, "mktemp -d")
+            try:
+                for deb in debs:
+                    run("pct", "push", vmid, deb, f"{ct_dir}/{os.path.basename(deb)}")
+                lab.guest(role, f"DEBIAN_FRONTEND=noninteractive dpkg -i {shlex.quote(ct_dir)}/*.deb >/dev/null")
+                installed.append(role)
+            finally:
+                lab.guest(role, f"rm -rf {shlex.quote(ct_dir)}")
+    for role in roles:
+        require(
+            lab.guest(role, "command -v iperf3 >/dev/null 2>&1 && echo yes || echo no") == "yes",
+            f"iperf3 missing in {role} after package installation",
+        )
+    return installed
+
+
+def parse_ping_summary(output):
+    """Extract loss percent, received count, and rtt min/avg/max/mdev (ms) from ping output."""
+    pkt_match = re.search(
+        r"(\d+)\s+packets transmitted,\s+(\d+)\s+received.*?(\d+(?:\.\d+)?)%\s+packet loss",
+        output,
+    )
+    rtt_match = re.search(
+        r"rtt min/avg/max/mdev = ([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+)\s+ms",
+        output,
+    )
+    require(pkt_match and rtt_match, f"Could not parse ping output:\n{output}")
+    return {
+        "transmitted": int(pkt_match.group(1)),
+        "received": int(pkt_match.group(2)),
+        "loss_percent": float(pkt_match.group(3)),
+        "rtt_min_ms": float(rtt_match.group(1)),
+        "rtt_avg_ms": float(rtt_match.group(2)),
+        "rtt_max_ms": float(rtt_match.group(3)),
+        "rtt_mdev_ms": float(rtt_match.group(4)),
+    }
+
+
+def read_gateway_perf_counters(lab, wan_if, lan_if):
+    """Read Gateway CPU ticks, NIC drop counters, and nftables counters."""
+    script = f"""python3 - {shlex.quote(wan_if)} {shlex.quote(lan_if)} <<'PY'
+import json, subprocess, sys
+wan_if, lan_if = sys.argv[1], sys.argv[2]
+with open("/proc/stat", encoding="utf-8") as fh:
+    cpu_fields = [int(x) for x in fh.readline().split()[1:]]
+cpu_total = sum(cpu_fields)
+cpu_idle = cpu_fields[3] + (cpu_fields[4] if len(cpu_fields) > 4 else 0)
+nic = {{}}
+for label, ifname in (("wan", wan_if), ("lan", lan_if)):
+    for metric in ("rx_dropped", "tx_dropped"):
+        with open(f"/sys/class/net/{{ifname}}/statistics/{{metric}}", encoding="utf-8") as fh:
+            nic[f"{{label}}_{{metric}}"] = int(fh.read().strip())
+nft = {{}}
+for name in ("off_lab", "wan_drop", "api_drop", "perf_fwd"):
+    proc = subprocess.run(
+        ["nft", "-j", "list", "counter", "inet", "panoptikon_lab", name],
+        capture_output=True, text=True,
+    )
+    if proc.returncode == 0:
+        for item in json.loads(proc.stdout).get("nftables", []):
+            if "counter" in item:
+                nft[name] = {{
+                    "packets": int(item["counter"]["packets"]),
+                    "bytes": int(item["counter"]["bytes"]),
+                }}
+print(json.dumps({{"cpu_total": cpu_total, "cpu_idle": cpu_idle, "nic": nic, "nft": nft}}))
+PY"""
+    return json.loads(lab.guest("gateway", script))
+
+
+def scenario_performance_baseline(lab):
+    """Measure client->server throughput across Gateway, latency/jitter under load, CPU and drops."""
+    installed_in = ensure_ct_iperf3(lab, ("client", "server"))
+    gw_wan_if, _ = guest_nic_by_slot(lab, "gateway", "net0")
+    gw_lan_if, _ = guest_nic_by_slot(lab, "gateway", "net1")
+    isp_wan_if, _ = guest_nic_by_slot(lab, "isp", "net1")
+
+    try:
+        # Route client (192.0.2.100) -> Gateway WAN IP (198.51.100.2:5201) -> DNAT+SNAT -> server (192.0.2.10:5201)
+        # so 100% of iperf3 traffic traverses Gateway L3 forwarding, conntrack, and nftables.
+        # Also allow ICMP echo client -> Gateway -> ISP (198.51.100.1) for cross-Gateway latency/jitter.
+        lab.guest(
+            "gateway",
+            f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects=0 && "
+            "nft add counter inet panoptikon_lab perf_fwd && "
+            f"nft insert rule inet panoptikon_lab forward iifname {shlex.quote(gw_lan_if)} oifname {shlex.quote(gw_lan_if)} "
+            "ip saddr 192.0.2.100 ip daddr 192.0.2.10 meta l4proto { tcp, udp } th dport 5201 counter name perf_fwd accept && "
+            f"nft insert rule inet panoptikon_lab forward iifname {shlex.quote(gw_lan_if)} oifname {shlex.quote(gw_wan_if)} "
+            "ip daddr 198.51.100.1 icmp type echo-request accept && "
+            f"nft add rule ip panoptikon_lab_nat prerouting iifname {shlex.quote(gw_lan_if)} "
+            "ip saddr 192.0.2.100 ip daddr 198.51.100.2 tcp dport 5201 dnat to 192.0.2.10:5201 && "
+            f"nft add rule ip panoptikon_lab_nat prerouting iifname {shlex.quote(gw_lan_if)} "
+            "ip saddr 192.0.2.100 ip daddr 198.51.100.2 udp dport 5201 dnat to 192.0.2.10:5201 && "
+            f"nft add rule ip panoptikon_lab_nat postrouting oifname {shlex.quote(gw_lan_if)} "
+            "ip saddr 192.0.2.100 ip daddr 192.0.2.10 tcp dport 5201 snat to 192.0.2.1 && "
+            f"nft add rule ip panoptikon_lab_nat postrouting oifname {shlex.quote(gw_lan_if)} "
+            "ip saddr 192.0.2.100 ip daddr 192.0.2.10 udp dport 5201 snat to 192.0.2.1",
+        )
+        lab.guest(
+            "isp",
+            f"nft add rule inet panoptikon_lab_isp input iifname {shlex.quote(isp_wan_if)} "
+            "ip saddr 198.51.100.2 ip daddr 198.51.100.1 icmp type echo-request accept",
+        )
+
+        # 1. Idle cross-Gateway latency/jitter baseline (client -> Gateway -> ISP).
+        idle_ping_raw = lab.guest("client", "ping -n -c 20 -i 0.1 -W 1 198.51.100.1")
+        idle_ping = parse_ping_summary(idle_ping_raw)
+        require(idle_ping["received"] > 0, f"Idle cross-Gateway ping received 0 packets: {idle_ping}")
+
+        # 2. Start iperf3 server on server CT.
+        lab.guest("server", "pkill -x iperf3 2>/dev/null || true; iperf3 -s -B 192.0.2.10 -p 5201 -D -I /run/iperf3-lab.pid")
+        time.sleep(0.5)
+
+        # 3. TCP throughput across Gateway + concurrent ICMP latency under load + Gateway CPU/drops.
+        before = read_gateway_perf_counters(lab, gw_wan_if, gw_lan_if)
+        tcp_and_ping = lab.guest(
+            "client",
+            """python3 - <<'PY'
+import json, subprocess
+ping_p = subprocess.Popen(
+    ["ping", "-n", "-c", "30", "-i", "0.2", "-W", "1", "198.51.100.1"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+iperf_p = subprocess.run(
+    ["iperf3", "-c", "198.51.100.2", "-p", "5201", "-t", "8", "-J"],
+    capture_output=True, text=True, check=True,
+)
+ping_out, _ = ping_p.communicate(timeout=20)
+print(json.dumps({"iperf_tcp": json.loads(iperf_p.stdout), "ping_out": ping_out}))
+PY""",
+            timeout=60,
+        )
+        after = read_gateway_perf_counters(lab, gw_wan_if, gw_lan_if)
+
+        parsed_tcp_run = json.loads(tcp_and_ping)
+        tcp_end = parsed_tcp_run["iperf_tcp"]["end"]
+        tcp_sent_mbps = round(tcp_end["sum_sent"]["bits_per_second"] / 1_000_000, 2)
+        tcp_recv_mbps = round(tcp_end["sum_received"]["bits_per_second"] / 1_000_000, 2)
+        tcp_retransmits = int(tcp_end["sum_sent"].get("retransmits", 0))
+        loaded_ping = parse_ping_summary(parsed_tcp_run["ping_out"])
+
+        # 4. UDP jitter/loss across Gateway (50 Mbps target, 5 s).
+        udp_raw = lab.guest("client", "iperf3 -c 198.51.100.2 -p 5201 -u -b 50M -t 5 -J", timeout=45)
+        udp_sum = json.loads(udp_raw)["end"]["sum"]
+        udp_mbps = round(udp_sum["bits_per_second"] / 1_000_000, 2)
+        udp_jitter_ms = round(float(udp_sum["jitter_ms"]), 4)
+        udp_packets = int(udp_sum["packets"])
+        udp_lost = int(udp_sum["lost_packets"])
+        udp_lost_pct = round(float(udp_sum["lost_percent"]), 4)
+
+        after_udp = read_gateway_perf_counters(lab, gw_wan_if, gw_lan_if)
+
+        # Compute Gateway CPU % during the TCP load window and counter deltas.
+        cpu_total_delta = after["cpu_total"] - before["cpu_total"]
+        cpu_idle_delta = after["cpu_idle"] - before["cpu_idle"]
+        require(cpu_total_delta > 0, "Gateway /proc/stat CPU ticks did not advance")
+        gw_cpu_pct = round((1.0 - (cpu_idle_delta / cpu_total_delta)) * 100.0, 2)
+
+        perf_fwd_pkts = after["nft"]["perf_fwd"]["packets"] - before["nft"]["perf_fwd"]["packets"]
+        perf_fwd_bytes = after["nft"]["perf_fwd"]["bytes"] - before["nft"]["perf_fwd"]["bytes"]
+        nic_drops_delta = {k: after_udp["nic"][k] - before["nic"][k] for k in before["nic"]}
+        nft_drops_delta = {
+            k: after_udp["nft"][k]["packets"] - before["nft"][k]["packets"]
+            for k in ("off_lab", "wan_drop", "api_drop")
+        }
+
+        require(tcp_sent_mbps > 0 and tcp_recv_mbps > 0, f"Invalid TCP throughput: sent={tcp_sent_mbps}, recv={tcp_recv_mbps}")
+        require(perf_fwd_pkts > 0 and perf_fwd_bytes > 0, f"Gateway forward counter did not increment: pkts={perf_fwd_pkts}")
+        require(loaded_ping["received"] > 0, f"Loaded cross-Gateway ping received 0 packets: {loaded_ping}")
+        require(udp_packets > 0, f"UDP iperf3 sent 0 packets: {udp_sum}")
+
+        return {
+            "baseline_only": True,
+            "iperf3_installed_in_cts": installed_in,
+            "path": "client(192.0.2.100) -> gateway(198.51.100.2:5201 DNAT+SNAT) -> server(192.0.2.10:5201)",
+            "tcp": {
+                "duration_seconds": 8,
+                "sent_mbps": tcp_sent_mbps,
+                "received_mbps": tcp_recv_mbps,
+                "retransmits": tcp_retransmits,
+                "gateway_forwarded_packets": perf_fwd_pkts,
+                "gateway_forwarded_bytes": perf_fwd_bytes,
+            },
+            "udp": {
+                "duration_seconds": 5,
+                "target_mbps": 50,
+                "achieved_mbps": udp_mbps,
+                "jitter_ms": udp_jitter_ms,
+                "packets": udp_packets,
+                "lost_packets": udp_lost,
+                "lost_percent": udp_lost_pct,
+            },
+            "icmp_latency_idle": idle_ping,
+            "icmp_latency_under_tcp_load": loaded_ping,
+            "gateway_cpu_percent_during_tcp": gw_cpu_pct,
+            "gateway_nic_drops_delta": nic_drops_delta,
+            "gateway_nft_drops_delta": nft_drops_delta,
+        }
+    finally:
+        lab.guest("server", "pkill -x iperf3 2>/dev/null || true; rm -f /run/iperf3-lab.pid")
+
+
 SCENARIOS = {
     "commit_confirm_timeout": scenario_commit_confirm_timeout,
     "commit_confirm_persist": scenario_commit_confirm_persist,
@@ -956,6 +1185,7 @@ SCENARIOS = {
     "invalid_policy": scenario_invalid_policy,
     "management_lockout_attempt": scenario_management_lockout_attempt,
     "ipv6_disabled_policy": scenario_ipv6_disabled_policy,
+    "performance_baseline": scenario_performance_baseline,
 }
 
 
