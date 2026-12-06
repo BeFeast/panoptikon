@@ -786,6 +786,8 @@ test.describe("Network catalog", () => {
     expect((await page.request.post(`/api/v1/devices/${dev.id}/tags`, { data: { tag: "iot" } })).ok()).toBeTruthy();
     await page.getByRole("link", { name: "Devices" }).first().click();
     await expect(page.getByRole("heading", { name: "Devices", level: 1 })).toBeVisible();
+    // SWR dedupes identical requests for 2 s (SWRProvider); stay past that so the next mount refetches.
+    await page.waitForTimeout(2500);
     await page.getByTestId("catalog-row").filter({ hasText: dev.name }).getByTestId("catalog-name").click();
     await expect(page.getByTestId("owner-tags")).toContainText("iot", { timeout: 15000 });
     await expect(page.locator("#dev-owner")).toHaveValue("Sam");
