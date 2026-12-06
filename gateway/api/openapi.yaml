@@ -10,7 +10,9 @@ info:
 
     The gateway exposes this contract over HTTPS with mutual TLS on its
     configured LAN address. Only configured Controller addresses and authorized
-    client certificate identities may access it. Browser sessions use the
+    client certificate identities may access it. When the gateway has a client
+    pin file, the client key must also be pinned under its certificate CN
+    (`client_key_not_pinned` otherwise). Browser sessions use the
     Controller at `/api/v1/gateway/…`. Any authenticated role may read. Only
     admin and operator can submit changes, decide them, or run diagnostics.
     The Controller authenticates the session and supplies the actor identity.
@@ -923,7 +925,8 @@ components:
       type: string
       description: |
         Stable machine-readable value. Standard mappings are bad_request 400,
-        unauthorized 401, forbidden or client_not_allowed 403, not_found 404,
+        unauthorized 401, forbidden, client_not_allowed or
+        client_key_not_pinned 403, not_found 404,
         method_not_allowed 405, conflicts 409, etag_mismatch 412,
         json_required 415, invalid_state or protected_field 422, required
         preconditions 428, internal 500, upstream or apply failures 502,
@@ -935,6 +938,7 @@ components:
         - forbidden
         - forbidden_origin
         - client_not_allowed
+        - client_key_not_pinned
         - not_found
         - method_not_allowed
         - incompatible_contract

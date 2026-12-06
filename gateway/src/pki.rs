@@ -6,7 +6,11 @@
 //!   `server.key`) for its LAN address / name.
 //! - `issue-client` signs a client certificate for the Controller
 //!   (`client.crt`, `client.key`); its CN must be in
-//!   `management.api.allowed_client_cns`.
+//!   `management.api.allowed_client_cns`. Every issue creates a new key.
+//! - `pin` prints the `clients.pins` line of a client certificate: its CN
+//!   and the SHA-256 of its SubjectPublicKeyInfo. With a pin file on the
+//!   gateway only pinned keys are accepted, so removing a line revokes one
+//!   client key. Runbook: `docs/gateway-mtls-runbook.md`.
 //!
 //! Keys are ECDSA P-256, written with mode 0600 and never overwritten.
 
@@ -14,7 +18,8 @@ use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
@@ -26,6 +31,30 @@ pub const SERVER_CERT: &str = "server.crt";
 pub const SERVER_KEY: &str = "server.key";
 pub const CLIENT_CERT: &str = "client.crt";
 pub const CLIENT_KEY: &str = "client.key";
+/// Server chain and key in one file on the gateway (`pki install-server`);
+/// preferred over the legacy `server.crt` + `server.key`.
+pub const SERVER_PEM: &str = "server.pem";
+/// Prefix of the identities `pki install-server` replaced
+/// (`server.pem.prev.<UTC timestamp>`, `--restore-previous`).
+pub const SERVER_PEM_PREV_PREFIX: &str = "server.pem.prev.";
+/// The identity a restore replaced (`--undo-restore`).
+pub const SERVER_PEM_UNDO: &str = "server.pem.undo";
+/// Per-client key pins next to the server certificate on the gateway.
+pub const CLIENT_PINS: &str = "clients.pins";
+/// SPKI pins revoked by `pki pins-revoke`/`pins-revoke-all`, next to
+/// [`CLIENT_PINS`]: `pins-install` refuses them until `pki pins-unrevoke`.
+pub const CLIENT_PINS_REVOKED: &str = "clients.pins.revoked";
+/// Marker that makes pinning durable (a missing or broken pin file then
+/// refuses every client, also after a restart). Relative to the gateway
+/// root and outside the TLS directory, so replacing or restoring that
+/// directory cannot turn enforcement off.
+pub const PINS_ENFORCED_REL: &str = "var/lib/panoptikon-gw/pins-enforced";
+/// Default client certificate lifetime. A client key is revoked through
+/// its pin, so the lifetime bounds an unpinned (legacy) or forgotten key,
+/// not the reaction to a compromise; renewal is a yearly runbook step.
+pub const CLIENT_DAYS: u32 = 365;
+/// Default server certificate lifetime.
+pub const SERVER_DAYS: u32 = 825;
 
 fn write_new(path: &Path, content: &str, mode: u32) -> Result<()> {
     let mut o = std::fs::OpenOptions::new();
@@ -186,9 +215,17 @@ pub fn issue(
     Ok(())
 }
 
+/// A DER certificate with nothing after it (trailing bytes are refused).
+fn parse_exact(der: &[u8]) -> Option<x509_parser::certificate::X509Certificate<'_>> {
+    match x509_parser::parse_x509_certificate(der) {
+        Ok(([], cert)) => Some(cert),
+        _ => None,
+    }
+}
+
 /// Subject CN of a DER certificate.
 pub fn common_name(der: &[u8]) -> Option<String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let cert = parse_exact(der)?;
     let cn = cert
         .subject()
         .iter_common_name()
@@ -197,6 +234,40 @@ pub fn common_name(der: &[u8]) -> Option<String> {
         .ok()?
         .to_string();
     Some(cn)
+}
+
+/// `sha256/<base64>` of the SubjectPublicKeyInfo of a DER certificate (the
+/// same value as `openssl x509 -pubkey -noout | openssl pkey -pubin -outform
+/// der | openssl dgst -sha256 -binary | base64`).
+pub fn spki_pin(der: &[u8]) -> Option<String> {
+    use sha2::Digest as _;
+    let cert = parse_exact(der)?;
+    let digest = sha2::Sha256::digest(cert.public_key().raw);
+    Some(format!(
+        "sha256/{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
+}
+
+/// Syntax of a pin as written in `clients.pins`.
+pub fn is_spki_pin(s: &str) -> bool {
+    s.strip_prefix("sha256/")
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .is_some_and(|d| d.len() == 32)
+}
+
+/// The `clients.pins` line (`<cn> sha256/<base64>`) of a PEM client
+/// certificate.
+pub fn pin_line(cert: &Path) -> Result<String> {
+    use rustls_pki_types::pem::PemObject;
+    let der = rustls_pki_types::CertificateDer::from_pem_file(cert)
+        .with_context(|| format!("reading {}", cert.display()))?;
+    let cn =
+        common_name(der.as_ref()).ok_or_else(|| anyhow!("{}: no subject CN", cert.display()))?;
+    check_cn(&cn)?;
+    let pin = spki_pin(der.as_ref())
+        .ok_or_else(|| anyhow!("{}: unreadable public key", cert.display()))?;
+    Ok(format!("{cn} {pin}"))
 }
 
 #[cfg(test)]
@@ -237,5 +308,22 @@ mod tests {
         let der = CertificateDer::from_pem_file(cli.join(CLIENT_CERT)).unwrap();
         assert_eq!(common_name(&der).as_deref(), Some("controller"));
         assert!(!out.join(CA_KEY).exists(), "the CA key stays in the CA dir");
+
+        // Pins: per key, stable across reads, new with every issue.
+        let line = pin_line(&cli.join(CLIENT_CERT)).unwrap();
+        let (cn, pin) = line.split_once(' ').unwrap();
+        assert_eq!(cn, "controller");
+        assert!(is_spki_pin(pin), "{pin}");
+        assert_eq!(spki_pin(der.as_ref()).as_deref(), Some(pin));
+        let cli2 = tmp.path().join("cli2");
+        issue(&ca, &cli2, Kind::Client, "controller", &[], &[], 30).unwrap();
+        assert_ne!(pin_line(&cli2.join(CLIENT_CERT)).unwrap(), line);
+        assert!(!is_spki_pin("sha256/AAAA"));
+        // Trailing bytes after the DER are refused.
+        let mut padded = der.as_ref().to_vec();
+        padded.push(0);
+        assert!(spki_pin(&padded).is_none());
+        assert!(common_name(&padded).is_none());
+        assert!(!is_spki_pin(&pin.replace("sha256/", "sha1/")));
     }
 }

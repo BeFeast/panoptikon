@@ -96,7 +96,8 @@ fn is_write(method: &axum::http::Method, path: &str) -> bool {
 /// Every write attempt ends in the audit log. Accepted writes and refusals
 /// decided by the store or the helper are logged there; this layer logs
 /// everything else the API refuses itself (bad body, missing or stale
-/// If-Match, unknown key, CN not allowed, unknown route or method).
+/// If-Match, unknown key, CN not allowed, unknown route or method). Key-pin
+/// refusals are journal-only (see `require_allowed_cn`).
 async fn audit_refusals(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -239,10 +240,13 @@ impl AppState {
     }
 }
 
-/// Client certificate subject CN of the connection.
+/// Client certificate of the request: subject CN, and whether its key
+/// passes the client pins (decided per request by the TLS layer;
+/// `false` when unknown, so a request without a verdict is refused).
 #[derive(Clone, Debug, Default)]
 pub struct Peer {
     pub cn: Option<String>,
+    pub key_pinned: bool,
 }
 
 async fn require_allowed_cn(
@@ -250,16 +254,33 @@ async fn require_allowed_cn(
     req: HttpRequest,
     next: Next,
 ) -> Response {
-    let cn = req.extensions().get::<Peer>().and_then(|p| p.cn.clone());
-    match cn {
-        Some(cn) if st.allowed_cns.contains(&cn) => next.run(req).await,
-        _ => ApiError(StoreError::new(
-            403,
-            "client_not_allowed",
-            "client certificate CN is not allowed",
-        ))
-        .into_response(),
+    let peer = req.extensions().get::<Peer>().cloned().unwrap_or_default();
+    match peer.cn.as_ref() {
+        Some(cn) if st.allowed_cns.contains(cn) => {}
+        _ => {
+            return ApiError(StoreError::new(
+                403,
+                "client_not_allowed",
+                "client certificate CN is not allowed",
+            ))
+            .into_response()
+        }
     }
+    // A key-pin refusal is answered at once and never involves the
+    // privileged helper (a revoked client must not occupy its socket slots).
+    // It is not written to the audit log; the TLS layer logs it to the
+    // journal, rate-limited. `audited` keeps `audit_refusals` from calling
+    // the helper for it.
+    if !peer.key_pinned {
+        let mut e = StoreError::new(
+            403,
+            "client_key_not_pinned",
+            "client certificate key is not pinned for its CN",
+        );
+        e.audited = true;
+        return ApiError(e).into_response();
+    }
+    next.run(req).await
 }
 
 /// `X-Panoptikon-Actor`: the Controller user, percent-encoded UTF-8 (header

@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 
+use panoptikon_gw::api::tls::PinPaths;
 use panoptikon_gw::model::{DesiredState, SCHEMA_VERSION};
 use panoptikon_gw::overlay::{self, Overlay};
 use panoptikon_gw::validate::{Status, VALIDATORS};
@@ -133,7 +134,7 @@ enum Cmd {
         /// LAN address:port to bind (only this address).
         #[arg(long)]
         listen: std::net::SocketAddr,
-        /// Directory with ca.crt, server.crt, server.key.
+        /// Directory with ca.crt, server.pem (or server.crt + server.key) and the optional clients.pins.
         #[arg(long)]
         tls_dir: PathBuf,
         /// Client certificate CN allowed to use the API. Repeatable.
@@ -242,7 +243,7 @@ enum PkiCmd {
         /// DNS SAN. Repeatable.
         #[arg(long)]
         dns: Vec<String>,
-        #[arg(long, default_value_t = 825)]
+        #[arg(long, default_value_t = pki::SERVER_DAYS)]
         days: u32,
     },
     /// Sign a client certificate (client.crt, client.key, ca.crt into OUT_DIR).
@@ -254,9 +255,133 @@ enum PkiCmd {
         /// Must be listed in management.api.allowed_client_cns.
         #[arg(long)]
         cn: String,
-        #[arg(long, default_value_t = 825)]
+        #[arg(long, default_value_t = pki::CLIENT_DAYS)]
         days: u32,
     },
+    /// Print the clients.pins line (`<cn> sha256/<base64>`) of a client certificate.
+    Pin {
+        #[arg(long)]
+        cert: PathBuf,
+    },
+    /// Add pins to TLS_DIR/clients.pins (never replaces the list; a pin
+    /// already there is a no-op) and write the marker
+    /// ROOT/var/lib/panoptikon-gw/pins-enforced, which keeps pinning in force.
+    /// Refuses a key under two CNs, a result over 64 KiB, and any key on
+    /// TLS_DIR/clients.pins.revoked (then nothing is added).
+    PinsInstall {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// A pin line `<cn> sha256/<base64>` as printed by `pki pin`. Repeatable.
+        #[arg(long = "pin", value_name = "LINE")]
+        pins: Vec<String>,
+        /// A file of pin lines to add.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+    /// Print the installed clients.pins.
+    PinsList {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Revoke one key: remove every clients.pins entry with this SPKI pin,
+    /// under any CN, and add it to clients.pins.revoked so `pins-install`
+    /// refuses it. Update the master pin list on the CA host the same way.
+    PinsRevoke {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// `sha256/<base64>` as printed by `pki pin`.
+        #[arg(long)]
+        spki: String,
+    },
+    /// Emergency deny-all: revoke every client key now (valid empty pin set
+    /// plus the marker; the old keys go on clients.pins.revoked). `serve`
+    /// still starts; `pins-install` of a new key restores access.
+    PinsRevokeAll {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Take a key off clients.pins.revoked (deliberate re-enable only). It is
+    /// not pinned until `pins-install` adds it.
+    PinsUnrevoke {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// `sha256/<base64>` as printed by `pki pin`.
+        #[arg(long)]
+        spki: String,
+    },
+    /// Install FROM/server.crt and FROM/server.key as TLS_DIR/server.pem in one
+    /// rename (pair checked; 0640, group panoptikon-gw-api so the API user can
+    /// read it). The replaced identity is kept as server.pem.prev; legacy
+    /// server.crt/server.key stay. Run as root on the gateway, then restart
+    /// panoptikon-gw-api.
+    InstallServer {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        /// Gateway root, to read the configured API address when no --name
+        /// is given.
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(
+            long,
+            required_unless_present_any = ["restore_previous", "undo_restore", "restore_legacy"]
+        )]
+        from: Option<PathBuf>,
+        /// Name or address the certificate's SAN must cover. Repeatable.
+        /// Default: the management API listen address of the active state.
+        #[arg(long)]
+        name: Vec<String>,
+        /// Put a backup back as server.pem: the newest server.pem.prev.*, or
+        /// `--restore-previous=FILE` (a backup file name in TLS_DIR). The
+        /// replaced server.pem is kept as server.pem.undo.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_name = "FILE",
+            conflicts_with_all = ["from", "name", "undo_restore", "restore_legacy"]
+        )]
+        restore_previous: Option<String>,
+        /// Undo the last restore (server.pem.undo back as server.pem).
+        #[arg(long, conflicts_with_all = ["from", "name", "restore_legacy"])]
+        undo_restore: bool,
+        /// Serve the legacy server.crt + server.key again (server.pem kept as
+        /// server.pem.undo). Refused for an expired certificate without --force.
+        #[arg(long, conflicts_with_all = ["from", "name"])]
+        restore_legacy: bool,
+        /// With --restore-legacy: accept an expired legacy certificate.
+        #[arg(long, requires = "restore_legacy")]
+        force: bool,
+    },
+    /// Leave pinning: remove the marker and clients.pins. The running API
+    /// refuses every client until it is restarted.
+    PinsDisable {
+        #[arg(long, default_value = panoptikon_gw::render::API_TLS_DIR)]
+        tls_dir: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+}
+
+/// The management API listen address of the active desired state, the name
+/// a server certificate must cover; empty (and `install-server` warns) when
+/// it cannot be read.
+fn configured_api_name(root: &Path) -> Vec<String> {
+    store::Store::new(root)
+        .serving_state()
+        .ok()
+        .and_then(|s| s.api().map(|a| a.listen_addr(&s.lan).to_string()))
+        .into_iter()
+        .collect()
 }
 
 fn epoch() -> u64 {
@@ -597,7 +722,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 }
                 api::Priv::InProcess(root.clone())
             };
-            let cfg = api::tls::server_config(&tls_dir)?;
+            let cfg = api::tls::server_config(&tls_dir, &root)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -658,6 +783,128 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     eprintln!(
                         "client.crt, client.key, ca.crt written to {}",
                         out_dir.display()
+                    );
+                    eprintln!(
+                        "clients.pins line: {}",
+                        pki::pin_line(&out_dir.join(pki::CLIENT_CERT))?
+                    );
+                }
+                PkiCmd::Pin { cert } => {
+                    println!("{}", pki::pin_line(&cert)?);
+                }
+                PkiCmd::PinsInstall {
+                    tls_dir,
+                    root,
+                    pins,
+                    from,
+                } => {
+                    let (added, total) = api::tls::install_pins(
+                        &PinPaths::new(&tls_dir, &root),
+                        from.as_deref(),
+                        &pins,
+                    )?;
+                    eprintln!(
+                        "{added} pin(s) added, {total} pinned in {}; pinning is enforced",
+                        tls_dir.display()
+                    );
+                }
+                PkiCmd::PinsList { tls_dir, root } => {
+                    match api::tls::list_pins(&PinPaths::new(&tls_dir, &root))? {
+                        Some(text) => print!("{text}"),
+                        None => eprintln!("no clients.pins: pinning is not enabled"),
+                    }
+                }
+                PkiCmd::PinsRevoke {
+                    tls_dir,
+                    root,
+                    spki,
+                } => {
+                    let paths = PinPaths::new(&tls_dir, &root);
+                    let cns = api::tls::revoke_pin(&paths, &spki)?;
+                    eprintln!(
+                        "{spki} revoked (was pinned under {}); remove it from the master pin list on the CA host too",
+                        cns.join(", ")
+                    );
+                }
+                PkiCmd::PinsRevokeAll { tls_dir, root } => {
+                    let paths = PinPaths::new(&tls_dir, &root);
+                    let (listed, warning) = api::tls::revoke_all_pins(&paths)?;
+                    eprintln!(
+                        "every client key is revoked in {} (deny-all, {listed} key(s) added to the revoked list); restore access with `pki pins-install` of a new key",
+                        tls_dir.display()
+                    );
+                    if let Some(w) = warning {
+                        eprintln!("warning: {w}");
+                    }
+                }
+                PkiCmd::PinsUnrevoke {
+                    tls_dir,
+                    root,
+                    spki,
+                } => {
+                    api::tls::unrevoke_pin(&PinPaths::new(&tls_dir, &root), &spki)?;
+                    eprintln!(
+                        "{spki} is off the revoked list; `pki pins-install` can pin it again"
+                    );
+                }
+                PkiCmd::InstallServer {
+                    tls_dir,
+                    root,
+                    from,
+                    name,
+                    restore_previous,
+                    undo_restore,
+                    restore_legacy,
+                    force,
+                } => {
+                    let restored = if let Some(which) = restore_previous {
+                        let which = (!which.is_empty()).then_some(which.as_str());
+                        Some(api::tls::restore_previous_server(&tls_dir, which)?)
+                    } else if undo_restore {
+                        Some(api::tls::undo_restore_server(&tls_dir)?)
+                    } else if restore_legacy {
+                        Some(api::tls::restore_legacy_server(&tls_dir, force)?)
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = restored {
+                        eprintln!("{msg}; restart panoptikon-gw-api");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    let from = from.context("--from is required")?;
+                    let group = std::ffi::CString::new(panoptikon_gw::render::API_USER)?;
+                    // SAFETY: getgrnam returns a pointer into static storage or null.
+                    let gr = unsafe { libc::getgrnam(group.as_ptr()) };
+                    if gr.is_null() {
+                        bail!(
+                            "group {} does not exist (run on the gateway)",
+                            panoptikon_gw::render::API_USER
+                        );
+                    }
+                    let gid = unsafe { (*gr).gr_gid };
+                    let names = if name.is_empty() {
+                        configured_api_name(&root)
+                    } else {
+                        name
+                    };
+                    let report = api::tls::install_server(&tls_dir, &from, Some(gid), &names)?;
+                    for w in &report.warnings {
+                        eprintln!("\n*** WARNING: {w} ***\n");
+                    }
+                    let kept = match &report.backup {
+                        Some(name) => format!("the replaced identity is {name}"),
+                        None => "nothing was replaced (no backup)".into(),
+                    };
+                    eprintln!(
+                        "server.pem (0640, group {}) installed in {}; {kept}; restart panoptikon-gw-api",
+                        panoptikon_gw::render::API_USER,
+                        tls_dir.display()
+                    );
+                }
+                PkiCmd::PinsDisable { tls_dir, root } => {
+                    api::tls::disable_pins(&PinPaths::new(&tls_dir, &root))?;
+                    eprintln!(
+                        "pinning removed; restart panoptikon-gw-api to return to CA + CN checks (it refuses every client until then)"
                     );
                 }
             }

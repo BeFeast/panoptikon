@@ -207,6 +207,21 @@ requires a trusted client certificate and an allowed CN. It binds to the LAN
 address and depends on nftables. Its unprivileged process sends privileged work
 to a group-restricted systemd socket.
 
+Client keys can be pinned per CN in `clients.pins` next to the server
+certificate. Pinning is off until enabled with `pki pins-install` (which only
+adds pins, never replaces the list), which also
+writes the enforcement marker `/var/lib/panoptikon-gw/pins-enforced`. Once it
+is enforced, only pinned keys are accepted, `pki pins-revoke --spki` revokes one
+key on its next request without a restart (and lists it in
+`clients.pins.revoked`, which `pins-install` refuses until `pki pins-unrevoke`),
+and a missing or broken pin file
+refuses every client. `pki pins-revoke-all` is the emergency deny-all, and
+leaving pinning takes `pki pins-disable` plus a restart. Refusals are answered
+without the privileged helper and logged to the journal (rate-limited).
+`pki install-server` installs the server identity as `server.pem` and keeps
+the replaced one as a timestamped backup for `--restore-previous`. Commands are listed in the
+[client key pins runbook](../docs/gateway-mtls-runbook.md).
+
 - Discover supported version and operations with `GET /capabilities`.
   Configuration and commands enter through `POST /changes`. All writes carry
   `Idempotency-Key`. Configuration also carries the strong `If-Match` from
