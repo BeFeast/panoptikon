@@ -65,7 +65,7 @@ table inet panoptikon_lab {
     chain input {
         type filter hook input priority filter; policy drop;
         iifname "lo" accept
-        iifname "$mgmt" ip saddr 203.0.113.2 ip daddr 203.0.113.1 tcp dport 8443 accept
+        iifname "$mgmt" ip saddr { 203.0.113.2, 203.0.113.10 } ip daddr 203.0.113.1 tcp dport 8443 accept
         tcp dport 8443 counter name api_drop drop
         ct state established,related accept
         iifname "$lan" udp dport { 53, 67 } accept
@@ -106,10 +106,11 @@ RULES
         umask 077
         cd "$dir/tls"
         # Renew lab-only identities when fewer than 30 days remain.
-        if [[ -s ca.crt && -s server.key && -s client.key && -s denied.key ]] &&
+        if [[ -s ca.crt && -s server.key && -s client.key && -s controller.key && -s denied.key ]] &&
             openssl x509 -checkend 2592000 -noout -in ca.crt &&
             openssl x509 -checkend 2592000 -noout -in server.crt &&
             openssl x509 -checkend 2592000 -noout -in client.crt &&
+            openssl x509 -checkend 2592000 -noout -in controller.crt &&
             openssl x509 -checkend 2592000 -noout -in denied.crt; then
             exit 0
         fi
@@ -119,7 +120,7 @@ RULES
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 365 \
             -subj /CN=panoptikon-lab -addext 'basicConstraints=critical,CA:TRUE' \
             -keyout ca.key -out ca.crt
-        for identity in server client denied; do
+        for identity in server client controller denied; do
             openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
                 -subj "/CN=panoptikon-lab-$identity" -keyout "$identity.key" -out "$identity.csr"
             if [[ $identity == server ]]; then
@@ -130,7 +131,7 @@ RULES
             openssl x509 -req -in "$identity.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
                 -days 365 -extfile ext -out "$identity.crt"
         done
-        mv ca.crt {server,client,denied}.{crt,key} "$dir/tls/"
+        mv ca.crt {server,client,controller,denied}.{crt,key} "$dir/tls/"
         ;;
     *) exit 2 ;;
 esac

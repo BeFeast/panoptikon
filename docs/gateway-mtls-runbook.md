@@ -2,9 +2,11 @@
 
 Status: **current** for the `panoptikon-gw` code in this repository. Pinning is
 **off until an operator enables it**. A gateway without pins keeps the v1.1
-behaviour (CA + CN). The steps below were checked against the API over real mTLS
-on loopback (`gateway/tests/api.rs`). They still have to be run on the isolated
-Gateway VM. Never rehearse them on a production router.
+behaviour (CA + CN). The steps below were verified over real mTLS both on
+loopback (`gateway/tests/api.rs`) and on the isolated Proxmox Gateway lab VM,
+including Controller (`panoptikon-server`) access surviving planned client-key
+rotation (overlap, switch, cutover revoke, and service restarts). Never
+rehearse them on a production router.
 
 This page covers the `panoptikon-gw pki …` commands only. **Planned** in
 [#977](https://git.oklabs.uk/BeFeast/panoptikon/issues/977): the full

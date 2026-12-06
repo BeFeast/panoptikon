@@ -40,6 +40,8 @@ iface vmbr22 inet manual
 # END panoptikon-lab
 """
 GUEST_DIR = "/usr/local/lib/panoptikon-lab"
+CONTROLLER_DIR = "/var/lib/panoptikon-lab/controller"
+MANAGED_CTS = ("server", "fault", "controller")
 SERVICES = {
     "isp": ("nftables.service",),
     "gateway": (
@@ -260,9 +262,9 @@ def edit_bridge(create):
 
 class Lab:
     def __init__(self, ids, template, storage):
-        self.ids = dict(zip(("isp", "gateway", "client", "client2", "server", "fault"), ids))
-        require(len(set(ids)) == 6 and all(re.fullmatch(r"91\d\d", val) for val in ids),
-                "Use six unique VMIDs in 9100–9199")
+        self.ids = dict(zip(("isp", "gateway", "client", "client2", "server", "fault", "controller"), ids))
+        require(len(set(ids)) == 7 and all(re.fullmatch(r"91\d\d", val) for val in ids),
+                "Use seven unique VMIDs in 9100–9199")
         self.template, self.storage = template, storage
 
     @staticmethod
@@ -283,6 +285,8 @@ class Lab:
             if mgmt:
                 layout["net2"] = MGMT
             return layout
+        if role == "controller":
+            return {"net0": MGMT}
         return {"net0": LAN}
 
     def ct_owned(self, role, cfg):
@@ -302,7 +306,7 @@ class Lab:
         allowed_members = {WAN: set(), LAN: set(), MGMT: set()}
         expected_taps = {}
         for role, vmid in self.ids.items():
-            if role in ("server", "fault") and not self.exists(role) and not complete:
+            if role in MANAGED_CTS and not self.exists(role) and not complete:
                 require(not Path(f"/etc/pve/qemu-server/{vmid}.conf").exists(), f"VMID for {role} is occupied")
                 continue
             options = ("--current",) if self.kind(role) == "qm" else ()
@@ -312,7 +316,7 @@ class Lab:
                 expected["net0"] = "vmbr0"
             check_nics(cfg, expected, role)
             check_nics(self.cfg(role), expected, role)
-            if role in ("server", "fault"):
+            if role in MANAGED_CTS:
                 self.ct_owned(role, cfg)
             prefix = "tap" if self.kind(role) == "qm" else "veth"
             for nic, bridge in expected.items():
@@ -384,12 +388,19 @@ class Lab:
         if self.exists(role):
             self.ct_owned(role, self.cfg(role))
             return
-        ip = "192.0.2.10/24,gw=192.0.2.1" if role == "server" else "192.0.2.20/24"
+        if role == "controller":
+            bridge, ip, memory = MGMT, "203.0.113.10/24", "512"
+            dns_args = ()
+        else:
+            bridge = LAN
+            ip = "192.0.2.10/24,gw=192.0.2.1" if role == "server" else "192.0.2.20/24"
+            memory = "128"
+            dns_args = ("--nameserver", "192.0.2.1", "--searchdomain", "lab.test")
         run("pct", "create", self.ids[role], self.template, "--storage", self.storage,
             "--rootfs", f"{self.storage}:2", "--hostname", f"panoptikon-lab-{role}",
-            "--unprivileged", "1", "--cores", "1", "--memory", "128", "--swap", "0",
-            "--net0", f"name=eth0,bridge={LAN},ip={ip},type=veth",
-            "--nameserver", "192.0.2.1", "--searchdomain", "lab.test",
+            "--unprivileged", "1", "--cores", "1", "--memory", memory, "--swap", "0",
+            "--net0", f"name=eth0,bridge={bridge},ip={ip},type=veth",
+            *dns_args,
             "--tags", TAG, "--description", MANAGED_CT, timeout=300, diagnostics=True, umask=0o022)
 
     def http_service(self, role, listen):
@@ -483,7 +494,7 @@ WantedBy=multi-user.target
 Requires=panoptikon-lab-network.service
 After=panoptikon-lab-network.service
 [Service]
-ExecStart={GUEST_DIR}/panoptikon-gw serve --root /run/panoptikon-lab-api --listen 127.0.0.1:18443 --tls-dir %d --allow-cn panoptikon-lab-client
+ExecStart={GUEST_DIR}/panoptikon-gw serve --root /run/panoptikon-lab-api --listen 127.0.0.1:18443 --tls-dir %d --allow-cn panoptikon-lab-client --allow-cn panoptikon-lab-controller
 DynamicUser=yes
 RuntimeDirectory=panoptikon-lab-api
 LoadCredential=ca.crt:{GUEST_DIR}/tls/ca.crt
@@ -539,6 +550,108 @@ NoNewPrivileges=yes
                    f"{new} serve --help >/dev/null; mv {new} {GUEST_DIR}/panoptikon-gw; "
                    f"rm {incoming}")
 
+    def install_controller_binary(self):
+        binary = WORK / "panoptikon-server"
+        if not binary.exists():
+            return
+        with binary.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        if self.guest("controller", f"sha256sum {GUEST_DIR}/panoptikon-server 2>/dev/null || true").startswith(digest):
+            return
+        new = f"{GUEST_DIR}/panoptikon-server.new"
+        run("pct", "push", self.ids["controller"], str(binary), new, "--perms", "0755", timeout=120)
+        self.guest("controller", f"echo '{digest}  {new}' | sha256sum --check --status; "
+                   f"timeout 15 {new} --version >/dev/null; mv -f {new} {GUEST_DIR}/panoptikon-server")
+
+    def sync_controller_tls(self):
+        self.guest("controller", f"install -d -m 0700 {CONTROLLER_DIR} {CONTROLLER_DIR}/tls")
+        for name, mode in (("ca.crt", "0644"), ("controller.crt", "0644"), ("controller.key", "0600")):
+            content = (self.guest("gateway", f"cat {GUEST_DIR}/tls/{name}") + "\n").encode()
+            self.write("controller", f"{CONTROLLER_DIR}/tls/{name}", content, mode)
+
+    def controller_api(self, method, path, payload=None):
+        script = f"""python3 - {shlex.quote(method)} {shlex.quote(path)} {shlex.quote("" if payload is None else json.dumps(payload))} <<'PY'
+import http.cookiejar, json, sys, urllib.error, urllib.request
+method, path, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+base = "http://127.0.0.1:8080"
+password = open("{CONTROLLER_DIR}/admin.pass", encoding="utf-8").read().strip()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+def req(m, p, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {{"Content-Type": "application/json"}} if data is not None else {{}}
+    r = urllib.request.Request(base + p, data=data, headers=headers, method=m)
+    try:
+        with opener.open(r, timeout=15) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read().decode(errors="replace")
+code, text = req("GET", "/api/v1/auth/status")
+if code != 200:
+    sys.exit(f"auth status failed: {{code}} {{text}}")
+auth_path = "/api/v1/setup" if json.loads(text).get("needs_setup") else "/api/v1/auth/login"
+code, text = req("POST", auth_path, {{"password": password}})
+if code not in (200, 201, 204):
+    sys.exit(f"auth failed on {{auth_path}}: {{code}} {{text}}")
+code, text = req(method, path, json.loads(raw) if raw else None)
+print(json.dumps({{"status": code, "body": text}}))
+PY"""
+        return json.loads(self.guest("controller", script, timeout=30))
+
+    def wait_controller(self):
+        for attempt in range(20):
+            try:
+                self.guest("controller", """python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/api/v1/auth/status", timeout=2)'""", timeout=5)
+                return
+            except LabError:
+                if attempt == 19:
+                    raise
+                time.sleep(1)
+
+    def configure_controller(self):
+        self.wait_controller()
+        reply = self.controller_api("PATCH", "/api/v1/settings", {
+            "gateway_api_url": "https://203.0.113.1:8443",
+            "gateway_api_ca_cert_path": f"{CONTROLLER_DIR}/tls/ca.crt",
+            "gateway_api_client_cert_path": f"{CONTROLLER_DIR}/tls/controller.crt",
+            "gateway_api_client_key_path": f"{CONTROLLER_DIR}/tls/controller.key",
+            "gateway_api_server_pins": "",
+        })
+        require(reply["status"] == 200, f"Controller settings update failed ({reply['status']}): {reply['body'][:200]}")
+
+    def controller_services(self):
+        self.guest("controller", f"install -d -m 0755 {GUEST_DIR}; install -d -m 0700 {CONTROLLER_DIR} {CONTROLLER_DIR}/tls")
+        self.install_controller_binary()
+        self.guest("controller", f"timeout 15 {GUEST_DIR}/panoptikon-server --version >/dev/null")
+        self.sync_controller_tls()
+        self.guest("controller", f"""umask 077
+            if [[ ! -s {CONTROLLER_DIR}/admin.pass ]]; then
+                openssl rand -hex 16 > {CONTROLLER_DIR}/admin.pass
+            fi""")
+        config_toml = f"""listen = "127.0.0.1:8080"
+db_path = "{CONTROLLER_DIR}/panoptikon.db"
+
+[scanner]
+mdns_enabled = false
+netflow_enabled = false
+"""
+        self.write("controller", f"{CONTROLLER_DIR}/config.toml", config_toml.encode(), "0600")
+        self.unit("controller", "controller.service", f"""[Unit]
+Description=Panoptikon lab Controller
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart={GUEST_DIR}/panoptikon-server --listen 127.0.0.1:8080 --db {CONTROLLER_DIR}/panoptikon.db --config {CONTROLLER_DIR}/config.toml
+Environment=RUST_LOG=panoptikon_server=info
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
+""")
+        self.guest("controller", "systemctl daemon-reload; systemctl enable panoptikon-lab-controller.service; "
+                   "systemctl restart panoptikon-lab-controller.service")
+        self.configure_controller()
+
     def snapshot_exists(self, role, name):
         return bool(re.search(rf"(^|\s){re.escape(name)}\s",
                               run("qm", "listsnapshot", self.ids[role]), re.MULTILINE))
@@ -573,7 +686,7 @@ NoNewPrivileges=yes
 
     def create(self):
         self.fabric(adopting=True, complete=False, hardened=False)
-        if any(not self.exists(role) for role in ("server", "fault")):
+        if any(not self.exists(role) for role in MANAGED_CTS):
             require(re.fullmatch(r"[\w.-]+:vztmpl/debian-[\w.-]+\.tar\.(zst|gz|xz)", self.template)
                     and re.fullmatch(r"[\w.-]+", self.storage),
                     "Set LAB_CT_TEMPLATE to a cached Debian CT template and LAB_CT_STORAGE to snapshot-capable storage")
@@ -587,7 +700,7 @@ NoNewPrivileges=yes
         edit_bridge(True)
         if "net2" not in cfg:
             run("qm", "set", self.ids["gateway"], "--net2", f"virtio,bridge={MGMT}")
-        for role in ("server", "fault"):
+        for role in MANAGED_CTS:
             self.make_container(role)
         self.fabric(complete=False)
         for role in self.ids:
@@ -601,6 +714,7 @@ NoNewPrivileges=yes
         self.http_service("isp", "0.0.0.0:18080")
         self.http_service("server", "192.0.2.10:8080")
         self.gateway_services()
+        self.controller_services()
         self.renew_clients()
         self.verify()
         self.save_baseline()
@@ -639,13 +753,15 @@ NoNewPrivileges=yes
             self.start(role)
         self.fabric()
         require(self.gateway_digest() == digest, "Restored Gateway binary digest does not match the baseline")
+        self.sync_controller_tls()
+        self.configure_controller()
         self.renew_clients()
         self.verify()
 
     def teardown(self):
         self.fabric(complete=False, hardened=False)
         owns_host_hook()
-        for role in ("server", "fault"):
+        for role in MANAGED_CTS:
             if self.exists(role):
                 snapshots = run("pct", "listsnapshot", self.ids[role])
                 require(all(re.search(r"\bcurrent\b", line) for line in snapshots.splitlines() if line.strip()),
@@ -653,13 +769,13 @@ NoNewPrivileges=yes
         # Disconnect all guests before restoring the pre-adoption host settings.
         for role, vmid in self.ids.items():
             kind = self.kind(role)
-            if role in ("server", "fault") and not self.exists(role):
+            if role in MANAGED_CTS and not self.exists(role):
                 continue
             if run(kind, "status", vmid).strip() == "status: running":
                 run(kind, "shutdown", vmid, "--timeout", "45")
                 require(run(kind, "status", vmid).strip() == "status: stopped",
                         f"{role} is still running; preserving host-plane protection")
-            if role in ("server", "fault"):
+            if role in MANAGED_CTS:
                 run("pct", "destroy", vmid)
         if STANZA in INTERFACES.read_bytes():
             if "net2" in self.cfg("gateway", "--current"):
@@ -677,6 +793,11 @@ NoNewPrivileges=yes
                 ips = [f"{addr['local']}/{addr['prefixlen']}"
                        for link in links if link.get("address") == mac for addr in link["addr_info"]]
                 require(ips == [address], f"{role} has an unexpected subnet on {nic}")
+        ctrl_links = json.loads(self.guest("controller", "ip -j -4 -d address show dev eth0"))
+        ctrl_ips = [f"{addr['local']}/{addr['prefixlen']}" for link in ctrl_links for addr in link["addr_info"]]
+        require(ctrl_ips == ["203.0.113.10/24"], "controller has an unexpected subnet on eth0")
+        require(not self.guest("controller", "ip -4 route show default; ip -6 route show default"),
+                "controller has an unexpected default route")
 
     def curl(self, role, url, *, denied=False):
         cmd = f"curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 {shlex.quote(url)}"
@@ -806,6 +927,20 @@ NoNewPrivileges=yes
             self.curl(role, endpoint, denied=True)
             require(self.counter("api_drop") > count, f"Management drop counter did not increase from {role}")
 
+    def controller_mtls(self):
+        require(self.guest("controller", "systemctl is-active panoptikon-lab-controller.service") == "active",
+                "Controller service is not active")
+        caps = self.controller_api("GET", "/api/v1/gateway/capabilities")
+        require(caps["status"] == 200, f"Controller gateway capabilities failed ({caps['status']})")
+        caps_body = json.loads(caps["body"])
+        require("contract_version" in caps_body and any(m["id"] == "gateway" for m in caps_body["modules"]),
+                "Controller did not return live Gateway capabilities")
+        status = self.controller_api("GET", "/api/v1/gateway/status")
+        require(status["status"] == 200, f"Controller gateway status failed ({status['status']})")
+        status_body = json.loads(status["body"])
+        require(status_body.get("stale_since") is None and "version" in status_body and "server_time" in status_body,
+                "Controller did not return live Gateway status")
+
     def topology(self):
         self.fabric()
         check_host_firewall()
@@ -821,6 +956,7 @@ NoNewPrivileges=yes
             "wan_to_server_port_forward": self.port_forward,
             "non_forwarded_port_firewall_drop": self.firewall,
             "gateway_api_management_only": self.management_api,
+            "controller_gateway_mtls": self.controller_mtls,
         }
         results = {}
         for name, execute in tests.items():
@@ -837,9 +973,9 @@ NoNewPrivileges=yes
 
 
 def main():
-    isp, gateway, client, client2, server, fault, template, storage, action, *args = sys.argv[1:]
+    isp, gateway, client, client2, server, fault, controller, template, storage, action, *args = sys.argv[1:]
     require(os.geteuid() == 0, "Run through a root SSH connection to the Proxmox lab node")
-    lab = Lab((isp, gateway, client, client2, server, fault), template, storage)
+    lab = Lab((isp, gateway, client, client2, server, fault, controller), template, storage)
     with open("/run/lock/panoptikon-lab.lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         reject_pending_network()
