@@ -312,4 +312,112 @@ test.describe("Gateway dry-run ABA and refetch errors (#983)", () => {
     await page.reload();
     await expect(toggle).toBeEnabled();
   });
+
+  test("expired dry-run surfaces dry_run_expired error and applies after fresh Check (#969)", async ({ authenticatedPage: page }, info) => {
+    test.setTimeout(60_000);
+    const { desiredState } = await mockGatewayFull(page);
+
+    const etag = '"g5-abc"';
+    const digest1 = "3".repeat(64);
+    const digest2 = "4".repeat(64);
+    let dryRuns = 0;
+    let submits = 0;
+    const submitDigests: string[] = [];
+    let releaseRecheck!: () => void;
+    const holdRecheck = new Promise<void>((resolve) => {
+      releaseRecheck = resolve;
+    });
+
+    await page.route("**/api/v1/gateway/desired-state", (route) =>
+      route.fulfill({
+        status: 200,
+        headers: { etag, "x-panoptikon-generation": "5" },
+        json: desiredState,
+      }),
+    );
+
+    await page.route("**/api/v1/gateway/dry-run", async (route) => {
+      dryRuns += 1;
+      if (dryRuns === 2) await holdRecheck;
+      await route.fulfill({
+        status: 200,
+        headers: { etag },
+        json: {
+          plan_digest: dryRuns === 1 ? digest1 : digest2,
+          base_etag: etag,
+          valid: true,
+          errors: [],
+          warnings: [],
+          protected_fields: [],
+          state_diff: "+ 192.168.50.45 02:00:00:00:00:45 scanner",
+          files_changed: ["etc/dnsmasq.d/panoptikon.conf"],
+          rendered_diff: "+dhcp-host=02:00:00:00:00:45,192.168.50.45,scanner",
+          confirm_warnings: [],
+        },
+      });
+    });
+
+    await page.route("**/api/v1/gateway/changes", (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      submits += 1;
+      const body = route.request().postDataJSON() as { plan_digest?: string };
+      submitDigests.push(body.plan_digest ?? "");
+      if (submits === 1) {
+        return route.fulfill({
+          status: 409,
+          json: { code: "dry_run_expired", message: "The dry-run expired. Run Check again." },
+        });
+      }
+      const now = Math.floor(Date.now() / 1000);
+      return route.fulfill({
+        status: 202,
+        headers: { location: "/api/v1/gateway/changes/chg-expired-recheck", "x-panoptikon-pending": "chg-expired-recheck" },
+        json: {
+          id: "chg-expired-recheck",
+          operation: "apply_desired_state",
+          status: "pending",
+          source: "api",
+          actor: "admin",
+          generation: 6,
+          base_generation: 5,
+          decision_scope: "remote",
+          server_time: now,
+          created_at: now,
+          deadline: now + 300,
+          steps: [{ name: "validate", status: "succeeded" }, { name: "confirm", status: "queued" }],
+          state_diff: "",
+          rendered_diff: "",
+          result: null,
+          failure: null,
+        },
+      });
+    });
+
+    await page.goto("/gateway/dhcp/new/");
+    await page.locator("#res-mac").fill("02:00:00:00:00:45");
+    await page.locator("#res-ip").fill("192.168.50.45");
+    await page.locator("#res-hostname").fill("scanner");
+    await page.getByRole("button", { name: "Check", exact: true }).last().click();
+    await expect(page.getByTestId("check-dry-run")).toHaveAttribute("data-state", "ok");
+
+    await page.getByTestId("apply-gateway-change").click();
+    const dialog = page.getByTestId("gateway-apply-dialog");
+    const submit = dialog.getByTestId("gateway-apply-submit");
+    await expect(submit).toBeEnabled();
+
+    await submit.click();
+    try {
+      await expect(dialog.getByTestId("gateway-apply-error")).toContainText("The dry-run expired. Run Check again.");
+      await expect(submit).toBeDisabled();
+      await page.screenshot({ path: info.outputPath("gateway-dry-run-expired.png") });
+    } finally {
+      releaseRecheck();
+    }
+
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect(page.getByTestId("change-banner")).toHaveAttribute("data-state", "pending");
+    await page.screenshot({ path: info.outputPath("gateway-dry-run-expired-reapplied.png") });
+    expect(submitDigests).toEqual([digest1, digest2]);
+  });
 });

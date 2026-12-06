@@ -114,6 +114,8 @@ pub struct AppState {
     pub pfsense_cache: Arc<crate::pfsense::client::PfsenseCache>,
     /// mTLS client of the Panoptikon Gateway API, rebuilt when settings change.
     pub gateway_clients: Arc<crate::gateway_api::GatewayClientCache>,
+    /// Short-lived server-side dry-run tickets for Gateway apply_desired_state.
+    pub gateway_dry_runs: Arc<crate::api::gateway::GatewayDryRunCache>,
     /// Xiaomi mesh health (latest poll, alert state).
     pub mesh_manager: Arc<crate::mesh_manage::MeshManager>,
 }
@@ -150,6 +152,7 @@ impl AppState {
                 .expect("xiaomi mesh HTTP client"),
             pfsense_cache: Arc::new(crate::pfsense::client::PfsenseCache::new()),
             gateway_clients: Arc::new(crate::gateway_api::GatewayClientCache::new()),
+            gateway_dry_runs: Arc::new(crate::api::gateway::GatewayDryRunCache::new()),
         }
     }
 }

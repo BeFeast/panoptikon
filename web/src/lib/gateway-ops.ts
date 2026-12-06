@@ -324,14 +324,22 @@ export async function gatewayGet<T>(path: string): Promise<T> {
 export const STALE_VIEW_TEXT = "The list changed on the Gateway since this page loaded. Reload and try again.";
 
 export const PLAN_CHANGED_TEXT = "The configuration changed. Run Check again.";
+export const DRY_RUN_EXPIRED_TEXT = "The dry-run expired. Run Check again.";
+export const DRY_RUN_REQUIRED_TEXT = "Run Check before applying this change.";
 
 export function isPlanChanged(e: unknown): boolean {
-  return e instanceof GatewayApiError && e.status === 409 && e.code === "plan_changed";
+  return (
+    e instanceof GatewayApiError &&
+    e.status === 409 &&
+    (e.code === "plan_changed" || e.code === "dry_run_expired")
+  );
 }
 
 export function gatewayErrorText(e: unknown): string {
-  if (isPlanChanged(e)) return PLAN_CHANGED_TEXT;
   if (e instanceof GatewayApiError) {
+    if (e.status === 409 && e.code === "dry_run_expired") return DRY_RUN_EXPIRED_TEXT;
+    if (e.code === "dry_run_required") return DRY_RUN_REQUIRED_TEXT;
+    if (e.status === 409 && e.code === "plan_changed") return PLAN_CHANGED_TEXT;
     if (e.code === "gateway_not_configured") return "The Gateway API is not configured on this Controller.";
     if (e.code === "gateway_unreachable") return "The Controller cannot reach the Gateway.";
     if (e.code === "etag_mismatch") return STALE_VIEW_TEXT;

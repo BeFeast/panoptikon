@@ -252,8 +252,9 @@ impl AppState {
             // GET /exports is sheddable even though preparing the export
             // page acquires the store writer lock to reconcile the queue.
             Request::ExportPage { .. } => (&self.read_slots, true),
-            Request::DryRun { .. } => (&self.read_slots, false),
-            Request::SubmitChange { .. } => (&self.submit_slots, false),
+            // DryRun is a prerequisite for SubmitChange, so it uses submit_slots
+            // rather than read_slots and is never starved by saturated reads.
+            Request::DryRun { .. } | Request::SubmitChange { .. } => (&self.submit_slots, false),
             Request::Audit { .. } => (&self.audit_slots, false),
             Request::DecideChange { .. } => (&self.decision_slots, false),
             Request::Sync => (&self.sync_slots, false),
@@ -582,16 +583,18 @@ async fn get_state(State(st): S) -> ApiResult {
     ))
 }
 
-async fn dry_run(State(st): S, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn dry_run(State(st): S, Extension(peer): P, headers: HeaderMap, body: Bytes) -> ApiResult {
     let state: DesiredState = parse(&body)?;
     let tag = if_match(&headers);
     if headers.contains_key(axum::http::header::IF_MATCH) {
         store::require_strong_etag(tag.as_deref())?;
     }
+    let caller = caller(&peer, &headers, "dryRun", None);
     let v = st
         .call_helper(Request::DryRun {
             state: Box::new(state),
             if_match: tag,
+            caller,
         })
         .await?;
     let tag = v["base_etag"]

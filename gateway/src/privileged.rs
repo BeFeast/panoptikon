@@ -65,6 +65,7 @@ pub enum Request {
     DryRun {
         state: Box<DesiredState>,
         if_match: Option<String>,
+        caller: Caller,
     },
     Observe,
     Ruleset,
@@ -161,9 +162,11 @@ pub fn handle(root: &Path, req: Request) -> Response {
             };
             changes::decide(&store, &id, &key, what, &caller)
         }
-        Request::DryRun { state, if_match } => store
-            .dry_run(*state, if_match.as_deref(), true)
-            .and_then(to_value),
+        Request::DryRun {
+            state,
+            if_match,
+            caller,
+        } => changes::dry_run(&store, *state, if_match.as_deref(), &caller).and_then(to_value),
         Request::Observe => Ok(observe(&store)),
         Request::Ruleset => ruleset(root),
         Request::Logs { unit, since, lines } => logs(root, &unit, since.as_deref(), lines),
