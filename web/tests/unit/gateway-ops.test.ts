@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { canonicalJson, toChange, unifiedDiff, type GatewayChange } from "@/lib/gateway-ops";
+import { describe, expect, it, vi } from "vitest";
+import { canonicalJson, gatewayCall, toChange, unifiedDiff, type GatewayChange } from "@/lib/gateway-ops";
 import { parseRuleset, wanExposure } from "@/lib/nft";
 import { rulesetFor } from "../../e2e/gateway-mock";
 
@@ -81,5 +81,41 @@ describe("Gateway change → banner change", () => {
     expect(toChange({ ...base, operation: "update_ddns", status: "confirmed", generation: null, decision_scope: "none", deadline: null }).target).toBe(
       "direct command, no new generation",
     );
+  });
+});
+
+describe("Gateway helper backpressure", () => {
+  const busy = () => Response.json(
+    { code: "helper_busy", message: "Retry the read shortly.", retryable: true },
+    { status: 503, headers: { "Retry-After": "1" } },
+  );
+
+  it("retries a throttled read once and returns the successful response", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn().mockResolvedValueOnce(busy()).mockResolvedValueOnce(Response.json({ count: 7 }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const result = gatewayCall<{ count: number }>("/conntrack");
+      const assertion = expect(result).resolves.toMatchObject({ data: { count: 7 } });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not automatically retry change submissions", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(busy());
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      await expect(gatewayCall("/changes", { method: "POST" })).rejects.toMatchObject({ status: 503, code: "helper_busy" });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

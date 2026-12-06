@@ -211,6 +211,7 @@ pub struct GatewayResponse {
     pub date: Option<String>,
     pub location: Option<String>,
     pub request_id: Option<String>,
+    pub retry_after: Option<String>,
     pub body: Bytes,
 }
 
@@ -506,6 +507,7 @@ impl GatewayClient {
         let date = header("date");
         let location = header("location");
         let request_id = header("x-request-id");
+        let retry_after = header("retry-after");
         let body = resp.bytes().await.map_err(map_reqwest)?;
         Ok(GatewayResponse {
             status,
@@ -516,6 +518,7 @@ impl GatewayClient {
             date,
             location,
             request_id,
+            retry_after,
             body,
         })
     }

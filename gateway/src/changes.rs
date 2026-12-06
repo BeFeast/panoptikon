@@ -110,7 +110,7 @@ pub fn error_body(error: &StoreError) -> Value {
         "message": error.message,
         "details": error.details,
         "source": "gateway",
-        "retryable": matches!(error.error.as_str(), "timeout" | "unavailable" | "change_in_progress"),
+        "retryable": matches!(error.error.as_str(), "timeout" | "unavailable" | "change_in_progress" | privileged::HELPER_BUSY),
         "request_id": id
     })
 }
@@ -151,20 +151,22 @@ fn lock(store: &Store) -> SResult<File> {
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(StoreError::new(
-                    409,
-                    "change_in_progress",
-                    "A gateway write is already in progress.",
-                ))
-            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(change_in_progress()),
             Err(std::fs::TryLockError::Error(e)) => return Err(StoreError::internal(e.into())),
         }
     }
 }
 
 /// How long a write waits for the protocol lock before answering 409.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) fn change_in_progress() -> StoreError {
+    StoreError::new(
+        409,
+        "change_in_progress",
+        "A gateway write is already in progress.",
+    )
+}
 
 fn key_id(caller: &store::Caller, key: &str) -> SResult<String> {
     if !(16..=128).contains(&key.len())

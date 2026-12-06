@@ -92,6 +92,7 @@ export interface GatewayErrorBody {
   code?: string;
   error?: string;
   message?: string;
+  retryable?: boolean;
 }
 
 export interface CommandResult {
@@ -275,31 +276,35 @@ export async function gatewayCall<T>(
   }
   if (init.ifMatch) headers["If-Match"] = init.ifMatch;
   try {
-    const res = await fetch(`${PREFIX}${path}`, {
-      method,
-      credentials: "include",
-      cache: "no-store",
-      signal: controller.signal,
-      headers,
-      body: method === "POST" ? JSON.stringify(init.body ?? {}) : undefined,
-    });
-    let body: unknown = null;
-    try {
-      body = await res.json();
-    } catch {
-      body = null;
+    for (let attempt = 0; ; attempt += 1) {
+      const res = await fetch(`${PREFIX}${path}`, {
+        method,
+        credentials: "include",
+        cache: "no-store",
+        signal: controller.signal,
+        headers,
+        body: method === "POST" ? JSON.stringify(init.body ?? {}) : undefined,
+      });
+      const body: unknown = await res.json().catch(() => null);
+      if (!res.ok) {
+        const e = (body ?? {}) as GatewayErrorBody;
+        const code = e.code ?? e.error ?? `http_${res.status}`;
+        const delay = Number(res.headers.get("retry-after") ?? 1) * 1000;
+        if (attempt === 0 && method === "GET" && res.status === 503 && code === "helper_busy" &&
+            e.retryable === true && delay > 0 && delay <= 1000) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          continue;
+        }
+        throw new GatewayApiError(res.status, code, e.message ?? res.statusText);
+      }
+      const gen = res.headers.get("x-panoptikon-generation");
+      return {
+        data: body as T,
+        etag: res.headers.get("etag"),
+        generation: gen ? Number(gen) : null,
+        pending: res.headers.get("x-panoptikon-pending"),
+      };
     }
-    if (!res.ok) {
-      const e = (body ?? {}) as GatewayErrorBody;
-      throw new GatewayApiError(res.status, e.code ?? e.error ?? `http_${res.status}`, e.message ?? res.statusText);
-    }
-    const gen = res.headers.get("x-panoptikon-generation");
-    return {
-      data: body as T,
-      etag: res.headers.get("etag"),
-      generation: gen ? Number(gen) : null,
-      pending: res.headers.get("x-panoptikon-pending"),
-    };
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") {
       throw new GatewayApiError(504, "timeout", "The Gateway did not answer in time.");

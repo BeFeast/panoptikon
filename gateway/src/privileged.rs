@@ -27,6 +27,10 @@ use crate::store::{Caller, Decision, SResult, Store, StoreError};
 /// Largest request accepted on the socket.
 pub const MAX_REQUEST: u64 = 8 * 1024 * 1024;
 
+/// Connection ceiling of the rendered systemd socket.
+pub(crate) const MAX_CONNECTIONS: usize = 8;
+pub(crate) const HELPER_BUSY: &str = "helper_busy";
+
 /// Services the API may restart. nftables is left out on purpose: the
 /// ruleset changes only through an apply with rollback.
 pub const RESTARTABLE: &[&str] = &[
