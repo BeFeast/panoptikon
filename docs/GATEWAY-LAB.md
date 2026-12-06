@@ -1,0 +1,141 @@
+# Isolated Proxmox Gateway lab
+
+The Proxmox lab is required for Gateway packet-path, failure, and recovery
+verification. Run it on a dedicated virtual fabric with console access through
+Proxmox. See the [Gateway architecture](GATEWAY-ARCHITECTURE.md#blocking-safety-invariants)
+and [cutover record](CUTOVER.md#2-lab).
+
+- **Current:** Controller mode and the supported MikroTik and pfSense integrations
+  remain available. Gateway v0 uses standard Linux daemons. This baseline uses
+  Linux forwarding, nftables, dnsmasq, and the actual Gateway v0 mTLS API in
+  scratch mode. The fixture owns the packet path directly.
+- **Planned:** the x86-64 Gateway splits unprivileged Core from privileged routerd.
+  The local transport is a restricted Unix socket and remote transport is mTLS.
+  Both use the shared capability, desired-state, and transaction contract.
+  Panoptikon Edge uses target-specific OpenWrt packaging and ubus/UCI.
+- **Blocked:** native forwarding, routerd, OpenWrt firmware, and production
+  commit-confirm claims require the architecture's packet-path and failure gates.
+  Commit-confirm and tested out-of-band recovery are release gates.
+
+## Topology
+
+```text
+                         Proxmox console / guest agent
+                           |                     |
+WAN emulator ---- vmbr20 ---- Gateway VM ---- vmbr21 ---- clients, server, fault CT
+  no uplink                   |
+                              +------ vmbr22 ------ transient management probe
+```
+
+| Network | Addressing | Checks |
+| --- | --- | --- |
+| WAN, `vmbr20` | `198.51.100.0/24`, emulator `.1`, Gateway `.2` | IPv4 and source NAT use emulator TCP 18080. Gateway WAN TCP 18080 forwards to the server and TCP 18081 is dropped. |
+| LAN, `vmbr21` | `192.0.2.0/24`, Gateway `.1`, server `.10`, fault CT `.20`, DHCP pool `.100–.119` | Clients receive router and DNS options and resolve `server.lab.test`. The server responds on TCP 8080. |
+| Management, `vmbr22` | `203.0.113.0/24`, Gateway `.1`, transient probe `.2` | A TCP relay on `.1:8443` forwards mTLS intact to the loopback scratch API. The probe must authenticate with an allowed client CN. A missing client certificate fails TLS and a trusted certificate with the wrong CN gets HTTP 403. |
+| Synthetic off-lab target | `203.0.113.250/32` on the emulator loopback, with a host route from the Gateway via WAN | The emulator proves the endpoint is answering locally and the client proves the Gateway drops the attempt. |
+
+All three bridges use `bridge-ports none` and accept only allow-listed virtual
+peers. The host keeps them free of IP addresses, including IPv6 link-local
+addresses, disables IPv6 and IPv4 forwarding on each bridge, and drops host-bound
+IPv4, IPv6 and ARP frames at the bridge input hook. These rules are installed by
+a lab-owned ifupdown2 hook when a lab bridge comes up. Guest-to-guest traffic
+stays on the bridge forwarding path. The ISP emulator has IP forwarding disabled
+and no default route.
+
+The suite checks the L2 topology and L3 host controls before sending packets.
+The fault CT then attempts IPv6 neighbor discovery for the LAN bridge's
+link-local address and sends IPv4 directly to the bridge MAC at a synthetic
+TEST-NET address. It requires unresolved IPv6 neighbor solicitation and an
+increment in the host IPv4 drop counter. The separate Gateway policy check uses
+the emulator's synthetic off-lab endpoint. Neither case sends a probe to a real
+production LAN address. This evidence covers the isolated virtual fabric and
+host IP plane.
+
+The existing MikroTik integration lab tests a Controller talking to a managed
+router. The Gateway lab instead tests the Gateway VM's forwarding and management
+paths. Use dedicated guests and bridges for each. Never use the production router
+or Controller container for Gateway experiments.
+
+## Run the baseline
+
+Use a dedicated Proxmox node or its root SSH alias. The baseline adopts two
+Debian VMs with QEMU Guest Agent and two Debian DHCP client containers. It
+expects the WAN and LAN bridges to exist. The ISP WAN NIC is `net1`, Gateway
+WAN and LAN are `net0` and `net1`, and both clients use `net0`/`eth0` for LAN.
+`create` reserves Gateway `net2` for management. Before first adoption it
+takes a recovery snapshot of each VM and removes the ISP uplink if the old
+layout still attaches ISP `net0` to `vmbr0`.
+
+The VMs need Bash, iproute2 and systemd. The Gateway needs nftables, dnsmasq,
+OpenSSL and the Gateway CLI with `serve` support. The clients need `dhclient`,
+`curl`, and `getent`; the fault CT needs IPv4/IPv6 `ping`. The ISP and Proxmox
+host need `curl` for probes. The host also needs Python 3.11 or newer, iproute2,
+nftables 1.0.7 or newer (for `destroy table`; Proxmox VE 9 ships it), and
+ifupdown2 with its hook scripts enabled. Resolve any pending
+Proxmox network configuration before running the lab commands. Cache a Debian container template
+on the host before provisioning. The script uses it to create the server and
+fault guests without package downloads. Build the compatible Gateway CLI
+with `cargo build --release -p panoptikon-gw` on a build host or use a
+compatible prebuilt binary.
+
+Put the following assignments in the ignored `lab/.env` file or export them
+in the calling environment. Fill in the VMIDs for the adopted lab, plus two
+unused VMIDs for server and fault. All six IDs must be distinct and in
+9100–9199. The example addresses above are fixed TEST-NET addresses.
+
+```sh
+PROXMOX_HOST=<ssh-alias>
+LAB_ISP=<isp-vmid>
+LAB_GATEWAY=<gateway-vmid>
+LAB_CLIENT=<first-client-vmid>
+LAB_CLIENT2=<second-client-vmid>
+LAB_SERVER=<unused-server-vmid>
+LAB_FAULT=<unused-fault-vmid>
+LAB_CT_TEMPLATE=<storage:vztmpl/debian-template.tar.zst>
+LAB_CT_STORAGE=<container-storage>
+LAB_GATEWAY_BINARY=<local-path-to-panoptikon-gw>
+```
+
+| Command | Effect |
+| --- | --- |
+| `lab/lab create` | Validates the lab, provisions the management bridge and owned CTs, installs the fixture, renews client leases, and verifies. After verification it points `baseline` to the VM checkpoint for the active fixture, Gateway binary, and CA. Unchanged inputs reuse the checkpoint. Changed inputs create a new checkpoint and preserve earlier snapshots. The binary can be omitted after it is installed. |
+| `lab/lab verify` | Emits schema-versioned JSON with pass/fail per check. A failure returns a nonzero exit code. Diagnostics go to stderr. Packet drops require matching counter increments or unresolved neighbor discovery. Authentication refusals require the matching TLS alert or HTTP 403 error. |
+| `lab/lab snapshot NAME` | Records a named disk checkpoint of the two isolated router VMs. Take one before destructive experiments. |
+| `lab/lab restore NAME`, `lab/lab reset NAME` | Validate both snapshot layouts and the expected Gateway binary digest, roll back both VMs, confirm the restored binary digest, renew client leases, and rerun the checks. CT disks are outside the VM checkpoint. |
+| `lab/lab teardown` | Shuts down the lab guests, removes only the two owned CTs, detaches the lab management NIC, removes the `vmbr22` stanza and host-plane hook/rules, and restores the prior WAN/LAN bridge sysctls. The adopted guests, WAN/LAN bridges, and snapshots are retained. |
+
+## Recover a failed run
+
+- If bridge validation or reload fails, the command restores its timestamped
+  `/root/interfaces.bak.<timestamp>` copy and stops. Use the Proxmox console
+  if the host loses connectivity. Check interface syntax and compare the state
+  of all pre-existing bridges before retrying.
+- Guest operations run through QEMU Guest Agent or `pct exec` on the host.
+  If one guest times out, use its Proxmox console to inspect its services and
+  link assignments. Retry `create` to finish interrupted provisioning.
+- For a failed experiment, run `lab/lab reset baseline` or restore a named
+  checkpoint. If only one VM rolls back, keep the lab isolated and repeat
+  the same restore after fixing the reported failure.
+- The pre-adoption snapshots are recovery archives. Historical snapshots may
+  contain the old production-facing NIC. For manual recovery, keep the restored
+  VMs stopped until every NIC and passthrough device has been checked, remove
+  any production-facing attachment, then boot via the isolated fabric.
+  The automated restore accepts only managed, isolated VM checkpoints.
+- If an interrupted management probe left a `plh<SUFFIX>` veth on `vmbr22`
+  or a `plns<SUFFIX>` network namespace, wait until all lab commands have
+  stopped. Check the bridge and namespace with `ip link show master vmbr22`
+  and `ip netns list`. After confirming the matching eight-hex-digit suffix
+  and veth ownership, delete that specific link with `ip link delete plh<SUFFIX>`
+  and that namespace with `ip netns delete plns<SUFFIX>`. Then rerun verification.
+- The CA and leaf keys are generated inside the Gateway VM. The temporary
+  management probe stages the client identity in a root-only directory and
+  deletes it when the SSH command exits. Keep that material out of evidence.
+
+## Planned coverage
+
+The baseline uses static IPv4 on WAN and a local emulator. Further packet-path
+work must cover IPv6, PPPoE, hairpin NAT, routes, VLANs, interface/link changes,
+WireGuard, WAN loss and recovery, and throughput, latency/jitter, packet rate,
+CPU and drops. Failure and recovery gates include invalid policy, management
+lockout, Core and routerd crashes, control-channel loss, commit-confirm expiry,
+and reboot or power loss during pending apply.

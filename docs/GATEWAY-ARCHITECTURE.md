@@ -29,7 +29,7 @@ Native packet forwarding,
 | Profile | Role | Process placement | Status |
 |---|---|---|---|
 | **x86-64 co-located Gateway** | Primary product build for a dedicated appliance or VM | `panoptikon-core` and `panoptikon-routerd` run as separate local processes; the host owns the packet path | **Planned** |
-| **Proxmox Gateway VM** | Mandatory isolated development and release-verification profile | The same x86 process split runs inside a disposable VM on an isolated virtual fabric | **Planned**; forwarding tests are **blocked** until this fabric exists |
+| **Proxmox Gateway VM** | Mandatory isolated development and release-verification profile | The same x86 process split runs inside a disposable VM on an isolated virtual fabric | [Lab baseline](GATEWAY-LAB.md) is **current**. The x86 process split is **planned** and production claims remain **blocked** on the full packet-path and recovery gates. |
 | **Panoptikon Edge / OpenWrt** | Embedded profile for supported OpenWrt targets | OpenWrt-specific packages use `ubus`/UCI; Core may be remote when the target cannot host the full stack | **Planned** |
 
 The profiles share a contract, not necessarily one executable or one backend.
