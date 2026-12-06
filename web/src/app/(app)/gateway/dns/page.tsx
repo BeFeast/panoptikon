@@ -103,7 +103,7 @@ function DnsPage() {
         {tab === "hosts" && <HostsTab hosts={hosts.data ?? null} error={hosts.error} zones={zoneList ?? []} reservations={reservations.data ?? []} />}
         {tab === "zones" && <ZonesTab zones={zoneList} error={zones.error} hosts={hosts.data ?? []} />}
         {tab === "domains" && <DomainsTab domains={domains.data ?? null} error={domains.error} />}
-        {tab === "resolver" && (desired.data ? <ResolverTab confirmed={desired.data.dns} /> : desired.error ? <ErrorNote error={desired.error} /> : <Skeleton className="h-64 w-full" />)}
+        {tab === "resolver" && (desired.error ? <ErrorNote error={desired.error} /> : desired.data ? <ResolverTab confirmed={desired.data.dns} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );

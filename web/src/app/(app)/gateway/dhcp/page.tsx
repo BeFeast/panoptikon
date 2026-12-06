@@ -105,7 +105,7 @@ function DhcpPage() {
         />
         {tab === "leases" && <LeasesTab leases={leaseList} error={leases.error} reservations={reservations.data ?? []} inPool={inPool} />}
         {tab === "reservations" && <ReservationsTab reservations={reservations.data ?? null} error={reservations.error} leases={leaseList ?? []} inPool={inPool} />}
-        {tab === "scope" && (desired.data?.dhcp ? <ScopeTab scope={desired.data.dhcp} lan={desired.data.lan} reservations={reservations.data ?? []} /> : scope.error ? <ErrorNote error={scope.error} /> : desired.error ? <ErrorNote error={desired.error} /> : <Skeleton className="h-64 w-full" />)}
+        {tab === "scope" && (desired.error ? <ErrorNote error={desired.error} /> : scope.error ? <ErrorNote error={scope.error} /> : desired.data?.dhcp ? <ScopeTab scope={desired.data.dhcp} lan={desired.data.lan} reservations={reservations.data ?? []} /> : <Skeleton className="h-64 w-full" />)}
       </div>
     </PageTransition>
   );
