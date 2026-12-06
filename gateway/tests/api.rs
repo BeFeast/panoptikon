@@ -395,6 +395,96 @@ async fn confirming_does_not_wait_for_history_io() {
     assert!(page["next"].is_string());
 }
 
+/// A retention pass paused in the middle of its scan holds no lock: a
+/// confirm completes while it waits, and receipts carry their change and a
+/// boot-scoped age stamp.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirming_does_not_wait_for_a_retention_scan() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let pki = make_pki(temp.path());
+    let root = temp.path().join("root");
+    bootstrap(&root);
+    let server = start(&root, &pki.server).await;
+    let c = client(&temp.path().join("ca"), Some(&pki.client));
+    let change = submit_configuration(&c, &server, "retention-scan-confirm-apply").await;
+    let id = change["id"].as_str().unwrap().to_owned();
+    let receipts = root.join(store::STORE_REL).join("receipts");
+    let submit: Value =
+        serde_json::from_slice(&std::fs::read(receipts.join(format!("{id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(submit["change_id"], id);
+    assert!(submit["written"]["boot_id"].is_string(), "{submit}");
+    assert!(submit["written"]["seconds"].is_u64(), "{submit}");
+
+    // Pause the receipt scan on one file. Opening the write end only
+    // succeeds once the pass is reading the FIFO.
+    let fifo = receipts.join(format!("chg-{:064x}.json", 0));
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let pass = std::thread::spawn({
+        let root = root.clone();
+        move || panoptikon_gw::retention::prune(&Store::new(&root))
+    });
+    let mut writer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("opening stalled receipt fixture: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("the pass did not reach the stalled receipt");
+
+    let confirmed = tokio::time::timeout(
+        Duration::from_secs(5),
+        decision(
+            &c,
+            &server,
+            &id,
+            "confirm",
+            "retention-scan-confirm-decision",
+        ),
+    )
+    .await;
+    let still_scanning = !pass.is_finished();
+    write!(writer, "{}", json!({"fingerprint": "f", "reply": null})).unwrap();
+    drop(writer);
+
+    let (status, body) = confirmed.expect("confirm waited for the retention scan");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "confirmed");
+    assert!(still_scanning);
+    let outcome = pass.join().unwrap();
+    assert!(outcome.skipped.is_none(), "{outcome:?}");
+    assert_eq!(outcome.receipts_deleted, 0);
+
+    let decided = receipts
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p != &fifo && !p.ends_with(format!("{id}.json")))
+        .map(|p| serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    assert_eq!(decided[0]["change_id"], id);
+    assert!(decided[0]["written"]["seconds"].is_u64());
+}
+
 async fn export_ids(c: &reqwest::Client, server: &Server, after: u64, limit: usize) -> Vec<u64> {
     let (status, page) = json_of(
         c.get(format!(

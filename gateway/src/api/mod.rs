@@ -239,6 +239,49 @@ impl AppState {
     }
 }
 
+/// Background retention of receipts and change records: one bounded pass
+/// in the root helper every [`RETENTION_INTERVAL`], sooner while a pass
+/// leaves candidates. Passes never run on a request path; a failure only
+/// skips that pass and is logged once until a pass succeeds again.
+pub async fn retention_task(st: Arc<AppState>) {
+    let mut logged = false;
+    let mut delay = RETENTION_FIRST;
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = RETENTION_INTERVAL;
+        let outcome = st
+            .helper
+            .call(Request::PruneReceipts)
+            .await
+            .map_err(|e| e.message)
+            .and_then(|v| {
+                serde_json::from_value::<crate::retention::Outcome>(v).map_err(|e| e.to_string())
+            });
+        let reason = match outcome {
+            Ok(crate::retention::Outcome {
+                skipped: Some(reason),
+                ..
+            })
+            | Err(reason) => reason,
+            Ok(outcome) => {
+                logged = false;
+                if outcome.more {
+                    delay = RETENTION_AGAIN;
+                }
+                continue;
+            }
+        };
+        if !logged {
+            eprintln!("panoptikon-gw serve: retention pass skipped: {reason}");
+            logged = true;
+        }
+    }
+}
+
+const RETENTION_FIRST: Duration = Duration::from_secs(60);
+const RETENTION_INTERVAL: Duration = Duration::from_secs(600);
+const RETENTION_AGAIN: Duration = Duration::from_secs(5);
+
 /// Client certificate subject CN of the connection.
 #[derive(Clone, Debug, Default)]
 pub struct Peer {

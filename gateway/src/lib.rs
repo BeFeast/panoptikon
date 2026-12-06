@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod pki;
 pub mod privileged;
 pub mod render;
+pub mod retention;
 pub mod store;
 pub mod validate;
 pub mod xml;

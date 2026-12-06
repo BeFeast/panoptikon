@@ -234,6 +234,13 @@ to a group-restricted systemd socket.
   missing snapshots in order. A mirror consumer advances `after_generation`
   after saving the copy. Pending and rolled-back generations never enter that
   feed.
+- Finished receipts replay for at least `idempotency_retention_seconds`
+  (24 h) of boot-scoped time. A background pass, outside the write lock,
+  deletes older ones in small batches, each change record together with its
+  submit receipt once no confirm or rollback receipt names it. Receipts from
+  an earlier boot or without an age stamp are kept. A pass that cannot read
+  everything deletes nothing. Generations and the export feed are never
+  pruned.
 
 Bootstrap and recovery still require local access. The automated rollback
 guards and the gateway console remain part of the rollout checklist. A raw

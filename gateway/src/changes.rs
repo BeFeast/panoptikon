@@ -19,6 +19,8 @@ use crate::store::{
 };
 
 const CONTRACT_VERSION: &str = "1.3.0";
+/// How long a finished receipt replays, at least (boot-scoped clock).
+pub const IDEMPOTENCY_RETENTION_SECONDS: u64 = 86400;
 pub const HISTORY_DEFAULT_LIMIT: usize = 50;
 pub const HISTORY_MAX_LIMIT: usize = 200;
 
@@ -67,9 +69,35 @@ pub struct Reply {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
-    fingerprint: String,
-    reply: Option<Reply>,
+pub(crate) struct Receipt {
+    pub(crate) fingerprint: String,
+    pub(crate) reply: Option<Reply>,
+    /// The change this receipt is about: a submit names its own change, a
+    /// confirm or rollback the decided one. Absent in receipts written
+    /// before retention existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) change_id: Option<String>,
+    /// Boot-scoped time of the last write; the only age retention trusts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) written: Option<crate::retention::BootStamp>,
+}
+
+impl Receipt {
+    fn new(fingerprint: String, reply: Option<Reply>, change_id: &str) -> Self {
+        Receipt {
+            fingerprint,
+            reply,
+            change_id: Some(change_id.to_owned()),
+            written: None,
+        }
+    }
+}
+
+/// Every receipt write refreshes its age stamp. Without a readable clock the
+/// stamp is left out and retention keeps the receipt.
+fn write_receipt(store: &Store, path: PathBuf, mut receipt: Receipt) -> SResult<()> {
+    receipt.written = crate::retention::BootStamp::now();
+    write(store, path, &receipt)
 }
 
 pub fn capabilities() -> Value {
@@ -86,7 +114,7 @@ pub fn capabilities() -> Value {
                 "getDdns", "getLogs", "diagPing", "diagTraceroute", "diagDns",
                 "apply_desired_state", "restore_generation", "restart_service", "update_ddns"],
             "limits": {
-                "idempotency_retention_seconds": 86400,
+                "idempotency_retention_seconds": IDEMPOTENCY_RETENTION_SECONDS,
                 "confirm_timeout_min_seconds": store::MIN_CONFIRM_TIMEOUT,
                 "confirm_timeout_max_seconds": store::MAX_CONFIRM_TIMEOUT,
                 "confirm_timeout_default_seconds": store::DEFAULT_CONFIRM_TIMEOUT,
@@ -133,14 +161,27 @@ fn read(path: PathBuf) -> SResult<Option<Value>> {
     }
 }
 
-fn lock(store: &Store) -> SResult<File> {
-    std::fs::create_dir_all(store.dir()).map_err(|e| StoreError::internal(e.into()))?;
-    let file = OpenOptions::new()
+fn open_lock(store: &Store) -> std::io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(store.dir().join("protocol.lock"))
-        .map_err(|e| StoreError::internal(e.into()))?;
+}
+
+/// The protocol lock if it is free right now; `None` while a write holds it.
+pub(crate) fn try_lock(store: &Store) -> std::io::Result<Option<File>> {
+    let file = open_lock(store)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn lock(store: &Store) -> SResult<File> {
+    std::fs::create_dir_all(store.dir()).map_err(|e| StoreError::internal(e.into()))?;
+    let file = open_lock(store).map_err(|e| StoreError::internal(e.into()))?;
     // Writes are short; the previous request often still holds the lock for
     // its receipt and export steps when the next one (e.g. a confirm right
     // after a submit) arrives. Wait briefly before reporting a conflict.
@@ -184,11 +225,11 @@ fn key_id(caller: &store::Caller, key: &str) -> SResult<String> {
     Ok(format!("chg-{}", sha256_hex(&principal)))
 }
 
-fn change_file(store: &Store, id: &str) -> PathBuf {
+pub(crate) fn change_file(store: &Store, id: &str) -> PathBuf {
     store.dir().join("changes").join(format!("{id}.json"))
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.strip_prefix("chg-")
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         || id
@@ -293,14 +334,14 @@ pub fn stage(store: &Store, caller: &store::Caller, pending: &store::Pending) ->
                 // Called under both apply locks, after rollback has been armed
                 // and before the generation can become active.
                 receipt.reply = Some(accepted(id, change));
-                write(store, receipt_path, &receipt)?;
+                write_receipt(store, receipt_path, receipt)?;
             }
         }
     }
     Ok(())
 }
 
-fn receipt_path(store: &Store, id: &str) -> PathBuf {
+pub(crate) fn receipt_path(store: &Store, id: &str) -> PathBuf {
     store.dir().join("receipts").join(format!("{id}.json"))
 }
 
@@ -486,10 +527,13 @@ fn once(
     caller: &store::Caller,
     key: &str,
     fingerprint: Value,
-    retry_decision: bool,
+    decided: Option<&str>,
     execute: impl FnOnce(&str, bool) -> SResult<Reply>,
 ) -> SResult<Value> {
     let id = key_id(caller, key)?;
+    // A decision receipt names the change it decides and keeps its record.
+    let retry_decision = decided.is_some();
+    let subject = decided.unwrap_or(&id).to_owned();
     let path = receipt_path(store, &id);
     let fingerprint = sha256_hex(fingerprint.to_string().as_bytes());
     // Receipts are written atomically (temp file + rename), so they can be read
@@ -526,13 +570,10 @@ fn once(
         }
         true
     } else {
-        write(
+        write_receipt(
             store,
             path.clone(),
-            &Receipt {
-                fingerprint: fingerprint.clone(),
-                reply: None,
-            },
+            Receipt::new(fingerprint.clone(), None, &subject),
         )?;
         false
     };
@@ -550,13 +591,10 @@ fn once(
     let reply = load_receipt(store, &id)?
         .and_then(|entry| entry.reply)
         .unwrap_or(result);
-    write(
+    write_receipt(
         store,
         path,
-        &Receipt {
-            fingerprint,
-            reply: Some(reply.clone()),
-        },
+        Receipt::new(fingerprint, Some(reply.clone()), &subject),
     )?;
     serde_json::to_value(reply).map_err(|e| StoreError::internal(e.into()))
 }
@@ -569,7 +607,7 @@ pub fn submit(
     caller: &store::Caller,
 ) -> SResult<Value> {
     let fingerprint = submit_fingerprint(&request, &tag);
-    once(store, caller, key, fingerprint, false, |id, replay| {
+    once(store, caller, key, fingerprint, None, |id, replay| {
         if replay {
             store.sync_locked()?;
             let mut change = get(store, id)?;
@@ -714,7 +752,8 @@ pub fn decide(
     } else {
         "rollbackChange"
     };
-    once(store, caller, key, json!([op, id]), true, |_, replay| {
+    let fingerprint = json!([op, id]);
+    once(store, caller, key, fingerprint, Some(id), |_, replay| {
         store.sync_locked()?;
         let mut change = get(store, id)?;
         if change["decision_scope"] == "local" {

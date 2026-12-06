@@ -608,6 +608,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     .with_context(|| format!("binding {listen}"))?;
                 eprintln!("panoptikon-gw serve: listening on https://{listen} (mTLS)");
                 let st = api::AppState::new(root, helper, allowed_cns);
+                tokio::spawn(api::retention_task(st.clone()));
                 let shutdown = async {
                     let mut term =
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
