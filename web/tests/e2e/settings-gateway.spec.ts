@@ -36,3 +36,28 @@ test("saves overlapping Gateway server pins and rejects a malformed replacement"
     await page.request.patch("/api/v1/settings", { data: { gateway_api_server_pins: original } });
   }
 });
+
+test("surfaces a Gateway server SPKI pin mismatch clearly on the dashboard", async ({ authenticatedPage: page }, testInfo) => {
+  const mismatchMessage =
+    "The Gateway server certificate key does not match any configured SPKI pin. Check Settings → Gateway API.";
+
+  await page.route("**/api/v1/gateway/status", (route) =>
+    route.fulfill({
+      status: 502,
+      contentType: "application/json",
+      body: JSON.stringify({
+        code: "gateway_server_pin_mismatch",
+        error: "gateway_server_pin_mismatch",
+        message: mismatchMessage,
+        details: [],
+        source: "controller",
+        retryable: true,
+      }),
+    }),
+  );
+
+  await page.goto("/dashboard/");
+  await expect(page.getByText("pin mismatch").first()).toBeVisible();
+  await expect(page.getByText(/does not match configured SPKI pins|does not match any configured SPKI pin/).first()).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("gateway-pin-mismatch-dashboard.png") });
+});

@@ -324,7 +324,14 @@ function gatewayTile(i: DashboardInputs, base: Omit<StripTile, "loading" | "tone
   const g = i.gateway;
   if (g === undefined) return loading(base);
   if (g === null || g.state === "down") {
-    return { ...base, loading: false, tone: "bad", status: "unreachable", empty: g?.message ?? "Gateway status unavailable." };
+    const pinMismatch = g?.code === "gateway_server_pin_mismatch";
+    return {
+      ...base,
+      loading: false,
+      tone: "bad",
+      status: pinMismatch ? "pin mismatch" : "unreachable",
+      empty: g?.message ?? "Gateway status unavailable.",
+    };
   }
   if (g.state === "absent") {
     const misconfigured = g.code === "gateway_misconfigured";
