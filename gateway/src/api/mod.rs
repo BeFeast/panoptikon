@@ -302,7 +302,10 @@ impl AppState {
     async fn synced(&self) -> Result<(), StoreError> {
         if let Some(pending) = self.store().pending() {
             let engine = crate::apply::read_state(&self.root)?;
-            if engine.pending != Some(pending.generation) || store::now() >= pending.deadline {
+            if engine.pending != Some(pending.generation)
+                || !engine.is_current_boot()
+                || store::now() >= pending.deadline
+            {
                 self.call_helper(Request::Sync).await?;
             }
         }

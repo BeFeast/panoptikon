@@ -2526,3 +2526,87 @@ async fn apply_desired_state_requires_matching_unexpired_dry_run_ticket() {
     assert_eq!(status, 200, "{confirmed}");
     assert_eq!(confirmed["status"], "confirmed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_reconciles_pending_generation_after_boot_id_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    bootstrap(&root);
+    let old = Store::new(&root).current_generation().unwrap();
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+
+    // Case 1: GET /changes/{id} is the first read after reboot while pending.
+    let submitted = submit_configuration(&c, &s, "reboot-pending-change-read").await;
+    let id = submitted["id"].as_str().unwrap();
+    let pending_gen = submitted["generation"].as_u64().unwrap();
+    assert_ne!(pending_gen, old);
+    assert_eq!(apply::active_gen(&root), Some(pending_gen));
+
+    // Simulate a reboot: kernel boot_id changed while both wall-clock pending.deadline
+    // and previous-boot monotonic state.deadline are still in the future.
+    update_apply_state(&root, |state| {
+        state.boot_id = Some("00000000-0000-0000-0000-previousboot".into());
+        state.deadline = Some(apply::uptime() + 3600.0);
+    });
+    assert!(
+        Store::new(&root).pending().unwrap().deadline > store::now(),
+        "wall-clock pending deadline must remain in the future"
+    );
+
+    let (http, change) = json_of(
+        c.get(format!("{}/changes/{id}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 200, "{change}");
+    assert_eq!(change["status"], "rolled_back", "{change}");
+    assert!(change["deadline"].is_null(), "{change}");
+    assert_eq!(apply::active_gen(&root), Some(old));
+    assert!(Store::new(&root).pending().is_none());
+
+    let (http, status_body) =
+        json_of(c.get(format!("{}/status", s.base)).send().await.unwrap()).await;
+    assert_eq!(http, 200, "{status_body}");
+    assert!(status_body["pending_change_id"].is_null(), "{status_body}");
+    assert_eq!(status_body["applied"]["generation"], old, "{status_body}");
+    assert_eq!(status_body["desired"]["generation"], old, "{status_body}");
+
+    // Case 2: GET /status is the first read after reboot while pending.
+    let submitted2 = submit_configuration(&c, &s, "reboot-pending-status-read").await;
+    let id2 = submitted2["id"].as_str().unwrap();
+    let pending_gen2 = submitted2["generation"].as_u64().unwrap();
+    assert_ne!(pending_gen2, old);
+    assert_eq!(apply::active_gen(&root), Some(pending_gen2));
+
+    update_apply_state(&root, |state| {
+        state.boot_id = Some("00000000-0000-0000-0000-previousboot2".into());
+        state.deadline = Some(apply::uptime() + 3600.0);
+    });
+    assert!(Store::new(&root).pending().unwrap().deadline > store::now());
+
+    let resp = c.get(format!("{}/status", s.base)).send().await.unwrap();
+    assert!(resp.headers().get("x-panoptikon-pending").is_none());
+    let (http, status_body) = json_of(resp).await;
+    assert_eq!(http, 200, "{status_body}");
+    assert!(status_body["pending_change_id"].is_null(), "{status_body}");
+    assert_eq!(status_body["applied"]["generation"], old, "{status_body}");
+    assert_eq!(status_body["desired"]["generation"], old, "{status_body}");
+    assert_eq!(apply::active_gen(&root), Some(old));
+    assert!(Store::new(&root).pending().is_none());
+
+    let (http, change2) = json_of(
+        c.get(format!("{}/changes/{id2}", s.base))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http, 200, "{change2}");
+    assert_eq!(change2["status"], "rolled_back", "{change2}");
+    assert!(change2["deadline"].is_null(), "{change2}");
+}

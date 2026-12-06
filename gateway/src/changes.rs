@@ -243,6 +243,9 @@ pub fn visible_pending(store: &Store) -> Option<store::Pending> {
 }
 
 fn epoch_deadline(engine: &crate::apply::State, now: u64) -> Option<u64> {
+    if !engine.is_current_boot() {
+        return None;
+    }
     engine.deadline.map(|deadline| {
         now.saturating_add((deadline - crate::apply::uptime()).ceil().max(0.0) as u64)
     })
@@ -929,4 +932,49 @@ pub fn decide(
             accepted(id, change)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_deadline_rejects_previous_or_missing_boot_id() {
+        let now = 1_700_000_000;
+        let future_uptime = crate::apply::uptime() + 3600.0;
+
+        let previous_boot = crate::apply::State {
+            pending: Some(3),
+            prev: Some(2),
+            deadline: Some(future_uptime),
+            boot_id: Some("00000000-0000-0000-0000-previousboot".into()),
+            applied: true,
+            ..crate::apply::State::default()
+        };
+        assert_eq!(epoch_deadline(&previous_boot, now), None);
+
+        let missing_boot = crate::apply::State {
+            pending: Some(3),
+            prev: Some(2),
+            deadline: Some(future_uptime),
+            boot_id: None,
+            applied: true,
+            ..crate::apply::State::default()
+        };
+        assert_eq!(epoch_deadline(&missing_boot, now), None);
+
+        let current_boot = crate::apply::State {
+            pending: Some(3),
+            prev: Some(2),
+            deadline: Some(crate::apply::uptime() + 120.0),
+            boot_id: crate::apply::boot_id(),
+            applied: true,
+            ..crate::apply::State::default()
+        };
+        let deadline = epoch_deadline(&current_boot, now).expect("same boot should yield deadline");
+        assert!(
+            deadline >= now + 115 && deadline <= now + 125,
+            "unexpected deadline {deadline} for now={now}"
+        );
+    }
 }

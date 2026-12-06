@@ -1064,7 +1064,7 @@ impl Store {
         let n = p.id.parse::<u64>().ok();
         let mut st = apply::read_state(&self.root)?;
         if let Some(n) = n.filter(|n| st.pending == Some(*n)) {
-            let expired = st.boot_id != apply::boot_id()
+            let expired = !st.is_current_boot()
                 || apply::uptime()
                     >= st.deadline.unwrap_or_default()
                         + if self.live() {
