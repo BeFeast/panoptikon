@@ -14,6 +14,21 @@ use super::GatewayError;
 
 type ServerPin = [u8; 32];
 
+/// Leaf server certificate SPKI did not match any configured pin.
+#[derive(Debug)]
+pub(super) struct ServerPinMismatch;
+
+impl std::fmt::Display for ServerPinMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Gateway server certificate SPKI does not match any configured pin"
+        )
+    }
+}
+
+impl std::error::Error for ServerPinMismatch {}
+
 /// Parse one or more whitespace separated SHA-256 SPKI pins.
 pub fn parse_server_pins(value: &str) -> Result<Vec<ServerPin>, String> {
     const EXPECTED: &str =
@@ -95,9 +110,9 @@ impl ServerCertVerifier for PinnedServerVerifier {
             .map_err(|_| CertificateError::BadEncoding)?;
         let pin: ServerPin = Sha256::digest(leaf.public_key().raw).into();
         if !self.pins.contains(&pin) {
-            return Err(rustls::Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
+            return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+                rustls::OtherError(Arc::new(ServerPinMismatch)),
+            )));
         }
         Ok(verified)
     }
@@ -264,9 +279,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("ApplicationVerificationFailure"),
-            "{err}"
+            matches!(err, GatewayError::ServerPinMismatch(_)),
+            "expected ServerPinMismatch, got {err:?}"
         );
+        assert!(err.to_string().contains("pin mismatch"), "{err}");
 
         let overlap = format!("{old_pin}\n{}", pin(&new_key));
         for (leaf, key) in [(&old_leaf, &old_key), (&new_leaf, &new_key)] {

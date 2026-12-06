@@ -209,8 +209,23 @@ export default function DashboardPage() {
                     value = `gen ${status.desired.generation ?? "—"}`;
                     note = `uptime ${fmtDuration(status.uptime_secs)} · ${status.version}`;
                   } else {
-                    value = <span style={{ fontSize: 15 }}>{gateway?.state === "down" ? "unreachable" : gateway?.state === "absent" && gateway.code === "gateway_misconfigured" ? "misconfigured" : "not configured"}</span>;
-                    note = gateway?.state === "down" ? "Controller cannot reach the Gateway API" : "no Gateway API configured";
+                    const pinMismatch = gateway?.state === "down" && gateway.code === "gateway_server_pin_mismatch";
+                    value = (
+                      <span style={{ fontSize: 15 }}>
+                        {pinMismatch
+                          ? "pin mismatch"
+                          : gateway?.state === "down"
+                            ? "unreachable"
+                            : gateway?.state === "absent" && gateway.code === "gateway_misconfigured"
+                              ? "misconfigured"
+                              : "not configured"}
+                      </span>
+                    );
+                    note = pinMismatch
+                      ? "Gateway server certificate key does not match configured SPKI pins"
+                      : gateway?.state === "down"
+                        ? "Controller cannot reach the Gateway API"
+                        : "no Gateway API configured";
                   }
                 }
                 break;

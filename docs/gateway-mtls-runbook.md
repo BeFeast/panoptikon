@@ -204,12 +204,46 @@ Every command below keeps the identity it replaces as
 
 ### Controller server-key pins
 
-If the Controller pins the Gateway server key (`gateway_api_server_pins`), keep
-the pins overlapping on every server-key change:
+The Controller always verifies the Gateway server certificate chain against the
+API CA (`gateway_api_ca_cert_path`) and the hostname/IP in `gateway_api_url`.
+When `gateway_api_server_pins` is non-empty (**Settings → Gateway API**), the
+Controller also requires the leaf server certificate's SHA-256 SPKI digest to
+match one of the configured `sha256/<base64>` pins. Leave the field empty for
+CA-and-hostname-only verification. If the presented key does not match any
+configured pin, the Controller rejects the connection with
+`gateway_server_pin_mismatch` (no silent fallback to stale status).
 
-1. Add the new key's pin **before** installing the new identity.
-2. Remove the old pin **after** the Controller reads Gateway status with the
+Keep pins overlapping on every server-key rotation:
+
+1. **Derive the new key's SPKI pin** from a trusted local copy of the new
+   server certificate (the second token of `panoptikon-gw pki pin` is the
+   `sha256/<base64>` pin):
+
+   ```sh
+   SRV=/root/gw-server-new   # set this: directory with the new server.crt
+   panoptikon-gw pki pin --cert "$SRV/server.crt" | awk '{print $2}'
+   ```
+
+2. **Add the new pin alongside the current pin** in the Controller
+   (**Settings → Gateway API → Gateway server SPKI pins**, one `sha256/<base64>`
+   pin per line) and save **before** installing the new server certificate.
+3. **Install the new server identity on the Gateway** and restart the API:
+
+   ```sh
+   SRV=/root/gw-server-new   # set this: directory with server.crt and server.key
+   sudo panoptikon-gw pki install-server --from "$SRV"
+   sudo systemctl restart panoptikon-gw-api
+   ```
+
+4. **Verify** that the Controller reads Gateway status without error using the
    new key.
+5. **Remove the old pin** from `gateway_api_server_pins`, save, and verify
+   Gateway status again.
 
-See [Rotate the Gateway API server key](../gateway/README.md#rotate-the-gateway-api-server-key).
-Before any restore, make sure the pin of the key you go back to is still listed.
+On **CA compromise**: issue a replacement CA and server key, remove the
+compromised CA from `gateway_api_ca_cert_path` at cutover, and remove any
+compromised key pin from `gateway_api_server_pins`.
+
+See also [Rotate the Gateway API server key](../gateway/README.md#rotate-the-gateway-api-server-key).
+Before any `--restore-previous` rollback, make sure the pin of the key you go
+back to is still listed in `gateway_api_server_pins`.
