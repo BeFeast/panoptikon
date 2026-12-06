@@ -41,6 +41,12 @@ export function GatewayApplyDialog({
   const [invalidated, setInvalidated] = useState<GatewayPlan | null>(null);
   const [leaseReview, setLeaseReview] = useState<{ plan: GatewayPlan; warnings: string[] } | null>(null);
   const [acknowledgment, setAcknowledgment] = useState<string | null>(null);
+  const open = plan !== null;
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    setAcknowledgment(null);
+  }
   const warnings = (leaseReview?.plan === plan ? leaseReview?.warnings : plan?.leaseReview?.warnings) ?? [];
   const warningKey = JSON.stringify([plan?.idempotencyKey, warnings]);
   const acknowledged = acknowledgment === warningKey;
@@ -94,7 +100,7 @@ export function GatewayApplyDialog({
 
   return (
     <Dialog
-      open={plan !== null}
+      open={open}
       onOpenChange={(o) => {
         if (!o && submitting) return;
         if (!o) setError(null);

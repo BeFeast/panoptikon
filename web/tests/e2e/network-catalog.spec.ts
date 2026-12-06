@@ -235,6 +235,39 @@ test.describe("Network catalog", () => {
     }
   });
 
+  test("reopening Apply requires acknowledging the lease warning again", async ({ page }, info) => {
+    const dev = await createDevice(page);
+    await mockGateway(page, dev);
+    const lease = gatewayData(dev).leases[0];
+    let holder = dev.mac;
+    await page.route("**/api/v1/gateway/dhcp/leases", (r) =>
+      r.fulfill({ json: { leases: [{ ...lease, mac: holder, online: false }] } }),
+    );
+
+    await page.goto(`/network/devices/detail/?id=${dev.id}&tab=network`);
+    const reserve = page.getByTestId("reserve-ip");
+    await expect(reserve).toBeVisible();
+    holder = randomDocMac();
+    await reserve.click();
+    const dialog = page.getByTestId("gateway-apply-dialog");
+    const warning = dialog.getByTestId("gateway-lease-warning");
+    const acknowledgment = dialog.getByRole("checkbox", { name: "Apply anyway" });
+    const apply = dialog.getByRole("button", { name: "Apply", exact: true });
+    await expect(warning).toContainText(holder);
+    await acknowledgment.check();
+    await expect(apply).toBeEnabled();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+
+    await reserve.click();
+    await expect(warning).toContainText(holder);
+    await expect(acknowledgment).not.toBeChecked();
+    await expect(apply).toBeDisabled();
+    await page.screenshot({ path: info.outputPath("catalog-lease-warning-reopened.png") });
+    await acknowledgment.check();
+    await expect(apply).toBeEnabled();
+  });
+
   test("Apply rechecks lease ownership, requires acknowledgment and reuses the plan key", async ({ page }) => {
     const dev = await createDevice(page);
     const gw = await mockGateway(page, dev);
