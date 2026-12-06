@@ -1044,30 +1044,30 @@ PY"""
     return json.loads(lab.guest("gateway", script))
 
 
-def cleanup_performance_baseline(lab, gw_wan_if, gw_lan_if, isp_wan_if, send_redirects=None):
-    """Remove every rule/counter/sysctl change performance_baseline makes."""
-    script = f"""python3 - {shlex.quote(gw_lan_if)} <<'PY'
-import json, subprocess, sys
-lan_if = sys.argv[1]
+PERFORMANCE_RULE_COMMENT = "panoptikon-perf-baseline"
 
-def delete_matching(family, table, chain, needles):
+
+def cleanup_performance_baseline(lab, gw_lan_if, send_redirects=None):
+    """Remove every rule/counter/sysctl change performance_baseline makes."""
+    script = f"""python3 - {shlex.quote(PERFORMANCE_RULE_COMMENT)} <<'PY'
+import json, subprocess, sys
+comment = sys.argv[1]
+
+def delete_tagged_rules(family, table, chain):
     proc = subprocess.run(["nft", "-j", "list", "chain", family, table, chain],
                           capture_output=True, text=True)
     if proc.returncode != 0:
         return
     for item in json.loads(proc.stdout).get("nftables", []):
         rule = item.get("rule")
-        if not rule or "handle" not in rule:
-            continue
-        blob = json.dumps(rule)
-        if any(n in blob for n in needles):
+        if rule and "handle" in rule and rule.get("comment") == comment:
             subprocess.run(["nft", "delete", "rule", family, table, chain,
                             "handle", str(rule["handle"])],
                            capture_output=True, text=True)
 
-delete_matching("inet", "panoptikon_lab", "forward", ["perf_fwd", "echo-request"])
-delete_matching("ip", "panoptikon_lab_nat", "prerouting", ["5201"])
-delete_matching("ip", "panoptikon_lab_nat", "postrouting", ["5201"])
+delete_tagged_rules("inet", "panoptikon_lab", "forward")
+delete_tagged_rules("ip", "panoptikon_lab_nat", "prerouting")
+delete_tagged_rules("ip", "panoptikon_lab_nat", "postrouting")
 subprocess.run(["nft", "delete", "counter", "inet", "panoptikon_lab", "perf_fwd"],
                capture_output=True, text=True)
 PY"""
@@ -1077,14 +1077,14 @@ PY"""
             "gateway",
             f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects={shlex.quote(send_redirects)}",
         )
-    isp_script = """python3 - <<'PY'
-import json, subprocess
+    isp_script = f"""python3 - {shlex.quote(PERFORMANCE_RULE_COMMENT)} <<'PY'
+import json, subprocess, sys
 proc = subprocess.run(["nft", "-j", "list", "chain", "inet", "panoptikon_lab_isp", "input"],
                       capture_output=True, text=True)
 if proc.returncode == 0:
     for item in json.loads(proc.stdout).get("nftables", []):
         rule = item.get("rule")
-        if rule and "handle" in rule and "echo-request" in json.dumps(rule):
+        if rule and "handle" in rule and rule.get("comment") == sys.argv[1]:
             subprocess.run(["nft", "delete", "rule", "inet", "panoptikon_lab_isp",
                             "input", "handle", str(rule["handle"])],
                            capture_output=True, text=True)
@@ -1102,8 +1102,9 @@ def scenario_performance_baseline(lab):
         "gateway", f"sysctl -n net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects"
     )
 
+    rule_comment = "comment " + shlex.quote(json.dumps(PERFORMANCE_RULE_COMMENT))
     try:
-        cleanup_performance_baseline(lab, gw_wan_if, gw_lan_if, isp_wan_if)
+        cleanup_performance_baseline(lab, gw_lan_if)
         # Route client (192.0.2.100) -> Gateway WAN IP (198.51.100.2:5201) -> DNAT+SNAT -> server (192.0.2.10:5201)
         # so 100% of iperf3 traffic traverses Gateway L3 forwarding, conntrack, and nftables.
         # Also allow ICMP echo client -> Gateway -> ISP (198.51.100.1) for cross-Gateway latency/jitter.
@@ -1112,22 +1113,22 @@ def scenario_performance_baseline(lab):
             f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects=0 && "
             "nft add counter inet panoptikon_lab perf_fwd && "
             f"nft insert rule inet panoptikon_lab forward iifname {shlex.quote(gw_lan_if)} oifname {shlex.quote(gw_lan_if)} "
-            "ip saddr 192.0.2.100 ip daddr 192.0.2.10 meta l4proto { tcp, udp } th dport 5201 counter name perf_fwd accept && "
+            f"ip saddr 192.0.2.100 ip daddr 192.0.2.10 meta l4proto {{ tcp, udp }} th dport 5201 counter name perf_fwd accept {rule_comment} && "
             f"nft insert rule inet panoptikon_lab forward iifname {shlex.quote(gw_lan_if)} oifname {shlex.quote(gw_wan_if)} "
-            "ip daddr 198.51.100.1 icmp type echo-request accept && "
+            f"ip daddr 198.51.100.1 icmp type echo-request accept {rule_comment} && "
             f"nft add rule ip panoptikon_lab_nat prerouting iifname {shlex.quote(gw_lan_if)} "
-            "ip saddr 192.0.2.100 ip daddr 198.51.100.2 tcp dport 5201 dnat to 192.0.2.10:5201 && "
+            f"ip saddr 192.0.2.100 ip daddr 198.51.100.2 tcp dport 5201 dnat to 192.0.2.10:5201 {rule_comment} && "
             f"nft add rule ip panoptikon_lab_nat prerouting iifname {shlex.quote(gw_lan_if)} "
-            "ip saddr 192.0.2.100 ip daddr 198.51.100.2 udp dport 5201 dnat to 192.0.2.10:5201 && "
+            f"ip saddr 192.0.2.100 ip daddr 198.51.100.2 udp dport 5201 dnat to 192.0.2.10:5201 {rule_comment} && "
             f"nft add rule ip panoptikon_lab_nat postrouting oifname {shlex.quote(gw_lan_if)} "
-            "ip saddr 192.0.2.100 ip daddr 192.0.2.10 tcp dport 5201 snat to 192.0.2.1 && "
+            f"ip saddr 192.0.2.100 ip daddr 192.0.2.10 tcp dport 5201 snat to 192.0.2.1 {rule_comment} && "
             f"nft add rule ip panoptikon_lab_nat postrouting oifname {shlex.quote(gw_lan_if)} "
-            "ip saddr 192.0.2.100 ip daddr 192.0.2.10 udp dport 5201 snat to 192.0.2.1",
+            f"ip saddr 192.0.2.100 ip daddr 192.0.2.10 udp dport 5201 snat to 192.0.2.1 {rule_comment}",
         )
         lab.guest(
             "isp",
             f"nft add rule inet panoptikon_lab_isp input iifname {shlex.quote(isp_wan_if)} "
-            "ip saddr 198.51.100.2 ip daddr 198.51.100.1 icmp type echo-request accept",
+            f"ip saddr 198.51.100.2 ip daddr 198.51.100.1 icmp type echo-request accept {rule_comment}",
         )
 
         # 1. Idle cross-Gateway latency/jitter baseline (client -> Gateway -> ISP).
@@ -1227,7 +1228,7 @@ PY""",
     finally:
         lab.guest("server", "pkill -x iperf3 2>/dev/null || true; rm -f /run/iperf3-lab.pid")
         cleanup_performance_baseline(
-            lab, gw_wan_if, gw_lan_if, isp_wan_if, send_redirects=send_redirects_before
+            lab, gw_lan_if, send_redirects=send_redirects_before
         )
 
 
