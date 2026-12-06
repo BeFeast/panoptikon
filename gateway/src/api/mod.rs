@@ -11,7 +11,7 @@ pub mod tls;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -212,6 +212,34 @@ impl Priv {
 
 // ---------------------------------------------------------------- state
 
+/// Short-lived cache window for live status observations (`Request::Observe`).
+/// Keeps `observed.checked_at` honest and only reuses entries whose
+/// applied-generation linkage (`ObserveKey`) still matches.
+pub const OBSERVE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObserveKey {
+    applied: Option<u64>,
+    ready: bool,
+    pending: Option<u64>,
+    restoring: bool,
+}
+
+struct CachedObserve {
+    key: ObserveKey,
+    at: Instant,
+    value: Value,
+}
+
+type ObserveRx = tokio::sync::watch::Receiver<Option<Result<Value, StoreError>>>;
+
+#[derive(Default)]
+struct ObserveState {
+    seq: u64,
+    cached: Option<CachedObserve>,
+    in_flight: Option<(u64, ObserveKey, ObserveRx)>,
+}
+
 pub struct AppState {
     /// `/` on the gateway; a scratch tree in tests.
     pub root: PathBuf,
@@ -221,11 +249,22 @@ pub struct AppState {
     audit_slots: Arc<Semaphore>,
     decision_slots: Arc<Semaphore>,
     sync_slots: Arc<Semaphore>,
+    observe_ttl: Duration,
+    observe_cache: Mutex<ObserveState>,
     pub allowed_cns: BTreeSet<String>,
 }
 
 impl AppState {
     pub fn new(root: PathBuf, helper: Priv, allowed_cns: BTreeSet<String>) -> Arc<Self> {
+        Self::with_observe_ttl(root, helper, allowed_cns, OBSERVE_CACHE_TTL)
+    }
+
+    pub fn with_observe_ttl(
+        root: PathBuf,
+        helper: Priv,
+        allowed_cns: BTreeSet<String>,
+        observe_ttl: Duration,
+    ) -> Arc<Self> {
         Arc::new(AppState {
             root,
             helper,
@@ -236,8 +275,120 @@ impl AppState {
             audit_slots: Arc::new(Semaphore::new(1)),
             decision_slots: Arc::new(Semaphore::new(1)),
             sync_slots: Arc::new(Semaphore::new(1)),
+            observe_ttl,
+            observe_cache: Mutex::new(ObserveState::default()),
             allowed_cns,
         })
+    }
+
+    fn invalidate_observe_cache(&self) {
+        let mut state = self.observe_cache.lock().unwrap_or_else(|e| e.into_inner());
+        state.cached = None;
+        state.seq = state.seq.wrapping_add(1);
+        state.in_flight = None;
+    }
+
+    /// Fetch or coalesce a live status observation for `key`.
+    ///
+    /// - Steady-state (`key.ready`) observations are reused within `observe_ttl`
+    ///   only while `key` (applied generation, readiness, pending/restore state)
+    ///   is unchanged, preserving `observed.checked_at` and applied-generation
+    ///   linkage.
+    /// - Concurrent misses for the same `key` coalesce onto one helper call.
+    async fn observe(&self, key: ObserveKey) -> Result<Value, StoreError> {
+        loop {
+            let role = {
+                let mut state = self.observe_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if key.ready && !self.observe_ttl.is_zero() {
+                    if let Some(cached) = &state.cached {
+                        if cached.key == key && cached.at.elapsed() < self.observe_ttl {
+                            return Ok(cached.value.clone());
+                        }
+                    }
+                }
+                if let Some((_, inflight_key, rx)) = &state.in_flight {
+                    if *inflight_key == key {
+                        Err(rx.clone())
+                    } else {
+                        state.seq = state.seq.wrapping_add(1);
+                        let seq = state.seq;
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        state.in_flight = Some((seq, key, rx));
+                        Ok((seq, tx))
+                    }
+                } else {
+                    state.seq = state.seq.wrapping_add(1);
+                    let seq = state.seq;
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    state.in_flight = Some((seq, key, rx));
+                    Ok((seq, tx))
+                }
+            };
+
+            match role {
+                Err(mut rx) => {
+                    if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                        if let Some(result) = rx.borrow().clone() {
+                            return result;
+                        }
+                    }
+                    // The leader was cancelled before producing a result; retry.
+                }
+                Ok((seq, tx)) => {
+                    struct Cleanup<'a> {
+                        cache: &'a Mutex<ObserveState>,
+                        seq: u64,
+                        armed: bool,
+                    }
+                    impl Drop for Cleanup<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let mut state =
+                                    self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                                if state
+                                    .in_flight
+                                    .as_ref()
+                                    .is_some_and(|(id, _, _)| *id == self.seq)
+                                {
+                                    state.in_flight = None;
+                                }
+                            }
+                        }
+                    }
+                    let mut cleanup = Cleanup {
+                        cache: &self.observe_cache,
+                        seq,
+                        armed: true,
+                    };
+                    let result = self.call_helper(Request::Observe).await;
+                    {
+                        let mut state =
+                            self.observe_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if state
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| *id == seq)
+                        {
+                            state.in_flight = None;
+                        }
+                        if state.seq == seq && key.ready && !self.observe_ttl.is_zero() {
+                            if let Ok(ref observed) = result {
+                                if observed["generation"].as_u64() == key.applied {
+                                    state.cached = Some(CachedObserve {
+                                        key,
+                                        at: Instant::now(),
+                                        value: observed.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    cleanup.armed = false;
+                    let _ = tx.send(Some(result.clone()));
+                    return result;
+                }
+            }
+        }
     }
 
     async fn call_helper(&self, req: Request) -> Result<Value, StoreError> {
@@ -280,6 +431,10 @@ impl AppState {
             };
             permit.expect("helper admission semaphore is never closed")
         };
+        let invalidates_observe = matches!(
+            &req,
+            Request::SubmitChange { .. } | Request::DecideChange { .. } | Request::Sync
+        );
         let helper = self.helper.clone();
         // Wait for admission with the HTTP request. Once admitted, keep the
         // connection and permit until the helper finishes, even if the API
@@ -288,8 +443,11 @@ impl AppState {
             let _permit = permit;
             helper.call(req).await
         });
-        timeout_at(deadline, work)
-            .await
+        let result = timeout_at(deadline, work).await;
+        if invalidates_observe {
+            self.invalidate_observe_cache();
+        }
+        result
             .map_err(|_| timeout())?
             .map_err(|e| StoreError::internal(e.into()))?
     }
@@ -537,7 +695,18 @@ async fn status(State(st): S) -> ApiResult {
     let store = st.store();
     let cur = store.current()?;
     let pending_id = changes::visible_pending(&store).map(|p| changes::pending_id(&store, &p));
-    let mut observed = st.call_helper(Request::Observe).await?;
+    let pre_engine = crate::apply::read_state(&st.root)?;
+    let pre_applied = crate::apply::active_gen(&st.root);
+    let pre_ready = pre_applied.is_some()
+        && (pre_engine.pending.is_none() || pre_engine.applied)
+        && pre_engine.restore.is_none();
+    let observe_key = ObserveKey {
+        applied: pre_applied,
+        ready: pre_ready,
+        pending: pre_engine.pending,
+        restoring: pre_engine.restore.is_some(),
+    };
+    let mut observed = st.observe(observe_key).await?;
     let root = st.root.clone();
     let state = cur.as_ref().map(|(_, s)| s.clone());
     let body = blocking(move || {

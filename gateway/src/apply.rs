@@ -48,6 +48,10 @@ pub const BOOT_OK: &str = "run/panoptikon-gw/boot-ok";
 const GEN_UNITS: &str = ".units_to_enable.json";
 const GEN_MANIFEST: &str = ".manifest.json";
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum remaining budget before launching a live action; below this floor
+/// we skip the action and roll back explicitly instead of running `timeout`
+/// with a near-zero duration.
+const MIN_ACTION_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct ApplyOptions {
@@ -892,6 +896,19 @@ fn run_actions(root: &Path, actions: &[Vec<String>]) -> Result<()> {
     run_actions_until(root, actions, None)
 }
 
+fn action_timeout(deadline: Option<f64>, now: f64) -> Result<Duration> {
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline - now;
+            if remaining.is_nan() || remaining < MIN_ACTION_TIMEOUT.as_secs_f64() {
+                bail!("the confirmation deadline expired during apply");
+            }
+            Ok(Duration::from_secs_f64(remaining).min(ACTION_TIMEOUT))
+        }
+        None => Ok(ACTION_TIMEOUT),
+    }
+}
+
 fn run_actions_until(root: &Path, actions: &[Vec<String>], deadline: Option<f64>) -> Result<()> {
     for a in actions {
         let (optional, prog) = match a[0].strip_prefix('-') {
@@ -899,16 +916,7 @@ fn run_actions_until(root: &Path, actions: &[Vec<String>], deadline: Option<f64>
             None => (false, a[0].clone()),
         };
         let line = format!("{prog} {}", a[1..].join(" "));
-        let timeout = match deadline {
-            Some(deadline) => {
-                let remaining = deadline - uptime();
-                if remaining <= 0.0 {
-                    bail!("the confirmation deadline expired during apply");
-                }
-                Duration::from_secs_f64(remaining).min(ACTION_TIMEOUT)
-            }
-            None => ACTION_TIMEOUT,
-        };
+        let timeout = action_timeout(deadline, uptime())?;
         let ok = if !is_live(root) {
             eprintln!("apply: (root {}) would run: {line}", root.display());
             !root.join(".panoptikon-gw-fail-actions").exists()
@@ -1883,5 +1891,23 @@ mod tests {
         assert!(a.contains(&"systemctl restart unbound.service".to_string()));
         assert!(a.contains(&"systemctl stop ppp@wan.service".to_string()));
         assert!(a.contains(&"systemctl try-restart chrony.service".to_string()));
+    }
+
+    #[test]
+    fn action_timeout_floors_near_zero_deadline() {
+        assert_eq!(action_timeout(None, 100.0).unwrap(), ACTION_TIMEOUT);
+        assert_eq!(action_timeout(Some(200.0), 100.0).unwrap(), ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(Some(105.0), 100.0).unwrap(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            action_timeout(Some(101.0), 100.0).unwrap(),
+            MIN_ACTION_TIMEOUT
+        );
+        assert!(action_timeout(Some(100.5), 100.0).is_err());
+        assert!(action_timeout(Some(100.0), 100.0).is_err());
+        assert!(action_timeout(Some(99.0), 100.0).is_err());
+        assert!(action_timeout(Some(f64::NAN), 100.0).is_err());
     }
 }
