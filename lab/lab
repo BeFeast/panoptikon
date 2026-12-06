@@ -8,7 +8,7 @@ if [[ -f $here/.env ]]; then
 fi
 
 usage() {
-    echo "Usage: lab/lab create|verify|teardown | snapshot|restore|reset NAME"
+    echo "Usage: lab/lab create|verify|teardown | snapshot|restore|reset NAME | scenario NAME|all"
     echo "Set PROXMOX_HOST, LAB_ISP, LAB_GATEWAY, LAB_CLIENT, LAB_CLIENT2, LAB_SERVER, LAB_FAULT, LAB_CONTROLLER."
 }
 
@@ -17,6 +17,9 @@ case ${1:-} in
     create|verify|teardown) [[ $# == 1 ]] || { usage >&2; exit 2; } ;;
     snapshot|restore|reset)
         [[ $# == 2 && $2 =~ ^[a-z][a-z0-9_]{0,21}$ ]] || { usage >&2; exit 2; }
+        ;;
+    scenario)
+        [[ $# == 2 && $2 =~ ^[a-z][a-z0-9_]{0,31}$ ]] || { usage >&2; exit 2; }
         ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -30,7 +33,7 @@ done
 
 bundle=$(mktemp -d)
 trap 'rm -rf -- "$bundle"' EXIT
-cp "$here/host.py" "$here/guest.sh" "$here/host-plane.sh" "$bundle/"
+cp "$here/host.py" "$here/scenarios.py" "$here/guest.sh" "$here/host-plane.sh" "$bundle/"
 if [[ $1 == create && -n ${LAB_GATEWAY_BINARY:-} ]]; then
     install -m 0755 -- "$LAB_GATEWAY_BINARY" "$bundle/panoptikon-gw"
 fi
