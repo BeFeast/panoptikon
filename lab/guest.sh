@@ -106,10 +106,11 @@ RULES
         umask 077
         cd "$dir/tls"
         # Renew lab-only identities when fewer than 30 days remain.
-        if [[ -s ca.crt && -s server.key && -s client.key ]] &&
+        if [[ -s ca.crt && -s server.key && -s client.key && -s denied.key ]] &&
             openssl x509 -checkend 2592000 -noout -in ca.crt &&
             openssl x509 -checkend 2592000 -noout -in server.crt &&
-            openssl x509 -checkend 2592000 -noout -in client.crt; then
+            openssl x509 -checkend 2592000 -noout -in client.crt &&
+            openssl x509 -checkend 2592000 -noout -in denied.crt; then
             exit 0
         fi
         tmp=$(mktemp -d "$PWD/.pki.XXXXXX")
@@ -118,7 +119,7 @@ RULES
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 365 \
             -subj /CN=panoptikon-lab -addext 'basicConstraints=critical,CA:TRUE' \
             -keyout ca.key -out ca.crt
-        for identity in server client; do
+        for identity in server client denied; do
             openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
                 -subj "/CN=panoptikon-lab-$identity" -keyout "$identity.key" -out "$identity.csr"
             if [[ $identity == server ]]; then
@@ -129,7 +130,7 @@ RULES
             openssl x509 -req -in "$identity.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
                 -days 365 -extfile ext -out "$identity.crt"
         done
-        mv ca.crt {server,client}.{crt,key} "$dir/tls/"
+        mv ca.crt {server,client,denied}.{crt,key} "$dir/tls/"
         ;;
     *) exit 2 ;;
 esac

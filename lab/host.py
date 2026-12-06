@@ -4,20 +4,29 @@ import datetime
 import fcntl
 import gzip
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
 WORK = Path(__file__).resolve().parent
 INTERFACES = Path("/etc/network/interfaces")
 WAN, LAN, MGMT = "vmbr20", "vmbr21", "vmbr22"
+BRIDGES = (WAN, LAN, MGMT)
+HOST_HOOK = Path("/etc/network/if-up.d/panoptikon-lab-host-plane")
+STATE_DIR = Path("/var/lib/panoptikon-lab")
+SAVED_SYSCTLS = STATE_DIR / "host-sysctls.json"
+BASELINE = STATE_DIR / "baseline.json"
+HOST_TABLE = "panoptikon_lab_host_plane"
 TAG = "panoptikon-lab"
 MANAGED_CT = "Created by Panoptikon Gateway lab"
 SNAP_DESC = "Panoptikon Gateway lab checkpoint"
@@ -79,15 +88,111 @@ def check_nics(cfg, expected, role):
     require(not any(re.fullmatch(bypass, key) for key in cfg), f"Unsafe device or hook on {role}")
 
 
-def isolated_bridge(bridge):
+def reject_pending_network():
+    pending = INTERFACES.with_suffix(".new")
+    require(not pending.exists() and not pending.is_symlink(),
+            "Proxmox has pending network changes (/etc/network/interfaces.new)")
+
+
+def atomic_write(path, data, *, mode=0o600):
+    previous = path.stat() if path.exists() else None
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            if previous:
+                os.fchown(file.fileno(), previous.st_uid, previous.st_gid)
+                mode = stat.S_IMODE(previous.st_mode)
+            os.fchmod(file.fileno(), mode)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        dirfd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def bridge_sysctls(bridge):
+    return (f"net.ipv6.conf.{bridge}.disable_ipv6", f"net.ipv4.conf.{bridge}.forwarding")
+
+
+def sysctl_values(bridge):
+    return run("sysctl", "-n", *bridge_sysctls(bridge)).splitlines()
+
+
+def isolated_bridge(bridge, *, hardened=True):
     result = run("ifquery", bridge)
     settings = dict(line.split(maxsplit=1) for line in result.splitlines() if line[:1].isspace())
     require(settings == {"bridge-ports": "none", "bridge-stp": "off", "bridge-fd": "0"}
             and f"iface {bridge} inet manual" in result.splitlines(), f"{bridge} must be unnumbered and portless")
-    links = json.loads(run("ip", "-j", "-d", "address", "show", "dev", bridge))
-    require(links[0]["linkinfo"]["info_kind"] == "bridge" and "master" not in links[0]
-            and not any(addr["scope"] == "global" for addr in links[0]["addr_info"]),
-            f"Unexpected live bridge state on {bridge}")
+    link, = json.loads(run("ip", "-j", "-d", "address", "show", "dev", bridge))
+    require(link["linkinfo"]["info_kind"] == "bridge" and "master" not in link,
+            f"Unexpected live bridge type or attachment on {bridge}")
+    addresses = link["addr_info"]
+    if hardened:
+        require(not addresses and sysctl_values(bridge) == ["1", "0"],
+                f"{bridge} host IPv6 or IPv4 forwarding is enabled, or the bridge has an address")
+    else:
+        require(all(addr["family"] == "inet6" and addr["scope"] == "link" for addr in addresses),
+                f"Unexpected addresses on {bridge}")
+
+
+def owns_host_hook():
+    if not HOST_HOOK.exists():
+        require(not HOST_HOOK.is_symlink(), "Unexpected symlink in the lab host hook path")
+        return False
+    require(not HOST_HOOK.is_symlink() and HOST_HOOK.read_bytes().startswith(
+        b"#!/bin/sh\n# Panoptikon lab-owned ifupdown2 hook."),
+        "The lab host hook path belongs to another configuration")
+    return True
+
+
+def harden_host():
+    prior_hook = owns_host_hook()
+    if not SAVED_SYSCTLS.exists():
+        require(not prior_hook, "Original lab bridge sysctl values are missing")
+        tables = json.loads(run("nft", "-j", "list", "tables"))["nftables"]
+        require(not any(entry.get("table", {}).get("name") == HOST_TABLE
+                        and entry["table"]["family"] == "bridge" for entry in tables),
+                "The lab host-plane firewall name belongs to an existing table")
+        STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+        saved = {bridge: sysctl_values(bridge) for bridge in (WAN, LAN)}
+        atomic_write(SAVED_SYSCTLS, json.dumps(saved).encode())
+    atomic_write(HOST_HOOK, (WORK / "host-plane.sh").read_bytes(), mode=0o755)
+    for bridge in BRIDGES:
+        if Path(f"/sys/class/net/{bridge}").exists():
+            run(str(HOST_HOOK), bridge)
+
+
+def remove_host_hardening():
+    has_hook = owns_host_hook()
+    if not SAVED_SYSCTLS.exists():
+        require(not has_hook, "Original lab bridge sysctl values are missing")
+        return
+    saved = json.loads(SAVED_SYSCTLS.read_bytes())
+    for bridge in (WAN, LAN):
+        require(len(saved[bridge]) == 2 and all(value in ("0", "1") for value in saved[bridge]),
+                f"Invalid saved host sysctls for {bridge}")
+    if has_hook:
+        HOST_HOOK.unlink()
+    for bridge in (WAN, LAN):
+        run("sysctl", "-qw", *(f"{key}={value}" for key, value in zip(bridge_sysctls(bridge), saved[bridge])))
+    run("nft", "destroy", "table", "bridge", HOST_TABLE)
+    SAVED_SYSCTLS.unlink()
+
+
+def check_host_firewall():
+    require(owns_host_hook(), "Persistent lab host-plane hook is missing")
+    chain = run("nft", "list", "chain", "bridge", HOST_TABLE, "input")
+    expected = 'meta ibrname { "vmbr20", "vmbr21", "vmbr22" } ether type'
+    chain = chain.replace('counter name "host_ipv4"', "counter name host_ipv4")
+    require("type filter hook input" in chain and f"{expected} ip counter name host_ipv4 drop" in chain
+            and f"{expected} {{ arp, ip6 }} drop" in chain,
+            "The host-plane firewall is missing the scoped IP drops")
 
 
 def other_bridges():
@@ -106,6 +211,7 @@ def other_bridges():
 
 
 def edit_bridge(create):
+    reject_pending_network()
     old = INTERFACES.read_bytes()
     if create and STANZA in old:
         isolated_bridge(MGMT)
@@ -125,11 +231,13 @@ def edit_bridge(create):
     backup = Path(f"/root/interfaces.bak.{timestamp}")
     with backup.open("xb") as file:
         file.write(old)
+        file.flush()
+        os.fsync(file.fileno())
     print(f"Network configuration backup: {backup}", file=sys.stderr, flush=True)
     data = old + STANZA if create else old.replace(STANZA, b"", 1)
     reloaded = False
     try:
-        INTERFACES.write_bytes(data)
+        atomic_write(INTERFACES, data)
         # The newly defined bridge cannot pass a live-state check until it exists.
         run("ifquery", "--check", "-a", "-X", MGMT)
         if create:
@@ -143,7 +251,7 @@ def edit_bridge(create):
             require(not Path(f"/sys/class/net/{MGMT}").exists(), f"{MGMT} remains up")
         require(other_bridges() == before, "A bridge outside the change differed after reload")
     except (LabError, OSError, subprocess.SubprocessError):
-        INTERFACES.write_bytes(backup.read_bytes())
+        atomic_write(INTERFACES, backup.read_bytes())
         if reloaded:
             run("ifreload", "-a")
             require(other_bridges() == before, "Bridge state still differs after restoring backup")
@@ -182,15 +290,15 @@ class Lab:
                 f"Refusing to adopt {role}: container does not carry the lab ownership markers")
         check_nics(cfg, self.nic_layout(role), role)
 
-    def fabric(self, *, adopting=False, complete=True):
+    def fabric(self, *, adopting=False, complete=True, hardened=True):
         for bridge in (WAN, LAN):
-            isolated_bridge(bridge)
+            isolated_bridge(bridge, hardened=hardened)
         if complete:
             isolated_bridge(MGMT)
         else:
             if MGMT in run("ifquery", "--list").split():
                 require(STANZA in INTERFACES.read_bytes(), f"{MGMT} belongs to another configuration")
-                isolated_bridge(MGMT)
+                isolated_bridge(MGMT, hardened=hardened)
         allowed_members = {WAN: set(), LAN: set(), MGMT: set()}
         expected_taps = {}
         for role, vmid in self.ids.items():
@@ -435,31 +543,46 @@ NoNewPrivileges=yes
         return bool(re.search(rf"(^|\s){re.escape(name)}\s",
                               run("qm", "listsnapshot", self.ids[role]), re.MULTILINE))
 
-    def checkpoint(self, name, *, adoption=False):
-        description = f"{SNAP_DESC} before adoption" if adoption else SNAP_DESC
+    def gateway_digest(self):
+        output = self.guest("gateway", f"sha256sum {GUEST_DIR}/panoptikon-gw")
+        digest = output.partition(" ")[0]
+        require(re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid Gateway binary digest")
+        return digest
+
+    def checkpoint(self, name, digest=None):
+        description = f"{SNAP_DESC} before adoption" if digest is None else f"{SNAP_DESC} sha256={digest}"
         for role in ("isp", "gateway"):
             if self.snapshot_exists(role, name):
                 cfg = self.cfg(role, "--snapshot", name)
                 require(cfg.get("description", "").removesuffix("%0A") == description, f"Checkpoint name collision on {role}")
-                if not adoption:
+                if digest is not None:
                     check_nics(cfg, self.nic_layout(role), role)
         for role in ("isp", "gateway"):
             if not self.snapshot_exists(role, name):
                 run("qm", "snapshot", self.ids[role], name, "--description", description, "--vmstate", "0", timeout=300)
 
+    def save_baseline(self):
+        digest = self.gateway_digest()
+        revision = hashlib.sha256(digest.encode())
+        for filename in ("host.py", "guest.sh", "host-plane.sh"):
+            revision.update((WORK / filename).read_bytes())
+        revision.update(self.guest("gateway", f"sha256sum {GUEST_DIR}/tls/ca.crt {GUEST_DIR}/dnsmasq.conf").encode())
+        name = f"lab_base_{revision.hexdigest()[:16]}"
+        self.checkpoint(name, digest)
+        atomic_write(BASELINE, json.dumps({"name": name, "digest": digest}).encode())
+
     def create(self):
-        self.fabric(adopting=True, complete=False)
+        self.fabric(adopting=True, complete=False, hardened=False)
         if any(not self.exists(role) for role in ("server", "fault")):
             require(re.fullmatch(r"[\w.-]+:vztmpl/debian-[\w.-]+\.tar\.(zst|gz|xz)", self.template)
                     and re.fullmatch(r"[\w.-]+", self.storage),
                     "Set LAB_CT_TEMPLATE to a cached Debian CT template and LAB_CT_STORAGE to snapshot-capable storage")
         cfg = self.cfg("gateway", "--current")
-        if not (WORK / "panoptikon-gw").exists():
-            self.guest("gateway", f"{GUEST_DIR}/panoptikon-gw serve --help >/dev/null")
-        self.checkpoint("lab_pre_adoption", adoption=True)
+        self.checkpoint("lab_pre_adoption")
         isp = self.cfg("isp", "--current")
         if "net0" in isp:
             run("qm", "set", self.ids["isp"], "--delete", "net0")
+        harden_host()
         self.fabric(complete=False)
         edit_bridge(True)
         if "net2" not in cfg:
@@ -480,7 +603,7 @@ NoNewPrivileges=yes
         self.gateway_services()
         self.renew_clients()
         self.verify()
-        self.checkpoint("lab_baseline")
+        self.save_baseline()
 
     def renew_clients(self):
         for role in ("client", "client2"):
@@ -495,9 +618,18 @@ NoNewPrivileges=yes
     def restore(self, name):
         self.fabric(complete=False)
         isolated_bridge(MGMT)
+        check_host_firewall()
+        require(BASELINE.is_file(), "Create and verify the managed baseline before restoring")
+        baseline = json.loads(BASELINE.read_bytes())
+        require(re.fullmatch(r"lab_base_[0-9a-f]{16}", baseline["name"])
+                and re.fullmatch(r"[0-9a-f]{64}", baseline["digest"]), "Invalid baseline record")
+        if name == "lab_baseline":
+            name = baseline["name"]
+        digest = baseline["digest"]
         for role in ("isp", "gateway"):
             cfg = self.cfg(role, "--snapshot", name)
-            require(cfg.get("description", "").removesuffix("%0A") == SNAP_DESC, f"{role} checkpoint is outside the managed lab")
+            require(cfg.get("description", "").removesuffix("%0A") == f"{SNAP_DESC} sha256={digest}",
+                    f"{role} checkpoint does not match the current baseline binary digest")
             check_nics(cfg, self.nic_layout(role), role)
             require("vmstate" not in cfg, f"{role} snapshot includes running VM state")
         for role in ("isp", "gateway"):
@@ -506,25 +638,34 @@ NoNewPrivileges=yes
         for role in self.ids:
             self.start(role)
         self.fabric()
+        require(self.gateway_digest() == digest, "Restored Gateway binary digest does not match the baseline")
         self.renew_clients()
         self.verify()
 
     def teardown(self):
-        self.fabric(complete=False)
+        self.fabric(complete=False, hardened=False)
+        owns_host_hook()
         for role in ("server", "fault"):
             if self.exists(role):
                 snapshots = run("pct", "listsnapshot", self.ids[role])
                 require(all(re.search(r"\bcurrent\b", line) for line in snapshots.splitlines() if line.strip()),
                         f"{role} has a snapshot; preserving the container")
-        for role in ("server", "fault"):
-            if self.exists(role):
-                if run("pct", "status", self.ids[role]).strip() == "status: running":
-                    run("pct", "stop", self.ids[role])
-                run("pct", "destroy", self.ids[role])
+        # Disconnect all guests before restoring the pre-adoption host settings.
+        for role, vmid in self.ids.items():
+            kind = self.kind(role)
+            if role in ("server", "fault") and not self.exists(role):
+                continue
+            if run(kind, "status", vmid).strip() == "status: running":
+                run(kind, "shutdown", vmid, "--timeout", "45")
+                require(run(kind, "status", vmid).strip() == "status: stopped",
+                        f"{role} is still running; preserving host-plane protection")
+            if role in ("server", "fault"):
+                run("pct", "destroy", vmid)
         if STANZA in INTERFACES.read_bytes():
             if "net2" in self.cfg("gateway", "--current"):
                 run("qm", "set", self.ids["gateway"], "--delete", "net2")
             edit_bridge(False)
+        remove_host_hardening()
 
     def addresses(self):
         for role, addresses in (("isp", ("198.51.100.1/24",)),
@@ -543,9 +684,12 @@ NoNewPrivileges=yes
             cmd = f"rc=0; {cmd} >/dev/null 2>&1 || rc=$?; [[ $rc == 28 ]]"
         return self.guest(role, cmd)
 
+    @staticmethod
+    def read_counter(output):
+        return next(entry["counter"]["packets"] for entry in json.loads(output)["nftables"] if "counter" in entry)
+
     def counter(self, name):
-        result = json.loads(self.guest("gateway", f"nft -j list counter inet panoptikon_lab {name}"))
-        return next(entry["counter"]["packets"] for entry in result["nftables"] if "counter" in entry)
+        return self.read_counter(self.guest("gateway", f"nft -j list counter inet panoptikon_lab {name}"))
 
     def isolation(self):
         require(self.guest("isp", "sysctl -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding") == "0\n0",
@@ -557,6 +701,41 @@ NoNewPrivileges=yes
         count = self.counter("off_lab")
         self.curl("client", "http://203.0.113.250:18080", denied=True)
         require(self.counter("off_lab") > count, "Isolation drop counter did not increase")
+
+    def host_plane(self):
+        link, = json.loads(run("ip", "-j", "link", "show", "dev", LAN))
+        mac = link["address"]
+        require(re.fullmatch(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}", mac), "Invalid LAN bridge MAC")
+
+        # Target the bridge's Ethernet address directly. A missing synthetic
+        # IPv4 address or an ARP timeout cannot stand in for a host-plane drop.
+        target = "192.0.2.254"
+        command = ("nft", "-j", "list", "counter", "bridge", HOST_TABLE, "host_ipv4")
+        before = self.read_counter(run(*command))
+        self.guest("fault", f"""
+            ip -4 neigh add {target} lladdr {mac} nud permanent dev eth0
+            trap 'ip -4 neigh del {target} dev eth0' EXIT
+            rc=0
+            ping -4 -n -c 1 -W 2 {target} >/dev/null 2>&1 || rc=$?
+            [[ $rc == 1 ]]
+        """)
+        require(self.read_counter(run(*command)) > before, "Host IPv4 drop counter did not increase")
+
+        # The standard Ethernet link-local address would expose host services
+        # if IPv6 were enabled. Require evidence of unresolved solicitation.
+        eui = bytearray.fromhex(mac.replace(":", ""))
+        eui[0] ^= 2
+        host_v6 = ipaddress.IPv6Address(int(ipaddress.IPv6Address("fe80::"))
+                                        | int.from_bytes(eui[:3] + b"\xff\xfe" + eui[3:]))
+        output = self.guest("fault", f"""
+            rc=0
+            ping -6 -n -c 1 -W 2 -I eth0 {host_v6} >/dev/null 2>&1 || rc=$?
+            [[ $rc == 1 ]]
+            ip -j -6 neigh show to {host_v6} dev eth0
+        """)
+        neighbor = json.loads(output)
+        require(any(set(entry["state"]) & {"INCOMPLETE", "FAILED"} for entry in neighbor),
+                "The bridge IPv6 neighbor solicitation was not observed unresolved")
 
     def dhcp_dns(self):
         addr = self.guest("client", "ip -4 -o addr show dev eth0 scope global")
@@ -588,7 +767,7 @@ NoNewPrivileges=yes
         api = f"https://203.0.113.1:8443{path}"
         suffix = uuid.uuid4().hex[:8]
         ns, host_if, peer = (f"pl{prefix}{suffix}" for prefix in ("ns", "h", "p"))
-        for name in ("ca.crt", "client.crt", "client.key"):
+        for name in ("ca.crt", "client.crt", "client.key", "denied.crt", "denied.key"):
             (WORK / name).write_text(self.guest("gateway", f"cat {GUEST_DIR}/tls/{name}") + "\n")
         run("ip", "netns", "add", ns)
         try:
@@ -597,13 +776,22 @@ NoNewPrivileges=yes
                 run("ip", "link", "set", host_if, "master", MGMT, "up")
                 run("ip", "-n", ns, "link", "set", peer, "up")
                 run("ip", "-n", ns, "addr", "add", "203.0.113.2/24", "dev", peer)
-                output = run("ip", "netns", "exec", ns, "curl", "--noproxy", "*", "-fsS",
-                             "--connect-timeout", "3", "--max-time", "8",
-                             "--cacert", str(WORK / "ca.crt"), "--cert", str(WORK / "client.crt"),
+                curl = ("ip", "netns", "exec", ns, "curl", "--noproxy", "*", "-sS", "--tlsv1.3",
+                        "--connect-timeout", "3", "--max-time", "8", "--cacert", str(WORK / "ca.crt"))
+                output = run(*curl, "--fail", "--cert", str(WORK / "client.crt"),
                              "--key", str(WORK / "client.key"), api)
                 reply = json.loads(output)
                 require("contract_version" in reply and any(m["id"] == "gateway" for m in reply["modules"]),
                         "Management endpoint did not return Gateway capabilities")
+                no_cert = subprocess.run((*curl, "--output", "/dev/null", api), capture_output=True, timeout=12,
+                                         env={**os.environ, "LC_ALL": "C"})
+                require(no_cert.returncode != 0 and b"alert certificate required" in no_cert.stderr.lower(),
+                        "Management endpoint did not reject the missing client certificate at TLS")
+                wrong_cn = run(*curl, "--cert", str(WORK / "denied.crt"), "--key", str(WORK / "denied.key"),
+                               "--write-out", "\n%{http_code}", api)
+                error, status = wrong_cn.rsplit("\n", 1)
+                require(status == "403" and json.loads(error)["code"] == "client_not_allowed",
+                        "Management endpoint did not reject the trusted certificate with the wrong CN")
             finally:
                 run("ip", "link", "delete", host_if)
         finally:
@@ -620,12 +808,14 @@ NoNewPrivileges=yes
 
     def topology(self):
         self.fabric()
+        check_host_firewall()
         self.addresses()
 
     def verify(self):
         tests = {
             "wan_lan_mgmt_distinct": self.topology,
-            "lab_to_production_isolation": self.isolation,
+            "gateway_off_lab_destination_drop": self.isolation,
+            "proxmox_host_plane_isolation": self.host_plane,
             "ipv4_forwarding_and_snat": self.ipv4,
             "dhcp_lease_and_dns": self.dhcp_dns,
             "wan_to_server_port_forward": self.port_forward,
@@ -639,10 +829,10 @@ NoNewPrivileges=yes
                         "Packet probes suppressed because the topology gate failed")
                 execute()
                 results[name] = "pass"
-            except (LabError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+            except (LabError, ValueError, LookupError, TypeError, OSError, StopIteration, subprocess.SubprocessError) as error:
                 print(f"{name}: {error}", file=sys.stderr)
                 results[name] = "fail"
-        print(json.dumps({"schema_version": 1, "checks": results}, indent=2), flush=True)
+        print(json.dumps({"schema_version": 2, "checks": results}, indent=2), flush=True)
         require(all(result == "pass" for result in results.values()), "Packet-path smoke failed")
 
 
@@ -652,13 +842,15 @@ def main():
     lab = Lab((isp, gateway, client, client2, server, fault), template, storage)
     with open("/run/lock/panoptikon-lab.lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reject_pending_network()
         if action in ("snapshot", "restore", "reset"):
             require(len(args) == 1 and re.fullmatch(r"[a-z][a-z0-9_]{0,21}", args[0])
-                    and args[0] != "pre_adoption", "Invalid or reserved checkpoint name")
+                    and args[0] != "pre_adoption" and not args[0].startswith("base_")
+                    and (action != "snapshot" or args[0] != "baseline"), "Invalid or reserved checkpoint name")
             name = f"lab_{args[0]}"
             if action == "snapshot":
                 lab.fabric()
-                lab.checkpoint(name)
+                lab.checkpoint(name, lab.gateway_digest())
             else:
                 lab.restore(name)
         elif action in ("create", "verify", "teardown") and not args:

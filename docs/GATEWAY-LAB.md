@@ -31,15 +31,25 @@ WAN emulator ---- vmbr20 ---- Gateway VM ---- vmbr21 ---- clients, server, fault
 | --- | --- | --- |
 | WAN, `vmbr20` | `198.51.100.0/24`, emulator `.1`, Gateway `.2` | IPv4 and source NAT use emulator TCP 18080. Gateway WAN TCP 18080 forwards to the server and TCP 18081 is dropped. |
 | LAN, `vmbr21` | `192.0.2.0/24`, Gateway `.1`, server `.10`, fault CT `.20`, DHCP pool `.100–.119` | Clients receive router and DNS options and resolve `server.lab.test`. The server responds on TCP 8080. |
-| Management, `vmbr22` | `203.0.113.0/24`, Gateway `.1`, transient probe `.2` | A TCP relay on `.1:8443` forwards mTLS intact to the loopback scratch API. Only the management probe can perform the authenticated read. |
+| Management, `vmbr22` | `203.0.113.0/24`, Gateway `.1`, transient probe `.2` | A TCP relay on `.1:8443` forwards mTLS intact to the loopback scratch API. The probe must authenticate with an allowed client CN. A missing client certificate fails TLS and a trusted certificate with the wrong CN gets HTTP 403. |
 | Synthetic off-lab target | `203.0.113.250/32` on the emulator loopback, with a host route from the Gateway via WAN | The emulator proves the endpoint is answering locally and the client proves the Gateway drops the attempt. |
 
-All bridges are unnumbered and configured with `bridge-ports none`. Only the
-allow-listed virtual peers may be attached. The ISP emulator has IP forwarding
-disabled and no default route. The lab has no physical uplink, production bridge
-attachment, or production router dependency. The smoke suite confirms that
-topology before sending packets. The isolation case exercises a local endpoint
-behind the same off-lab policy without sending a probe to a real LAN address.
+All three bridges use `bridge-ports none` and accept only allow-listed virtual
+peers. The host keeps them free of IP addresses, including IPv6 link-local
+addresses, disables IPv6 and IPv4 forwarding on each bridge, and drops host-bound
+IPv4, IPv6 and ARP frames at the bridge input hook. These rules are installed by
+a lab-owned ifupdown2 hook when a lab bridge comes up. Guest-to-guest traffic
+stays on the bridge forwarding path. The ISP emulator has IP forwarding disabled
+and no default route.
+
+The suite checks the L2 topology and L3 host controls before sending packets.
+The fault CT then attempts IPv6 neighbor discovery for the LAN bridge's
+link-local address and sends IPv4 directly to the bridge MAC at a synthetic
+TEST-NET address. It requires unresolved IPv6 neighbor solicitation and an
+increment in the host IPv4 drop counter. The separate Gateway policy check uses
+the emulator's synthetic off-lab endpoint. Neither case sends a probe to a real
+production LAN address. This evidence covers the isolated virtual fabric and
+host IP plane.
 
 The existing MikroTik integration lab tests a Controller talking to a managed
 router. The Gateway lab instead tests the Gateway VM's forwarding and management
@@ -58,8 +68,10 @@ layout still attaches ISP `net0` to `vmbr0`.
 
 The VMs need Bash, iproute2 and systemd. The Gateway needs nftables, dnsmasq,
 OpenSSL and the Gateway CLI with `serve` support. The clients need `dhclient`,
-`curl`, and `getent`; the ISP and Proxmox host need `curl` for probes. The host
-also needs Python 3, iproute2, and ifupdown2. Cache a Debian container template
+`curl`, and `getent`; the fault CT needs IPv4/IPv6 `ping`. The ISP and Proxmox
+host need `curl` for probes. The host also needs Python 3.11 or newer, iproute2,
+nftables, and ifupdown2 with its hook scripts enabled. Resolve any pending
+Proxmox network configuration before running the lab commands. Cache a Debian container template
 on the host before provisioning. The script uses it to create the server and
 fault guests without package downloads. Build the compatible Gateway CLI
 with `cargo build --release -p panoptikon-gw` on a build host or use a
@@ -85,11 +97,11 @@ LAB_GATEWAY_BINARY=<local-path-to-panoptikon-gw>
 
 | Command | Effect |
 | --- | --- |
-| `lab/lab create` | Validates the lab, provisions the management bridge and owned CTs, installs the fixture, renews client leases, and verifies. After the first successful run it saves the VM pair as `baseline`. Repeating it reuses the bridge, guests, and snapshots. The binary can be omitted after it is installed. |
-| `lab/lab verify` | Emits schema-versioned JSON with pass/fail per check. A failure returns a nonzero exit code. Diagnostics go to stderr. Denied connections must time out and increment the corresponding firewall drop counter. |
+| `lab/lab create` | Validates the lab, provisions the management bridge and owned CTs, installs the fixture, renews client leases, and verifies. After verification it points `baseline` to the VM checkpoint for the active fixture, Gateway binary, and CA. Unchanged inputs reuse the checkpoint. Changed inputs create a new checkpoint and preserve earlier snapshots. The binary can be omitted after it is installed. |
+| `lab/lab verify` | Emits schema-versioned JSON with pass/fail per check. A failure returns a nonzero exit code. Diagnostics go to stderr. Packet drops require matching counter increments or unresolved neighbor discovery. Authentication refusals require the matching TLS alert or HTTP 403 error. |
 | `lab/lab snapshot NAME` | Records a named disk checkpoint of the two isolated router VMs. Take one before destructive experiments. |
-| `lab/lab restore NAME`, `lab/lab reset NAME` | Validate both snapshot layouts, roll back both VMs, start the guests, renew client leases, and rerun the checks. Client and server CT disks are outside the VM checkpoint. |
-| `lab/lab teardown` | Removes only the two owned CTs, detaches the lab management NIC, and removes the managed `vmbr22` stanza. The adopted VMs, clients, original bridges, and their snapshots remain available for another `create`. |
+| `lab/lab restore NAME`, `lab/lab reset NAME` | Validate both snapshot layouts and the expected Gateway binary digest, roll back both VMs, confirm the restored binary digest, renew client leases, and rerun the checks. CT disks are outside the VM checkpoint. |
+| `lab/lab teardown` | Shuts down the lab guests, removes only the two owned CTs, detaches the lab management NIC, removes the `vmbr22` stanza and host-plane hook/rules, and restores the prior WAN/LAN bridge sysctls. The adopted guests, WAN/LAN bridges, and snapshots are retained. |
 
 ## Recover a failed run
 
@@ -108,6 +120,12 @@ LAB_GATEWAY_BINARY=<local-path-to-panoptikon-gw>
   VMs stopped until every NIC and passthrough device has been checked, remove
   any production-facing attachment, then boot via the isolated fabric.
   The automated restore accepts only managed, isolated VM checkpoints.
+- If an interrupted management probe left a `plh<SUFFIX>` veth on `vmbr22`
+  or a `plns<SUFFIX>` network namespace, wait until all lab commands have
+  stopped. Check the bridge and namespace with `ip link show master vmbr22`
+  and `ip netns list`. After confirming the matching eight-hex-digit suffix
+  and veth ownership, delete that specific link with `ip link delete plh<SUFFIX>`
+  and that namespace with `ip netns delete plns<SUFFIX>`. Then rerun verification.
 - The CA and leaf keys are generated inside the Gateway VM. The temporary
   management probe stages the client identity in a root-only directory and
   deletes it when the SSH command exits. Keep that material out of evidence.

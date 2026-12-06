@@ -30,7 +30,7 @@ done
 
 bundle=$(mktemp -d)
 trap 'rm -rf -- "$bundle"' EXIT
-cp "$here/host.py" "$here/guest.sh" "$bundle/"
+cp "$here/host.py" "$here/guest.sh" "$here/host-plane.sh" "$bundle/"
 if [[ $1 == create && -n ${LAB_GATEWAY_BINARY:-} ]]; then
     install -m 0755 -- "$LAB_GATEWAY_BINARY" "$bundle/panoptikon-gw"
 fi
