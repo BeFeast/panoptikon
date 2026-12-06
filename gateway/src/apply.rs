@@ -100,10 +100,11 @@ pub struct State {
 
 impl State {
     /// Whether this apply state was recorded during the current kernel boot.
-    /// Same comparison the store and the boot unit used before: a recorded id
-    /// that differs from the current one, or a missing recorded id while the
-    /// kernel reports one, is another boot. When the kernel reports no id at
-    /// all, nothing can be compared and the wall-clock deadline governs.
+    /// Same comparison the store and the boot unit used before: the recorded
+    /// id must equal the current one. A different id, or a missing recorded id
+    /// while the kernel reports one, is another boot. On a kernel that reports
+    /// no id, states are recorded without one too (both `None`), count as the
+    /// current boot, and only the deadlines expire them.
     pub fn is_current_boot(&self) -> bool {
         self.boot_id == boot_id()
     }
