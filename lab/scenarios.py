@@ -709,6 +709,111 @@ def scenario_invalid_policy(lab):
     }
 
 
+def scenario_management_lockout_attempt(lab):
+    """Attempt desired-state changes that would drop management API or LAN/mgmt interface access."""
+    prepare_persistent_api(lab)
+    assert_packet_path(lab)
+    lab.controller_mtls()
+
+    cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
+    require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
+    etag_before = cur["headers"].get("etag")
+    require(etag_before, "GET desired-state returned no ETag")
+    gen_before = int(cur["headers"]["x-panoptikon-generation"])
+    base_state = json.loads(cur["body"])
+
+    attempts = []
+
+    # 1. Drop Controller access / move API port via management.api.
+    drop_mgmt = copy.deepcopy(base_state)
+    drop_mgmt["management"] = {
+        "api": {
+            "listen": "192.0.2.1",
+            "port": 9443,
+            "controller_ips": ["192.0.2.99"],
+            "allowed_client_cns": ["lockout-only"],
+        }
+    }
+    attempts.append(("change_management_api", drop_mgmt, "management"))
+
+    # 2. Move the Gateway LAN address (keeping DHCP coherent so protected_fields is the blocker).
+    move_lan = copy.deepcopy(base_state)
+    move_lan["lan"]["address"] = "192.0.2.254"
+    move_lan["dhcp"]["gateway"] = "192.0.2.254"
+    move_lan["dhcp"]["dns_servers"] = ["192.0.2.254"]
+    attempts.append(("change_lan_address", move_lan, "lan"))
+
+    # 3. Reassign the host LAN NIC to a non-existent interface.
+    drop_nic = copy.deepcopy(base_state)
+    drop_nic["host"] = {
+        "interfaces": {
+            "wan_nic": "ens18",
+            "lan_nic": "ens99",
+        }
+    }
+    attempts.append(("change_host_lan_nic", drop_nic, "host"))
+
+    probe_results = {}
+    for attempt_name, candidate, expected_protected in attempts:
+        dry = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/dry-run",
+            candidate,
+            headers={"If-Match": etag_before},
+        )
+        require(dry["status"] == 200, f"{attempt_name}: POST dry-run returned {dry['status']}: {dry['body'][:300]}")
+        dry_body = json.loads(dry["body"])
+        require(dry_body.get("valid") is False, f"{attempt_name}: dry-run unexpectedly reported valid=true")
+        protected = dry_body.get("protected_fields") or []
+        require(
+            expected_protected in protected,
+            f"{attempt_name}: expected {expected_protected!r} in protected_fields, got {protected}",
+        )
+
+        submit = lab.controller_api(
+            "POST",
+            "/api/v1/gateway/changes",
+            {
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": dry_body.get("plan_digest"),
+                "confirm_timeout_seconds": 30,
+            },
+            headers={
+                "If-Match": etag_before,
+                "Idempotency-Key": f"matrix-lockout-{attempt_name}-{uuid.uuid4().hex[:10]}",
+            },
+        )
+        require(
+            submit["status"] in (409, 422),
+            f"{attempt_name}: expected 409/422 on protected lockout submit, got {submit['status']}: {submit['body'][:300]}",
+        )
+        submit_body = json.loads(submit["body"])
+
+        # Prove management access survived immediately after each attempt.
+        lab.controller_mtls()
+        probe_results[attempt_name] = {
+            "dry_run_http_status": dry["status"],
+            "dry_run_valid": dry_body["valid"],
+            "protected_fields": protected,
+            "submit_http_status": submit["status"],
+            "submit_error_code": submit_body.get("code"),
+            "controller_mtls_after": "pass",
+        }
+
+    on_disk = assert_unchanged_confirmed_state(lab, gen_before, etag_before)
+    lab.management_api()
+    assert_packet_path(lab)
+    return {
+        "gen_before": gen_before,
+        "etag_before": etag_before,
+        "attempts": probe_results,
+        "active_symlink": on_disk["active"],
+        "management_api_after": "pass",
+        "packet_path": "pass",
+    }
+
+
 SCENARIOS = {
     "commit_confirm_timeout": scenario_commit_confirm_timeout,
     "commit_confirm_persist": scenario_commit_confirm_persist,
@@ -716,6 +821,7 @@ SCENARIOS = {
     "api_crash_while_pending": scenario_api_crash_while_pending,
     "wan_loss_and_flap": scenario_wan_loss_and_flap,
     "invalid_policy": scenario_invalid_policy,
+    "management_lockout_attempt": scenario_management_lockout_attempt,
 }
 
 
