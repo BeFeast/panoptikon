@@ -1044,14 +1044,66 @@ PY"""
     return json.loads(lab.guest("gateway", script))
 
 
+def cleanup_performance_baseline(lab, gw_wan_if, gw_lan_if, isp_wan_if, send_redirects=None):
+    """Remove every rule/counter/sysctl change performance_baseline makes."""
+    script = f"""python3 - {shlex.quote(gw_lan_if)} <<'PY'
+import json, subprocess, sys
+lan_if = sys.argv[1]
+
+def delete_matching(family, table, chain, needles):
+    proc = subprocess.run(["nft", "-j", "list", "chain", family, table, chain],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return
+    for item in json.loads(proc.stdout).get("nftables", []):
+        rule = item.get("rule")
+        if not rule or "handle" not in rule:
+            continue
+        blob = json.dumps(rule)
+        if any(n in blob for n in needles):
+            subprocess.run(["nft", "delete", "rule", family, table, chain,
+                            "handle", str(rule["handle"])],
+                           capture_output=True, text=True)
+
+delete_matching("inet", "panoptikon_lab", "forward", ["perf_fwd", "echo-request"])
+delete_matching("ip", "panoptikon_lab_nat", "prerouting", ["5201"])
+delete_matching("ip", "panoptikon_lab_nat", "postrouting", ["5201"])
+subprocess.run(["nft", "delete", "counter", "inet", "panoptikon_lab", "perf_fwd"],
+               capture_output=True, text=True)
+PY"""
+    lab.guest("gateway", script)
+    if send_redirects is not None:
+        lab.guest(
+            "gateway",
+            f"sysctl -qw net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects={shlex.quote(send_redirects)}",
+        )
+    isp_script = """python3 - <<'PY'
+import json, subprocess
+proc = subprocess.run(["nft", "-j", "list", "chain", "inet", "panoptikon_lab_isp", "input"],
+                      capture_output=True, text=True)
+if proc.returncode == 0:
+    for item in json.loads(proc.stdout).get("nftables", []):
+        rule = item.get("rule")
+        if rule and "handle" in rule and "echo-request" in json.dumps(rule):
+            subprocess.run(["nft", "delete", "rule", "inet", "panoptikon_lab_isp",
+                            "input", "handle", str(rule["handle"])],
+                           capture_output=True, text=True)
+PY"""
+    lab.guest("isp", isp_script)
+
+
 def scenario_performance_baseline(lab):
     """Measure client->server throughput across Gateway, latency/jitter under load, CPU and drops."""
     installed_in = ensure_ct_iperf3(lab, ("client", "server"))
     gw_wan_if, _ = guest_nic_by_slot(lab, "gateway", "net0")
     gw_lan_if, _ = guest_nic_by_slot(lab, "gateway", "net1")
     isp_wan_if, _ = guest_nic_by_slot(lab, "isp", "net1")
+    send_redirects_before = lab.guest(
+        "gateway", f"sysctl -n net.ipv4.conf.{shlex.quote(gw_lan_if)}.send_redirects"
+    )
 
     try:
+        cleanup_performance_baseline(lab, gw_wan_if, gw_lan_if, isp_wan_if)
         # Route client (192.0.2.100) -> Gateway WAN IP (198.51.100.2:5201) -> DNAT+SNAT -> server (192.0.2.10:5201)
         # so 100% of iperf3 traffic traverses Gateway L3 forwarding, conntrack, and nftables.
         # Also allow ICMP echo client -> Gateway -> ISP (198.51.100.1) for cross-Gateway latency/jitter.
@@ -1174,6 +1226,9 @@ PY""",
         }
     finally:
         lab.guest("server", "pkill -x iperf3 2>/dev/null || true; rm -f /run/iperf3-lab.pid")
+        cleanup_performance_baseline(
+            lab, gw_wan_if, gw_lan_if, isp_wan_if, send_redirects=send_redirects_before
+        )
 
 
 SCENARIOS = {
