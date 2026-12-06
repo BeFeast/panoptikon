@@ -2171,3 +2171,141 @@ fn restore_of_a_generation_with_a_loopback_override_only_warns() {
         out.warnings
     );
 }
+
+/// Issue #983: HTTP dry-run evaluates the submitted payload against If-Match,
+/// rejects stale ETags with 412, and closes the ABA reservation + active lease
+/// gap while keeping lease_conflict as a non-blocking warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dry_run_aba_rejects_stale_plan_and_surfaces_lease_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki(dir.path());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let _ = bootstrap(&root);
+    let s = start(&root, &pki.server).await;
+    let c = client(&pki.server, Some(&pki.client));
+    let base = &s.base;
+
+    // State A: read desired state and ETag.
+    let read_a = c.get(format!("{base}/desired-state")).send().await.unwrap();
+    let etag_a = read_a.headers()["etag"].to_str().unwrap().to_string();
+    let gen_a = Store::new(&root).current_generation().unwrap();
+    let state_a: Value = read_a.json().await.unwrap();
+
+    // Candidate moves reservation 0 onto 10.99.0.44 (no active lease yet).
+    let mut candidate = state_a.clone();
+    candidate["dhcp"]["reservations"][0]["ip"] = json!("10.99.0.44");
+    let (status, dry_a) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .header("If-Match", &etag_a)
+            .json(&candidate)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{dry_a}");
+    assert_eq!(dry_a["valid"], true, "{dry_a}");
+    assert!(
+        dry_a["confirm_warnings"].as_array().unwrap().is_empty(),
+        "{dry_a}"
+    );
+    let digest_a = dry_a["plan_digest"].as_str().unwrap().to_string();
+
+    // State B confirmed: remove reservation 0.
+    let (_, full_a) = Store::new(&root).current().unwrap().unwrap();
+    let mut state_b = full_a;
+    state_b.dhcp.as_mut().unwrap().reservations.remove(0);
+    cli_apply(&root, state_b).unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+
+    // Dry-run against A's stale If-Match returns the same 412 etag_mismatch conflict.
+    let (status, err) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .header("If-Match", &etag_a)
+            .json(&candidate)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 412, "{err}");
+    assert_eq!(err["code"], "etag_mismatch");
+
+    // Another client now holds an active lease on 10.99.0.44, and A is restored (ABA).
+    let leases = root.join("var/lib/misc/dnsmasq.leases");
+    std::fs::create_dir_all(leases.parent().unwrap()).unwrap();
+    std::fs::write(
+        &leases,
+        format!(
+            "{} 02:00:00:00:00:99 10.99.0.44 other *\n",
+            store::now() + 3600
+        ),
+    )
+    .unwrap();
+    let (gen_b, cur_b) = Store::new(&root).current().unwrap().unwrap();
+    Store::new(&root)
+        .restore(gen_a, Some(store::etag(gen_b, &cur_b)), 600, &cli())
+        .unwrap();
+    Store::new(&root).confirm(&cli()).unwrap();
+
+    let read_a2 = c.get(format!("{base}/desired-state")).send().await.unwrap();
+    let etag_a2 = read_a2.headers()["etag"].to_str().unwrap().to_string();
+    assert_ne!(etag_a, etag_a2);
+
+    // Submitting the old plan (A's ETag + digest) is refused with 409 plan_changed.
+    let (status, err) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "aba-old-plan-001")
+            .header("If-Match", &etag_a)
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": digest_a,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["code"], "plan_changed");
+
+    // Re-running dry-run against the restored ETag surfaces lease_conflict as a warning.
+    let (status, dry_a2) = json_of(
+        c.post(format!("{base}/dry-run"))
+            .header("If-Match", &etag_a2)
+            .json(&candidate)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{dry_a2}");
+    assert_eq!(dry_a2["valid"], true, "{dry_a2}");
+    assert!(
+        dry_a2["confirm_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "lease_conflict"),
+        "{dry_a2}"
+    );
+
+    // Submitting with the fresh digest succeeds (lease_conflict is a warning, not a block).
+    let (status, accepted) = json_of(
+        c.post(format!("{base}/changes"))
+            .header("Idempotency-Key", "aba-fresh-plan-002")
+            .header("If-Match", &etag_a2)
+            .json(&json!({
+                "operation": "apply_desired_state",
+                "state": candidate,
+                "plan_digest": dry_a2["plan_digest"],
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+}

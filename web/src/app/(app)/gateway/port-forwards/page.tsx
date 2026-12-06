@@ -169,7 +169,8 @@ function OutboundTab({ error: listError }: { error: unknown }) {
   // a Delete from a stale view is refused (412), never applied to rows the
   // operator did not see.
   const snap = useDesiredSnapshot();
-  const outbound: Outbound | null = snap.data ? { outbound_mode: snap.data.state.nat.outbound_mode, mappings: snap.data.state.nat.outbound_mappings } : null;
+  const snapshot = snap.error ? null : snap.data;
+  const outbound: Outbound | null = snapshot ? { outbound_mode: snapshot.state.nat.outbound_mode, mappings: snapshot.state.nat.outbound_mappings } : null;
   const mappings = outbound?.mappings ?? [];
   const error = listError ?? snap.error;
   return (
@@ -207,8 +208,8 @@ function OutboundTab({ error: listError }: { error: unknown }) {
                   size="icon"
                   variant="ghost"
                   aria-label={`Delete row ${i + 1}: ${outboundId(m)}`}
-                  disabled={!access.allowed || !!pending || action.running}
-                  onClick={() => void action.run(basedOn(outboundEdit("delete", m, undefined, i), snap.data))}
+                  disabled={!access.allowed || !!pending || action.running || !!error || !snapshot}
+                  onClick={() => snapshot && void action.run(basedOn(outboundEdit("delete", m, undefined, i), snapshot))}
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>

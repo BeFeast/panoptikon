@@ -68,7 +68,10 @@ export default function GatewayFirewallPage() {
   const { data: forwards } = useApiFetch(ops.has("listPortForwards") ? "/api/v1/gateway/nat/forwards" : null, () =>
     gatewayGet<PortForward[] | { forwards: PortForward[] }>("/nat/forwards"),
   );
-  const desired = useApiFetch(ops.has("getDesiredState") ? "/api/v1/gateway/desired-state" : null, () => gatewayCall<DesiredState>("/desired-state"));
+  const desired = useApiFetch(ops.has("getDesiredState") ? "/api/v1/gateway/desired-state" : null, () => gatewayCall<DesiredState>("/desired-state"), {
+    revalidateOnFocus: true,
+    shouldRetryOnError: false,
+  });
   useEffect(() => {
     void mutate();
     void desired.mutate();
@@ -126,6 +129,11 @@ export default function GatewayFirewallPage() {
         ]}
       />
 
+      {error && (
+        <p role="alert" data-testid="firewall-refetch-error" className="rounded-md border border-status-offline/40 bg-status-offline/10 px-3 py-2 text-sm text-mesh-text">
+          {gatewayErrorText(error)}
+        </p>
+      )}
       {!parsed ? (
         <Skeleton className="h-80 w-full" />
       ) : tab === "ruleset" ? (
@@ -135,7 +143,7 @@ export default function GatewayFirewallPage() {
       ) : tab === "custom" ? (
         <CustomView sets={parsed.sets} />
       ) : tab === "logging" ? (
-        <LoggingView desired={desired.data} canRead={ops.has("getDesiredState")} />
+        <LoggingView desired={desired.error ? null : desired.data} error={desired.error} canRead={ops.has("getDesiredState")} />
       ) : (
         <GwCard title="nft -j list ruleset" testId="firewall-raw">
           <pre className="max-h-[36rem] overflow-auto rounded-md border border-mesh-border bg-mesh-bg p-3 font-mono text-[11px] text-mesh-text-dim">{JSON.stringify(data?.ruleset, null, 2)}</pre>
@@ -331,7 +339,7 @@ function CustomView({ sets }: { sets: ReturnType<typeof parseRuleset>["sets"] })
   );
 }
 
-function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag: string | null } | null; canRead: boolean }) {
+function LoggingView({ desired, error, canRead }: { desired: { data: DesiredState; etag: string | null } | null; error: unknown; canRead: boolean }) {
   const { allowed, reason } = useCanWrite("apply_desired_state");
   const { pending } = useChange();
   const [open, setOpen] = useState(false);
@@ -352,7 +360,7 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
     return dry.valid;
   };
   const prepare = async () => {
-    if (!desired || on === null) return;
+    if (error || !desired || on === null) return;
     setPlan(null);
     setPlanError(null);
     setOpen(true);
@@ -367,6 +375,10 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
       <GwCard title="Log dropped WAN traffic" testId="firewall-logging">
         {!canRead ? (
           <p className="text-sm text-mesh-text-mute">The Gateway does not expose its desired state; the setting cannot be shown.</p>
+        ) : error ? (
+          <p role="alert" data-testid="firewall-logging-error" className="rounded-md border border-status-offline/40 bg-status-offline/10 px-3 py-2 text-sm text-mesh-text">
+            {gatewayErrorText(error)}
+          </p>
         ) : !desired ? (
           <Skeleton className="h-16" />
         ) : (
@@ -381,7 +393,7 @@ function LoggingView({ desired, canRead }: { desired: { data: DesiredState; etag
               <Switch
                 data-testid="log-drops-toggle"
                 checked={!!on}
-                disabled={!allowed || !!pending || on === null}
+                disabled={!allowed || !!pending || !!error || on === null}
                 title={reason ?? undefined}
                 onCheckedChange={() => void prepare()}
                 aria-label="Log dropped WAN traffic"
