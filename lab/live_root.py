@@ -306,14 +306,20 @@ def on(lab):
     atomic_write(LIVE_MARKER, json.dumps({"since": time.time()}).encode())
     lab.live = True
     pki = issue_pki()
+    # The marker stays on failure on purpose: `live-root off` (or any reset)
+    # then undoes whatever part of the profile was already installed.
     try:
-        isp_on(lab)
-        gateway = gateway_on(lab, pki)
-        controller_on(lab, pki)
-    finally:
-        shutil.rmtree(pki, ignore_errors=True)
-    lab.renew_clients()
-    results = verify(lab, quiet=True)
+        try:
+            isp_on(lab)
+            gateway = gateway_on(lab, pki)
+            controller_on(lab, pki)
+        finally:
+            shutil.rmtree(pki, ignore_errors=True)
+        lab.renew_clients()
+        results = verify(lab, quiet=True)
+    except (LabError, ValueError, OSError, subprocess.SubprocessError) as error:
+        raise LabError(f"{error}. The live-root profile is partly installed: "
+                       "run `lab/lab live-root off` to return to the scratch baseline") from error
     print(json.dumps({"schema_version": 1, "profile": "live-root", "gateway": {
         k: v for k, v in gateway.items() if k != "bootstrap"}, "checks": results}, indent=2), flush=True)
 
