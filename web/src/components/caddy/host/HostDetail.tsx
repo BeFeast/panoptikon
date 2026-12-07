@@ -12,6 +12,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageTransition } from "@/components/PageTransition";
 import { AccessLogPanel } from "@/components/caddy/AccessLogPanel";
 import { ApplyChangeDialog, useChange } from "@/components/changes";
+import { useWriteAccess } from "@/components/gateway-ops/GatewayUi";
 import { planIngressChange, type ChangePlan, type IngressChangeRequest, type IngressOp } from "@/lib/changes";
 import {
   checkCaddyHost,
@@ -90,6 +91,8 @@ export function HostDetail({ id }: { id: string }) {
   const [planning, setPlanning] = useState(false);
   const [applyReq, setApplyReq] = useState<PendingApply | null>(null);
   const { pending, revision } = useChange();
+  const write = useWriteAccess("Ingress");
+  const denied = write.reason ?? undefined;
   const busy = planning || pending !== null;
   // The stored definition the draft started from: a refresh replaces an
   // untouched draft but never discards edits in progress.
@@ -271,14 +274,20 @@ export function HostDetail({ id }: { id: string }) {
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={testNow} disabled={checking}>
+            <Button variant="outline" size="sm" onClick={testNow} disabled={checking || !write.allowed} title={denied}>
               {checking && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
               Test now
             </Button>
-            <Button variant="outline" size="sm" asChild>
-              <Link href={`/caddy/host/?clone=${host.id}`}>Clone</Link>
-            </Button>
-            <Button variant="outline" size="sm" onClick={onToggle} disabled={busy} data-testid="host-toggle">
+            {write.allowed ? (
+              <Button variant="outline" size="sm" asChild>
+                <Link href={`/caddy/host/?clone=${host.id}`}>Clone</Link>
+              </Button>
+            ) : (
+              <Button variant="outline" size="sm" disabled title={denied}>
+                Clone
+              </Button>
+            )}
+            <Button variant="outline" size="sm" onClick={onToggle} disabled={busy || !write.allowed} title={denied} data-testid="host-toggle">
               {host.enabled ? "Disable" : "Enable"}
             </Button>
             <Button size="sm" onClick={() => setTab("edit")}>
@@ -324,7 +333,7 @@ export function HostDetail({ id }: { id: string }) {
             <AccessLogPanel hostId={id} lineLimit={200} detailed />
           </TabsContent>
           <TabsContent value="history" className="mt-4">
-            <HostHistoryTab history={history} busy={busy} onUndo={onUndo} />
+            <HostHistoryTab history={history} busy={busy || !write.allowed} onUndo={onUndo} />
           </TabsContent>
         </Tabs>
       </div>

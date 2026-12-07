@@ -5,6 +5,7 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DiffView } from "@/components/caddy/DiffView";
+import { useWriteAccess } from "@/components/gateway-ops/GatewayUi";
 import { testCaddyHost } from "@/lib/api";
 import { hostToRequest, type CaddyAccessList, type CaddyProxyHost, type CaddyRouteView, type CaddyTestResult, type CaddyUpstreamCandidate } from "@/lib/types";
 import { HostFormFields, useZoneWarning, type SetField } from "./HostFormFields";
@@ -57,6 +58,8 @@ export function HostEditTab({
   const [formError, setFormError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
   const zoneWarning = useZoneWarning(draft, zones);
+  const write = useWriteAccess("Ingress");
+  const denied = write.reason ?? undefined;
 
   const set: SetField = (k, v) => setDraft({ ...draft, [k]: v });
   const fields = useMemo(() => fieldChanges(stored, draft, acls), [stored, draft, acls]);
@@ -110,7 +113,7 @@ export function HostEditTab({
   }
 
   const dirty = fields.length > 0;
-  const canApply = dirty && !busy && !testing && !applying && (!fresh || !!test?.valid);
+  const canApply = write.allowed && dirty && !busy && !testing && !applying && (!fresh || !!test?.valid);
 
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]" data-testid="host-edit">
@@ -167,16 +170,20 @@ export function HostEditTab({
           <Button variant="ghost" onClick={() => { setDraft(stored); setFormError(null); }} disabled={!dirty || applying}>
             Reset
           </Button>
-          <Button variant="outline" onClick={runTest} disabled={testing}>
+          <Button variant="outline" onClick={runTest} disabled={testing || !write.allowed} title={denied}>
             {testing && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
             Test
           </Button>
-          <Button onClick={openApply} disabled={!canApply} data-testid="apply-open">
+          <Button onClick={openApply} disabled={!canApply} title={denied} data-testid="apply-open">
             {applying && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
             Apply…
           </Button>
         </div>
-        {busy && <p className="text-right text-[11px] text-mesh-warn">Another change awaits confirmation: one change at a time.</p>}
+        {write.readOnly ? (
+          <p className="text-right text-[11px] text-mesh-warn" data-testid="host-edit-readonly">{write.reason}</p>
+        ) : (
+          busy && <p className="text-right text-[11px] text-mesh-warn">Another change awaits confirmation: one change at a time.</p>
+        )}
       </div>
 
     </div>

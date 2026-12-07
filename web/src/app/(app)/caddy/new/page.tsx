@@ -32,6 +32,7 @@ import {
   type NewHostForm,
 } from "@/components/caddy/new-host-form";
 import { ApplyChangeDialog, useChange } from "@/components/changes";
+import { useWriteAccess } from "@/components/gateway-ops/GatewayUi";
 import { planIngressChange, type ChangePlan, type IngressChangeRequest } from "@/lib/changes";
 import {
   fetchCaddyAccessLists,
@@ -66,6 +67,8 @@ export default function AddHostPage() {
   const [planError, setPlanError] = useState<string | null>(null);
   const [changeId, setChangeId] = useState<string | null>(null);
   const { outcome, pending } = useChange();
+  const write = useWriteAccess("Ingress");
+  const denied = write.reason ?? undefined;
   const domainInput = useRef<HTMLInputElement>(null);
   const latestKey = useRef("");
 
@@ -383,7 +386,7 @@ export default function AddHostPage() {
             <Card>
               <CardHeader className="flex flex-row items-center justify-between pb-2">
                 <CardTitle className="text-sm font-medium text-foreground">Checks</CardTitle>
-                <Button size="sm" variant="outline" onClick={runTest} disabled={!ready || running} data-testid="run-test">
+                <Button size="sm" variant="outline" onClick={runTest} disabled={!write.allowed || !ready || running} title={denied} data-testid="run-test">
                   Test
                 </Button>
               </CardHeader>
@@ -477,13 +480,15 @@ export default function AddHostPage() {
             <div className="space-y-1.5 text-right">
               <div className="flex flex-wrap justify-end gap-2">
                 <Button variant="ghost" onClick={() => { setForm(blankNewHost()); setTest(null); setPre(null); }}>Reset</Button>
-                <Button variant="outline" onClick={runTest} disabled={!ready || running}>Test</Button>
-                <Button onClick={save} disabled={!passed || planning || !!ourPending} data-testid="save-host">
+                <Button variant="outline" onClick={runTest} disabled={!write.allowed || !ready || running} title={denied}>Test</Button>
+                <Button onClick={save} disabled={!write.allowed || !passed || planning || !!ourPending} title={denied} data-testid="save-host">
                   {planning ? "Planning…" : "Save…"}
                 </Button>
               </div>
               <p className="text-xs text-mesh-text-mute" data-testid="save-hint">
-                {ourPending
+                {write.readOnly
+                  ? write.reason
+                  : ourPending
                   ? "Applied. Confirm in the banner within the countdown, or Caddy rolls back."
                   : ours && ours.status !== "confirmed"
                     ? `The change was ${ours.status === "failed" ? "not applied" : "rolled back"}: ${ours.result || ours.status}. Adjust and save again.`

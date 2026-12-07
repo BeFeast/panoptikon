@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageTransition } from "@/components/PageTransition";
 import { ApplyChangeDialog, useChange } from "@/components/changes";
+import { useWriteAccess } from "@/components/gateway-ops/GatewayUi";
 import { HostDetail } from "@/components/caddy/host/HostDetail";
 import { HostFormFields, useZoneWarning, type SetField } from "@/components/caddy/host/HostFormFields";
 import { TestPanel } from "@/components/caddy/host/TestPanel";
@@ -69,6 +70,8 @@ function NewHostEditor() {
   const [formError, setFormError] = useState<string | null>(null);
   const [touchedTls, setTouchedTls] = useState(false);
   const zoneWarning = useZoneWarning(form, zones);
+  const write = useWriteAccess("Ingress");
+  const denied = write.reason ?? undefined;
 
   const ours = changeId && outcome?.id === changeId ? outcome : null;
   const ourPending = changeId && pending?.id === changeId ? pending : null;
@@ -180,11 +183,11 @@ function NewHostEditor() {
             </h1>
           </div>
           <div className="flex gap-2">
-            <Button variant="outline" size="sm" onClick={runTest} disabled={testing}>
+            <Button variant="outline" size="sm" onClick={runTest} disabled={testing || !write.allowed} title={denied}>
               {testing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FlaskConical className="mr-1.5 h-3.5 w-3.5" />}
               Test
             </Button>
-            <Button size="sm" onClick={onSave} disabled={busy} data-testid="create-host">
+            <Button size="sm" onClick={onSave} disabled={busy || !write.allowed} title={denied} data-testid="create-host">
               {planning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}
               Create
             </Button>

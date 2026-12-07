@@ -59,12 +59,25 @@ export function useGatewayStatus(refreshInterval = 5_000) {
   return r;
 }
 
+/**
+ * Whether the signed-in role may change configuration at all (`can_write`
+ * from `/api/v1/gateway/access`). Write controls stay disabled while loading.
+ */
+export function useWriteAccess(subject = "the Gateway"): { allowed: boolean; reason: string | null; readOnly: boolean } {
+  const { data: access } = useGatewayAccess();
+  if (!access) return { allowed: false, reason: "Loading permissions…", readOnly: false };
+  if (!access.can_write) {
+    return { allowed: false, reason: `Your role (${access.role ?? "read-only"}) may only read ${subject}.`, readOnly: true };
+  }
+  return { allowed: true, reason: null, readOnly: false };
+}
+
 /** Whether this session may submit `operation` (role and advertisement). */
 export function useCanWrite(operation: string): { allowed: boolean; reason: string | null } {
   const { ops, data: caps } = useGatewayCapabilities();
-  const { data: access } = useGatewayAccess();
-  if (!access || !caps) return { allowed: false, reason: "Loading permissions…" };
-  if (!access.can_write) return { allowed: false, reason: `Your role (${access.role ?? "read-only"}) may only read the Gateway.` };
+  const role = useWriteAccess();
+  if (!role.allowed) return { allowed: false, reason: role.reason };
+  if (!caps) return { allowed: false, reason: "Loading permissions…" };
   if (!ops.has(operation)) return { allowed: false, reason: "The Gateway does not advertise this operation." };
   return { allowed: true, reason: null };
 }
