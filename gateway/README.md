@@ -14,9 +14,11 @@ deterministic config files from it. Tracking issue:
   implemented and tested against a scratch root. The management API
   (`serve`, contract [`api/openapi.yaml`](api/openapi.yaml)), its root
   helper, the generation store and `pki` are implemented and tested over
-  mTLS on loopback against a scratch root; on a gateway host they are
-  unverified.
-- **Planned:** verifying `apply` on the lab Gateway VM; deploy tooling that
+  mTLS on loopback against a scratch root. On the isolated lab Gateway VM
+  they run at `/` with the root helper, apply Controller changes to the real
+  daemons and roll back unconfirmed changes, including after a power-off
+  ([live-root lab profile](../docs/GATEWAY-LAB.md#live-root-profile)).
+- **Planned:** deploy tooling that
   fills the `*.template` secrets from Infisical and enables the units;
   cutover tooling; UI.
 - **Blocked:** commit-confirm is not claimed as shipped, and no forwarding

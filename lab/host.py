@@ -26,6 +26,8 @@ HOST_HOOK = Path("/etc/network/if-up.d/panoptikon-lab-host-plane")
 STATE_DIR = Path("/var/lib/panoptikon-lab")
 SAVED_SYSCTLS = STATE_DIR / "host-sysctls.json"
 BASELINE = STATE_DIR / "baseline.json"
+# Present while the live-root profile owns the Gateway VM (lab/live_root.py).
+LIVE_MARKER = STATE_DIR / "live-root.json"
 HOST_TABLE = "panoptikon_lab_host_plane"
 TAG = "panoptikon-lab"
 MANAGED_CT = "Created by Panoptikon Gateway lab"
@@ -266,6 +268,7 @@ class Lab:
         require(len(set(ids)) == 7 and all(re.fullmatch(r"91\d\d", val) for val in ids),
                 "Use seven unique VMIDs in 9100–9199")
         self.template, self.storage = template, storage
+        self.live = LIVE_MARKER.is_file()
 
     @staticmethod
     def kind(role):
@@ -286,7 +289,9 @@ class Lab:
                 layout["net2"] = MGMT
             return layout
         if role == "controller":
-            return {"net0": MGMT}
+            # The live-root API listens on the Gateway LAN address only, so the
+            # Controller gets a LAN leg while that profile is active.
+            return {"net0": MGMT, "net1": LAN} if self.live else {"net0": MGMT}
         return {"net0": LAN}
 
     def ct_owned(self, role, cfg):
@@ -692,6 +697,7 @@ WantedBy=multi-user.target
         atomic_write(BASELINE, json.dumps({"name": name, "digest": digest}).encode())
 
     def create(self):
+        require(not self.live, "The live-root profile is active; run `lab/lab live-root off` first")
         self.fabric(adopting=True, complete=False, hardened=False)
         if any(not self.exists(role) for role in MANAGED_CTS):
             require(re.fullmatch(r"[\w.-]+:vztmpl/debian-[\w.-]+\.tar\.(zst|gz|xz)", self.template)
@@ -737,6 +743,9 @@ WantedBy=multi-user.target
                     -lf /var/lib/dhcp/panoptikon-lab.leases eth0""")
 
     def restore(self, name, *, quiet=False):
+        if self.live:
+            import live_root
+            live_root.leave(self)
         self.fabric(complete=False)
         isolated_bridge(MGMT)
         check_host_firewall()
@@ -766,6 +775,7 @@ WantedBy=multi-user.target
         return self.verify(quiet=quiet)
 
     def teardown(self):
+        require(not self.live, "The live-root profile is active; run `lab/lab live-root off` first")
         self.fabric(complete=False, hardened=False)
         owns_host_hook()
         for role in MANAGED_CTS:
@@ -954,6 +964,8 @@ WantedBy=multi-user.target
         self.addresses()
 
     def verify(self, *, quiet=False):
+        require(not self.live, "The live-root profile is active; use `lab/lab live-root verify`, "
+                               "or `lab/lab reset baseline` to return to the scratch fixture")
         tests = {
             "wan_lan_mgmt_distinct": self.topology,
             "gateway_off_lab_destination_drop": self.isolation,
@@ -1002,6 +1014,10 @@ def main():
             sys.modules.setdefault("host", sys.modules[__name__])
             import scenarios
             scenarios.run_cli(lab, args[0])
+        elif action == "live-root" and len(args) == 1:
+            sys.modules.setdefault("host", sys.modules[__name__])
+            import live_root
+            live_root.run_cli(lab, args[0])
         elif action in ("create", "verify", "teardown") and not args:
             getattr(lab, action)()
         else:
