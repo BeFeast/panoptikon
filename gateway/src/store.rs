@@ -1067,6 +1067,40 @@ impl Store {
         self.sync_under_writer_lock()
     }
 
+    /// The engine's pending generation is past its deadline plus the
+    /// backstop grace (or from an earlier boot): no guard will decide it now.
+    fn engine_pending_expired(&self, st: &apply::State) -> bool {
+        !st.is_current_boot()
+            || apply::uptime()
+                >= st.deadline.unwrap_or_default()
+                    + if self.live() {
+                        apply::BACKSTOP_GRACE_SECS as f64
+                    } else {
+                        0.0
+                    }
+    }
+
+    /// An apply whose helper died after it recorded the engine's pending
+    /// generation but before the store recorded the transaction (while the
+    /// rollback guards were being armed) leaves a pending generation that no
+    /// guard and no store record will ever decide. Nothing was switched then,
+    /// but every later write would be refused as `transaction_pending`. Once
+    /// the deadline and the backstop grace have passed, the next write rolls
+    /// it back first, as the backstop would (and as `apply` does for a stale
+    /// pending generation). Reads and CLI decisions leave it alone.
+    fn reap_unrecorded_pending(&self) -> Result<()> {
+        let st = apply::read_state(&self.root)?;
+        if let Some(n) = st.pending {
+            if self.engine_pending_expired(&st) {
+                eprintln!(
+                    "panoptikon-gw: generation {n} is pending past its deadline without a store transaction; rolling it back"
+                );
+                apply::guard(&self.root, n)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the pending transaction if its outcome is decided. Needs the
     /// apply state (root). Callers hold the store lock (see `sync_locked`).
     /// Returns the pending transaction still open.
@@ -1081,15 +1115,7 @@ impl Store {
         let n = p.id.parse::<u64>().ok();
         let mut st = apply::read_state(&self.root)?;
         if let Some(n) = n.filter(|n| st.pending == Some(*n)) {
-            let expired = !st.is_current_boot()
-                || apply::uptime()
-                    >= st.deadline.unwrap_or_default()
-                        + if self.live() {
-                            apply::BACKSTOP_GRACE_SECS as f64
-                        } else {
-                            0.0
-                        };
-            if !expired {
+            if !self.engine_pending_expired(&st) {
                 return Ok(Some(p));
             }
             apply::guard(&self.root, n)?;
@@ -1328,6 +1354,7 @@ impl Store {
             );
         }
         let current = self.current()?;
+        self.reap_unrecorded_pending()?;
         let applied = apply::read_state(&self.root)?;
         if applied.pending.is_some() {
             return self.refuse(

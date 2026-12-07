@@ -1908,6 +1908,95 @@ fn rollback_ignores_lease_conflicts() {
     assert!(current.dhcp.unwrap().reservations.contains(&kept));
 }
 
+/// Lab review of #945, B1: a remote write cannot move the LAN address. The
+/// API and unbound bind it, so a moved address would cut off LAN DNS and the
+/// API itself until the confirm deadline. Dry-run and apply both refuse it.
+#[test]
+fn remote_writes_cannot_change_the_lan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let st = Store::new(&root);
+    let (generation, current) = st.current().unwrap().unwrap();
+    let tag = store::etag(generation, &current);
+    for change in [
+        (|s: &mut DesiredState| s.lan.address = "10.99.0.2".parse().unwrap())
+            as fn(&mut DesiredState),
+        |s: &mut DesiredState| s.lan.prefix = 16,
+    ] {
+        let mut moved = base.clone();
+        change(&mut moved);
+        let dry = st.dry_run(moved.clone(), Some(&tag), true).unwrap();
+        assert!(!dry.valid, "{:?}", dry.protected_fields);
+        assert!(dry.protected_fields.iter().any(|p| p == "lan"));
+        let err = st
+            .apply_state(
+                ApplyRequest {
+                    state: moved,
+                    if_match: Some(tag.clone()),
+                    plan_digest: None,
+                    confirm_timeout: 60,
+                    source: ChangeSource::Api,
+                    restored_from: None,
+                    enforce_protected: true,
+                },
+                &Caller {
+                    by: CN.into(),
+                    op: "apply_desired_state".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 422, "{err:?}");
+        assert_eq!(err.error, "protected_field");
+        assert!(err.details.iter().any(|d| d == "lan"), "{:?}", err.details);
+        assert!(st.pending().is_none());
+        assert_eq!(st.current_generation(), Some(generation));
+    }
+}
+
+/// #1017 lab kill-helper: SIGKILL of the root helper while it armed the
+/// rollback guards left the engine's generation pending with no guard and no
+/// store transaction. Every later write was refused as transaction_pending
+/// until a manual rollback or a reboot. Once the deadline has passed, the
+/// next write rolls it back first, as the backstop would.
+#[test]
+fn unrecorded_pending_generation_is_rolled_back_after_its_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let base = bootstrap(&root);
+    let st = Store::new(&root);
+    let confirmed = st.current_generation().unwrap();
+    let mut next = base.clone();
+    next.dns.host_overrides[0].description = Some("helper killed".into());
+    cli_apply(&root, next.clone()).unwrap();
+    let engine = apply::read_state(&root).unwrap();
+    let orphan = engine.pending.expect("engine generation pending");
+    // The helper died before the store recorded the transaction.
+    std::fs::remove_file(root.join(store::STORE_REL).join("pending.json")).unwrap();
+    assert!(st.pending().is_none());
+
+    // Before the deadline a write is refused: a guard may still decide it.
+    let err = cli_apply(&root, next.clone()).unwrap_err();
+    assert_eq!(err.error, "transaction_pending", "{err:?}");
+    assert_eq!(apply::read_state(&root).unwrap().pending, Some(orphan));
+
+    // Past the deadline (scratch roots have no backstop grace) a read leaves
+    // it alone; the next write rolls it back first and applies.
+    update_apply_state(&root, |s| s.deadline = Some(0.0));
+    assert!(st.sync_locked().unwrap().is_none());
+    assert_eq!(apply::read_state(&root).unwrap().pending, Some(orphan));
+    let out = cli_apply(&root, next).unwrap();
+    let after = apply::read_state(&root).unwrap();
+    assert!(
+        after.pending.is_some_and(|n| n != orphan),
+        "{after:?} {out:?}"
+    );
+    assert_eq!(st.current_generation(), Some(confirmed));
+}
+
 fn dry_run_current(store: &Store, state: DesiredState) -> store::DryRun {
     let (generation, base) = store.current().unwrap().unwrap();
     let tag = store::etag(generation, &base);
