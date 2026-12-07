@@ -107,6 +107,7 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 | `lab/lab snapshot NAME` | Records a named disk checkpoint of the two isolated router VMs. Take one before destructive experiments. |
 | `lab/lab restore NAME`, `lab/lab reset NAME` | Validate both snapshot layouts and the expected Gateway binary digest, roll back both VMs, confirm the restored binary digest, re-sync the Controller CT's baseline TLS material and Gateway settings, renew client leases, and rerun the checks. CT disks are outside the VM checkpoint. |
 | `lab/lab scenario NAME\|all` | Reset to `baseline`, run one named failure/recovery scenario (or `all` sequentially), emit schema-versioned JSON with per-scenario status and probe evidence, and restore `baseline` on exit. Returns nonzero if any scenario fails. |
+| `lab/lab live-root on\|verify\|exercise\|off` | Switch the Gateway VM between the scratch fixture and the live-root profile, check it, and prove Controller changes on the real daemons. See [Live-root profile](#live-root-profile). |
 | `lab/lab teardown` | Shuts down the lab guests, removes only the three owned CTs, detaches the lab management NIC, removes the `vmbr22` stanza and host-plane hook/rules, and restores the prior WAN/LAN bridge sysctls. The adopted guests, WAN/LAN bridges, and snapshots are retained. |
 
 ## Recover a failed run
@@ -136,6 +137,46 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
   management probe stages the client identity in a root-only directory and
   deletes it when the SSH command exits. Keep that material out of evidence.
 
+## Live-root profile
+
+The baseline runs the management API against a scratch root, so an applied
+generation never reaches the daemons. The live-root profile hands the same
+Gateway VM to Gateway v0 itself. A Controller change then reloads the real
+nftables, unbound, dnsmasq and PPPoE configuration. Use it only in this
+isolated fabric. It is not a production profile.
+
+| Command | Effect |
+| --- | --- |
+| `lab/lab live-root on` | Restore and check `baseline`, then record it as the `lab_live_root_pre` checkpoint. Start a PPPoE access concentrator on the emulator (`198.51.100.1` to `198.51.100.2`, lab-only CHAP identity). On the Gateway, stop the scratch API and fixture DHCP/DNS, then run `panoptikon-gw apply-state --root /` with the fixture's TEST-NET seed plus `management.api`. The overlay sets the Controller to `192.0.2.30` and the CN to `panoptikon-lab-controller`. Confirm the bootstrap only after the PPPoE WAN is up. Enable the units the generation lists, then start `panoptikon-gw-api.service` and `panoptikon-gw-priv.socket`. Give the Controller CT a LAN leg (`net1`, `192.0.2.30`) and point it at `https://192.0.2.1:8443` with a fresh lab CA. Finish with `live-root verify`. The CA is made on the Proxmox host and its key is deleted when the command exits. Both binaries are optional, as in `create`. |
+| `lab/lab live-root verify` | JSON pass/fail: live units active and enabled, API unit without `--root` and with the helper socket, running as `panoptikon-gw-api`, bound to `192.0.2.1:8443` only, confirmed generation; PPPoE WAN and default route; DHCP lease and DNS on both clients; LAN-to-WAN SNAT, rendered DNAT, and non-forwarded WAN drop; API unreachable from another LAN host and from WAN, wrong CN gets HTTP 403, no client certificate fails TLS; Controller mTLS status. |
+| `lab/lab live-root exercise` | Through the Controller, using the same calls as the UI: add a DHCP reservation and renew the client onto it; add a host override and check that a client resolves it; add a port forward, check `nft list ruleset` and probe it from WAN, then delete it and check both again. Submit an unconfirmed change with a 30 s window, check that it resolves while pending, then check `rolled_back` at the deadline: the name is gone and the previous generation is active. |
+| `lab/lab live-root off` | Same as `lab/lab reset baseline`. |
+
+Every `restore`, `reset`, `scenario` and `live-root on` first leaves the
+profile. The Controller CT is outside the VM checkpoints, so this removes its
+LAN leg and the live TLS files, and puts back its database and binary from the
+copy taken by `live-root on`. Then the VMs roll back to the scratch baseline.
+While the profile is active, `verify`, `create` and `teardown` refuse to run.
+
+Differences from the baseline, all lab-only:
+
+- WAN is PPPoE, the only WAN the desired-state model supports. The emulator
+  side is TEST-NET-2, which the bogon filter drops as a forwarded source, so
+  the lab state sets `wan.block_bogons=false`. The private-source filter stays
+  on.
+- The API listens on the Gateway LAN address. The desired state allows no
+  other listen address. The management NIC keeps its address, but the rendered
+  firewall drops traffic on it.
+- `apply` refuses paths it does not manage and generations without manifests
+  ("fresh deploy only"). If the VM still has a pre-manifest generation store,
+  `on` moves it and its links into `/usr/local/lib/panoptikon-lab/pre-live/`.
+  It moves unmanaged `/etc/hostname` and `/etc/hosts` there too. The VM
+  rollback brings them back.
+- `apply` starts units but never enables them. Enabling them is a deploy step.
+  Without it the Gateway boots without DNS and DHCP: the Controller reports
+  `inactive_unit` drift, and `verify` fails while any listed unit is not
+  enabled.
+
 ## Failure and recovery matrix
 
 - **Current (slices 1–2, Gateway v0):** `lab/lab scenario NAME|all` exercises the
@@ -149,12 +190,16 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 - **Planned:** IPv6 forwarding/RA/DHCPv6, static routes, VLANs, API-driven
   interface/link changes, and WireGuard are not shipped in Gateway v0 and are
   tracked as **planned** rows below.
-- **Blocked:** live-root (`--root /`) daemon apply with
-  `panoptikon-gw-boot.service`, systemd watcher/backstop timers, separate
-  `panoptikon-gw-priv.socket` helper crashes, live-root management lockout and
-  out-of-band recovery, native forwarding, `panoptikon-routerd`, and production
-  commit-confirm claims remain **blocked** until live-root lab coverage and the
-  architecture's packet-path and recovery gates pass.
+- **Current (live-root lab profile):** `lab/lab live-root on|verify|exercise`
+  runs the management API at `/` with the `panoptikon-gw-priv.socket` helper.
+  It applies Controller changes to the real daemons and rolls back an
+  unconfirmed change through the systemd watcher, or after a hard power-off
+  through `panoptikon-gw-boot.service`. These are lab results, not production
+  claims.
+- **Blocked:** a crash of the separate `panoptikon-gw-priv.socket` helper,
+  live-root management lockout and out-of-band recovery, native forwarding,
+  `panoptikon-routerd`, and production commit-confirm claims remain
+  **blocked** until the architecture's packet-path and recovery gates pass.
 
 | Scenario | Command | Fault and probes | Status |
 | --- | --- | --- | --- |
@@ -170,7 +215,9 @@ LAB_CONTROLLER_BINARY=<local-path-to-panoptikon-server>
 | IPv6 forwarding, RA, and DHCPv6 | — | Dual-stack forwarding, Router Advertisements, and DHCPv6 delegation. | **planned** (Gateway v0 explicitly disables IPv6 in sysctl, nftables, and pppd) |
 | Static routes, VLANs, and API interface/link changes | — | Static route CRUD, 802.1Q VLAN subinterfaces, and remote interface/link state changes. | **planned** (not in Gateway v0 `DesiredState`/OpenAPI; VLAN NICs are rejected by validation and `host`/`lan`/`wan.*_nic` are CLI-only protected fields) |
 | WireGuard | — | WireGuard interface, peers, and forwarding rules managed by Gateway. | **planned** (not modeled or rendered by Gateway v0 `panoptikon-gw`) |
-| Live-root boot recovery (`panoptikon-gw-boot.service`) & separate privileged helper crash | — | Early-boot rollback before gated daemons start and `kill -9` on `panoptikon-gw-priv.socket` helper under `--root /`. | **blocked** (static-WAN lab fixture runs scratch mode; requires live-root lab profile) |
+| Live-root apply, confirm and deadline rollback | `lab/lab live-root exercise` | Controller changes (DHCP reservation, host override, port forward add/delete) reach dnsmasq, unbound and nftables. The client renews onto the reservation and resolves the name, the DNAT rule appears in and leaves `nft list ruleset`, and the WAN probe follows. An unconfirmed change resolves while pending and is `rolled_back` at its 30 s deadline, with the previous generation active. | **pass** (2026-12-07, 0.6.171; repeated through the UI with the default 300 s window) |
+| Live-root boot recovery (`panoptikon-gw-boot.service`) | manual: pending change, then `qm stop` + `qm start` of the Gateway | The pending generation is switched back to its predecessor before the gated daemons start. The units come up, the name is gone, the Controller reports the change `rolled_back`, and `live-root verify` passes. | **pass** (2026-12-07, manual run; not yet a `scenario`) |
+| Separate privileged helper crash | — | `kill -9` on a `panoptikon-gw-priv@` instance during a live-root apply. | **planned** (the live-root profile exists; scenario not written) |
 | Core / `panoptikon-routerd` crashes, live-root management lockout, out-of-band recovery | — | Split-process crash, live-root firewall lockout, and production commit-confirm gates. | **blocked** (planned architecture; see [GATEWAY-ARCHITECTURE.md](GATEWAY-ARCHITECTURE.md#blocking-safety-invariants)) |
 
 ## Planned coverage

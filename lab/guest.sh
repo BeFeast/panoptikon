@@ -38,6 +38,9 @@ table inet panoptikon_lab_isp {
         iifname "lo" accept
         ct state established,related accept
         iifname "$wan" ip saddr 198.51.100.2 ip daddr 198.51.100.1 tcp dport 18080 accept
+        # Live-root profile: the Gateway reaches the emulator over PPPoE.
+        iifname "ppp*" ip saddr 198.51.100.2 ip daddr 198.51.100.1 tcp dport 18080 accept
+        iifname "ppp*" ip saddr 198.51.100.2 icmp type echo-request accept
     }
     chain forward {
         type filter hook forward priority filter; policy drop;
@@ -92,6 +95,25 @@ table ip panoptikon_lab_nat {
 }
 RULES
         sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=0
+        ;;
+    gateway-live)
+        # Live-root profile: panoptikon-gw owns the firewall, sysctls, DHCP,
+        # DNS and the PPPoE WAN. This only brings the NICs up with their lab
+        # addresses and removes what the scratch fixture installed.
+        wan=$(nic "$2")
+        lan=$(nic "$3")
+        mgmt=$(nic "$4")
+        ip route del default via 198.51.100.1 dev "$wan" 2>/dev/null || true
+        ip route del 203.0.113.250/32 via 198.51.100.1 dev "$wan" 2>/dev/null || true
+        ip link set "$wan" up
+        ip -4 address flush dev "$wan" scope global
+        address "$lan" 192.0.2.1/24
+        address "$mgmt" 203.0.113.1/24
+        nft delete table inet panoptikon_lab 2>/dev/null || true
+        nft delete table ip panoptikon_lab_nat 2>/dev/null || true
+        ;;
+    nic)
+        nic "$2"
         ;;
     http)
         # systemd provides one accepted socket on stdin/stdout.
