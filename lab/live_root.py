@@ -643,12 +643,42 @@ def engine_state(lab):
     return json.loads(gw(lab, "cat /var/lib/panoptikon-gw/state.json"))
 
 
+class KillMissed(LabError):
+    """The arm-phase kill landed after the guards existed (a race with PID 1)."""
+
+
+def uptime(lab):
+    return float(gw(lab, "cut -d' ' -f1 /proc/uptime"))
+
+
+def guard_units(lab, generation):
+    out = gw(lab, "systemctl list-units --all --plain --no-legend 'panoptikon-gw-apply-*' | awk '{print $1}'")
+    return [u for u in out.split() if f"-{generation}-" in u]
+
+
+def json_or_empty(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {}
+
+
 def kill_helper_phase(lab, phase, window=30):
     """Submit a change through the Controller and SIGKILL the root helper in PHASE.
 
-    Nobody confirms: the client never got an answer. The gateway must return
-    to the previous confirmed generation by itself, leave no failed unit, keep
-    serving the API, and accept the next change.
+    Nobody confirms: the client never got its answer.
+
+    activate: the generation is switched in and the guards exist. They must
+    roll it back by themselves at the deadline, with no later write, and the
+    change record must end `rolled_back`.
+
+    arm: the helper dies while it starts the guards. When it dies before any
+    guard exists (the case this phase is for), the engine's generation is
+    pending, `active` still names the previous generation, and there is no
+    guard unit and no store record. A write inside the grace must be refused
+    as `transaction_pending`; the record must still be pending after the
+    grace (nothing decides it by itself); the first write after the grace
+    must succeed (it rolls the stale record back first).
     """
     tag = uuid.uuid4().hex[:6]
     name, ip = f"kh-{phase}-{tag}", "192.0.2.62"
@@ -668,49 +698,71 @@ def kill_helper_phase(lab, phase, window=30):
                "helper killer did not finish", attempts=100, delay=1.0)
     killed = json.loads(gw(lab, f"cat {KILLER_OUT}"))
     require(killed.get("killed"), f"The helper was never seen in phase {phase}: {killed}")
+    engine = engine_state(lab)
+    pending = engine.get("pending")
+    guards = guard_units(lab, pending) if pending else []
+    store_record = gw(lab, "test -e /var/lib/panoptikon-gw/store/pending.json && echo y || true") == "y"
+    active = gw(lab, "readlink /etc/panoptikon-gw/active")
     result = {"phase": phase, "killed": killed, "gen_before": gen_before,
-              "submit": {"status": first["status"], "body": first["body"][:300]}}
+              "submit": {"status": first["status"], "body": first["body"][:300]},
+              "after_kill": {"engine": engine, "guards": guards, "store_record": store_record, "active": active}}
     # The Controller retries with the same idempotency key, as the UI does
-    # after a lost answer. It must report the outcome, not apply twice.
+    # after a lost answer: it must report the same outcome, never apply twice.
     replay = submit_change(lab, etag, candidate, dry_body, window, key)
     result["replay"] = {"status": replay["status"], "body": replay["body"][:300]}
-    try:
-        change_id = json.loads(replay["body"]).get("id")
-    except ValueError:
-        change_id = None
-    # Nothing unconfirmed may stay live. Decided without anyone's help: the
-    # guards roll back at the deadline (window), the backstop after its 60 s
-    # grace. If the kill came before the guards existed, the generation was
-    # never switched in and the next write rolls the stale record back first.
-    state = {}
+    first_body, replay_body = json_or_empty(first["body"]), json_or_empty(replay["body"])
+    if first["status"] == 202:
+        require(replay["status"] == 202 and replay_body.get("id") == first_body.get("id"),
+                f"Replay is not the same change: {first['status']} {first_body.get('id')} / "
+                f"{replay['status']} {replay_body.get('id')}")
+    else:
+        require(replay["status"] == first["status"] or replay["status"] == 502,
+                f"Replay after a lost answer: {first['status']} then {replay['status']}")
+    change_id = replay_body.get("id") or first_body.get("id")
 
-    def settled():
-        state.clear()
-        state.update(engine_state(lab))
-        if "pending" not in state:
-            return True
-        uptime = float(gw(lab, "cut -d' ' -f1 /proc/uptime"))
-        return uptime >= state.get("deadline", 0) + 60
-    wait_until(settled, f"Gateway still pending before deadline + grace after the {phase} kill",
-               attempts=window + 150, delay=1.0)
-    result["settled_after_s"] = round(time.monotonic() - started, 1)
-    result["state_after"] = dict(state)
-    result["unguarded_pending"] = "pending" in state
-    active = gw(lab, "readlink /etc/panoptikon-gw/active")
-    require(active.endswith(f"/gen/{gen_before}"), f"Gateway is not on generation {gen_before}: {active}")
-    if "pending" not in state:
+    unguarded = bool(pending) and not guards and not store_record and active.endswith(f"/gen/{gen_before}")
+    result["unguarded_orphan"] = unguarded
+    if phase == "arm" and not unguarded:
+        # Clean up this attempt by itself (guards exist), then let the caller retry.
+        wait_until(lambda: "pending" not in engine_state(lab), "Guarded arm-phase change was not decided",
+                   attempts=window + 120, delay=1.0)
+        raise KillMissed(f"kill landed after the guards existed: {guards or 'store record'}")
+    if phase == "activate":
+        require(pending and (guards or store_record), f"Activate-phase kill without guards: {result['after_kill']}")
+        # Autonomous: no write until it is decided.
+        wait_until(lambda: "pending" not in engine_state(lab),
+                   "Guards did not decide the change by themselves", attempts=window + 90, delay=1.0)
+        state = engine_state(lab)
         require(state.get("confirmed") == gen_before, f"Gateway did not return to generation {gen_before}: {state}")
-    require(resolve(lab, f"{name}.lab.test") == "", "The killed change is still live in unbound")
+        result["decided_by_guards_after_s"] = round(time.monotonic() - started, 1)
+        if change_id:
+            reply = lab.controller_api("GET", f"/api/v1/gateway/changes/{change_id}")
+            result["change_record"] = json_or_empty(reply["body"]).get("status")
+            require(result["change_record"] == "rolled_back", f"Change record: {reply['status']} {reply['body'][:200]}")
+    else:
+        # Inside the grace the stale record still blocks writes.
+        def blocked_probe(s):
+            s["dns"]["host_overrides"].append({"host": f"kh-probe-{tag}", "domain": "lab.test", "ips": [ip],
+                                               "description": "write inside the grace", "aliases": []})
+        p_etag, _, p_candidate, p_dry = plan(lab, blocked_probe)
+        probe = submit_change(lab, p_etag, p_candidate, p_dry, window, f"live-kill-probe-{tag}")
+        require(uptime(lab) < engine["deadline"] + 60, "The grace ended before the probe write")
+        require(probe["status"] == 409 and "transaction_pending" in probe["body"],
+                f"Write inside the grace: {probe['status']} {probe['body'][:200]}")
+        result["write_inside_grace"] = {"status": probe["status"], "code": "transaction_pending"}
+        wait_until(lambda: uptime(lab) >= engine["deadline"] + 61, "grace did not pass",
+                   attempts=window + 120, delay=1.0)
+        still = engine_state(lab)
+        require(still.get("pending") == pending, f"Something else decided the orphan: {still}")
+        require(gw(lab, "readlink /etc/panoptikon-gw/active").endswith(f"/gen/{gen_before}"),
+                "The orphan reached the active link")
+        result["pending_after_grace"] = still
+    require(resolve(lab, f"{name}.lab.test") == "", "The killed change is live in unbound")
     failed = gw(lab, "systemctl list-units --failed --plain --no-legend 'panoptikon-gw*' | awk '{print $1}'")
     require(not failed, f"Failed units left behind: {failed.split()}")
-    result["guards_log"] = gw(lab, "journalctl -q -o cat --since '-5min' -u 'panoptikon-gw-apply-*' "
-                                   "| grep -Ei 'roll|deadline|pending' | tail -n 8 || true").splitlines()
-    if change_id:
-        reply = lab.controller_api("GET", f"/api/v1/gateway/changes/{change_id}")
-        result["change_record"] = json.loads(reply["body"]).get("status") if reply["status"] == 200 else reply["status"]
     status = lab.controller_api("GET", "/api/v1/gateway/status")
     require(status["status"] == 200, f"Controller cannot read the Gateway after the kill ({status['status']})")
-    # The protocol is not wedged: the next change applies and confirms.
+    # The next change applies and confirms (for arm: the first write after the grace).
     follow = f"kh-next-{phase}-{tag}"
 
     def add_follow(s):
@@ -722,7 +774,22 @@ def kill_helper_phase(lab, phase, window=30):
     require("pending" not in after and after.get("confirmed") == result["next_change"]["generation"],
             f"Gateway state after the next change: {after}")
     require(resolve(lab, f"{name}.lab.test") == "", "The killed change came back")
+    result["guards_log"] = gw(lab, "journalctl -q -o cat --since '-6min' -u 'panoptikon-gw-apply-*' "
+                                   "| grep -Ei 'roll|deadline|pending|never switched' | tail -n 8 || true").splitlines()
+    result["elapsed_s"] = round(time.monotonic() - started, 1)
     return result
+
+
+def kill_helper_arm(lab, attempts=3):
+    misses = []
+    for _ in range(attempts):
+        try:
+            result = kill_helper_phase(lab, "arm")
+            result["missed_attempts"] = misses
+            return result
+        except KillMissed as miss:
+            misses.append(str(miss))
+    raise LabError(f"The arm-phase kill never landed before the guards existed: {misses}")
 
 
 def kill_helper(lab):
@@ -730,7 +797,7 @@ def kill_helper(lab):
     require(lab.live, "The live-root profile is not active; run `lab/lab live-root on`")
     gw(lab, f"install -d -m 0755 {GUEST_DIR}")
     lab.write("gateway", KILLER, KILLER_SOURCE.encode(), "0700")
-    evidence = {phase: kill_helper_phase(lab, phase) for phase in KILL_PHASES}
+    evidence = {"arm": kill_helper_arm(lab), "activate": kill_helper_phase(lab, "activate")}
     evidence["verify_after"] = verify(lab, quiet=True)
     print(json.dumps({"schema_version": 1, "profile": "live-root", "kill_helper": evidence}, indent=2), flush=True)
 

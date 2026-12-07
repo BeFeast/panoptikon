@@ -1659,6 +1659,53 @@ pub fn guard(root: &Path, n: u64) -> Result<()> {
     Ok(())
 }
 
+/// How [`guard_unrecorded`] decided a stale pending generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrphanOutcome {
+    /// Not pending any more (someone else decided it).
+    Gone,
+    /// Never switched in: the record and the candidate-only links are
+    /// dropped; no service is touched.
+    Discarded,
+    /// Switched in (or mid-activation/restore): full rollback, as the
+    /// backstop does, including the recorded service restores.
+    RolledBack,
+}
+
+/// Decide a pending generation that no guard and no store transaction will
+/// decide (its helper died while the guards were armed). A generation that
+/// was never switched in changed no live file and no service, so only its
+/// record and candidate-only links go; anything that may have reached the
+/// daemons gets the full rollback.
+pub fn guard_unrecorded(root: &Path, n: u64) -> Result<OrphanOutcome> {
+    {
+        let _lock = lock(root)?;
+        let st = read_state(root)?;
+        if st.pending != Some(n) {
+            return Ok(OrphanOutcome::Gone);
+        }
+        let never_switched = !st.applied
+            && st.restore.is_none()
+            && st.prev.is_some()
+            && active_gen(root) == st.prev;
+        if never_switched {
+            write_state(
+                root,
+                &State {
+                    confirmed: st.prev,
+                    ..State::default()
+                },
+            )?;
+            reconcile_links(root)?;
+            eprintln!("apply: generation {n} was never switched in; dropped its pending record");
+            return Ok(OrphanOutcome::Discarded);
+        }
+    }
+    // The lock is per open file description: release it before guard().
+    guard(root, n)?;
+    Ok(OrphanOutcome::RolledBack)
+}
+
 /// Manual rollback of the pending generation.
 pub fn rollback(root: &Path) -> Result<String> {
     rollback_generation(root, None)

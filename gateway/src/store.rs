@@ -593,6 +593,7 @@ impl Store {
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let dir = path.parent().ok_or_else(|| anyhow!("no parent"))?;
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        self.share_dirs(dir);
         let tmp = dir.join(format!(
             ".{}.tmp-{}",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -630,6 +631,46 @@ impl Store {
         Ok(())
     }
 
+    /// Store directories from `dir` up to the store root: mode 0750 and the
+    /// API user's group (when it exists), never left to the creator's umask
+    /// (a console bootstrap under umask 077 made them root-only, and the
+    /// API could not read its own state). The store's parent, which the
+    /// rendered tmpfiles entry owns as 0755, stays traversable.
+    #[cfg(unix)]
+    pub(crate) fn share_dirs(&self, dir: &Path) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let store = self.dir();
+        let gid = api_gid(&self.root);
+        let mut next = Some(dir);
+        while let Some(d) = next.filter(|d| d.starts_with(&store)) {
+            if let Ok(m) = std::fs::symlink_metadata(d) {
+                if m.is_dir() {
+                    if let Some(g) = gid.filter(|g| m.gid() != *g) {
+                        let _ = std::os::unix::fs::lchown(d, None, Some(g));
+                    }
+                    if m.permissions().mode() & 0o7777 != 0o750 {
+                        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750));
+                    }
+                }
+            }
+            next = if d == store { None } else { d.parent() };
+        }
+        if let Some(parent) = store.parent() {
+            if let Ok(m) = std::fs::metadata(parent) {
+                let mode = m.permissions().mode();
+                if mode & 0o055 != 0o055 {
+                    let _ = std::fs::set_permissions(
+                        parent,
+                        std::fs::Permissions::from_mode((mode & 0o7777) | 0o755),
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn share_dirs(&self, _dir: &Path) {}
+
     /// The store's writer lock, for a raw CLI `apply`: a transaction is
     /// only started while no store operation (apply, decision,
     /// reconciliation) runs.
@@ -641,6 +682,7 @@ impl Store {
     /// if another writer or helper operation currently holds it.
     pub fn try_writer_lock(&self) -> Result<Option<std::fs::File>> {
         std::fs::create_dir_all(self.dir())?;
+        self.share_dirs(&self.dir());
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -658,6 +700,7 @@ impl Store {
     /// helper processes and the CLI).
     fn lock(&self) -> Result<std::fs::File> {
         std::fs::create_dir_all(self.dir())?;
+        self.share_dirs(&self.dir());
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1038,6 +1081,7 @@ impl Store {
             self.dir().join("generations"),
             self.dir().join("exports"),
         ] {
+            self.share_dirs(&d);
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 paths.push(e.path());
             }
@@ -1095,7 +1139,7 @@ impl Store {
                 eprintln!(
                     "panoptikon-gw: generation {n} is pending past its deadline without a store transaction; rolling it back"
                 );
-                apply::guard(&self.root, n)?;
+                apply::guard_unrecorded(&self.root, n)?;
             }
         }
         Ok(())
