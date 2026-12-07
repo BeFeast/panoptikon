@@ -225,6 +225,7 @@ export const FIELD_LABELS: Record<string, string> = {
   extra_headers: "Response headers",
   notes: "Notes",
   tags: "Tags",
+  needs_review: "Needs review",
   // Gateway
   name: "Name",
   ips: "Address",

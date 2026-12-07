@@ -11,6 +11,9 @@ import { waitForNoPendingChange } from "../../e2e/changes";
 
 /** Short confirm window for the auto-rollback test (the server clamps 5..600 s). */
 const E2E_WINDOW_KEY = "panoptikon-e2e-confirm-window-secs";
+const SELF = new URL(process.env.PANOPTIKON_URL || "http://localhost:8080");
+const SELF_HOST = SELF.hostname === "localhost" ? "127.0.0.1" : SELF.hostname;
+const SELF_PORT = SELF.port || "80";
 
 async function shot(page: Page, info: TestInfo, name: string) {
   const path = `tests/screenshots/${name}.png`;
@@ -49,13 +52,13 @@ test.describe("Caddy host page", () => {
   test("overview, edit → diff → apply → confirm, then save→reload", async ({ page }, info) => {
     test.setTimeout(180_000);
     const domain = `hp-edit-${Date.now()}.example.com`;
-    await createCaddyHost(page, domain, "127.0.0.1", "8080");
+    await createCaddyHost(page, domain, SELF_HOST, SELF_PORT);
 
     // Overview is the default tab.
     await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute("data-state", "active");
     await expect(page.getByTestId("host-overview")).toBeVisible();
     await expect(page.getByTestId("state-desired")).toContainText("enabled, 1 route");
-    await expect(page.getByTestId("host-settings")).toContainText("http://127.0.0.1:8080");
+    await expect(page.getByTestId("host-settings")).toContainText(`http://${SELF_HOST}:${SELF_PORT}`);
     await expect(page.getByTestId("recent-changes")).toContainText("create");
     await page.getByRole("button", { name: "Test now" }).click();
     await expect(page.getByTestId("upstream-health")).toHaveAttribute("data-state", "up", { timeout: 30_000 });
@@ -87,9 +90,11 @@ test.describe("Caddy host page", () => {
     const banner = page.getByTestId("change-banner");
     await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 30_000 });
     await expect(banner.getByTestId("change-countdown")).toBeVisible();
+    await expect(page.getByTestId("host-pending")).toBeVisible();
     await shot(page, info, "caddy-host-apply-pending-dark");
     await banner.getByRole("button", { name: "Confirm" }).click();
     await expect(banner).toHaveAttribute("data-state", "confirmed", { timeout: 30_000 });
+    await expect(page.getByTestId("host-pending")).toHaveCount(0);
 
     // Save → reload: the values persisted.
     await page.reload();
@@ -103,9 +108,9 @@ test.describe("Caddy host page", () => {
 
   test("an unconfirmed edit rolls back automatically", async ({ page }) => {
     test.setTimeout(180_000);
-    await page.addInitScript((k) => localStorage.setItem(k, "8"), E2E_WINDOW_KEY);
     const domain = `hp-rollback-${Date.now()}.example.com`;
     await createCaddyHost(page, domain, "10.0.0.41", "8080");
+    await page.evaluate((k) => localStorage.setItem(k, "8"), E2E_WINDOW_KEY);
 
     const banner = await applyPort(page, "9091");
     await expect(page.locator("#forward-port")).toHaveValue("9091");
@@ -176,5 +181,67 @@ test.describe("Caddy host page", () => {
 
     await page.getByTestId("theme-toggle").click();
     await expect(page.locator("html")).not.toHaveClass(/\blight\b/);
+  });
+
+  test("clone host goes through the change banner: roll back cancels, confirm persists", async ({ page }, info) => {
+    test.setTimeout(180_000);
+    const ts = Date.now();
+    const sourceDomain = `hp-src-${ts}.example.com`;
+    const cloneDomain = `hp-clone-${ts}.example.com`;
+    await createCaddyHost(page, sourceDomain, SELF_HOST, SELF_PORT, async (p) => {
+      await p.locator("summary", { hasText: "Advanced" }).click();
+      await p.locator("#notes").fill("cloned note");
+    });
+
+    await page.getByRole("link", { name: "Clone" }).click();
+    await expect(page).toHaveURL(/\/caddy\/host\/\?clone=/);
+    await expect(page.getByTestId("host-title")).toHaveText("Clone host", { timeout: 15_000 });
+    await expect(page.locator("#forward-host")).toHaveValue(SELF_HOST);
+    await expect(page.locator("#forward-port")).toHaveValue(SELF_PORT);
+    await page.locator("#domain").fill(cloneDomain);
+
+    await waitForNoPendingChange(page);
+    await page.getByTestId("create-host").click();
+    const dialog = page.getByTestId("apply-change-dialog");
+    await expect(dialog).toBeVisible({ timeout: 30_000 });
+    await expect(dialog).toContainText(cloneDomain);
+    await expect(dialog).toContainText("2 min");
+    await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+
+    const banner = page.getByTestId("change-banner");
+    await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 30_000 });
+    await expect(banner.getByTestId("change-title")).toHaveText(`Add ${cloneDomain}`);
+    await expect(banner.getByTestId("change-countdown")).toBeVisible();
+    await expect(page.getByTestId("create-pending-hint")).toBeVisible();
+    await expect(page.getByTestId("create-host")).toBeDisabled();
+    await shot(page, info, "caddy-clone-pending");
+
+    // Manual rollback removes the created host and preserves the form draft.
+    await banner.getByRole("button", { name: "Roll back" }).click();
+    await expect(banner).toHaveAttribute("data-state", "rolled_back", { timeout: 30_000 });
+    await expect(banner.getByTestId("change-status")).toHaveText("rolled back manually");
+    await expect(page.locator("#domain")).toHaveValue(cloneDomain);
+    const hostsAfterRollback = await (await page.request.get("/api/v1/caddy/proxy-hosts")).json();
+    expect(hostsAfterRollback.some((h: { domain: string }) => h.domain === cloneDomain)).toBe(false);
+    await shot(page, info, "caddy-clone-rolled-back");
+
+    // Re-apply and confirm: opens the new host page and persists across reload.
+    await page.getByTestId("create-host").click();
+    await expect(dialog).toBeVisible({ timeout: 30_000 });
+    await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect(banner).toHaveAttribute("data-state", "pending", { timeout: 30_000 });
+    await banner.getByRole("button", { name: "Confirm" }).click();
+    await expect(banner).toHaveAttribute("data-state", "confirmed", { timeout: 30_000 });
+
+    await expect(page).toHaveURL(/\/caddy\/host\/\?id=/, { timeout: 30_000 });
+    await expect(page.getByTestId("host-title")).toHaveText(cloneDomain, { timeout: 15_000 });
+    await page.reload();
+    await expect(page.getByTestId("host-title")).toHaveText(cloneDomain, { timeout: 15_000 });
+    await openTab(page, "Edit");
+    await expect(page.locator("#forward-host")).toHaveValue(SELF_HOST);
+    await expect(page.locator("#forward-port")).toHaveValue(SELF_PORT);
+    await page.locator("summary", { hasText: "Advanced" }).click();
+    await expect(page.locator("#notes")).toHaveValue("cloned note");
+    await shot(page, info, "caddy-clone-confirmed");
   });
 });
