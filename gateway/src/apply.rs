@@ -1651,6 +1651,11 @@ pub fn watch(root: &Path, n: u64) -> Result<ApplyResult> {
 /// `n` if it is still pending; retry a failed service restore.
 pub fn guard(root: &Path, n: u64) -> Result<()> {
     let _lock = lock(root)?;
+    guard_locked(root, n)
+}
+
+/// [`guard`] for a caller that already holds the engine lock.
+fn guard_locked(root: &Path, n: u64) -> Result<()> {
     retry_restore(root)?;
     if read_state(root)?.pending == Some(n) {
         eprintln!("apply: generation {n} still pending without a watcher; rolling back");
@@ -1678,29 +1683,29 @@ pub enum OrphanOutcome {
 /// record and candidate-only links go; anything that may have reached the
 /// daemons gets the full rollback.
 pub fn guard_unrecorded(root: &Path, n: u64) -> Result<OrphanOutcome> {
-    {
-        let _lock = lock(root)?;
-        let st = read_state(root)?;
-        if st.pending != Some(n) {
-            return Ok(OrphanOutcome::Gone);
-        }
-        let never_switched =
-            !st.applied && st.restore.is_none() && st.prev.is_some() && active_gen(root) == st.prev;
-        if never_switched {
-            write_state(
-                root,
-                &State {
-                    confirmed: st.prev,
-                    ..State::default()
-                },
-            )?;
-            reconcile_links(root)?;
-            eprintln!("apply: generation {n} was never switched in; dropped its pending record");
-            return Ok(OrphanOutcome::Discarded);
-        }
+    // One engine-lock acquisition for the check and the decision: no other
+    // apply, confirm, rollback or guard can run between them. (The store
+    // caller also holds the store writer lock, which excludes new applies.)
+    let _lock = lock(root)?;
+    let st = read_state(root)?;
+    if st.pending != Some(n) {
+        return Ok(OrphanOutcome::Gone);
     }
-    // The lock is per open file description: release it before guard().
-    guard(root, n)?;
+    let never_switched =
+        !st.applied && st.restore.is_none() && st.prev.is_some() && active_gen(root) == st.prev;
+    if never_switched {
+        write_state(
+            root,
+            &State {
+                confirmed: st.prev,
+                ..State::default()
+            },
+        )?;
+        reconcile_links(root)?;
+        eprintln!("apply: generation {n} was never switched in; dropped its pending record");
+        return Ok(OrphanOutcome::Discarded);
+    }
+    guard_locked(root, n)?;
     Ok(OrphanOutcome::RolledBack)
 }
 

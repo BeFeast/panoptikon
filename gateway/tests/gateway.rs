@@ -3504,6 +3504,17 @@ fn store_modes_do_not_follow_the_umask() {
             "{args}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        if args.starts_with("apply-state") {
+            // What an older binary or a root shell under 077 left behind:
+            // the next store operation must repair it.
+            let gens = gw_root
+                .join(panoptikon_gw::store::STORE_REL)
+                .join("generations");
+            for e in std::fs::read_dir(&gens).unwrap().flatten() {
+                std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            std::fs::set_permissions(&gens, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
     let store = gw_root.join(panoptikon_gw::store::STORE_REL);
     let mut seen = (0, 0);
@@ -3521,7 +3532,11 @@ fn store_modes_do_not_follow_the_umask() {
                 if !name.starts_with('.') {
                     stack.push(p);
                 }
-            } else if m.is_file() && name != "lock" && !name.starts_with('.') {
+            } else if m.is_file()
+                && name != "lock"
+                && !name.ends_with(".lock")
+                && !name.starts_with('.')
+            {
                 assert_eq!(m.permissions().mode() & 0o777, 0o640, "{}", p.display());
                 assert_eq!(m.gid(), gid, "{}", p.display());
                 seen.1 += 1;

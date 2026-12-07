@@ -655,12 +655,19 @@ impl Store {
             }
             next = if d == store { None } else { d.parent() };
         }
-        if let Some(parent) = store.parent() {
-            if let Ok(m) = std::fs::metadata(parent) {
+        // Only the store's own parent of the fixed layout
+        // (<root>/var/lib/panoptikon-gw, 0755 in the rendered tmpfiles
+        // entry); never any other ancestor.
+        let parent = self.root.join("var/lib/panoptikon-gw");
+        if store.parent() == Some(parent.as_path()) {
+            if let Some(m) = std::fs::symlink_metadata(&parent)
+                .ok()
+                .filter(|m| m.is_dir())
+            {
                 let mode = m.permissions().mode();
                 if mode & 0o055 != 0o055 {
                     let _ = std::fs::set_permissions(
-                        parent,
+                        &parent,
                         std::fs::Permissions::from_mode((mode & 0o7777) | 0o755),
                     );
                 }
@@ -1075,22 +1082,29 @@ impl Store {
         let Some(gid) = api_gid(&self.root) else {
             return;
         };
+        // The whole store tree: directories get 0750 (share_dirs), files
+        // 0640, both in the API group, whichever binary or umask made them.
         let mut paths = vec![self.root.join(AUDIT_REL)];
-        for d in [
-            self.dir(),
-            self.dir().join("generations"),
-            self.dir().join("exports"),
-        ] {
+        let mut stack = vec![self.dir()];
+        while let Some(d) = stack.pop() {
             self.share_dirs(&d);
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                paths.push(e.path());
+                let name = e.file_name();
+                let hidden = name.to_string_lossy().starts_with('.');
+                match e.file_type() {
+                    // Render scratch (.render-*) stays root-only.
+                    Ok(t) if t.is_dir() && !hidden => stack.push(e.path()),
+                    Ok(t) if t.is_file() && !hidden => paths.push(e.path()),
+                    _ => {}
+                }
             }
         }
         for p in paths {
             let Ok(m) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if !m.is_file() || p.ends_with("lock") {
+            let lock_file = p.ends_with("lock") || p.extension().is_some_and(|x| x == "lock");
+            if !m.is_file() || lock_file {
                 continue;
             }
             let group_ok = m.gid() == gid || std::os::unix::fs::lchown(&p, None, Some(gid)).is_ok();
