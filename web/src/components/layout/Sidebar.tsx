@@ -42,9 +42,11 @@ export interface SessionRole {
 
 /** Reads the session role from `/api/v1/gateway/access` (answered from the session alone). */
 export function useSessionRole(): SessionRole {
-  const { data } = useGatewayAccess();
-  const role = data?.role ?? null;
-  return { role, initials: roleInitials(role) };
+  const { data, error } = useGatewayAccess();
+  if (data?.role) return { role: data.role, initials: roleInitials(data.role) };
+  // A failed access check must not leave the footer in a loading state forever.
+  if (error) return { role: "unknown", initials: "?" };
+  return { role: null, initials: "" };
 }
 
 export function roleInitials(role: string | null): string {
