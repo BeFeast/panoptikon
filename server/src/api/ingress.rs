@@ -15,8 +15,11 @@ use serde_json::{json, Value};
 use tracing::info;
 
 use super::caddy::{
-    create_host, delete_host, fetch_host_by_id, load_access_lists, load_hosts, to_generator_row,
-    toggle_host, update_host, validate_request, CaddyProxyHost, CaddyProxyHostRequest,
+    create_access_list_inner, create_host, delete_access_list_inner, delete_host,
+    fetch_access_list_record, fetch_host_by_id, load_access_lists, load_hosts, restore_access_list,
+    to_generator_row, toggle_host, update_access_list_inner, update_host,
+    validate_access_list_request, validate_request, AccessListRecord, AccessListRequest,
+    CaddyProxyHost, CaddyProxyHostRequest,
 };
 use super::caddy_admin::{
     json_diff, neutral_config, read_back, routes_by_host, sync_to_caddy, CaddySettings,
@@ -54,6 +57,16 @@ pub enum IngressOp {
         ids: Vec<String>,
         enabled: bool,
     },
+    AccessListCreate {
+        access_list: AccessListRequest,
+    },
+    AccessListUpdate {
+        id: String,
+        access_list: AccessListRequest,
+    },
+    AccessListDelete {
+        ids: Vec<String>,
+    },
 }
 
 impl IngressOp {
@@ -64,6 +77,9 @@ impl IngressOp {
             IngressOp::Delete { .. } => "delete",
             IngressOp::Toggle { enabled: true, .. } => "enable",
             IngressOp::Toggle { enabled: false, .. } => "disable",
+            IngressOp::AccessListCreate { .. } => "access_list_create",
+            IngressOp::AccessListUpdate { .. } => "access_list_update",
+            IngressOp::AccessListDelete { .. } => "access_list_delete",
         }
     }
 }
@@ -97,11 +113,35 @@ pub struct IngressChangeResponse {
     pub change: Option<Change>,
 }
 
-/// Before-state of one host (None = the change created it).
+/// Before-state of one host (None = the change created it) or, when
+/// `is_acl`, of one access list (`acl: None` = the change created it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub id: String,
     pub host: Option<CaddyProxyHost>,
+    #[serde(default)]
+    pub is_acl: bool,
+    #[serde(default)]
+    pub acl: Option<AccessListRecord>,
+}
+
+impl Snapshot {
+    fn host(id: String, host: Option<CaddyProxyHost>) -> Self {
+        Self {
+            id,
+            host,
+            is_acl: false,
+            acl: None,
+        }
+    }
+    fn acl(id: String, acl: Option<AccessListRecord>) -> Self {
+        Self {
+            id,
+            host: None,
+            is_acl: true,
+            acl,
+        }
+    }
 }
 
 // ─── Field diff ─────────────────────────────────────────────
@@ -181,6 +221,90 @@ pub fn create_fields(body: &CaddyProxyHostRequest) -> Vec<FieldChange> {
         }
     }
     out
+}
+
+fn acl_view(
+    name: &str,
+    allow: &[String],
+    deny: &[String],
+    users: &[String],
+    satisfy_any: bool,
+) -> Value {
+    json!({ "name": name, "allow_cidrs": allow, "deny_cidrs": deny, "users": users, "satisfy_any": satisfy_any })
+}
+
+pub fn acl_field_diff(before: &AccessListRecord, body: &AccessListRequest) -> Vec<FieldChange> {
+    let planned = AccessListRecord::planned(&before.id, body, Some(before));
+    let b = acl_view(
+        &before.name,
+        &before.allow_cidrs,
+        &before.deny_cidrs,
+        &before.usernames(),
+        before.satisfy_any,
+    );
+    let a = acl_view(
+        &planned.name,
+        &planned.allow_cidrs,
+        &planned.deny_cidrs,
+        &planned.usernames(),
+        planned.satisfy_any,
+    );
+    let mut out = Vec::new();
+    for (k, av) in a.as_object().into_iter().flatten() {
+        let bv = b.get(k).cloned().unwrap_or(Value::Null);
+        if norm(k, &bv) != norm(k, av) {
+            out.push(FieldChange {
+                host: before.name.clone(),
+                field: k.clone(),
+                before: norm(k, &bv),
+                after: norm(k, av),
+            });
+        }
+    }
+    // Password-only change: same usernames, but a new password was supplied.
+    if out.iter().all(|f| f.field != "users")
+        && body.users.iter().any(|u| !u.password.is_empty())
+        && body
+            .users
+            .iter()
+            .map(|u| u.username.trim())
+            .collect::<Vec<_>>()
+            == before
+                .usernames()
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+    {
+        out.push(FieldChange {
+            host: before.name.clone(),
+            field: "users".into(),
+            before: json!(before.usernames()),
+            after: json!(planned.usernames()),
+        });
+    }
+    out
+}
+
+pub fn acl_create_fields(body: &AccessListRequest) -> Vec<FieldChange> {
+    let planned = AccessListRecord::planned("", body, None);
+    let a = acl_view(
+        &planned.name,
+        &planned.allow_cidrs,
+        &planned.deny_cidrs,
+        &planned.usernames(),
+        planned.satisfy_any,
+    );
+    a.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| !norm("", v).is_null())
+        .map(|(k, v)| FieldChange {
+            host: planned.name.clone(),
+            field: k.clone(),
+            before: Value::Null,
+            after: norm(k, v),
+        })
+        .collect()
 }
 
 // ─── Route diff ─────────────────────────────────────────────
@@ -298,10 +422,7 @@ pub async fn plan(
                 if p.fields.len() == 1 { "" } else { "s" }
             );
             p.host_ids = vec![id.clone()];
-            snaps.push(Snapshot {
-                id: id.clone(),
-                host: Some(before.clone()),
-            });
+            snaps.push(Snapshot::host(id.clone(), Some(before.clone())));
             let mut rows = current.clone();
             if before.enabled {
                 rows.retain(|r| r.id != *id);
@@ -325,10 +446,7 @@ pub async fn plan(
                     before: json!(if h.enabled { "enabled" } else { "disabled" }),
                     after: json!("deleted"),
                 });
-                snaps.push(Snapshot {
-                    id: h.id.clone(),
-                    host: Some((*h).clone()),
-                });
+                snaps.push(Snapshot::host(h.id.clone(), Some((*h).clone())));
             }
             p.title = if targets.len() == 1 {
                 format!("Delete {}", targets[0].domain)
@@ -370,10 +488,7 @@ pub async fn plan(
                     before: json!(h.enabled),
                     after: json!(enabled),
                 });
-                snaps.push(Snapshot {
-                    id: h.id.clone(),
-                    host: Some((*h).clone()),
-                });
+                snaps.push(Snapshot::host(h.id.clone(), Some((*h).clone())));
             }
             let verb = if *enabled { "Enable" } else { "Disable" };
             p.title = match flips.len() {
@@ -383,6 +498,79 @@ pub async fn plan(
             p.summary = list_names(&flips);
             p.host_ids = flips.iter().map(|h| h.id.clone()).collect();
             rows
+        }
+        IngressOp::AccessListCreate { access_list } => {
+            validate_access_list_request(access_list, None)?;
+            p.fields = acl_create_fields(access_list);
+            p.title = format!("Add access list {}", access_list.name.trim());
+            p.summary = format!(
+                "{} allowed, {} denied",
+                access_list.allow_cidrs.len(),
+                access_list.deny_cidrs.len()
+            );
+            current.clone()
+        }
+        IngressOp::AccessListUpdate { id, access_list } => {
+            let before = fetch_access_list_record(state, id).await?;
+            validate_access_list_request(access_list, Some(&before))?;
+            p.fields = acl_field_diff(&before, access_list);
+            p.title = format!("Change access list {}", before.name);
+            p.summary = format!(
+                "{} field{}",
+                p.fields.len(),
+                if p.fields.len() == 1 { "" } else { "s" }
+            );
+            p.host_ids = hosts
+                .iter()
+                .filter(|h| h.access_list_id.as_deref() == Some(id.as_str()))
+                .map(|h| h.id.clone())
+                .collect();
+            snaps.push(Snapshot::acl(id.clone(), Some(before.clone())));
+            let mut planned_acls = acls.clone();
+            planned_acls.insert(
+                id.clone(),
+                AccessListRecord::planned(id, access_list, Some(&before)).to_generator_row(),
+            );
+            hosts
+                .iter()
+                .filter(|h| h.enabled)
+                .map(|h| to_generator_row(h, &planned_acls))
+                .collect()
+        }
+        IngressOp::AccessListDelete { ids } => {
+            let ids = dedup(ids);
+            if ids.is_empty() {
+                return Err(AppError::Validation("no access lists selected".into()));
+            }
+            let mut names = Vec::new();
+            for id in &ids {
+                let before = fetch_access_list_record(state, id).await?;
+                // Same in-use guard as the direct DELETE handler.
+                let used = hosts
+                    .iter()
+                    .filter(|h| h.access_list_id.as_deref() == Some(id.as_str()))
+                    .count();
+                if used > 0 {
+                    return Err(AppError::Conflict(format!(
+                        "access list is used by {used} proxy host(s)"
+                    )));
+                }
+                names.push(before.name.clone());
+                p.fields.push(FieldChange {
+                    host: before.name.clone(),
+                    field: "access_list".into(),
+                    before: json!(before.name),
+                    after: json!("deleted"),
+                });
+                snaps.push(Snapshot::acl(id.clone(), Some(before)));
+            }
+            p.title = if names.len() == 1 {
+                format!("Delete access list {}", names[0])
+            } else {
+                format!("Delete {} access lists", names.len())
+            };
+            p.summary = names.join(", ");
+            current.clone()
         }
     };
 
@@ -407,6 +595,16 @@ pub async fn plan(
 async fn write_back(state: &AppState, snaps: &[Snapshot], by: &str) -> Result<(), String> {
     let mut errors = Vec::new();
     for s in snaps {
+        if s.is_acl {
+            match restore_access_list(state, &s.id, s.acl.as_ref())
+                .await
+                .map_err(|e| e.to_string())
+            {
+                Ok(()) => {}
+                Err(e) => errors.push(format!("{}: {e}", s.id)),
+            }
+            continue;
+        }
         let current = fetch_host_by_id(state, &s.id).await.ok();
         let r = match &s.host {
             Some(h) => super::caddy_history::write_snapshot(state, h)
@@ -466,10 +664,7 @@ async fn mutate(state: &AppState, op: &IngressOp) -> Result<Vec<Snapshot>, AppEr
     match op {
         IngressOp::Create { host } => {
             let h = create_host(state, host, false, ACTOR).await?;
-            Ok(vec![Snapshot {
-                id: h.id,
-                host: None,
-            }])
+            Ok(vec![Snapshot::host(h.id, None)])
         }
         IngressOp::Update { id, host } => {
             update_host(state, id, host, false, ACTOR).await?;
@@ -484,6 +679,20 @@ async fn mutate(state: &AppState, op: &IngressOp) -> Result<Vec<Snapshot>, AppEr
         IngressOp::Toggle { ids, enabled } => {
             for id in dedup(ids) {
                 toggle_host(state, &id, *enabled, false, ACTOR).await?;
+            }
+            Ok(vec![])
+        }
+        IngressOp::AccessListCreate { access_list } => {
+            let id = create_access_list_inner(state, access_list).await?;
+            Ok(vec![Snapshot::acl(id, None)])
+        }
+        IngressOp::AccessListUpdate { id, access_list } => {
+            update_access_list_inner(state, id, access_list).await?;
+            Ok(vec![])
+        }
+        IngressOp::AccessListDelete { ids } => {
+            for id in dedup(ids) {
+                delete_access_list_inner(state, &id).await?;
             }
             Ok(vec![])
         }
@@ -572,7 +781,7 @@ pub async fn apply(state: &AppState, req: &IngressChangeRequest) -> Result<Chang
     }
     let mut host_ids = plan.host_ids.clone();
     for s in &snaps {
-        if !host_ids.contains(&s.id) {
+        if !s.is_acl && !host_ids.contains(&s.id) {
             host_ids.push(s.id.clone());
         }
     }
@@ -1126,6 +1335,167 @@ mod tests {
         let restored = fetch_host_by_id(&state, &h.id).await.unwrap();
         assert!(restored.needs_review);
         assert_eq!(restored.review_reasons, vec!["custom".to_string()]);
+    }
+
+    fn acl_body(name: &str, allow: &[&str]) -> AccessListRequest {
+        serde_json::from_value(json!({
+            "name": name, "allow_cidrs": allow, "deny_cidrs": [], "users": [], "satisfy_any": false
+        }))
+        .unwrap()
+    }
+
+    async fn seed_acl(state: &AppState) -> AccessListRecord {
+        let id = create_access_list_inner(state, &acl_body("office", &["10.0.0.0/8"]))
+            .await
+            .unwrap();
+        fetch_access_list_record(state, &id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn acl_create_applies_and_rollback_removes() {
+        let state = test_state().await;
+        let op = IngressOp::AccessListCreate {
+            access_list: acl_body("vpn", &["192.168.0.0/16"]),
+        };
+        let (p, snaps) = plan(&state, &op).await.unwrap();
+        assert_eq!(p.title, "Add access list vpn");
+        assert!(p.fields.iter().any(|f| f.field == "allow_cidrs"));
+        assert!(snaps.is_empty());
+        assert!(load_access_lists(&state).await.unwrap().is_empty());
+
+        let c = apply(&state, &req(op, 120)).await.unwrap();
+        assert_eq!(c.op, "access_list_create");
+        assert_eq!(c.status, STATUS_PENDING);
+        let acls = load_access_lists(&state).await.unwrap();
+        assert_eq!(acls.len(), 1);
+        let id = acls.keys().next().unwrap().clone();
+        // Snapshot stores the ACL creation (acl: None, is_acl).
+        let before = changes::load_before(&state, &c.id).await.unwrap();
+        let stored: Vec<Snapshot> = serde_json::from_value(before).unwrap();
+        assert!(stored
+            .iter()
+            .any(|s| s.is_acl && s.id == id && s.acl.is_none()));
+
+        rollback_change(&state, &c.id, "operator").await.unwrap();
+        assert!(load_access_lists(&state).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn acl_update_plans_fields_and_rollback_restores() {
+        let state = test_state().await;
+        let before = seed_acl(&state).await;
+        let op = IngressOp::AccessListUpdate {
+            id: before.id.clone(),
+            access_list: acl_body("office-renamed", &["10.0.0.0/8", "172.16.0.0/12"]),
+        };
+        let (p, snaps) = plan(&state, &op).await.unwrap();
+        assert_eq!(p.title, "Change access list office");
+        assert!(p
+            .fields
+            .iter()
+            .any(|f| f.field == "name" && f.after == json!("office-renamed")));
+        assert!(p.fields.iter().any(|f| f.field == "allow_cidrs"));
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].acl.as_ref().unwrap().name, "office");
+        // Plan wrote nothing.
+        assert_eq!(
+            fetch_access_list_record(&state, &before.id)
+                .await
+                .unwrap()
+                .name,
+            "office"
+        );
+
+        let c = apply(&state, &req(op, 120)).await.unwrap();
+        assert_eq!(
+            fetch_access_list_record(&state, &before.id)
+                .await
+                .unwrap()
+                .name,
+            "office-renamed"
+        );
+        rollback_change(&state, &c.id, "operator").await.unwrap();
+        assert_eq!(
+            fetch_access_list_record(&state, &before.id).await.unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn acl_delete_rollback_restores_and_in_use_is_refused() {
+        let state = test_state().await;
+        let acl = seed_acl(&state).await;
+        let host = seed(&state, "guarded.example.com").await;
+        // In use: plan refuses with Conflict.
+        sqlx::query("UPDATE caddy_proxy_hosts SET access_list_id = ? WHERE id = ?")
+            .bind(&acl.id)
+            .bind(&host.id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let r = plan(
+            &state,
+            &IngressOp::AccessListDelete {
+                ids: vec![acl.id.clone()],
+            },
+        )
+        .await;
+        assert!(matches!(r, Err(AppError::Conflict(_))));
+
+        sqlx::query("UPDATE caddy_proxy_hosts SET access_list_id = NULL WHERE id = ?")
+            .bind(&host.id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let c = apply(
+            &state,
+            &req(
+                IngressOp::AccessListDelete {
+                    ids: vec![acl.id.clone()],
+                },
+                120,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(fetch_access_list_record(&state, &acl.id).await.is_err());
+        rollback_change(&state, &c.id, "operator").await.unwrap();
+        assert_eq!(
+            fetch_access_list_record(&state, &acl.id).await.unwrap(),
+            acl
+        );
+    }
+
+    #[tokio::test]
+    async fn acl_invalid_create_is_validation_error() {
+        let state = test_state().await;
+        let r = plan(
+            &state,
+            &IngressOp::AccessListCreate {
+                access_list: acl_body("bad", &["not-a-cidr"]),
+            },
+        )
+        .await;
+        assert!(matches!(r, Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn request_parses_acl_ops() {
+        let r: IngressChangeRequest = serde_json::from_value(json!({
+            "op": "access_list_create", "access_list": {"name": "x", "allow_cidrs": ["10.0.0.0/8"]}
+        }))
+        .unwrap();
+        assert_eq!(r.op.name(), "access_list_create");
+        let r: IngressChangeRequest = serde_json::from_value(json!({
+            "op": "access_list_update", "id": "a1", "access_list": {"name": "x", "allow_cidrs": ["10.0.0.0/8"]}
+        }))
+        .unwrap();
+        assert!(matches!(r.op, IngressOp::AccessListUpdate { ref id, .. } if id == "a1"));
+        let r: IngressChangeRequest = serde_json::from_value(json!({
+            "op": "access_list_delete", "ids": ["a1", "a2"], "dry_run": true
+        }))
+        .unwrap();
+        assert!(matches!(r.op, IngressOp::AccessListDelete { ref ids } if ids.len() == 2));
     }
 
     #[test]

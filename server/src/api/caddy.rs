@@ -884,7 +884,7 @@ pub async fn toggle(
 
 // ─── Access lists ───────────────────────────────────────────
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 struct AccessListUser {
     username: String,
     #[serde(default)]
@@ -904,7 +904,7 @@ pub struct AccessList {
     pub host_count: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct AccessListUserInput {
     pub username: String,
     /// New password; empty keeps the stored hash for an existing user.
@@ -912,7 +912,7 @@ pub struct AccessListUserInput {
     pub password: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct AccessListRequest {
     pub name: String,
     #[serde(default)]
@@ -957,6 +957,202 @@ pub async fn list_access_lists(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AccessList>>, AppError> {
     list_access_lists_inner(&state).await.map(Json)
+}
+
+/// Full access-list row including password hashes, for change snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccessListRecord {
+    pub id: String,
+    pub name: String,
+    pub allow_cidrs: Vec<String>,
+    pub deny_cidrs: Vec<String>,
+    pub users: Vec<AccessListUser>,
+    pub satisfy_any: bool,
+}
+
+impl AccessListRecord {
+    pub fn usernames(&self) -> Vec<String> {
+        self.users.iter().map(|u| u.username.clone()).collect()
+    }
+    pub fn to_generator_row(&self) -> AccessListRow {
+        AccessListRow {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            allow_cidrs: self.allow_cidrs.clone(),
+            deny_cidrs: self.deny_cidrs.clone(),
+            users: self
+                .users
+                .iter()
+                .map(|u| (u.username.clone(), u.password_hash.clone()))
+                .collect(),
+            satisfy_any: self.satisfy_any,
+        }
+    }
+    /// Planned generator row from a request; new passwords get a placeholder hash.
+    pub fn planned(id: &str, body: &AccessListRequest, before: Option<&Self>) -> Self {
+        let users = body
+            .users
+            .iter()
+            .map(|u| {
+                let hash = before
+                    .and_then(|b| b.users.iter().find(|o| o.username == u.username.trim()))
+                    .filter(|_| u.password.is_empty())
+                    .map(|o| o.password_hash.clone())
+                    .unwrap_or_else(|| "$planned$".into());
+                AccessListUser {
+                    username: u.username.trim().to_string(),
+                    password_hash: hash,
+                }
+            })
+            .collect();
+        Self {
+            id: id.to_string(),
+            name: body.name.trim().to_string(),
+            allow_cidrs: body
+                .allow_cidrs
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            deny_cidrs: body
+                .deny_cidrs
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            users,
+            satisfy_any: body.satisfy_any,
+        }
+    }
+}
+
+pub(crate) async fn fetch_access_list_record(
+    state: &AppState,
+    id: &str,
+) -> Result<AccessListRecord, AppError> {
+    let r = sqlx::query(
+        "SELECT id, name, allow_cidrs, deny_cidrs, users, satisfy_any FROM caddy_access_lists WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?
+    .ok_or(AppError::NotFound)?;
+    Ok(AccessListRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        allow_cidrs: json_col(r.get("allow_cidrs")),
+        deny_cidrs: json_col(r.get("deny_cidrs")),
+        users: json_col(r.get("users")),
+        satisfy_any: r.get::<i64, _>("satisfy_any") != 0,
+    })
+}
+
+pub(crate) fn validate_access_list_request(
+    body: &AccessListRequest,
+    existing: Option<&AccessListRecord>,
+) -> Result<(), AppError> {
+    if body.name.trim().is_empty() {
+        return Err(AppError::Validation("name is required".into()));
+    }
+    let allow = clean_cidrs(&body.allow_cidrs, "allow_cidrs")?;
+    let deny = clean_cidrs(&body.deny_cidrs, "deny_cidrs")?;
+    for u in &body.users {
+        let name = u.username.trim();
+        if name.is_empty() || name.contains(':') {
+            return Err(AppError::Validation(
+                "usernames must be non-empty without ':'".into(),
+            ));
+        }
+        if u.password.is_empty()
+            && !existing.is_some_and(|e| e.users.iter().any(|o| o.username == name))
+        {
+            return Err(AppError::Validation(format!(
+                "user {name} needs a password"
+            )));
+        }
+    }
+    if allow.is_empty() && deny.is_empty() && body.users.is_empty() {
+        return Err(AppError::Validation(
+            "an access list needs at least one range or user".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_access_list_inner(
+    state: &AppState,
+    body: &AccessListRequest,
+) -> Result<String, AppError> {
+    validate_access_list_request(body, None)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    save_access_list(state, &id, body, vec![], true).await?;
+    Ok(id)
+}
+
+pub(crate) async fn update_access_list_inner(
+    state: &AppState,
+    id: &str,
+    body: &AccessListRequest,
+) -> Result<(), AppError> {
+    let before = fetch_access_list_record(state, id).await?;
+    validate_access_list_request(body, Some(&before))?;
+    save_access_list(state, id, body, before.users, false).await
+}
+
+pub(crate) async fn delete_access_list_inner(state: &AppState, id: &str) -> Result<(), AppError> {
+    fetch_access_list_record(state, id).await?;
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM caddy_proxy_hosts WHERE access_list_id = ?")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+    if n > 0 {
+        return Err(AppError::Conflict(format!(
+            "access list is used by {n} proxy host(s)"
+        )));
+    }
+    sqlx::query("DELETE FROM caddy_access_lists WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(())
+}
+
+/// Restore a snapshot: `None` deletes the row, `Some` upserts it verbatim (no re-hash).
+pub(crate) async fn restore_access_list(
+    state: &AppState,
+    id: &str,
+    record: Option<&AccessListRecord>,
+) -> Result<(), AppError> {
+    match record {
+        None => {
+            sqlx::query("DELETE FROM caddy_access_lists WHERE id = ?")
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            Ok(())
+        }
+        Some(r) => {
+            sqlx::query(
+                "INSERT INTO caddy_access_lists (name, allow_cidrs, deny_cidrs, users, satisfy_any, id) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, allow_cidrs=excluded.allow_cidrs, deny_cidrs=excluded.deny_cidrs, users=excluded.users, satisfy_any=excluded.satisfy_any, updated_at=datetime('now')",
+            )
+            .bind(&r.name)
+            .bind(to_json(&r.allow_cidrs))
+            .bind(to_json(&r.deny_cidrs))
+            .bind(to_json(&r.users))
+            .bind(r.satisfy_any as i64)
+            .bind(&r.id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+            Ok(())
+        }
+    }
 }
 
 fn clean_cidrs(items: &[String], field: &str) -> Result<Vec<String>, AppError> {
