@@ -457,8 +457,8 @@ def nft_ruleset(lab):
     return gw(lab, "nft list ruleset")
 
 
-def change(lab, tag, mutate, *, timeout=120, confirm=True):
-    """GET desired-state → dry-run → POST /changes through the Controller, as the UI does."""
+def plan(lab, mutate):
+    """GET desired-state → mutate → dry-run through the Controller, as the UI's Check does."""
     cur = lab.controller_api("GET", "/api/v1/gateway/desired-state")
     require(cur["status"] == 200, f"GET desired-state failed ({cur['status']})")
     etag = cur["headers"]["etag"]
@@ -469,10 +469,20 @@ def change(lab, tag, mutate, *, timeout=120, confirm=True):
     require(dry["status"] == 200, f"dry-run failed ({dry['status']}): {dry['body'][:300]}")
     dry_body = json.loads(dry["body"])
     require(dry_body.get("valid") is True, f"dry-run invalid: {dry_body.get('errors')}")
-    submit = lab.controller_api("POST", "/api/v1/gateway/changes", {
+    return etag, gen_before, candidate, dry_body
+
+
+def submit_change(lab, etag, candidate, dry_body, timeout, key):
+    return lab.controller_api("POST", "/api/v1/gateway/changes", {
         "operation": "apply_desired_state", "state": candidate,
         "plan_digest": dry_body["plan_digest"], "confirm_timeout_seconds": timeout,
-    }, headers={"If-Match": etag, "Idempotency-Key": f"live-{tag}-{uuid.uuid4().hex[:12]}"})
+    }, headers={"If-Match": etag, "Idempotency-Key": key})
+
+
+def change(lab, tag, mutate, *, timeout=120, confirm=True):
+    """GET desired-state → dry-run → POST /changes through the Controller, as the UI does."""
+    etag, gen_before, candidate, dry_body = plan(lab, mutate)
+    submit = submit_change(lab, etag, candidate, dry_body, timeout, f"live-{tag}-{uuid.uuid4().hex[:12]}")
     require(submit["status"] == 202, f"POST changes failed ({submit['status']}): {submit['body'][:300]}")
     body = json.loads(submit["body"])
     change_id, gen = body["id"], int(body["generation"])
@@ -572,6 +582,159 @@ def exercise(lab):
     print(json.dumps({"schema_version": 1, "profile": "live-root", "exercise": evidence}, indent=2), flush=True)
 
 
+# ------------------------------------------------------------------ kill-helper
+
+# Children of the root helper (`panoptikon-gw _priv`, one systemd instance per
+# request) that mark a phase of a submitted apply. The helper is killed with
+# SIGKILL as soon as one of them is seen; systemd then kills the rest of the
+# instance's cgroup (the child included).
+KILL_PHASES = {
+    # The pending generation is recorded; the rollback guards (deadline timer,
+    # watcher) are being started; nothing is switched yet.
+    "arm": r"^systemd-run --unit=panoptikon-gw-apply-",
+    # The candidate generation is switched in and the daemons reload.
+    "activate": r"(unbound-control|dhcp-names (rebuild|settle)|systemctl (reload|restart|try-restart|reload-or-restart) )",
+}
+KILLER = f"{GUEST_DIR}/helper-kill.py"
+KILLER_OUT = "/run/panoptikon-lab-helper-kill.json"
+KILLER_SOURCE = r'''import json, os, re, signal, sys, time
+pattern, out, helper = re.compile(sys.argv[1]), sys.argv[2], sys.argv[3]
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().rstrip(b"\0").replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+def children(pid):
+    found = []
+    try:
+        for task in os.listdir(f"/proc/{pid}/task"):
+            with open(f"/proc/{pid}/task/{task}/children") as f:
+                found += f.read().split()
+    except OSError:
+        pass
+    return found
+end, result = time.monotonic() + 90, {"killed": False}
+while time.monotonic() < end and not result["killed"]:
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if cmdline(pid) != helper:
+            continue
+        for child in children(pid):
+            args = cmdline(child)
+            if pattern.search(args):
+                try:
+                    cgroup = open(f"/proc/{pid}/cgroup").read().strip().rsplit("/", 1)[-1]
+                except OSError:
+                    cgroup = ""
+                os.kill(int(pid), signal.SIGKILL)
+                result = {"killed": True, "helper_pid": int(pid), "unit": cgroup,
+                          "child": args[:200], "at": time.time()}
+                break
+        if result["killed"]:
+            break
+    time.sleep(0.002)
+with open(out + ".tmp", "w") as f:
+    json.dump(result, f)
+os.replace(out + ".tmp", out)
+'''
+
+
+def engine_state(lab):
+    return json.loads(gw(lab, "cat /var/lib/panoptikon-gw/state.json"))
+
+
+def kill_helper_phase(lab, phase, window=30):
+    """Submit a change through the Controller and SIGKILL the root helper in PHASE.
+
+    Nobody confirms: the client never got an answer. The gateway must return
+    to the previous confirmed generation by itself, leave no failed unit, keep
+    serving the API, and accept the next change.
+    """
+    tag = uuid.uuid4().hex[:6]
+    name, ip = f"kh-{phase}-{tag}", "192.0.2.62"
+    before = engine_state(lab)
+    require("pending" not in before, f"Gateway is not idle before the {phase} kill: {before}")
+
+    def add_host(s):
+        s["dns"]["host_overrides"].append({"host": name, "domain": "lab.test", "ips": [ip],
+                                           "description": f"helper kill during {phase}", "aliases": []})
+    etag, gen_before, candidate, dry_body = plan(lab, add_host)
+    gw(lab, f"rm -f {KILLER_OUT}; systemd-run --unit=panoptikon-lab-helper-kill --collect --quiet "
+            f"python3 {KILLER} {shlex.quote(KILL_PHASES[phase])} {KILLER_OUT} '{GW_BIN} _priv'")
+    key = f"live-kill-{phase}-{tag}"
+    started = time.monotonic()
+    first = submit_change(lab, etag, candidate, dry_body, window, key)
+    wait_until(lambda: gw(lab, f"test -s {KILLER_OUT} && echo y || true") == "y",
+               "helper killer did not finish", attempts=100, delay=1.0)
+    killed = json.loads(gw(lab, f"cat {KILLER_OUT}"))
+    require(killed.get("killed"), f"The helper was never seen in phase {phase}: {killed}")
+    result = {"phase": phase, "killed": killed, "gen_before": gen_before,
+              "submit": {"status": first["status"], "body": first["body"][:300]}}
+    # The Controller retries with the same idempotency key, as the UI does
+    # after a lost answer. It must report the outcome, not apply twice.
+    replay = submit_change(lab, etag, candidate, dry_body, window, key)
+    result["replay"] = {"status": replay["status"], "body": replay["body"][:300]}
+    try:
+        change_id = json.loads(replay["body"]).get("id")
+    except ValueError:
+        change_id = None
+    # Nothing unconfirmed may stay live. Decided without anyone's help: the
+    # guards roll back at the deadline (window), the backstop after its 60 s
+    # grace. If the kill came before the guards existed, the generation was
+    # never switched in and the next write rolls the stale record back first.
+    state = {}
+
+    def settled():
+        state.clear()
+        state.update(engine_state(lab))
+        if "pending" not in state:
+            return True
+        uptime = float(gw(lab, "cut -d' ' -f1 /proc/uptime"))
+        return uptime >= state.get("deadline", 0) + 60
+    wait_until(settled, f"Gateway still pending before deadline + grace after the {phase} kill",
+               attempts=window + 150, delay=1.0)
+    result["settled_after_s"] = round(time.monotonic() - started, 1)
+    result["state_after"] = dict(state)
+    result["unguarded_pending"] = "pending" in state
+    active = gw(lab, "readlink /etc/panoptikon-gw/active")
+    require(active.endswith(f"/gen/{gen_before}"), f"Gateway is not on generation {gen_before}: {active}")
+    if "pending" not in state:
+        require(state.get("confirmed") == gen_before, f"Gateway did not return to generation {gen_before}: {state}")
+    require(resolve(lab, f"{name}.lab.test") == "", "The killed change is still live in unbound")
+    failed = gw(lab, "systemctl list-units --failed --plain --no-legend 'panoptikon-gw*' | awk '{print $1}'")
+    require(not failed, f"Failed units left behind: {failed.split()}")
+    result["guards_log"] = gw(lab, "journalctl -q -o cat --since '-5min' -u 'panoptikon-gw-apply-*' "
+                                   "| grep -Ei 'roll|deadline|pending' | tail -n 8 || true").splitlines()
+    if change_id:
+        reply = lab.controller_api("GET", f"/api/v1/gateway/changes/{change_id}")
+        result["change_record"] = json.loads(reply["body"]).get("status") if reply["status"] == 200 else reply["status"]
+    status = lab.controller_api("GET", "/api/v1/gateway/status")
+    require(status["status"] == 200, f"Controller cannot read the Gateway after the kill ({status['status']})")
+    # The protocol is not wedged: the next change applies and confirms.
+    follow = f"kh-next-{phase}-{tag}"
+
+    def add_follow(s):
+        s["dns"]["host_overrides"].append({"host": follow, "domain": "lab.test", "ips": [ip],
+                                           "description": "after helper kill", "aliases": []})
+    result["next_change"] = change(lab, f"kill-next-{phase}", add_follow)
+    require(resolve(lab, f"{follow}.lab.test") == ip, "The change after the kill did not reach unbound")
+    after = engine_state(lab)
+    require("pending" not in after and after.get("confirmed") == result["next_change"]["generation"],
+            f"Gateway state after the next change: {after}")
+    require(resolve(lab, f"{name}.lab.test") == "", "The killed change came back")
+    return result
+
+
+def kill_helper(lab):
+    """SIGKILL the separate privileged helper during live-root applies."""
+    require(lab.live, "The live-root profile is not active; run `lab/lab live-root on`")
+    gw(lab, f"install -d -m 0755 {GUEST_DIR}")
+    lab.write("gateway", KILLER, KILLER_SOURCE.encode(), "0700")
+    evidence = {phase: kill_helper_phase(lab, phase) for phase in KILL_PHASES}
+    evidence["verify_after"] = verify(lab, quiet=True)
+    print(json.dumps({"schema_version": 1, "profile": "live-root", "kill_helper": evidence}, indent=2), flush=True)
+
+
 def run_cli(lab, action):
     if action == "on":
         on(lab)
@@ -579,6 +742,8 @@ def run_cli(lab, action):
         verify(lab)
     elif action == "exercise":
         exercise(lab)
+    elif action == "kill-helper":
+        kill_helper(lab)
     elif action == "off":
         require(lab.live, "The live-root profile is not active")
         lab.restore("lab_baseline")

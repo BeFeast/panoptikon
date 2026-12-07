@@ -8,7 +8,7 @@ if [[ -f $here/.env ]]; then
 fi
 
 usage() {
-    echo "Usage: lab/lab create|verify|teardown | snapshot|restore|reset NAME | scenario NAME|all | live-root on|verify|exercise|off"
+    echo "Usage: lab/lab create|verify|teardown | snapshot|restore|reset NAME | scenario NAME|all | live-root on|verify|exercise|kill-helper|off"
     echo "Set PROXMOX_HOST, LAB_ISP, LAB_GATEWAY, LAB_CLIENT, LAB_CLIENT2, LAB_SERVER, LAB_FAULT, LAB_CONTROLLER."
 }
 
@@ -22,7 +22,7 @@ case ${1:-} in
         [[ $# == 2 && $2 =~ ^[a-z][a-z0-9_]{0,31}$ ]] || { usage >&2; exit 2; }
         ;;
     live-root)
-        [[ $# == 2 && $2 =~ ^(on|verify|exercise|off)$ ]] || { usage >&2; exit 2; }
+        [[ $# == 2 && $2 =~ ^(on|verify|exercise|kill-helper|off)$ ]] || { usage >&2; exit 2; }
         ;;
     *) usage >&2; exit 2 ;;
 esac
