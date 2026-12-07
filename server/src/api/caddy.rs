@@ -885,7 +885,7 @@ pub async fn toggle(
 // ─── Access lists ───────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-struct AccessListUser {
+pub struct AccessListUser {
     username: String,
     #[serde(default)]
     password_hash: String,
