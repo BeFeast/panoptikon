@@ -153,7 +153,7 @@ export function AccessListsPanel() {
                       aria-label={`Delete ${a.name}`}
                       onClick={() => remove(a)}
                       disabled={busy || a.host_count > 0}
-                      title={write.reason ?? undefined}
+                      title={write.reason ?? (a.host_count > 0 ? `In use by ${a.host_count} hosts` : undefined)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>

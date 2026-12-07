@@ -333,7 +333,7 @@ export function HostDetail({ id }: { id: string }) {
             <AccessLogPanel hostId={id} lineLimit={200} detailed />
           </TabsContent>
           <TabsContent value="history" className="mt-4">
-            <HostHistoryTab history={history} busy={busy || !write.allowed} onUndo={onUndo} />
+            <HostHistoryTab history={history} busy={busy || !write.allowed} disabledReason={denied} onUndo={onUndo} />
           </TabsContent>
         </Tabs>
       </div>
