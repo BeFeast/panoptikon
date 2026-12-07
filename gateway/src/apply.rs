@@ -955,6 +955,17 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     a
 }
 
+/// The PPPoE unit (Type=notify) is ready only once the session is up: with no
+/// carrier on the WAN (a gateway deployed links-down before its cutover, a
+/// dead modem) a blocking restart runs into the action timeout and fails the
+/// whole apply. The restart is queued instead; whether the WAN came back is
+/// what the operator confirms (or the deadline rolls back).
+const PPP_UNIT: &str = "ppp@wan.service";
+
+fn ppp_restart(verb: &str) -> Vec<String> {
+    cmd(&["systemctl", verb, PPP_UNIT, "--no-block"])
+}
+
 /// The API may be waiting for this apply to return its transaction ID.
 /// Restart it after the other service actions, outside the request process.
 fn api_restart(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
@@ -1015,6 +1026,7 @@ pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<S
         match (u, kind) {
             ("unbound.service", Change::Reload) => a.push(cmd(&["sh", "-c", UNBOUND_RELOAD_CHAIN])),
             (_, Change::Reload) => a.push(cmd(&["systemctl", "reload-or-restart", u])),
+            (PPP_UNIT, Change::Restart) => a.push(ppp_restart("restart")),
             (_, Change::Restart) => a.push(cmd(&["systemctl", "restart", u])),
         }
     }
@@ -1039,8 +1051,10 @@ pub fn restore_actions(
                 a.push(cmd(&["sh", "-c", UNBOUND_RELOAD_CHAIN]))
             }
             (Some(true), Change::Reload) => a.push(cmd(&["systemctl", "reload-or-restart", u])),
+            (Some(true), Change::Restart) if u == PPP_UNIT => a.push(ppp_restart("restart")),
             (Some(true), Change::Restart) => a.push(cmd(&["systemctl", "restart", u])),
             (Some(false), _) => a.push(cmd(&["systemctl", "stop", u])),
+            (None, _) if u == PPP_UNIT => a.push(ppp_restart("try-restart")),
             (None, _) => a.push(cmd(&["systemctl", "try-restart", u])),
         }
     }
@@ -2076,6 +2090,31 @@ mod tests {
         assert!(actions_for(&unrelated, true)
             .iter()
             .all(|v| !v.join(" ").contains("panoptikon-gw-api")));
+    }
+
+    /// #1017 lab (VM 111 image, links down): a blocking ppp@wan restart
+    /// timed out and failed the bootstrap. It is queued, on apply and on
+    /// rollback, and still ordered last.
+    #[test]
+    fn ppp_restart_never_blocks_the_apply() {
+        let paths: BTreeSet<String> = ["etc/ppp/peers/wan", "etc/nftables.conf"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let services: BTreeMap<String, bool> = [("ppp@wan.service".to_string(), true)].into();
+        for actions in [
+            actions_for(&paths, true),
+            restore_actions(&paths, &services, true),
+            restore_actions(&paths, &BTreeMap::new(), true),
+        ] {
+            let ppp: Vec<String> = actions
+                .iter()
+                .map(|v| v.join(" "))
+                .filter(|l| l.contains("ppp@wan"))
+                .collect();
+            assert_eq!(ppp.len(), 1, "{ppp:?}");
+            assert!(ppp[0].ends_with("ppp@wan.service --no-block"), "{ppp:?}");
+        }
     }
 
     #[test]
