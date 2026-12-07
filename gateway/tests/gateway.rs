@@ -3487,7 +3487,11 @@ fn store_modes_do_not_follow_the_umask() {
     std::fs::copy(root().join("tests/golden/desired-state.json"), &state).unwrap();
     let gw_bin = env!("CARGO_BIN_EXE_panoptikon-gw");
     for args in [
-        format!("apply-state --state {} --root {} --confirm-timeout 60", state.display(), gw_root.display()),
+        format!(
+            "apply-state --state {} --root {} --confirm-timeout 60",
+            state.display(),
+            gw_root.display()
+        ),
         format!("confirm --root {}", gw_root.display()),
     ] {
         let out = Command::new("sh")
@@ -3495,7 +3499,11 @@ fn store_modes_do_not_follow_the_umask() {
             .arg(format!("umask 077; exec {gw_bin} {args}"))
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     let store = gw_root.join(panoptikon_gw::store::STORE_REL);
     let mut seen = (0, 0);

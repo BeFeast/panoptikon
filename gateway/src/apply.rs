@@ -1684,10 +1684,8 @@ pub fn guard_unrecorded(root: &Path, n: u64) -> Result<OrphanOutcome> {
         if st.pending != Some(n) {
             return Ok(OrphanOutcome::Gone);
         }
-        let never_switched = !st.applied
-            && st.restore.is_none()
-            && st.prev.is_some()
-            && active_gen(root) == st.prev;
+        let never_switched =
+            !st.applied && st.restore.is_none() && st.prev.is_some() && active_gen(root) == st.prev;
         if never_switched {
             write_state(
                 root,
