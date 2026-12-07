@@ -19,6 +19,7 @@ import { CaddyPlanDialog } from "@/components/caddy/CaddyPlanDialog";
 import { NpmImportDialog } from "@/components/caddy/NpmImportDialog";
 import { HostBadges } from "@/components/caddy/HostCells";
 import { ApplyChangeDialog, useChange } from "@/components/changes";
+import { useWriteAccess } from "@/components/gateway-ops/GatewayUi";
 import { ModuleStateCard } from "@/components/ingress/ModuleStateCard";
 import { moduleRoute } from "@/modules/registry";
 import {
@@ -228,6 +229,9 @@ function ServedByCell({ o }: { o: CaddyOverviewHost | undefined }) {
 export default function IngressHostsPage() {
   const router = useRouter();
   const { pending, revision } = useChange();
+  const write = useWriteAccess("Ingress");
+  const canWrite = write.allowed;
+  const denied = write.reason ?? undefined;
   const [hosts, setHosts] = useState<CaddyProxyHost[] | null>(null);
   const [overview, setOverview] = useState<CaddyOverview | null>(null);
   const [state, setState] = useState<IngressState | null>(null);
@@ -273,14 +277,14 @@ export default function IngressHostsPage() {
       if (e.key === "/") {
         e.preventDefault();
         searchRef.current?.focus();
-      } else if (e.key === "n") {
+      } else if (e.key === "n" && canWrite) {
         e.preventDefault();
         router.push(`${moduleRoute("caddy-add-host")}/`);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [router]);
+  }, [router, canWrite]);
 
   const byId = useMemo(() => new Map((overview?.hosts ?? []).map((o) => [o.id, o])), [overview]);
   const aclName = useMemo(() => new Map(acls.map((a) => [a.id, a.name])), [acls]);
@@ -400,20 +404,27 @@ export default function IngressHostsPage() {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => setShowPlan(true)}>Plan &amp; sync to Caddy…</DropdownMenuItem>
-              <DropdownMenuItem onSelect={refreshHealth}>Re-check all upstreams</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setShowImport(true)}>Import from NPM…</DropdownMenuItem>
+              <DropdownMenuItem disabled={!canWrite} onSelect={() => setShowPlan(true)}>Plan &amp; sync to Caddy…</DropdownMenuItem>
+              <DropdownMenuItem disabled={!canWrite} onSelect={refreshHealth}>Re-check all upstreams</DropdownMenuItem>
+              <DropdownMenuItem disabled={!canWrite} onSelect={() => setShowImport(true)}>Import from NPM…</DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem onSelect={() => router.push("/caddy/access-lists/")}>Access lists</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => router.push("/settings/caddy/")}>Caddy settings</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button asChild>
-            <Link href={`${moduleRoute("caddy-add-host")}/`} title="New host (n)">
+          {canWrite ? (
+            <Button asChild>
+              <Link href={`${moduleRoute("caddy-add-host")}/`} title="New host (n)">
+                <Plus className="h-4 w-4" />
+                Add host
+              </Link>
+            </Button>
+          ) : (
+            <Button disabled title={denied}>
               <Plus className="h-4 w-4" />
               Add host
-            </Link>
-          </Button>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -440,7 +451,7 @@ export default function IngressHostsPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={planning || pending !== null}
+                    disabled={!canWrite || planning || pending !== null} title={denied}
                     onClick={() => bulk("disable", deadHosts.map((h) => h.id))}
                   >
                     Disable all {deadHosts.length}…
@@ -529,17 +540,17 @@ export default function IngressHostsPage() {
         {selected.size > 0 && (
           <div data-testid="bulk-bar" className="flex flex-wrap items-center gap-2 border-b border-mesh-border bg-mesh-surface-2/60 px-3 py-2">
             <span className="text-sm text-mesh-text">{selected.size} selected</span>
-            <Button size="sm" variant="outline" disabled={planning || pending !== null} onClick={() => bulk("enable", [...selected])}>
+            <Button size="sm" variant="outline" disabled={!canWrite || planning || pending !== null} title={denied} onClick={() => bulk("enable", [...selected])}>
               Enable
             </Button>
-            <Button size="sm" variant="outline" disabled={planning || pending !== null} onClick={() => bulk("disable", [...selected])}>
+            <Button size="sm" variant="outline" disabled={!canWrite || planning || pending !== null} title={denied} onClick={() => bulk("disable", [...selected])}>
               Disable
             </Button>
             <Button
               size="sm"
               variant="outline"
               className="text-status-offline"
-              disabled={planning || pending !== null}
+              disabled={!canWrite || planning || pending !== null} title={denied}
               onClick={() => bulk("delete", [...selected])}
             >
               Delete
@@ -696,7 +707,7 @@ export default function IngressHostsPage() {
       </section>
 
       <div className="flex justify-end">
-        <Button variant="ghost" size="sm" onClick={refreshHealth} disabled={refreshing}>
+        <Button variant="ghost" size="sm" onClick={refreshHealth} disabled={!canWrite || refreshing} title={denied}>
           <Activity className={cn("h-3.5 w-3.5", refreshing && "animate-pulse")} />
           Re-check all upstreams
         </Button>

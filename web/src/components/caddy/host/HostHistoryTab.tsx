@@ -13,10 +13,13 @@ import { formatRevisionTime } from "./HostOverviewTab";
 export function HostHistoryTab({
   history,
   busy,
+  disabledReason,
   onUndo,
 }: {
   history: CaddyHostRevision[] | null;
   busy: boolean;
+  /** Why Undo is disabled (e.g. read-only role), shown as the tooltip. */
+  disabledReason?: string;
   onUndo: (rev: CaddyHostRevision) => void;
 }) {
   return (
@@ -57,6 +60,7 @@ export function HostHistoryTab({
                     variant="outline"
                     className="h-7 px-2 text-[11px]"
                     disabled={busy}
+                    title={disabledReason}
                     onClick={(e) => {
                       e.preventDefault();
                       onUndo(r);

@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/EmptyState";
 import { ApplyChangeDialog, useChange } from "@/components/changes";
+import { useWriteAccess } from "@/components/gateway-ops/GatewayUi";
 import { fetchCaddyAccessLists } from "@/lib/api";
 import {
   planIngressChange,
@@ -59,7 +60,8 @@ export function AccessListsPanel() {
   const [planning, setPlanning] = useState(false);
   const [applyReq, setApplyReq] = useState<PendingApply | null>(null);
   const { pending, revision } = useChange();
-  const busy = planning || pending !== null;
+  const write = useWriteAccess("Ingress");
+  const busy = planning || pending !== null || !write.allowed;
   const firstRevision = useRef(revision);
 
   const load = useCallback(async () => {
@@ -109,10 +111,13 @@ export function AccessListsPanel() {
       <div className="space-y-3" data-testid="access-lists">
         <div className="flex items-center justify-between">
           <p className="text-xs text-mesh-text-mute">
+            {write.readOnly && (
+              <span data-testid="access-lists-readonly" className="block text-mesh-warn">{write.reason}</span>
+            )}
             Restrict a host to source ranges and/or basic-auth users. Matching uses the TCP peer
             address (forwarded headers are not trusted).
           </p>
-          <Button size="sm" onClick={() => setEditing("new")} disabled={busy}>
+          <Button size="sm" onClick={() => setEditing("new")} disabled={busy} title={write.reason ?? undefined}>
             <Plus className="mr-1.5 h-3.5 w-3.5" />
             New access list
           </Button>
@@ -139,7 +144,7 @@ export function AccessListsPanel() {
                     </div>
                   </div>
                   <div className="flex gap-1">
-                    <Button variant="ghost" size="sm" aria-label={`Edit ${a.name}`} onClick={() => setEditing(a)} disabled={busy}>
+                    <Button variant="ghost" size="sm" aria-label={`Edit ${a.name}`} onClick={() => setEditing(a)} disabled={busy} title={write.reason ?? undefined}>
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
                     <Button
@@ -148,6 +153,7 @@ export function AccessListsPanel() {
                       aria-label={`Delete ${a.name}`}
                       onClick={() => remove(a)}
                       disabled={busy || a.host_count > 0}
+                      title={write.reason ?? (a.host_count > 0 ? `In use by ${a.host_count} hosts` : undefined)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
