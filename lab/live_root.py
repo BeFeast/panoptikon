@@ -715,12 +715,18 @@ def kill_helper_phase(lab, phase, window=30):
         require(replay["status"] == 202 and replay_body.get("id") == first_body.get("id"),
                 f"Replay is not the same change: {first['status']} {first_body.get('id')} / "
                 f"{replay['status']} {replay_body.get('id')}")
-    else:
-        require(replay["status"] == first["status"] or replay["status"] == 502,
-                f"Replay after a lost answer: {first['status']} then {replay['status']}")
     change_id = replay_body.get("id") or first_body.get("id")
-
     unguarded = bool(pending) and not guards and not store_record and active.endswith(f"/gen/{gen_before}")
+    if first["status"] != 202:
+        if unguarded:
+            # Nothing recorded the transaction: the retry reports the failure.
+            require(replay["status"] == 502 and "apply_failed" in replay["body"],
+                    f"Replay of an unrecorded change: {replay['status']} {replay['body'][:200]}")
+        else:
+            # The transaction was recorded before the kill: the retry returns
+            # that same change instead of applying again, or the failure.
+            require((replay["status"] == 202 and change_id and pending) or replay["status"] == 502,
+                    f"Replay after a lost answer: {first['status']} then {replay['status']} {replay['body'][:200]}")
     result["unguarded_orphan"] = unguarded
     if phase == "arm" and not unguarded:
         # Clean up this attempt by itself (guards exist), then let the caller retry.
