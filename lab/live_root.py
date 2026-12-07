@@ -63,7 +63,7 @@ def nic_name(lab, role, mac):
 
 
 def disable_units(lab, role, units):
-    lab.guest(role, f"""for unit in {' '.join(units)}; do
+    lab.guest(role, f"""for unit in {shlex.join(units)}; do
         if [[ $(systemctl show -p LoadState --value "$unit") == loaded ]]; then
             systemctl disable --now "$unit" 2>/dev/null || systemctl stop "$unit"
         fi
@@ -317,7 +317,7 @@ def on(lab):
             shutil.rmtree(pki, ignore_errors=True)
         lab.renew_clients()
         results = verify(lab, quiet=True)
-    except (LabError, ValueError, OSError, subprocess.SubprocessError) as error:
+    except Exception as error:  # any failure leaves a partial profile
         raise LabError(f"{error}. The live-root profile is partly installed: "
                        "run `lab/lab live-root off` to return to the scratch baseline") from error
     print(json.dumps({"schema_version": 1, "profile": "live-root", "gateway": {
@@ -354,9 +354,9 @@ def gw(lab, script, **kwargs):
 
 
 def check_units(lab):
-    states = gw(lab, f"for u in {' '.join(LIVE_UNITS)}; do systemctl is-active \"$u\" || true; done").split()
+    states = gw(lab, f"for u in {shlex.join(LIVE_UNITS)}; do systemctl is-active \"$u\" || true; done").split()
     require(states == ["active"] * len(LIVE_UNITS), f"Live units not active: {dict(zip(LIVE_UNITS, states))}")
-    fixture = gw(lab, f"for u in {' '.join(FIXTURE_UNITS)}; do systemctl is-active \"$u\" || true; done").split()
+    fixture = gw(lab, f"for u in {shlex.join(FIXTURE_UNITS)}; do systemctl is-active \"$u\" || true; done").split()
     require("active" not in fixture, "A scratch fixture unit is still active")
     disabled = gw(lab, "python3 -c 'import json; print(\" \".join(json.load(open(\"/etc/panoptikon-gw/active/.units_to_enable.json\"))))' "
                        "| xargs -n1 | while read -r u; do [[ $(systemctl is-enabled \"$u\") == enabled ]] || echo \"$u\"; done")
@@ -553,9 +553,13 @@ def exercise(lab):
     pending = change(lab, "rollback", add_unconfirmed, timeout=window, confirm=False)
     pending["resolves_while_pending"] = resolve(lab, f"{rb_host}.lab.test")
     require(pending["resolves_while_pending"] == rb_ip, "Pending change did not reach unbound")
-    time.sleep(window + 5)
-    reply = lab.controller_api("GET", f"/api/v1/gateway/changes/{pending['change_id']}")
-    pending["status_after_deadline"] = json.loads(reply["body"]).get("status")
+    time.sleep(window)
+
+    def change_status():
+        reply = lab.controller_api("GET", f"/api/v1/gateway/changes/{pending['change_id']}")
+        pending["status_after_deadline"] = json.loads(reply["body"]).get("status")
+        return pending["status_after_deadline"] not in ("pending", "applying")
+    wait_until(change_status, "Unconfirmed change was not decided after its deadline", attempts=30)
     require(pending["status_after_deadline"] == "rolled_back", f"Change is {pending['status_after_deadline']}")
     wait_until(lambda: resolve(lab, f"{rb_host}.lab.test") == "", "Rolled-back name still resolves", attempts=10)
     pending["resolves_after_deadline"] = ""
