@@ -90,11 +90,28 @@ export type IngressHostInput = Record<string, unknown> & {
   forward_scheme?: string;
 };
 
+export interface IngressAccessListUser {
+  username: string;
+  password: string;
+}
+
+/** Body for access-list create/update (same shape as `/api/v1/caddy/access-lists`). */
+export type IngressAccessListInput = {
+  name: string;
+  allow_cidrs: string[];
+  deny_cidrs: string[];
+  users: IngressAccessListUser[];
+  satisfy_any: boolean;
+};
+
 export type IngressOp =
   | { op: "create"; host: IngressHostInput }
   | { op: "update"; id: string; host: IngressHostInput }
   | { op: "delete"; ids: string[] }
-  | { op: "toggle"; ids: string[]; enabled: boolean };
+  | { op: "toggle"; ids: string[]; enabled: boolean }
+  | { op: "access_list_create"; access_list: IngressAccessListInput }
+  | { op: "access_list_update"; id: string; access_list: IngressAccessListInput }
+  | { op: "access_list_delete"; ids: string[] };
 
 export type IngressChangeRequest = IngressOp & {
   dry_run?: boolean;
