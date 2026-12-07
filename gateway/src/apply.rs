@@ -1986,6 +1986,48 @@ mod tests {
         assert!(arms_guards(&live));
     }
 
+    /// Lab review of #945, B2: a change of the API's own unit never
+    /// restarts the API inside the request that caused it; a transient timer
+    /// does it after the answer went out, on apply and on rollback.
+    #[test]
+    fn api_unit_change_restarts_the_api_later_never_inline() {
+        let paths: BTreeSet<String> = [
+            "etc/systemd/system/panoptikon-gw-api.service",
+            "etc/unbound/unbound.conf.d/panoptikon.conf",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let services = BTreeMap::new();
+        for actions in [
+            actions_for(&paths, true),
+            restore_actions(&paths, &services, true),
+        ] {
+            let lines: Vec<String> = actions.iter().map(|v| v.join(" ")).collect();
+            let deferred: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("panoptikon-gw-api.service"))
+                .collect();
+            assert_eq!(deferred.len(), 1, "{lines:#?}");
+            assert!(
+                deferred[0].starts_with("systemd-run --on-active="),
+                "{lines:#?}"
+            );
+            assert_eq!(
+                lines.last(),
+                Some(deferred[0]),
+                "the deferred restart is the last action: {lines:#?}"
+            );
+        }
+        let unrelated: BTreeSet<String> = ["etc/unbound/unbound.conf.d/panoptikon.conf"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(actions_for(&unrelated, true)
+            .iter()
+            .all(|v| !v.join(" ").contains("panoptikon-gw-api")));
+    }
+
     #[test]
     fn actions_order_firewall_first_wan_last() {
         let paths: BTreeSet<String> = [
