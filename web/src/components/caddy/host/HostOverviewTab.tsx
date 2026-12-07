@@ -91,6 +91,7 @@ export function HostOverviewTab({
   route,
   history,
   acls,
+  pending = false,
   onEdit,
   onHistory,
 }: {
@@ -100,6 +101,7 @@ export function HostOverviewTab({
   route: CaddyRouteView | null | undefined;
   history: CaddyHostRevision[] | null;
   acls: CaddyAccessList[];
+  pending?: boolean;
   onEdit: () => void;
   onHistory: () => void;
 }) {
@@ -142,7 +144,8 @@ export function HostOverviewTab({
   const routes = 1 + host.path_routes.length;
   const desired = host.enabled ? `enabled, ${routes} ${routes === 1 ? "route" : "routes"}` : "disabled";
   let applied: string;
-  if (route === undefined) applied = "…";
+  if (pending) applied = "awaiting confirm — rolls back unless confirmed";
+  else if (route === undefined) applied = "…";
   else if (!route) applied = "unknown";
   else if (route.live_error) applied = `not read: ${route.live_error}`;
   else if (!route.live) applied = host.enabled ? "not in Caddy" : "no route (disabled)";

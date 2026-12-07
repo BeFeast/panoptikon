@@ -124,7 +124,7 @@ fn norm(field: &str, v: &Value) -> Value {
     }
 }
 
-const SKIP_FIELDS: &[&str] = &["needs_review"];
+const SKIP_CREATE_FIELDS: &[&str] = &["needs_review"];
 
 /// Fields `body` changes on `before`.
 pub fn field_diff(before: &CaddyProxyHost, body: &CaddyProxyHostRequest) -> Vec<FieldChange> {
@@ -132,7 +132,8 @@ pub fn field_diff(before: &CaddyProxyHost, body: &CaddyProxyHostRequest) -> Vec<
     let a = serde_json::to_value(body).unwrap_or(Value::Null);
     let mut out = Vec::new();
     for (k, av) in a.as_object().into_iter().flatten() {
-        if SKIP_FIELDS.contains(&k.as_str()) {
+        // `needs_review: None` means "leave unchanged" (see `caddy::update_host`).
+        if k == "needs_review" && av.is_null() {
             continue;
         }
         let bv = b.get(k).cloned().unwrap_or(Value::Null);
@@ -162,7 +163,7 @@ pub fn create_fields(body: &CaddyProxyHostRequest) -> Vec<FieldChange> {
     let always = ["domain", "forward_scheme", "forward_host", "forward_port"];
     let mut out = Vec::new();
     for (k, av) in a.as_object().into_iter().flatten() {
-        if SKIP_FIELDS.contains(&k.as_str()) {
+        if SKIP_CREATE_FIELDS.contains(&k.as_str()) {
             continue;
         }
         let dv = d.get(k).cloned().unwrap_or(Value::Null);
@@ -1091,6 +1092,40 @@ mod tests {
         .await;
         assert!(matches!(r, Err(AppError::Validation(_))));
         assert!(changes::pending_change(&state).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn needs_review_only_update_plans_and_rolls_back() {
+        let state = test_state().await;
+        let h = seed(&state, "review.example.com").await;
+        sqlx::query(
+            "UPDATE caddy_proxy_hosts SET needs_review = 1, review_reasons = '[\"custom\"]' WHERE id = ?",
+        )
+        .bind(&h.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let mut update = body("review.example.com", 8080);
+        update.needs_review = Some(false);
+        let op = IngressOp::Update {
+            id: h.id.clone(),
+            host: update,
+        };
+        let (p, _) = plan(&state, &op).await.unwrap();
+        assert_eq!(p.fields.len(), 1);
+        assert_eq!(p.fields[0].field, "needs_review");
+        assert_eq!(p.fields[0].before, json!(true));
+        assert_eq!(p.fields[0].after, json!(false));
+
+        let c = apply(&state, &req(op, 120)).await.unwrap();
+        assert_eq!(c.status, STATUS_PENDING);
+        assert!(!fetch_host_by_id(&state, &h.id).await.unwrap().needs_review);
+
+        rollback_change(&state, &c.id, "operator").await.unwrap();
+        let restored = fetch_host_by_id(&state, &h.id).await.unwrap();
+        assert!(restored.needs_review);
+        assert_eq!(restored.review_reasons, vec!["custom".to_string()]);
     }
 
     #[test]

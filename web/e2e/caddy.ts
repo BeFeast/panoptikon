@@ -1,8 +1,9 @@
 import { expect, type Page } from "@playwright/test";
+import { applyFromDialog, confirmFromBanner, waitForNoPendingChange } from "./changes";
 
 /**
- * Create a Caddy proxy host through the host page: fill, Create, confirm the
- * diff dialog ("Save & push"), wait for the page to switch to the saved host.
+ * Create a Caddy proxy host through the host page: fill, Create, apply in the
+ * shared change dialog, confirm in the banner, and wait for the host page.
  */
 export async function createCaddyHost(
   page: Page,
@@ -17,8 +18,9 @@ export async function createCaddyHost(
   await page.locator("#forward-host").fill(host);
   await page.locator("#forward-port").fill(port);
   if (extra) await extra(page);
+  await waitForNoPendingChange(page);
   await page.getByRole("button", { name: "Create" }).click();
-  await expect(page.getByTestId("save-confirm")).toBeVisible({ timeout: 30000 });
-  await page.getByRole("button", { name: "Save & push" }).click();
+  await applyFromDialog(page);
+  await confirmFromBanner(page);
   await expect(page.getByTestId("host-title")).toHaveText(domain, { timeout: 30000 });
 }

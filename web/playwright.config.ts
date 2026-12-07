@@ -1,7 +1,7 @@
 import { defineConfig, devices } from "@playwright/test";
 
 // These specs all create transactions in the Controller's single pending slot.
-const controllerChanges = /(?:caddy-add-host|caddy-host-page|ingress-changes|ingress-gaps)\.spec\.ts$/;
+const controllerChanges = /(?:caddy|caddy-add-host|caddy-host-page|caddy-reverse-proxy|caddy-v2-fields|ingress-changes|ingress-gaps)\.spec\.ts$/;
 const chrome = devices["Desktop Chrome"];
 
 export default defineConfig({

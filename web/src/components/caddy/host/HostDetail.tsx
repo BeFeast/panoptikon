@@ -233,6 +233,7 @@ export function HostDetail({ id }: { id: string }) {
 
   const ops = overview?.hosts.find((h) => h.id === id);
   const verdict = hostVerdict(host, ops?.last_check);
+  const hostPending = pending?.module === "ingress" && pending.host_ids.includes(id);
 
   return (
     <PageTransition>
@@ -256,6 +257,15 @@ export function HostDetail({ id }: { id: string }) {
               {host.needs_review && (
                 <Badge variant="outline" className="border-mesh-warn/40 px-1.5 py-0 text-[10px] text-mesh-warn">
                   review
+                </Badge>
+              )}
+              {hostPending && (
+                <Badge
+                  variant="outline"
+                  data-testid="host-pending"
+                  className="border-status-warning/40 bg-status-warning/15 px-1.5 py-0 font-mono text-[10px] text-status-warning"
+                >
+                  awaiting confirm
                 </Badge>
               )}
             </div>
@@ -292,6 +302,7 @@ export function HostDetail({ id }: { id: string }) {
               route={route}
               history={history}
               acls={acls}
+              pending={hostPending}
               onEdit={() => setTab("edit")}
               onHistory={() => setTab("history")}
             />

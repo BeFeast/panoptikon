@@ -1,5 +1,6 @@
 import { test, expect, login } from "../../e2e/fixtures";
 import { createCaddyHost } from "../../e2e/caddy";
+import { applyFromDialog, changeBanner, confirmFromBanner, waitForNoPendingChange } from "../../e2e/changes";
 
 /**
  * Reverse Proxy UI: list filters + keyboard, create → save → reload on the
@@ -78,9 +79,15 @@ test.describe("Reverse Proxy UI", () => {
     await expect(page.getByTestId("test-route-diff")).toContainText("127.0.0.1:8080");
     await page.screenshot({ path: "tests/screenshots/caddy-rp-test-before-save.png", fullPage: true });
 
+    await waitForNoPendingChange(page);
     await page.getByRole("button", { name: "Create" }).click();
-    await expect(page.getByTestId("save-diff")).toContainText(domain, { timeout: 30000 });
-    await page.getByRole("button", { name: "Save & push" }).click();
+    const dialog = page.getByTestId("apply-change-dialog");
+    await expect(dialog).toBeVisible({ timeout: 30000 });
+    await expect(dialog.getByTestId("change-json-diff")).toContainText(domain);
+    await expect(dialog).toContainText("2 min");
+    await applyFromDialog(page);
+    await expect(changeBanner(page).getByTestId("change-countdown")).toBeVisible();
+    await confirmFromBanner(page);
     await expect(page.getByTestId("host-title")).toHaveText(domain, { timeout: 30000 });
     await page.reload();
     await expect(page.getByTestId("host-title")).toHaveText(domain, { timeout: 15000 });
