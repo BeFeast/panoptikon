@@ -3466,3 +3466,85 @@ fn hostname_hosts_and_socket_buffers() {
         assert!(sysctl.contains(&format!("\n{key} = 4194304\n")), "{key}");
     }
 }
+
+/// #1017 lab: a bootstrap under umask 077 left the store root-only and the
+/// API (group panoptikon-gw-api) could not read its own generations. The
+/// store sets its modes itself: directories 0750, files 0640, both in the
+/// API group, whatever the caller's umask.
+#[test]
+fn store_modes_do_not_follow_the_umask() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let gw_root = tmp.path().join("gw_root");
+    std::fs::create_dir_all(gw_root.join("etc")).unwrap();
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    std::fs::write(
+        gw_root.join("etc/group"),
+        format!("{}:x:{gid}:\n", render::API_USER),
+    )
+    .unwrap();
+    let state = gw_root.parent().unwrap().join("state.json");
+    std::fs::copy(root().join("tests/golden/desired-state.json"), &state).unwrap();
+    let gw_bin = env!("CARGO_BIN_EXE_panoptikon-gw");
+    for args in [
+        format!(
+            "apply-state --state {} --root {} --confirm-timeout 60",
+            state.display(),
+            gw_root.display()
+        ),
+        format!("confirm --root {}", gw_root.display()),
+    ] {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("umask 077; exec {gw_bin} {args}"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args.starts_with("apply-state") {
+            // What an older binary or a root shell under 077 left behind:
+            // the next store operation must repair it.
+            let gens = gw_root
+                .join(panoptikon_gw::store::STORE_REL)
+                .join("generations");
+            for e in std::fs::read_dir(&gens).unwrap().flatten() {
+                std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            std::fs::set_permissions(&gens, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let store = gw_root.join(panoptikon_gw::store::STORE_REL);
+    let mut seen = (0, 0);
+    let mut stack = vec![store.clone()];
+    while let Some(d) = stack.pop() {
+        let m = std::fs::metadata(&d).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o750, "{}", d.display());
+        assert_eq!(m.gid(), gid, "{}", d.display());
+        seen.0 += 1;
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            if m.is_dir() {
+                if !name.starts_with('.') {
+                    stack.push(p);
+                }
+            } else if m.is_file()
+                && name != "lock"
+                && !name.ends_with(".lock")
+                && !name.starts_with('.')
+            {
+                assert_eq!(m.permissions().mode() & 0o777, 0o640, "{}", p.display());
+                assert_eq!(m.gid(), gid, "{}", p.display());
+                seen.1 += 1;
+            }
+        }
+    }
+    assert!(store.join("generations").is_dir());
+    assert!(seen.0 >= 2 && seen.1 >= 2, "{seen:?}");
+    let parent = std::fs::metadata(store.parent().unwrap()).unwrap();
+    assert_eq!(parent.permissions().mode() & 0o055, 0o055);
+}

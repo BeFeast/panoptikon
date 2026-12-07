@@ -149,6 +149,7 @@ fn read(path: PathBuf) -> SResult<Option<Value>> {
 
 fn lock(store: &Store) -> SResult<File> {
     std::fs::create_dir_all(store.dir()).map_err(|e| StoreError::internal(e.into()))?;
+    store.share_dirs(&store.dir());
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

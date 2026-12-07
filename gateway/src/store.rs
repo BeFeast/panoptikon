@@ -593,6 +593,7 @@ impl Store {
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let dir = path.parent().ok_or_else(|| anyhow!("no parent"))?;
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        self.share_dirs(dir);
         let tmp = dir.join(format!(
             ".{}.tmp-{}",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -630,6 +631,53 @@ impl Store {
         Ok(())
     }
 
+    /// Store directories from `dir` up to the store root: mode 0750 and the
+    /// API user's group (when it exists), never left to the creator's umask
+    /// (a console bootstrap under umask 077 made them root-only, and the
+    /// API could not read its own state). The store's parent, which the
+    /// rendered tmpfiles entry owns as 0755, stays traversable.
+    #[cfg(unix)]
+    pub(crate) fn share_dirs(&self, dir: &Path) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let store = self.dir();
+        let gid = api_gid(&self.root);
+        let mut next = Some(dir);
+        while let Some(d) = next.filter(|d| d.starts_with(&store)) {
+            if let Ok(m) = std::fs::symlink_metadata(d) {
+                if m.is_dir() {
+                    if let Some(g) = gid.filter(|g| m.gid() != *g) {
+                        let _ = std::os::unix::fs::lchown(d, None, Some(g));
+                    }
+                    if m.permissions().mode() & 0o7777 != 0o750 {
+                        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750));
+                    }
+                }
+            }
+            next = if d == store { None } else { d.parent() };
+        }
+        // Only the store's own parent of the fixed layout
+        // (<root>/var/lib/panoptikon-gw, 0755 in the rendered tmpfiles
+        // entry); never any other ancestor.
+        let parent = self.root.join("var/lib/panoptikon-gw");
+        if store.parent() == Some(parent.as_path()) {
+            if let Some(m) = std::fs::symlink_metadata(&parent)
+                .ok()
+                .filter(|m| m.is_dir())
+            {
+                let mode = m.permissions().mode();
+                if mode & 0o055 != 0o055 {
+                    let _ = std::fs::set_permissions(
+                        &parent,
+                        std::fs::Permissions::from_mode((mode & 0o7777) | 0o755),
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn share_dirs(&self, _dir: &Path) {}
+
     /// The store's writer lock, for a raw CLI `apply`: a transaction is
     /// only started while no store operation (apply, decision,
     /// reconciliation) runs.
@@ -641,6 +689,7 @@ impl Store {
     /// if another writer or helper operation currently holds it.
     pub fn try_writer_lock(&self) -> Result<Option<std::fs::File>> {
         std::fs::create_dir_all(self.dir())?;
+        self.share_dirs(&self.dir());
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -658,6 +707,7 @@ impl Store {
     /// helper processes and the CLI).
     fn lock(&self) -> Result<std::fs::File> {
         std::fs::create_dir_all(self.dir())?;
+        self.share_dirs(&self.dir());
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1032,21 +1082,29 @@ impl Store {
         let Some(gid) = api_gid(&self.root) else {
             return;
         };
+        // The whole store tree: directories get 0750 (share_dirs), files
+        // 0640, both in the API group, whichever binary or umask made them.
         let mut paths = vec![self.root.join(AUDIT_REL)];
-        for d in [
-            self.dir(),
-            self.dir().join("generations"),
-            self.dir().join("exports"),
-        ] {
+        let mut stack = vec![self.dir()];
+        while let Some(d) = stack.pop() {
+            self.share_dirs(&d);
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                paths.push(e.path());
+                let name = e.file_name();
+                let hidden = name.to_string_lossy().starts_with('.');
+                match e.file_type() {
+                    // Render scratch (.render-*) stays root-only.
+                    Ok(t) if t.is_dir() && !hidden => stack.push(e.path()),
+                    Ok(t) if t.is_file() && !hidden => paths.push(e.path()),
+                    _ => {}
+                }
             }
         }
         for p in paths {
             let Ok(m) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if !m.is_file() || p.ends_with("lock") {
+            let lock_file = p.ends_with("lock") || p.extension().is_some_and(|x| x == "lock");
+            if !m.is_file() || lock_file {
                 continue;
             }
             let group_ok = m.gid() == gid || std::os::unix::fs::lchown(&p, None, Some(gid)).is_ok();
@@ -1067,6 +1125,40 @@ impl Store {
         self.sync_under_writer_lock()
     }
 
+    /// The engine's pending generation is past its deadline plus the
+    /// backstop grace (or from an earlier boot): no guard will decide it now.
+    fn engine_pending_expired(&self, st: &apply::State) -> bool {
+        !st.is_current_boot()
+            || apply::uptime()
+                >= st.deadline.unwrap_or_default()
+                    + if self.live() {
+                        apply::BACKSTOP_GRACE_SECS as f64
+                    } else {
+                        0.0
+                    }
+    }
+
+    /// An apply whose helper died after it recorded the engine's pending
+    /// generation but before the store recorded the transaction (while the
+    /// rollback guards were being armed) leaves a pending generation that no
+    /// guard and no store record will ever decide. Nothing was switched then,
+    /// but every later write would be refused as `transaction_pending`. Once
+    /// the deadline and the backstop grace have passed, the next write rolls
+    /// it back first, as the backstop would (and as `apply` does for a stale
+    /// pending generation). Reads and CLI decisions leave it alone.
+    fn reap_unrecorded_pending(&self) -> Result<()> {
+        let st = apply::read_state(&self.root)?;
+        if let Some(n) = st.pending {
+            if self.engine_pending_expired(&st) {
+                eprintln!(
+                    "panoptikon-gw: generation {n} is pending past its deadline without a store transaction; rolling it back"
+                );
+                apply::guard_unrecorded(&self.root, n)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the pending transaction if its outcome is decided. Needs the
     /// apply state (root). Callers hold the store lock (see `sync_locked`).
     /// Returns the pending transaction still open.
@@ -1081,15 +1173,7 @@ impl Store {
         let n = p.id.parse::<u64>().ok();
         let mut st = apply::read_state(&self.root)?;
         if let Some(n) = n.filter(|n| st.pending == Some(*n)) {
-            let expired = !st.is_current_boot()
-                || apply::uptime()
-                    >= st.deadline.unwrap_or_default()
-                        + if self.live() {
-                            apply::BACKSTOP_GRACE_SECS as f64
-                        } else {
-                            0.0
-                        };
-            if !expired {
+            if !self.engine_pending_expired(&st) {
                 return Ok(Some(p));
             }
             apply::guard(&self.root, n)?;
@@ -1328,6 +1412,7 @@ impl Store {
             );
         }
         let current = self.current()?;
+        self.reap_unrecorded_pending()?;
         let applied = apply::read_state(&self.root)?;
         if applied.pending.is_some() {
             return self.refuse(

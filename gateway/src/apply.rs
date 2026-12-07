@@ -955,6 +955,17 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     a
 }
 
+/// The PPPoE unit (Type=notify) is ready only once the session is up: with no
+/// carrier on the WAN (a gateway deployed links-down before its cutover, a
+/// dead modem) a blocking restart runs into the action timeout and fails the
+/// whole apply. The restart is queued instead; whether the WAN came back is
+/// what the operator confirms (or the deadline rolls back).
+const PPP_UNIT: &str = "ppp@wan.service";
+
+fn ppp_restart(verb: &str) -> Vec<String> {
+    cmd(&["systemctl", verb, PPP_UNIT, "--no-block"])
+}
+
 /// The API may be waiting for this apply to return its transaction ID.
 /// Restart it after the other service actions, outside the request process.
 fn api_restart(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
@@ -1015,6 +1026,7 @@ pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<S
         match (u, kind) {
             ("unbound.service", Change::Reload) => a.push(cmd(&["sh", "-c", UNBOUND_RELOAD_CHAIN])),
             (_, Change::Reload) => a.push(cmd(&["systemctl", "reload-or-restart", u])),
+            (PPP_UNIT, Change::Restart) => a.push(ppp_restart("restart")),
             (_, Change::Restart) => a.push(cmd(&["systemctl", "restart", u])),
         }
     }
@@ -1039,8 +1051,10 @@ pub fn restore_actions(
                 a.push(cmd(&["sh", "-c", UNBOUND_RELOAD_CHAIN]))
             }
             (Some(true), Change::Reload) => a.push(cmd(&["systemctl", "reload-or-restart", u])),
+            (Some(true), Change::Restart) if u == PPP_UNIT => a.push(ppp_restart("restart")),
             (Some(true), Change::Restart) => a.push(cmd(&["systemctl", "restart", u])),
             (Some(false), _) => a.push(cmd(&["systemctl", "stop", u])),
+            (None, _) if u == PPP_UNIT => a.push(ppp_restart("try-restart")),
             (None, _) => a.push(cmd(&["systemctl", "try-restart", u])),
         }
     }
@@ -1651,12 +1665,62 @@ pub fn watch(root: &Path, n: u64) -> Result<ApplyResult> {
 /// `n` if it is still pending; retry a failed service restore.
 pub fn guard(root: &Path, n: u64) -> Result<()> {
     let _lock = lock(root)?;
+    guard_locked(root, n)
+}
+
+/// [`guard`] for a caller that already holds the engine lock.
+fn guard_locked(root: &Path, n: u64) -> Result<()> {
     retry_restore(root)?;
     if read_state(root)?.pending == Some(n) {
         eprintln!("apply: generation {n} still pending without a watcher; rolling back");
         rollback_locked(root, false)?;
     }
     Ok(())
+}
+
+/// How [`guard_unrecorded`] decided a stale pending generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrphanOutcome {
+    /// Not pending any more (someone else decided it).
+    Gone,
+    /// Never switched in: the record and the candidate-only links are
+    /// dropped; no service is touched.
+    Discarded,
+    /// Switched in (or mid-activation/restore): full rollback, as the
+    /// backstop does, including the recorded service restores.
+    RolledBack,
+}
+
+/// Decide a pending generation that no guard and no store transaction will
+/// decide (its helper died while the guards were armed). A generation that
+/// was never switched in changed no live file and no service, so only its
+/// record and candidate-only links go; anything that may have reached the
+/// daemons gets the full rollback.
+pub fn guard_unrecorded(root: &Path, n: u64) -> Result<OrphanOutcome> {
+    // One engine-lock acquisition for the check and the decision: no other
+    // apply, confirm, rollback or guard can run between them. (The store
+    // caller also holds the store writer lock, which excludes new applies.)
+    let _lock = lock(root)?;
+    let st = read_state(root)?;
+    if st.pending != Some(n) {
+        return Ok(OrphanOutcome::Gone);
+    }
+    let never_switched =
+        !st.applied && st.restore.is_none() && st.prev.is_some() && active_gen(root) == st.prev;
+    if never_switched {
+        write_state(
+            root,
+            &State {
+                confirmed: st.prev,
+                ..State::default()
+            },
+        )?;
+        reconcile_links(root)?;
+        eprintln!("apply: generation {n} was never switched in; dropped its pending record");
+        return Ok(OrphanOutcome::Discarded);
+    }
+    guard_locked(root, n)?;
+    Ok(OrphanOutcome::RolledBack)
 }
 
 /// Manual rollback of the pending generation.
@@ -1984,6 +2048,73 @@ mod tests {
             foreground: true,
         };
         assert!(arms_guards(&live));
+    }
+
+    /// Lab review of #945, B2: a change of the API's own unit never
+    /// restarts the API inside the request that caused it; a transient timer
+    /// does it after the answer went out, on apply and on rollback.
+    #[test]
+    fn api_unit_change_restarts_the_api_later_never_inline() {
+        let paths: BTreeSet<String> = [
+            "etc/systemd/system/panoptikon-gw-api.service",
+            "etc/unbound/unbound.conf.d/panoptikon.conf",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let services = BTreeMap::new();
+        for actions in [
+            actions_for(&paths, true),
+            restore_actions(&paths, &services, true),
+        ] {
+            let lines: Vec<String> = actions.iter().map(|v| v.join(" ")).collect();
+            let deferred: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("panoptikon-gw-api.service"))
+                .collect();
+            assert_eq!(deferred.len(), 1, "{lines:#?}");
+            assert!(
+                deferred[0].starts_with("systemd-run --on-active="),
+                "{lines:#?}"
+            );
+            assert_eq!(
+                lines.last(),
+                Some(deferred[0]),
+                "the deferred restart is the last action: {lines:#?}"
+            );
+        }
+        let unrelated: BTreeSet<String> = ["etc/unbound/unbound.conf.d/panoptikon.conf"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(actions_for(&unrelated, true)
+            .iter()
+            .all(|v| !v.join(" ").contains("panoptikon-gw-api")));
+    }
+
+    /// #1017 lab (VM 111 image, links down): a blocking ppp@wan restart
+    /// timed out and failed the bootstrap. It is queued, on apply and on
+    /// rollback, and still ordered last.
+    #[test]
+    fn ppp_restart_never_blocks_the_apply() {
+        let paths: BTreeSet<String> = ["etc/ppp/peers/wan", "etc/nftables.conf"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let services: BTreeMap<String, bool> = [("ppp@wan.service".to_string(), true)].into();
+        for actions in [
+            actions_for(&paths, true),
+            restore_actions(&paths, &services, true),
+            restore_actions(&paths, &BTreeMap::new(), true),
+        ] {
+            let ppp: Vec<String> = actions
+                .iter()
+                .map(|v| v.join(" "))
+                .filter(|l| l.contains("ppp@wan"))
+                .collect();
+            assert_eq!(ppp.len(), 1, "{ppp:?}");
+            assert!(ppp[0].ends_with("ppp@wan.service --no-block"), "{ppp:?}");
+        }
     }
 
     #[test]
