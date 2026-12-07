@@ -43,7 +43,13 @@ export function ReservationForm({ original, prefill, view }: { original: Reserva
     hostname: d.hostname.trim() || null,
     description: d.description.trim() || null,
   };
-  const { errors, warnings } = validateReservation(value, reservations, original ? original.mac : null, lan, scope);
+  // The entry this form just applied shows up in the list while its change is
+  // pending (and after Confirm, until the page moves on). It is not a
+  // duplicate of itself: leave it out while the draft still matches it.
+  const [submitted, setSubmitted] = useState<Reservation | null>(null);
+  const sameAsSubmitted = !!submitted && normalizeMac(submitted.mac) === normalizeMac(value.mac) && submitted.ip === value.ip;
+  const others = sameAsSubmitted ? reservations.filter((r) => !(normalizeMac(r.mac) === normalizeMac(submitted.mac) && r.ip === submitted.ip)) : reservations;
+  const { errors, warnings } = validateReservation(value, others, original ? original.mac : null, lan, scope);
   // An active lease of another client on this address: dnsmasq would hand
   // one address to two clients until that lease ends. A warning (the Gateway
   // dry run reports it too and Apply asks to acknowledge it), shown for a new
@@ -93,7 +99,10 @@ export function ReservationForm({ original, prefill, view }: { original: Reserva
       incomplete={unchanged ? "No changes." : incomplete}
       diffHint="dnsmasq"
       emptyDiff={original ? "Change a field to see the diff." : "Enter a MAC and an address."}
-      onApplied={setOwn}
+      onApplied={(id) => {
+        setOwn(id);
+        setSubmitted(value);
+      }}
     >
       <Field id="res-mac" label="MAC address" error={d.mac ? errors.mac : null} help="Six hex pairs, e.g. 02:00:00:aa:bb:cc.">
         <Input id="res-mac" className="font-mono" autoComplete="off" spellCheck={false} value={d.mac} onChange={(e) => set("mac", e.target.value)} placeholder="02:00:00:aa:bb:cc" />

@@ -358,10 +358,91 @@ export function operationsOf(caps: GatewayCapabilities | null | undefined): Set<
 /** Owner decision 2026-12-04: Gateway changes get a 5-minute confirm window. */
 export const GATEWAY_CONFIRM_SECS = 300;
 
-/** Titles the UI gave its own submissions (the Gateway stores none). */
-const titles = new Map<string, string>();
-/** Field diffs of this tab's own submissions (DNS, DHCP, port forward edits). */
-const fieldsOf = new Map<string, FieldChange[]>();
+/**
+ * Titles and field diffs the UI gave its own submissions (the Gateway stores
+ * neither). Kept in memory and in localStorage, so the banner still names the
+ * change after a full page load or in another tab of this browser.
+ */
+const SUBMISSIONS_KEY = "panoptikon.gateway.submissions";
+const SUBMISSIONS_MAX = 30;
+interface Submission {
+  title: string;
+  fields?: FieldChange[];
+}
+const submissions = new Map<string, Submission>();
+
+function storedSubmissions(): Record<string, Submission> {
+  try {
+    const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(SUBMISSIONS_KEY);
+    const v = raw ? JSON.parse(raw) : null;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, Submission>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberSubmission(id: string, sub: Submission) {
+  submissions.set(id, sub);
+  try {
+    if (typeof localStorage === "undefined") return;
+    const all = { ...storedSubmissions(), [id]: sub };
+    const ids = Object.keys(all);
+    for (const old of ids.slice(0, Math.max(0, ids.length - SUBMISSIONS_MAX))) delete all[old];
+    localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(all));
+  } catch {
+    // Storage full or blocked: the in-memory copy still serves this page.
+  }
+}
+
+function submissionOf(id: string): Submission | null {
+  const mem = submissions.get(id);
+  if (mem) return mem;
+  const stored = storedSubmissions()[id];
+  if (!stored || typeof stored.title !== "string") return null;
+  submissions.set(id, stored);
+  return stored;
+}
+
+/** Lists the Gateway's `state_diff` keys by identity (other lists are positional). */
+const DIFF_SECTIONS: Record<string, string> = {
+  "dns.host_overrides": "Host override",
+  "dhcp.reservations": "DHCP reservation",
+  "nat.port_forwards": "Port forward",
+};
+
+/**
+ * Name a configuration change from the Gateway's `state_diff` when this
+ * browser did not submit it (another browser, cleared storage):
+ * `+ dns.host_overrides[noconfirm.lab.test].host: noconfirm` -> "Host
+ * override added: noconfirm.lab.test". Null when the diff touches more than
+ * one entry, or anything outside those lists.
+ */
+export function summarizeStateDiff(diff: string | null | undefined): string | null {
+  if (!diff) return null;
+  const entries = new Map<string, { label: string; key: string; signs: Set<string> }>();
+  for (const line of diff.split("\n")) {
+    if (!/^[+~-] /.test(line)) continue;
+    const m = /^([+~-]) ([a-z_]+\.[a-z_]+)\[([^\]]+)\]/.exec(line);
+    if (!m) {
+      // `- dhcp.reservations: []` when the first entry of a list is added.
+      const empty = /^[+-] ([a-z_]+\.[a-z_]+): \[\]$/.exec(line);
+      if (empty && DIFF_SECTIONS[empty[1]]) continue;
+      return null;
+    }
+    const [, sign, section, key] = m;
+    const label = DIFF_SECTIONS[section];
+    if (!label) return null;
+    const id = `${section}[${key}]`;
+    const e = entries.get(id) ?? { label, key, signs: new Set<string>() };
+    e.signs.add(sign);
+    entries.set(id, e);
+  }
+  if (entries.size !== 1) return null;
+  const [{ label, key, signs }] = Array.from(entries.values());
+  const verb = signs.size === 1 && signs.has("+") ? "added" : signs.size === 1 && signs.has("-") ? "removed" : "changed";
+  return `${label} ${verb}: ${key}`;
+}
+
 /** Changes this tab asked to roll back (the rest rolled back by deadline). */
 const rolledBackByOperator = new Set<string>();
 
@@ -406,8 +487,7 @@ export async function submitGatewayChange(
       ? { confirm_timeout_seconds: GATEWAY_CONFIRM_SECS, ...req }
       : req;
   const res = await gatewayCall<GatewayChange>("/changes", { method: "POST", body, ifMatch, idempotencyKey });
-  titles.set(res.data.id, title);
-  if (fields?.length) fieldsOf.set(res.data.id, fields);
+  rememberSubmission(res.data.id, fields?.length ? { title, fields } : { title });
   return toChange(res.data);
 }
 
@@ -456,7 +536,7 @@ const STEP_STATE: Record<GatewayChange["steps"][number]["status"], ChangeStep["s
 function defaultTitle(c: GatewayChange): string {
   switch (c.operation) {
     case "apply_desired_state":
-      return "Gateway configuration change";
+      return summarizeStateDiff(c.state_diff) ?? "Gateway configuration change";
     case "restore_generation":
       return "Restore an earlier generation";
     case "restart_service":
@@ -483,6 +563,7 @@ export function toChange(c: GatewayChange): Change {
       : c.decision_scope === "none"
         ? "direct command, no new generation"
         : `generation ${c.base_generation ?? "?"}`;
+  const sub = submissionOf(c.id);
   let result = "";
   if (c.failure) result = c.failure.message ?? c.failure.code ?? "failed";
   else if (c.status === "confirmed")
@@ -493,7 +574,7 @@ export function toChange(c: GatewayChange): Change {
     module: "gateway",
     target,
     op: c.operation,
-    title: titles.get(c.id) ?? defaultTitle(c),
+    title: sub?.title ?? defaultTitle(c),
     summary: target,
     status,
     resolved_by: c.status === "rolled_back" ? (rolledBackByOperator.has(c.id) ? "operator" : "timer") : c.status === "failed" ? "apply_failed" : c.status === "confirmed" ? "operator" : null,
@@ -505,7 +586,7 @@ export function toChange(c: GatewayChange): Change {
       state: STEP_STATE[s.status] ?? "active",
       detail: s.duration_ms != null ? `${s.duration_ms} ms` : undefined,
     })),
-    fields: fieldsOf.get(c.id) ?? [],
+    fields: sub?.fields ?? [],
     diff: c.rendered_diff || c.state_diff || "",
     confirm_timeout_secs: window,
     created_at: iso(c.created_at),

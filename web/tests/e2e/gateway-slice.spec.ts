@@ -389,6 +389,19 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await expect(page.getByTestId("res-ip-warning")).toHaveCount(0);
   await page.locator("#res-description").fill("Slice reservation");
   await checkAndApply(page, "10.99.0.44");
+  // #1018: while its change is pending the list already holds the new entry;
+  // the form must not report its own submission as a duplicate.
+  await expect(async () => {
+    const fetched = page.waitForResponse((r) => r.url().endsWith("/api/v1/gateway/dhcp/reservations"), { timeout: 3_000 });
+    await refocus(page);
+    const rows = (await (await fetched).json()) as { mac: string }[];
+    expect(rows.some((r) => r.mac === "02:00:00:00:00:55")).toBe(true);
+  }).toPass({ timeout: 30_000 });
+  await page.waitForTimeout(500);
+  await expect(page.getByTestId("apply-hint")).toContainText("Applied. Confirm in the banner");
+  await expect(page.getByTestId("res-mac-error")).toHaveCount(0);
+  await expect(page.getByTestId("res-ip-error")).toHaveCount(0);
+  await shoot(page, info, "dhcp-own-change-pending");
   await confirm(page);
   await expect(page).toHaveURL(/\/gateway\/dhcp\/reservation\/\?mac=02%3A00%3A00%3A00%3A00%3A55/);
   await page.reload();
@@ -396,7 +409,7 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await shoot(page, info, "dhcp-reservation");
 
   // No Confirm: the Gateway restores the previous generation at the configured deadline.
-  const confirmSeconds = 15;
+  const confirmSeconds = 30;
   await page.evaluate(([key, seconds]) => localStorage.setItem(key, String(seconds)), [WINDOW_KEY, confirmSeconds] as const);
   await page.getByRole("tab", { name: "Edit" }).click();
   await page.locator("#res-hostname").fill("slice-expiring");
@@ -404,11 +417,34 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await page.getByRole("tab", { name: "Overview" }).click();
   // Overview shows the confirmed entry (one snapshot with Edit and Delete), not the pending value.
   await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
+  const reservationUrl = page.url();
+
+  // #1020: the banner keeps naming the change on another page, after a full load.
+  const expiringTitle = changeBanner(page, expiringId).getByTestId("change-title");
+  await expect(expiringTitle).toHaveText("DHCP reservation changed: 02:00:00:00:00:55 → 10.99.0.44");
+  await page.goto("/gateway/dhcp/");
+  await expect(expiringTitle).toHaveText("DHCP reservation changed: 02:00:00:00:00:55 → 10.99.0.44", { timeout: 15_000 });
+  // A browser that did not submit it names it from the Gateway's state diff.
+  const submissions = await page.evaluate(() => {
+    const v = localStorage.getItem("panoptikon.gateway.submissions");
+    localStorage.removeItem("panoptikon.gateway.submissions");
+    return v;
+  });
+  expect(submissions).toContain(expiringId);
+  await page.reload();
+  await expect(expiringTitle).toHaveText("DHCP reservation changed: 02:00:00:00:00:55", { timeout: 15_000 });
+  await page.evaluate((v) => localStorage.setItem("panoptikon.gateway.submissions", v!), submissions);
+  await page.reload();
+  await expect(expiringTitle).toHaveText("DHCP reservation changed: 02:00:00:00:00:55 → 10.99.0.44", { timeout: 15_000 });
+
   await expect.poll(() => changeStatus(page, expiringId), {
     timeout: confirmSeconds * 1_000 + GATEWAY_APPLY_TIMEOUT,
   }).toBe("rolled_back");
   await expect(changeBanner(page, expiringId)).toContainText("rolled back automatically", { timeout: 15_000 });
+  await expect(expiringTitle).toHaveText("DHCP reservation changed: 02:00:00:00:00:55 → 10.99.0.44");
   await expect(changeBanner(page, expiringId).getByTestId("change-result")).toContainText("restored generation");
+  await shoot(page, info, "dhcp-auto-rollback-names-change");
+  await page.goto(reservationUrl);
   await expect(page.getByTestId("reservation-settings")).not.toContainText("slice-expiring");
   await shoot(page, info, "dhcp-after-auto-rollback");
   await page.reload();
