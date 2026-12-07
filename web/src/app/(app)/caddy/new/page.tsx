@@ -486,12 +486,12 @@ export default function AddHostPage() {
                 </Button>
               </div>
               <p className="text-xs text-mesh-text-mute" data-testid="save-hint">
-                {write.readOnly
-                  ? write.reason
-                  : ourPending
+                {ourPending
                   ? "Applied. Confirm in the banner within the countdown, or Caddy rolls back."
                   : ours && ours.status !== "confirmed"
                     ? `The change was ${ours.status === "failed" ? "not applied" : "rolled back"}: ${ours.result || ours.status}. Adjust and save again.`
+                    : write.readOnly
+                    ? write.reason
                     : planError
                       ? planError
                       : passed
