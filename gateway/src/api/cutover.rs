@@ -1393,6 +1393,7 @@ mod tests {
                 paths: BTreeSet::from(["etc/nftables.conf".into()]),
                 services,
                 sysctls: BTreeMap::new(),
+                unbound_restart: true,
             }),
             ..Default::default()
         };

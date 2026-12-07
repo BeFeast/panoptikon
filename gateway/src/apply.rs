@@ -114,12 +114,20 @@ impl State {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restore {
     pub paths: BTreeSet<String>,
     pub services: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sysctls: BTreeMap<String, String>,
+    /// Whether restoring the previous generation requires restarting unbound
+    /// instead of reloading it in place. Defaults to `true` for older state files.
+    #[serde(default = "default_true")]
+    pub unbound_restart: bool,
 }
 
 // ------------------------------------------------------------------ basics
@@ -690,7 +698,7 @@ fn affected_units(paths: &BTreeSet<String>) -> Vec<&'static str> {
     }) {
         u.push("unbound.service");
     }
-    if any(&|p| p.starts_with("etc/dnsmasq.d/")) {
+    if any(&|p| p.starts_with("etc/dnsmasq.d/") || p == DHCP_HOSTSFILE) {
         u.push("dnsmasq.service");
     }
     if any(&|p| p.starts_with("etc/chrony/")) {
@@ -700,6 +708,109 @@ fn affected_units(paths: &BTreeSet<String>) -> Vec<&'static str> {
         u.push("ppp@wan.service");
     }
     u
+}
+
+/// Main unbound config of the render.
+pub const UNBOUND_MAIN: &str = "etc/unbound/unbound.conf.d/panoptikon.conf";
+/// Verbatim pfSense custom options for unbound.
+pub const UNBOUND_CUSTOM: &str = "etc/unbound/panoptikon/custom-options.conf";
+/// dnsmasq reservations (dhcp-hostsfile), re-read on SIGHUP.
+pub const DHCP_HOSTSFILE: &str = "etc/panoptikon-gw/dhcp-hosts";
+
+/// Settings that `unbound-control reload` cannot apply (sockets are bound
+/// once, before privileges are dropped) or that affect the control channel.
+const UNBOUND_RESTART_KEYS: &[&str] = &[
+    "interface:",
+    "interface-automatic:",
+    "port:",
+    "do-ip4:",
+    "do-ip6:",
+    "do-udp:",
+    "do-tcp:",
+    "ip-freebind:",
+    "so-rcvbuf:",
+    "so-sndbuf:",
+    "so-reuseport:",
+    "num-threads:",
+    "outgoing-interface:",
+    "username:",
+    "chroot:",
+    "tls-port:",
+    "https-port:",
+    "control-",
+    "remote-control:",
+];
+
+fn unbound_listen_signature(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| UNBOUND_RESTART_KEYS.iter().any(|k| l.starts_with(k)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// unbound needs a restart (not a reload) when the main config appears,
+/// disappears, or changes a listening/control setting.
+pub fn unbound_needs_restart(before: Option<&str>, after: Option<&str>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => unbound_listen_signature(a) != unbound_listen_signature(b),
+        _ => true,
+    }
+}
+
+/// Whether transitioning from `from_gen` to `to_gen` requires restarting
+/// unbound rather than reloading it in place. Covers main config listening/control
+/// keys, custom options listening/control keys, and systemd unit drop-ins.
+fn unbound_restart_for_gens(
+    root: &Path,
+    from_gen: u64,
+    to_gen: u64,
+    paths: &BTreeSet<String>,
+) -> bool {
+    if paths
+        .iter()
+        .any(|p| p.starts_with("etc/systemd/system/unbound.service.d/"))
+    {
+        return true;
+    }
+    let read = |g: u64, rel: &str| std::fs::read_to_string(gen_path(root, g).join(rel)).ok();
+    let main_before = read(from_gen, UNBOUND_MAIN);
+    let main_after = read(to_gen, UNBOUND_MAIN);
+    if unbound_needs_restart(main_before.as_deref(), main_after.as_deref()) {
+        return true;
+    }
+    let custom_before = read(from_gen, UNBOUND_CUSTOM)
+        .map(|s| unbound_listen_signature(&s))
+        .unwrap_or_default();
+    let custom_after = read(to_gen, UNBOUND_CUSTOM)
+        .map(|s| unbound_listen_signature(&s))
+        .unwrap_or_default();
+    custom_before != custom_after
+}
+
+/// Reload unbound in place, keeping its cache, so DNS never stops
+/// answering: `reload_keep_cache` (unbound >= 1.18), then `reload`, and a
+/// restart only if both fail (which also starts it if it was inactive/failed).
+const UNBOUND_RELOAD_CHAIN: &str =
+    "unbound-control reload_keep_cache || unbound-control reload || systemctl restart unbound.service";
+
+/// How a changed unit is brought to the new configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Only reloadable data changed.
+    Reload,
+    Restart,
+}
+
+/// Per affected unit: reload or restart.
+fn change_kind(unit: &str, paths: &BTreeSet<String>, unbound_restart: bool) -> Change {
+    match unit {
+        "unbound.service" if !unbound_restart => Change::Reload,
+        "dnsmasq.service" if !paths.iter().any(|p| p.starts_with("etc/dnsmasq.d/")) => {
+            Change::Reload
+        }
+        _ => Change::Restart,
+    }
 }
 
 fn touches_dns(paths: &BTreeSet<String>) -> bool {
@@ -828,6 +939,9 @@ fn config_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     if any(&|p| p.starts_with("etc/sysctl.d/")) {
         a.push(cmd(&["sysctl", "--system"]));
     }
+    if any(&|p| p == "etc/hostname") {
+        a.push(cmd(&["hostname", "-F", "/etc/hostname"]));
+    }
     // Runtime DHCP names rebuilt from the lease file under the now active
     // policy, before unbound loads them again.
     // Optional ('-'): runtime names never block the service actions.
@@ -874,42 +988,61 @@ fn settle_actions(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
     }
 }
 
-/// Forward apply: the firewall first, the WAN last. Restart also starts
-/// required services that are failed or inactive.
-pub fn actions_for(paths: &BTreeSet<String>) -> Vec<Vec<String>> {
+/// Forward apply: the firewall first, the WAN last. Unbound is reloaded in
+/// place with its cache unless a listening/control setting or systemd drop-in
+/// changed; dnsmasq gets a SIGHUP when only reservations changed. Reload
+/// chains fall back to starting/restarting inactive or failed units.
+pub fn actions_for(paths: &BTreeSet<String>, unbound_restart: bool) -> Vec<Vec<String>> {
     let mut a = config_actions(paths);
     for u in affected_units(paths) {
+        let kind = change_kind(u, paths, unbound_restart);
         if u == "dnsmasq.service" {
             // DHCP removed: stop dnsmasq instead of restarting it on its
             // package defaults (DNS on port 53, where unbound listens).
+            let verb = match kind {
+                Change::Reload => "reload-or-restart",
+                Change::Restart => "restart",
+            };
             a.push(cmd(&[
                 "sh",
                 "-c",
-                "if [ -e /etc/dnsmasq.d/panoptikon-dhcp.conf ]; then exec systemctl restart dnsmasq.service; else exec systemctl stop dnsmasq.service; fi",
+                &format!(
+                    "if [ -e /etc/dnsmasq.d/panoptikon-dhcp.conf ]; then exec systemctl {verb} dnsmasq.service; else exec systemctl stop dnsmasq.service; fi"
+                ),
             ]));
             continue;
         }
-        a.push(cmd(&["systemctl", "restart", u]));
+        match (u, kind) {
+            ("unbound.service", Change::Reload) => a.push(cmd(&["sh", "-c", UNBOUND_RELOAD_CHAIN])),
+            (_, Change::Reload) => a.push(cmd(&["systemctl", "reload-or-restart", u])),
+            (_, Change::Restart) => a.push(cmd(&["systemctl", "restart", u])),
+        }
     }
     a.extend(settle_actions(paths));
     a.extend(api_restart(paths));
     a
 }
 
-/// Rollback: return every affected unit to its recorded state (restart what
-/// was active, stop what was not; no record: try-restart).
+/// Rollback: return every affected unit to its recorded state (reload or
+/// restart what was active, stop what was not; no record: try-restart).
 pub fn restore_actions(
     paths: &BTreeSet<String>,
     services: &BTreeMap<String, bool>,
+    unbound_restart: bool,
 ) -> Vec<Vec<String>> {
     let mut a = config_actions(paths);
     for u in affected_units(paths) {
-        let verb = match services.get(u) {
-            Some(true) => "restart",
-            Some(false) => "stop",
-            None => "try-restart",
-        };
-        a.push(cmd(&["systemctl", verb, u]));
+        match (services.get(u), change_kind(u, paths, unbound_restart)) {
+            // Was active: reload, but start it again if it died (the reload
+            // chain ends in a restart; reload-or-restart starts a dead unit).
+            (Some(true), Change::Reload) if u == "unbound.service" => {
+                a.push(cmd(&["sh", "-c", UNBOUND_RELOAD_CHAIN]))
+            }
+            (Some(true), Change::Reload) => a.push(cmd(&["systemctl", "reload-or-restart", u])),
+            (Some(true), Change::Restart) => a.push(cmd(&["systemctl", "restart", u])),
+            (Some(false), _) => a.push(cmd(&["systemctl", "stop", u])),
+            (None, _) => a.push(cmd(&["systemctl", "try-restart", u])),
+        }
     }
     a.extend(settle_actions(paths));
     a.extend(api_restart(paths));
@@ -1397,14 +1530,19 @@ fn apply_inner(
         reconcile_links(root)?;
         return Err(e.context("could not record the candidate; nothing was switched"));
     }
+    let unbound_restart = unbound_restart_for_gens(root, prev, n, &changed);
     switch(root, n)?;
-    let activated =
-        run_actions_until(root, &actions_for(&changed), Some(deadline)).and_then(|()| {
-            if uptime() >= deadline {
-                bail!("the confirmation deadline expired during apply");
-            }
-            Ok(())
-        });
+    let activated = run_actions_until(
+        root,
+        &actions_for(&changed, unbound_restart),
+        Some(deadline),
+    )
+    .and_then(|()| {
+        if uptime() >= deadline {
+            bail!("the confirmation deadline expired during apply");
+        }
+        Ok(())
+    });
     if let Err(e) = activated {
         eprintln!("apply: {e:#}; rolling back");
         rollback_locked(root, false)?;
@@ -1555,10 +1693,12 @@ fn rollback_locked(root: &Path, boot: bool) -> Result<()> {
         .with_context(|| format!("pending generation {n} has no rollback target"))?;
     switch(root, m)?;
     let changed = diff_gens(root, m, n);
+    let unbound_restart = unbound_restart_for_gens(root, n, m, &changed);
     let restore = (!boot).then(|| Restore {
         paths: changed.clone(),
         services: st.services.clone(),
         sysctls: st.sysctls.clone(),
+        unbound_restart,
     });
     write_state(
         root,
@@ -1587,7 +1727,10 @@ fn retry_restore(root: &Path) -> Result<()> {
         st.confirmed
             .context("restore has no confirmed generation")?,
     )?;
-    let services = run_actions(root, &restore_actions(&r.paths, &r.services));
+    let services = run_actions(
+        root,
+        &restore_actions(&r.paths, &r.services, r.unbound_restart),
+    );
     // Apply the captured values after sysctl --system. Still attempt them
     // if a firewall or service action failed.
     let sysctls = restore_sysctls(root, &r.sysctls);
@@ -1824,7 +1967,7 @@ mod tests {
     fn dhcp_actions_are_optional() {
         let paths: BTreeSet<String> =
             ["etc/unbound/unbound.conf.d/panoptikon.conf".to_string()].into();
-        let a = restore_actions(&paths, &BTreeMap::new());
+        let a = restore_actions(&paths, &BTreeMap::new(), true);
         let dhcp: Vec<&Vec<String>> = a
             .iter()
             .filter(|c| c.iter().any(|w| w == "dhcp-names"))
@@ -1854,7 +1997,10 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let a: Vec<String> = actions_for(&paths).iter().map(|v| v.join(" ")).collect();
+        let a: Vec<String> = actions_for(&paths, true)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
         let pos = |needle: &str| a.iter().position(|c| c.contains(needle)).unwrap();
         assert!(pos("daemon-reload") < pos("nft -f"));
         assert!(pos("nft -f") < pos("dhcp-names rebuild"));
@@ -1866,7 +2012,10 @@ mod tests {
     #[test]
     fn dhcp_removal_stops_dnsmasq() {
         let paths: BTreeSet<String> = ["etc/dnsmasq.d/panoptikon-dhcp.conf".to_string()].into();
-        let a: Vec<String> = actions_for(&paths).iter().map(|v| v.join(" ")).collect();
+        let a: Vec<String> = actions_for(&paths, true)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
         let d = a.iter().find(|c| c.contains("dnsmasq.service")).unwrap();
         assert!(
             d.contains("then exec systemctl restart dnsmasq.service"),
@@ -1876,6 +2025,71 @@ mod tests {
             d.contains("else exec systemctl stop dnsmasq.service"),
             "{d}"
         );
+    }
+
+    #[test]
+    fn unbound_reload_unless_listening_changes() {
+        let base = "server:\n\tinterface: 10.0.0.1\n\tport: 53\n\tlocal-data: \"a. A 10.0.0.2\"\n";
+        let more_data = format!("{base}\tlocal-data: \"b. A 10.0.0.3\"\n");
+        assert!(!unbound_needs_restart(Some(base), Some(&more_data)));
+        let new_if = base.replace("10.0.0.1", "10.0.0.9");
+        assert!(unbound_needs_restart(Some(base), Some(&new_if)));
+        assert!(unbound_needs_restart(None, Some(base)));
+        let paths: BTreeSet<String> = [UNBOUND_MAIN.to_string()].into();
+        let a: Vec<String> = actions_for(&paths, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert!(a
+            .iter()
+            .any(|c| c.contains("unbound-control reload_keep_cache")));
+        assert!(!a.iter().any(|c| c == "systemctl restart unbound.service"));
+        // Rollback of a data-only change, unbound active before: reload chain.
+        let services: BTreeMap<String, bool> = [("unbound.service".to_string(), true)].into();
+        let r: Vec<String> = restore_actions(&paths, &services, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert!(r.iter().any(|c| c.ends_with(UNBOUND_RELOAD_CHAIN)));
+        // Reservation-only DHCP change: reload-or-restart (SIGHUP), not restart.
+        let paths: BTreeSet<String> = [
+            DHCP_HOSTSFILE.to_string(),
+            "usr/local/lib/panoptikon-gw/dhcp-event".to_string(),
+        ]
+        .into();
+        let a: Vec<String> = actions_for(&paths, false)
+            .iter()
+            .map(|v| v.join(" "))
+            .collect();
+        assert!(a
+            .iter()
+            .any(|c| c.contains("then exec systemctl reload-or-restart dnsmasq.service")));
+        assert!(!a
+            .iter()
+            .any(|c| c.contains("then exec systemctl restart dnsmasq.service")));
+        // Systemd drop-in change or custom-options listening change forces restart.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for g in [1u64, 2] {
+            let dir = gen_path(root, g);
+            std::fs::create_dir_all(dir.join("etc/unbound/unbound.conf.d")).unwrap();
+            std::fs::create_dir_all(dir.join("etc/unbound/panoptikon")).unwrap();
+            std::fs::write(dir.join(UNBOUND_MAIN), base).unwrap();
+        }
+        std::fs::write(gen_path(root, 1).join(UNBOUND_CUSTOM), "# empty\n").unwrap();
+        std::fs::write(gen_path(root, 2).join(UNBOUND_CUSTOM), "# empty\n").unwrap();
+        let dropin: BTreeSet<String> =
+            ["etc/systemd/system/unbound.service.d/10-panoptikon-gw.conf".to_string()].into();
+        assert!(unbound_restart_for_gens(root, 1, 2, &dropin));
+        let main_only: BTreeSet<String> = [UNBOUND_MAIN.to_string()].into();
+        assert!(!unbound_restart_for_gens(root, 1, 2, &main_only));
+        std::fs::write(
+            gen_path(root, 2).join(UNBOUND_CUSTOM),
+            "server:\n\tport: 5353\n",
+        )
+        .unwrap();
+        let custom_only: BTreeSet<String> = [UNBOUND_CUSTOM.to_string()].into();
+        assert!(unbound_restart_for_gens(root, 1, 2, &custom_only));
     }
 
     #[test]
@@ -1910,7 +2124,7 @@ mod tests {
             ("ppp@wan.service".to_string(), false),
         ]
         .into();
-        let a: Vec<String> = restore_actions(&paths, &services)
+        let a: Vec<String> = restore_actions(&paths, &services, true)
             .iter()
             .map(|v| v.join(" "))
             .collect();

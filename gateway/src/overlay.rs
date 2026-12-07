@@ -63,6 +63,9 @@ pub fn apply(base: &DesiredState, overlay: &Overlay) -> Result<(DesiredState, Is
     let mut state = base.clone();
     if let Some(h) = &overlay.host {
         state.host = Some(h.clone());
+        if let Some(name) = &h.hostname {
+            state.system.hostname = name.to_ascii_lowercase();
+        }
     }
     if let Some(m) = &overlay.management {
         state.management = Some(m.clone());

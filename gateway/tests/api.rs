@@ -437,7 +437,7 @@ fn update_apply_state(root: &Path, update: impl FnOnce(&mut apply::State)) {
 }
 
 fn dnsmasq(root: &Path) -> String {
-    std::fs::read_to_string(root.join("etc/dnsmasq.d/panoptikon-dhcp.conf")).unwrap_or_default()
+    std::fs::read_to_string(root.join("etc/panoptikon-gw/dhcp-hosts")).unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
