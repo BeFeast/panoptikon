@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { Plus, Pencil, Trash2, Shield } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Plus, Pencil, Trash2, Shield, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -19,13 +19,32 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/EmptyState";
+import { ApplyChangeDialog, useChange } from "@/components/changes";
+import { fetchCaddyAccessLists } from "@/lib/api";
 import {
-  createCaddyAccessList,
-  deleteCaddyAccessList,
-  fetchCaddyAccessLists,
-  updateCaddyAccessList,
-} from "@/lib/api";
+  planIngressChange,
+  type ChangePlan,
+  type IngressAccessListInput,
+  type IngressChangeRequest,
+  type IngressOp,
+} from "@/lib/changes";
 import type { CaddyAccessList } from "@/lib/types";
+
+const E2E_WINDOW_KEY = "panoptikon-e2e-confirm-window-secs";
+function confirmWindowOverride(): number | undefined {
+  try {
+    const n = Number(localStorage.getItem(E2E_WINDOW_KEY));
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface PendingApply {
+  plan: ChangePlan;
+  request: IngressChangeRequest;
+  subtitle: string;
+}
 
 const lines = (s: string) =>
   s
@@ -37,6 +56,11 @@ const lines = (s: string) =>
 export function AccessListsPanel() {
   const [lists, setLists] = useState<CaddyAccessList[] | null>(null);
   const [editing, setEditing] = useState<CaddyAccessList | "new" | null>(null);
+  const [planning, setPlanning] = useState(false);
+  const [applyReq, setApplyReq] = useState<PendingApply | null>(null);
+  const { pending, revision } = useChange();
+  const busy = planning || pending !== null;
+  const firstRevision = useRef(revision);
 
   const load = useCallback(async () => {
     try {
@@ -50,82 +74,122 @@ export function AccessListsPanel() {
     load();
   }, [load]);
 
-  async function remove(a: CaddyAccessList) {
+  useEffect(() => {
+    if (revision === firstRevision.current) return;
+    load();
+  }, [revision, load]);
+
+  async function startChange(op: IngressOp, subtitle: string) {
+    setPlanning(true);
     try {
-      await deleteCaddyAccessList(a.id);
-      toast.success(`Deleted ${a.name}`);
-      load();
+      const plan = await planIngressChange(op);
+      const secs = confirmWindowOverride();
+      setApplyReq({ plan, request: secs ? { ...op, confirm_timeout_secs: secs } : op, subtitle });
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Delete failed");
+      toast.error((e instanceof Error ? e.message : "Plan failed").replace(/^API error \d+: /, ""));
+    } finally {
+      setPlanning(false);
     }
   }
 
+  function onSave(body: IngressAccessListInput, existingId?: string) {
+    const subtitle = existingId ? `update access list ${body.name}` : `create access list ${body.name}`;
+    const op: IngressOp = existingId
+      ? { op: "access_list_update", id: existingId, access_list: body }
+      : { op: "access_list_create", access_list: body };
+    return startChange(op, subtitle);
+  }
+
+  function remove(a: CaddyAccessList) {
+    startChange({ op: "access_list_delete", ids: [a.id] }, `delete access list ${a.name}`);
+  }
+
   return (
-    <div className="space-y-3" data-testid="access-lists">
-      <div className="flex items-center justify-between">
-        <p className="text-xs text-mesh-text-mute">
-          Restrict a host to source ranges and/or basic-auth users. Matching uses the TCP peer
-          address (forwarded headers are not trusted).
-        </p>
-        <Button size="sm" onClick={() => setEditing("new")}>
-          <Plus className="mr-1.5 h-3.5 w-3.5" />
-          New access list
-        </Button>
+    <>
+      <div className="space-y-3" data-testid="access-lists">
+        <div className="flex items-center justify-between">
+          <p className="text-xs text-mesh-text-mute">
+            Restrict a host to source ranges and/or basic-auth users. Matching uses the TCP peer
+            address (forwarded headers are not trusted).
+          </p>
+          <Button size="sm" onClick={() => setEditing("new")} disabled={busy}>
+            <Plus className="mr-1.5 h-3.5 w-3.5" />
+            New access list
+          </Button>
+        </div>
+        <Card>
+          <CardContent className="space-y-2 p-3">
+            {!lists ? (
+              <Skeleton className="h-10 w-full bg-mesh-surface-1" />
+            ) : lists.length === 0 ? (
+              <EmptyState icon={Shield} title="No access lists" description="Hosts are open to every client that reaches Caddy." />
+            ) : (
+              lists.map((a) => (
+                <div key={a.id} className="mesh-card-2 flex items-center justify-between rounded-md px-3 py-2">
+                  <div className="space-y-0.5">
+                    <div className="text-sm text-white">
+                      {a.name}{" "}
+                      {a.npm_id != null && (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">NPM</Badge>
+                      )}
+                    </div>
+                    <div className="text-xs text-mesh-text-mute">
+                      {a.allow_cidrs.length} allowed ranges · {a.deny_cidrs.length} denied · {a.users.length} users ·{" "}
+                      {a.satisfy_any ? "IP or password" : "IP and password"} · used by {a.host_count} hosts
+                    </div>
+                  </div>
+                  <div className="flex gap-1">
+                    <Button variant="ghost" size="sm" aria-label={`Edit ${a.name}`} onClick={() => setEditing(a)} disabled={busy}>
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Delete ${a.name}`}
+                      onClick={() => remove(a)}
+                      disabled={busy || a.host_count > 0}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+        <AccessListDialog
+          value={editing}
+          planning={planning}
+          onClose={() => setEditing(null)}
+          onSave={onSave}
+        />
       </div>
-      <Card>
-        <CardContent className="space-y-2 p-3">
-          {!lists ? (
-            <Skeleton className="h-10 w-full bg-mesh-surface-1" />
-          ) : lists.length === 0 ? (
-            <EmptyState icon={Shield} title="No access lists" description="Hosts are open to every client that reaches Caddy." />
-          ) : (
-            lists.map((a) => (
-              <div key={a.id} className="mesh-card-2 flex items-center justify-between rounded-md px-3 py-2">
-                <div className="space-y-0.5">
-                  <div className="text-sm text-white">
-                    {a.name}{" "}
-                    {a.npm_id != null && (
-                      <Badge variant="outline" className="px-1.5 py-0 text-[10px]">NPM</Badge>
-                    )}
-                  </div>
-                  <div className="text-xs text-mesh-text-mute">
-                    {a.allow_cidrs.length} allowed ranges · {a.deny_cidrs.length} denied · {a.users.length} users ·{" "}
-                    {a.satisfy_any ? "IP or password" : "IP and password"} · used by {a.host_count} hosts
-                  </div>
-                </div>
-                <div className="flex gap-1">
-                  <Button variant="ghost" size="sm" aria-label={`Edit ${a.name}`} onClick={() => setEditing(a)}>
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button variant="ghost" size="sm" aria-label={`Delete ${a.name}`} onClick={() => remove(a)} disabled={a.host_count > 0}>
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-            ))
-          )}
-        </CardContent>
-      </Card>
-      <AccessListDialog
-        value={editing}
-        onClose={() => setEditing(null)}
-        onSaved={(l) => {
-          setLists(l);
+      <ApplyChangeDialog
+        open={applyReq !== null}
+        onOpenChange={(o) => !o && setApplyReq(null)}
+        plan={applyReq?.plan ?? null}
+        request={applyReq?.request ?? null}
+        subtitle={applyReq?.subtitle}
+        onApplied={() => {
+          setApplyReq(null);
           setEditing(null);
+          load();
         }}
       />
-    </div>
+    </>
   );
 }
 
 function AccessListDialog({
   value,
+  planning,
   onClose,
-  onSaved,
+  onSave,
 }: {
   value: CaddyAccessList | "new" | null;
+  planning: boolean;
   onClose: () => void;
-  onSaved: (lists: CaddyAccessList[]) => void;
+  onSave: (body: IngressAccessListInput, existingId?: string) => void | Promise<void>;
 }) {
   const existing = value && value !== "new" ? value : null;
   const [name, setName] = useState("");
@@ -145,7 +209,7 @@ function AccessListDialog({
     setError(null);
   }, [value, existing]);
 
-  async function save() {
+  function save() {
     const parsedUsers = users
       .split("\n")
       .map((l) => l.trim())
@@ -154,14 +218,19 @@ function AccessListDialog({
         const i = l.indexOf(":");
         return i < 0 ? { username: l, password: "" } : { username: l.slice(0, i), password: l.slice(i + 1) };
       });
-    const body = { name, allow_cidrs: lines(allow), deny_cidrs: lines(deny), users: parsedUsers, satisfy_any: satisfyAny };
-    try {
-      const res = existing ? await updateCaddyAccessList(existing.id, body) : await createCaddyAccessList(body);
-      toast.success(`Saved ${name}`);
-      onSaved(res);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Save failed");
+    const body: IngressAccessListInput = {
+      name,
+      allow_cidrs: lines(allow),
+      deny_cidrs: lines(deny),
+      users: parsedUsers,
+      satisfy_any: satisfyAny,
+    };
+    if (!name.trim()) {
+      setError("Name is required");
+      return;
     }
+    setError(null);
+    void onSave(body, existing?.id);
   }
 
   return (
@@ -196,8 +265,13 @@ function AccessListDialog({
           </div>
           {error && <p className="text-xs text-[#fb7185]">{error}</p>}
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={onClose}>Cancel</Button>
-            <Button onClick={save}>Save</Button>
+            <Button variant="outline" onClick={onClose} disabled={planning}>
+              Cancel
+            </Button>
+            <Button onClick={save} disabled={planning}>
+              {planning && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+              Save
+            </Button>
           </div>
         </div>
       </DialogContent>
