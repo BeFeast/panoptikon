@@ -454,8 +454,9 @@ test("Gateway DHCP: reserve a lease, reject a duplicate address, auto-rollback a
   await page.getByRole("tab", { name: "Edit" }).click();
   await page.locator("#res-description").fill("Unapplied reservation draft");
   await page.getByRole("button", { name: "Delete…" }).click();
-  await page.getByTestId("gateway-apply-submit").click();
-  await expect(banner(page)).toHaveAttribute("data-state", "pending");
+  // The banner mounts only when POST /changes answers (5-10 s on CI); wait
+  // for that response and this change's banner, as every other Apply does.
+  await applyGatewayDialog(page);
   await expect(async () => {
     const fetched = page.waitForResponse((r) => r.url().endsWith("/api/v1/gateway/dhcp/reservations"), { timeout: 3_000 });
     await refocus(page);
