@@ -4,7 +4,7 @@ import { expect, test } from "../../e2e/fixtures";
  * E2E coverage for the relocated user menu (P0 from structural audit).
  *
  * Per shell.jsx (122-144) the user pill belongs in the sidebar footer —
- * avatar "op" + "operator" + StatusDot + "core · {uptime}". The TopBar
+ * avatar initials + session role + StatusDot + "core · {uptime}". The TopBar
  * loses its avatar dropdown and keeps only breadcrumb + live pill +
  * icon-only refresh/bell/settings.
  *
@@ -16,14 +16,14 @@ test.describe("Sidebar user pill (P0 relocation)", () => {
     await page.goto("/dashboard/");
   });
 
-  test("sidebar footer shows operator + core · {uptime} (per shell.jsx)", async ({
+  test("sidebar footer shows session role + core · {uptime} (per shell.jsx)", async ({
     authenticatedPage: page,
   }) => {
-    const pill = page.getByRole("button", { name: /operator/i });
+    const pill = page.getByRole("button", { name: /admin/i });
     await expect(pill).toBeVisible({ timeout: 10000 });
 
-    // "operator" + "op" avatar + status text in mono font with "core · …" uptime.
-    await expect(pill).toContainText("operator");
+    // session role ("admin" for the E2E admin) + "ad" avatar + status text in mono font with "core · …" uptime.
+    await expect(pill).toContainText("admin");
     await expect(pill).toContainText(/core · /);
 
     await page.screenshot({
@@ -40,16 +40,16 @@ test.describe("Sidebar user pill (P0 relocation)", () => {
     // lives in the sidebar footer instead.
     const header = page.locator("header").first();
     await expect(header).toBeVisible();
-    // The user pill — and any "operator" / "core · …" text — must not appear
+    // The user pill — and any role label / "core · …" text — must not appear
     // anywhere inside the topbar.
-    await expect(header.getByText("operator", { exact: true })).toHaveCount(0);
+    await expect(header.getByText("admin", { exact: true })).toHaveCount(0);
     await expect(header.getByText(/core · /)).toHaveCount(0);
   });
 
   test("clicking the sidebar pill opens dropdown with Logout", async ({
     authenticatedPage: page,
   }) => {
-    const pill = page.getByRole("button", { name: /operator/i });
+    const pill = page.getByRole("button", { name: /admin/i });
     await pill.click();
     const logoutItem = page.getByRole("menuitem", { name: /logout/i });
     await expect(logoutItem).toBeVisible({ timeout: 5000 });

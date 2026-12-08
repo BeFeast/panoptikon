@@ -5,7 +5,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ChevronDown, Menu } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { formatUptime, useServerStatus } from "./Sidebar";
+import { formatUptime, useServerStatus, useSessionRole } from "./Sidebar";
+import { Skeleton } from "@/components/ui/skeleton";
 import { getNavigation, isModuleActive } from "@/modules/registry";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 import { StatusDot } from "@/components/mesh/StatusDot";
@@ -22,6 +23,7 @@ export function MobileSidebar() {
   const [open, setOpen] = useState(false);
   const wsConnected = useWsConnected();
   const serverStatus = useServerStatus();
+  const session = useSessionRole();
   const { data } = useModuleConfiguration();
   const groups = getNavigation(data);
   const [groupCollapsed, setGroupCollapsed] = useState<Record<string, boolean>>({});
@@ -137,10 +139,12 @@ export function MobileSidebar() {
               className="flex h-[26px] w-[26px] items-center justify-center rounded-full text-[11px] font-semibold text-white"
               style={{ background: "linear-gradient(135deg, #2563eb, #8b5cf6)" }}
             >
-              op
+              {session.initials}
             </div>
             <div className="min-w-0 flex-1">
-              <div className="text-[12px] font-medium text-mesh-text">operator</div>
+              <div data-testid="mobile-sidebar-session-role" className="text-[12px] font-medium text-mesh-text">
+                {session.role ?? <Skeleton className="h-3 w-16" />}
+              </div>
               <div className="flex items-center gap-1.5 font-mono text-[10px] text-mesh-text-mute">
                 <StatusDot status={wsConnected ? "online" : "offline"} pulse={wsConnected} size={6} />
                 <span>core · {formatUptime(serverStatus.uptimeSeconds)}</span>

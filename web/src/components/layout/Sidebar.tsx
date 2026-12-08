@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { logout, searchAll } from "@/lib/api";
 import { useWsConnected } from "@/components/providers/WebSocketProvider";
+import { useGatewayAccess } from "@/components/gateway-ops/GatewayUi";
 import type {
   SearchAgent,
   SearchAlert,
@@ -27,6 +28,33 @@ import type {
   SearchResponse,
   SearchSshTarget,
 } from "@/lib/types";
+
+/* --------------------------------------------------------------------------
+ * Session role — drives the user-pill label and avatar initials.
+ * -------------------------------------------------------------------------- */
+
+export interface SessionRole {
+  /** Role of the signed-in session (`admin`, `operator`, `read-only`); null while loading. */
+  role: string | null;
+  /** Two-letter avatar text derived from the role. */
+  initials: string;
+}
+
+/** Reads the session role from `/api/v1/gateway/access` (answered from the session alone). */
+export function useSessionRole(): SessionRole {
+  const { data, error } = useGatewayAccess();
+  if (data?.role) return { role: data.role, initials: roleInitials(data.role) };
+  // A failed access check must not leave the footer in a loading state forever.
+  if (error) return { role: "unknown", initials: "?" };
+  return { role: null, initials: "" };
+}
+
+export function roleInitials(role: string | null): string {
+  if (!role) return "";
+  const parts = role.split(/[^a-z0-9]+/i).filter(Boolean);
+  if (parts.length > 1) return (parts[0][0] + parts[1][0]).toLowerCase();
+  return role.slice(0, 2).toLowerCase();
+}
 
 /* --------------------------------------------------------------------------
  * Server-version polling — drives the user-pill `core · {uptime}` line.
@@ -88,6 +116,7 @@ export function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const wsConnected = useWsConnected();
   const serverStatus = useServerStatus();
+  const session = useSessionRole();
   const { data } = useModuleConfiguration();
   const groups = getNavigation(data);
   const W = collapsed ? 56 : 224;
@@ -264,17 +293,24 @@ export function Sidebar() {
                   flexShrink: 0,
                 }}
               >
-                op
+                {session.initials}
               </span>
               <span style={{ flex: 1, minWidth: 0 }}>
                 <span
+                  data-testid="sidebar-session-role"
                   style={{
                     display: "block",
                     font: "500 12px var(--font-sans)",
                     color: "var(--text)",
                   }}
                 >
-                  operator
+                  {session.role ?? (
+                    // Skeleton renders a <div>, which a <button> may not contain.
+                    <span
+                      aria-hidden
+                      className="block h-3 w-16 animate-pulse rounded-md bg-mesh-surface-2"
+                    />
+                  )}
                 </span>
                 <span
                   style={{
