@@ -77,6 +77,9 @@ pub enum Request {
     Conntrack {
         top: usize,
     },
+    /// One bounded retention pass over receipts and change records
+    /// (background timer of the API server, on its own helper lane).
+    PruneReceipts,
     /// Record a write the API refused itself (bad request, If-Match, CN, ...).
     Audit {
         caller: Caller,
@@ -171,6 +174,7 @@ pub fn handle(root: &Path, req: Request) -> Response {
         Request::Ruleset => ruleset(root),
         Request::Logs { unit, since, lines } => logs(root, &unit, since.as_deref(), lines),
         Request::Conntrack { top } => conntrack(root, top.clamp(1, 100)).and_then(to_value),
+        Request::PruneReceipts => to_value(crate::retention::prune(&store)),
         Request::Audit {
             caller,
             result,

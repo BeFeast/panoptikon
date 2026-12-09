@@ -19,6 +19,8 @@ use crate::store::{
 };
 
 const CONTRACT_VERSION: &str = "1.3.0";
+/// How long a finished receipt replays, at least (boot-scoped clock).
+pub const IDEMPOTENCY_RETENTION_SECONDS: u64 = 86400;
 pub const HISTORY_DEFAULT_LIMIT: usize = 50;
 pub const HISTORY_MAX_LIMIT: usize = 200;
 /// Short-lived lifetime for a server-side dry-run binding ticket.
@@ -69,9 +71,50 @@ pub struct Reply {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
-    fingerprint: String,
-    reply: Option<Reply>,
+pub(crate) struct Receipt {
+    pub(crate) fingerprint: String,
+    pub(crate) reply: Option<Reply>,
+    /// The change this receipt is about: a submit names its own (random)
+    /// change, a confirm or rollback the decided one. Absent in receipts
+    /// written before retention existed; such a submit's change is the
+    /// receipt's own id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) change_id: Option<String>,
+    /// Boot-scoped time of the last write; the only age retention trusts.
+    /// Refreshed on every write, so a finished receipt ages from the
+    /// publication of its reply, never from its intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) written: Option<crate::retention::BootStamp>,
+}
+
+impl Receipt {
+    fn new(fingerprint: String, reply: Option<Reply>, change_id: &str) -> Self {
+        Receipt {
+            fingerprint,
+            reply,
+            change_id: Some(change_id.to_owned()),
+            written: None,
+        }
+    }
+}
+
+/// Every receipt write refreshes its age stamp. Without a readable clock
+/// the stamp is left out and retention keeps the receipt.
+fn write_receipt(store: &Store, path: PathBuf, mut receipt: Receipt) -> SResult<()> {
+    receipt.written = crate::retention::BootStamp::now();
+    write(store, path, &receipt)
+}
+
+/// A fresh random change id for one submit, so a key reused after its
+/// receipt was pruned can never revive an earlier change.
+fn random_change_id() -> SResult<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| StoreError::internal(e.into()))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("chg-{hex}"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -99,7 +142,7 @@ pub fn capabilities() -> Value {
                 "getDdns", "getLogs", "diagPing", "diagTraceroute", "diagDns",
                 "apply_desired_state", "restore_generation", "restart_service", "update_ddns"],
             "limits": {
-                "idempotency_retention_seconds": 86400,
+                "idempotency_retention_seconds": IDEMPOTENCY_RETENTION_SECONDS,
                 "dry_run_ttl_seconds": DRY_RUN_TTL_SECONDS,
                 "confirm_timeout_min_seconds": store::MIN_CONFIRM_TIMEOUT,
                 "confirm_timeout_max_seconds": store::MAX_CONFIRM_TIMEOUT,
@@ -147,15 +190,29 @@ fn read(path: PathBuf) -> SResult<Option<Value>> {
     }
 }
 
-fn lock(store: &Store) -> SResult<File> {
-    std::fs::create_dir_all(store.dir()).map_err(|e| StoreError::internal(e.into()))?;
-    store.share_dirs(&store.dir());
-    let file = OpenOptions::new()
+fn open_lock(store: &Store) -> std::io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(store.dir().join("protocol.lock"))
-        .map_err(|e| StoreError::internal(e.into()))?;
+}
+
+/// The protocol lock if it is free right now; `None` while a write holds
+/// it. Retention uses this so a pass never waits behind a decision.
+pub(crate) fn try_lock(store: &Store) -> std::io::Result<Option<File>> {
+    let file = open_lock(store)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn lock(store: &Store) -> SResult<File> {
+    std::fs::create_dir_all(store.dir()).map_err(|e| StoreError::internal(e.into()))?;
+    store.share_dirs(&store.dir());
+    let file = open_lock(store).map_err(|e| StoreError::internal(e.into()))?;
     // Writes are short; the previous request often still holds the lock for
     // its receipt and export steps when the next one (e.g. a confirm right
     // after a submit) arrives. Wait briefly before reporting a conflict.
@@ -201,11 +258,11 @@ fn key_id(caller: &store::Caller, key: &str) -> SResult<String> {
     Ok(format!("chg-{}", sha256_hex(&principal)))
 }
 
-fn change_file(store: &Store, id: &str) -> PathBuf {
+pub(crate) fn change_file(store: &Store, id: &str) -> PathBuf {
     store.dir().join("changes").join(format!("{id}.json"))
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.strip_prefix("chg-")
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         || id
@@ -308,19 +365,26 @@ pub fn stage(store: &Store, caller: &store::Caller, pending: &store::Pending) ->
             change["status"] = json!("applying");
             change["server_time"] = json!(store::now());
             write(store, path, &change)?;
-            let receipt_path = receipt_path(store, id);
-            if let Some(mut receipt) = load_receipt(store, id)? {
+            // The submit receipt is named by its idempotency key, not by
+            // the (random) change id; the record names it internally.
+            let receipt_id = change["receipt_id"]
+                .as_str()
+                .filter(|s| valid_id(s))
+                .unwrap_or(id)
+                .to_owned();
+            let receipt_path = receipt_path(store, &receipt_id);
+            if let Some(mut receipt) = load_receipt(store, &receipt_id)? {
                 // Called under both apply locks, after rollback has been armed
                 // and before the generation can become active.
                 receipt.reply = Some(accepted(id, change));
-                write(store, receipt_path, &receipt)?;
+                write_receipt(store, receipt_path, receipt)?;
             }
         }
     }
     Ok(())
 }
 
-fn receipt_path(store: &Store, id: &str) -> PathBuf {
+pub(crate) fn receipt_path(store: &Store, id: &str) -> PathBuf {
     store.dir().join("receipts").join(format!("{id}.json"))
 }
 
@@ -488,6 +552,10 @@ pub fn get(store: &Store, id: &str) -> SResult<Value> {
     }
     if let Some(mut change) = read(change_file(store, id))? {
         generation_change(store, id, &mut change)?;
+        // Internal bookkeeping for `stage`; never part of the contract.
+        if let Some(object) = change.as_object_mut() {
+            object.remove("receipt_id");
+        }
         return Ok(change);
     }
     if let Some(p) = visible_pending(store).filter(|p| pending_id(store, p) == id) {
@@ -619,7 +687,10 @@ pub fn step(store: &Store, caller: &store::Caller, name: &str, started: Instant)
     Ok(())
 }
 
-fn accepted(id: &str, body: Value) -> Reply {
+fn accepted(id: &str, mut body: Value) -> Reply {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("receipt_id");
+    }
     Reply {
         status: 202,
         body,
@@ -635,16 +706,24 @@ fn failure(error: StoreError) -> Reply {
     }
 }
 
+/// What a receipt is about: a fresh change per submit, or the change a
+/// decision decides.
+enum Subject {
+    Submit,
+    Decide(String),
+}
+
 fn once(
     store: &Store,
     caller: &store::Caller,
     key: &str,
     fingerprint: Value,
-    retry_decision: bool,
+    subject: Subject,
     execute: impl FnOnce(&str, bool) -> SResult<Reply>,
 ) -> SResult<Value> {
-    let id = key_id(caller, key)?;
-    let path = receipt_path(store, &id);
+    let retry_decision = matches!(subject, Subject::Decide(_));
+    let receipt_id = key_id(caller, key)?;
+    let path = receipt_path(store, &receipt_id);
     let fingerprint = sha256_hex(fingerprint.to_string().as_bytes());
     // Receipts are written atomically (temp file + rename), so they can be read
     // without the protocol lock. Answer key reuse and finished replays before
@@ -665,7 +744,7 @@ fn once(
         }
     }
     let _lock = lock(store)?;
-    let replay = if let Some(value) = read(path.clone())? {
+    let (change_id, replay) = if let Some(value) = read(path.clone())? {
         let previous: Receipt =
             serde_json::from_value(value).map_err(|e| StoreError::internal(e.into()))?;
         if previous.fingerprint != fingerprint {
@@ -678,19 +757,30 @@ fn once(
         if let Some(reply) = previous.reply {
             return serde_json::to_value(reply).map_err(|e| StoreError::internal(e.into()));
         }
-        true
+        // An interrupted submit resumes its own change; a receipt written
+        // before change ids were recorded names it by its own id. A
+        // decision always names the change it was asked to decide.
+        let change_id = match &subject {
+            Subject::Decide(target) => target.clone(),
+            Subject::Submit => previous
+                .change_id
+                .clone()
+                .unwrap_or_else(|| receipt_id.clone()),
+        };
+        (change_id, true)
     } else {
-        write(
+        let change_id = match &subject {
+            Subject::Decide(target) => target.clone(),
+            Subject::Submit => random_change_id()?,
+        };
+        write_receipt(
             store,
             path.clone(),
-            &Receipt {
-                fingerprint: fingerprint.clone(),
-                reply: None,
-            },
+            Receipt::new(fingerprint.clone(), None, &change_id),
         )?;
-        false
+        (change_id, false)
     };
-    let result = match execute(&id, replay) {
+    let result = match execute(&change_id, replay) {
         Ok(reply) => reply,
         // A decision may have committed before the helper lost its reply.
         // Keep the intent and reconcile it on replay.
@@ -701,16 +791,14 @@ fn once(
         }
         Err(error) => failure(error),
     };
-    let reply = load_receipt(store, &id)?
+    let reply = load_receipt(store, &receipt_id)?
         .and_then(|entry| entry.reply)
         .unwrap_or(result);
-    write(
+    // This write publishes the reply; its stamp starts the retention age.
+    write_receipt(
         store,
         path,
-        &Receipt {
-            fingerprint,
-            reply: Some(reply.clone()),
-        },
+        Receipt::new(fingerprint, Some(reply.clone()), &change_id),
     )?;
     serde_json::to_value(reply).map_err(|e| StoreError::internal(e.into()))
 }
@@ -723,143 +811,155 @@ pub fn submit(
     caller: &store::Caller,
 ) -> SResult<Value> {
     let fingerprint = submit_fingerprint(&request, &tag);
-    once(store, caller, key, fingerprint, false, |id, replay| {
-        if replay {
-            store.sync_locked()?;
-            let mut change = get(store, id)?;
-            return match change["status"].as_str() {
-                Some("pending" | "confirmed" | "rolled_back") => Ok(accepted(id, change)),
-                _ => {
-                    let error = StoreError::new(
+    let receipt_id = key_id(caller, key)?;
+    once(
+        store,
+        caller,
+        key,
+        fingerprint,
+        Subject::Submit,
+        |id, replay| {
+            if replay {
+                store.sync_locked()?;
+                let mut change = get(store, id)?;
+                return match change["status"].as_str() {
+                    Some("pending" | "confirmed" | "rolled_back") => Ok(accepted(id, change)),
+                    _ => {
+                        let error = StoreError::new(
                         502,
                         "apply_failed",
                         "The previous request was interrupted. Check the change and live status.",
                     );
-                    if matches!(change["status"].as_str(), Some("validating" | "applying")) {
-                        change["status"] = json!("failed");
-                        change["failure"] = error_body(&error);
-                        write(store, change_file(store, id), &change)?;
+                        if matches!(change["status"].as_str(), Some("validating" | "applying")) {
+                            change["status"] = json!("failed");
+                            change["failure"] = error_body(&error);
+                            write(store, change_file(store, id), &change)?;
+                        }
+                        Err(error)
                     }
-                    Err(error)
+                };
+            }
+            if request.modifies_state() {
+                store::require_strong_etag(tag.as_deref())?;
+            }
+            let now = store::now();
+            if let ChangeRequest::ApplyDesiredState {
+                state, plan_digest, ..
+            } = &request
+            {
+                verify_dry_run(
+                    store,
+                    state,
+                    tag.as_deref().unwrap_or_default(),
+                    plan_digest.as_deref(),
+                    caller,
+                    now,
+                )?;
+            }
+            let mut caller = caller.clone();
+            caller.op = "submitChange".into();
+            caller.target = Some(id.into());
+            let mut change = json!({
+                "id": id, "operation": request.name(), "status": "validating", "source": "api",
+                "receipt_id": receipt_id,
+                "actor": caller.actor, "generation": null, "base_generation": store.current_generation(),
+                "decision_scope": if request.modifies_state() { "remote" } else { "none" },
+                "server_time": now, "created_at": now, "deadline": null, "steps": [], "failure": null,
+            });
+            let path = change_file(store, id);
+            write(store, path.clone(), &change)?;
+            let begin = Instant::now();
+            let result = match request {
+                ChangeRequest::ApplyDesiredState {
+                    state,
+                    plan_digest,
+                    confirm_timeout_seconds,
+                } => store
+                    .apply_state(
+                        ApplyRequest {
+                            state: *state,
+                            if_match: tag,
+                            plan_digest,
+                            confirm_timeout: confirm_timeout_seconds
+                                .unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
+                            source: ChangeSource::Api,
+                            restored_from: None,
+                            enforce_protected: true,
+                        },
+                        &caller,
+                    )
+                    .map(Some),
+                ChangeRequest::RestoreGeneration {
+                    generation,
+                    confirm_timeout_seconds,
+                } => store
+                    .restore(
+                        generation,
+                        tag,
+                        confirm_timeout_seconds.unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
+                        &caller,
+                    )
+                    .map(Some),
+                ChangeRequest::RestartService { service } => {
+                    privileged::restart(store, &service, &caller).map(|output| {
+                        change["result"] = output;
+                        None
+                    })
+                }
+                ChangeRequest::UpdateDdns => {
+                    privileged::ddns_update(store, &caller).map(|output| {
+                        change["result"] = output;
+                        None
+                    })
                 }
             };
-        }
-        if request.modifies_state() {
-            store::require_strong_etag(tag.as_deref())?;
-        }
-        let now = store::now();
-        if let ChangeRequest::ApplyDesiredState {
-            state, plan_digest, ..
-        } = &request
-        {
-            verify_dry_run(
-                store,
-                state,
-                tag.as_deref().unwrap_or_default(),
-                plan_digest.as_deref(),
-                caller,
-                now,
-            )?;
-        }
-        let mut caller = caller.clone();
-        caller.op = "submitChange".into();
-        caller.target = Some(id.into());
-        let mut change = json!({
-            "id": id, "operation": request.name(), "status": "validating", "source": "api",
-            "actor": caller.actor, "generation": null, "base_generation": store.current_generation(),
-            "decision_scope": if request.modifies_state() { "remote" } else { "none" },
-            "server_time": now, "created_at": now, "deadline": null, "steps": [], "failure": null,
-        });
-        let path = change_file(store, id);
-        write(store, path.clone(), &change)?;
-        let begin = Instant::now();
-        let result = match request {
-            ChangeRequest::ApplyDesiredState {
-                state,
-                plan_digest,
-                confirm_timeout_seconds,
-            } => store
-                .apply_state(
-                    ApplyRequest {
-                        state: *state,
-                        if_match: tag,
-                        plan_digest,
-                        confirm_timeout: confirm_timeout_seconds
-                            .unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
-                        source: ChangeSource::Api,
-                        restored_from: None,
-                        enforce_protected: true,
-                    },
-                    &caller,
-                )
-                .map(Some),
-            ChangeRequest::RestoreGeneration {
-                generation,
-                confirm_timeout_seconds,
-            } => store
-                .restore(
-                    generation,
-                    tag,
-                    confirm_timeout_seconds.unwrap_or(store::DEFAULT_CONFIRM_TIMEOUT),
-                    &caller,
-                )
-                .map(Some),
-            ChangeRequest::RestartService { service } => {
-                privileged::restart(store, &service, &caller).map(|output| {
-                    change["result"] = output;
-                    None
-                })
+            let command_result = change["result"].take();
+            change = read(path.clone())?.unwrap_or(change);
+            if !command_result.is_null() {
+                change["result"] = command_result;
             }
-            ChangeRequest::UpdateDdns => privileged::ddns_update(store, &caller).map(|output| {
-                change["result"] = output;
-                None
-            }),
-        };
-        let command_result = change["result"].take();
-        change = read(path.clone())?.unwrap_or(change);
-        if !command_result.is_null() {
-            change["result"] = command_result;
-        }
-        change["server_time"] = json!(store::now());
-        if let Some(steps) = change["steps"].as_array_mut() {
-            steps.push(
+            change["server_time"] = json!(store::now());
+            if let Some(steps) = change["steps"].as_array_mut() {
+                steps.push(
                 json!({"name": "execute", "status": if result.is_ok() {"succeeded"} else {"failed"},
                 "duration_ms": begin.elapsed().as_millis() as u64}),
             );
-        }
-        match result {
-            Ok(Some(outcome)) if outcome.transaction.is_some() => {
-                change["status"] = json!("pending");
-                generation_change(store, id, &mut change)?;
             }
-            Ok(None)
-                if change["result"]["exit_code"] != 0 || change["result"]["timed_out"] == true =>
-            {
-                change["status"] = json!("failed");
-                change["failure"] = error_body(&StoreError::new(
-                    502,
-                    "command_failed",
-                    "The gateway command did not complete successfully.",
-                ));
+            match result {
+                Ok(Some(outcome)) if outcome.transaction.is_some() => {
+                    change["status"] = json!("pending");
+                    generation_change(store, id, &mut change)?;
+                }
+                Ok(None)
+                    if change["result"]["exit_code"] != 0
+                        || change["result"]["timed_out"] == true =>
+                {
+                    change["status"] = json!("failed");
+                    change["failure"] = error_body(&StoreError::new(
+                        502,
+                        "command_failed",
+                        "The gateway command did not complete successfully.",
+                    ));
+                }
+                Ok(_) => {
+                    change["status"] = json!("confirmed");
+                    change["decision_scope"] = json!("none");
+                }
+                Err(error) => {
+                    change["status"] = json!("failed");
+                    change["failure"] = error_body(&error);
+                    write(store, path, &change)?;
+                    return Ok(Reply {
+                        status: error.status,
+                        body: change["failure"].clone(),
+                        location: None,
+                    });
+                }
             }
-            Ok(_) => {
-                change["status"] = json!("confirmed");
-                change["decision_scope"] = json!("none");
-            }
-            Err(error) => {
-                change["status"] = json!("failed");
-                change["failure"] = error_body(&error);
-                write(store, path, &change)?;
-                return Ok(Reply {
-                    status: error.status,
-                    body: change["failure"].clone(),
-                    location: None,
-                });
-            }
-        }
-        write(store, path, &change)?;
-        Ok(accepted(id, change))
-    })
+            write(store, path, &change)?;
+            Ok(accepted(id, change))
+        },
+    )
 }
 
 pub fn decide(
@@ -874,7 +974,8 @@ pub fn decide(
     } else {
         "rollbackChange"
     };
-    once(store, caller, key, json!([op, id]), true, |_, replay| {
+    let subject = Subject::Decide(id.to_owned());
+    once(store, caller, key, json!([op, id]), subject, |_, replay| {
         store.sync_locked()?;
         let mut change = get(store, id)?;
         if change["decision_scope"] == "local" {
@@ -938,6 +1039,14 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_change_ids_are_valid_and_distinct() {
+        let a = random_change_id().unwrap();
+        let b = random_change_id().unwrap();
+        assert!(valid_id(&a) && valid_id(&b));
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn epoch_deadline_rejects_previous_or_missing_boot_id() {
