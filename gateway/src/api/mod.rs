@@ -313,9 +313,10 @@ impl AppState {
         Arc::new(AppState {
             root,
             helper,
-            // Reserve one slot each for submissions, audit, decisions, and
-            // reconciliation. Leave one spare for systemd to reap helpers.
-            read_slots: Arc::new(Semaphore::new(privileged::MAX_CONNECTIONS - 5)),
+            // Reserve one slot each for submissions, audit, decisions,
+            // reconciliation, and retention. Leave one spare for systemd
+            // to reap helpers.
+            read_slots: Arc::new(Semaphore::new(privileged::MAX_CONNECTIONS - 6)),
             submit_slots: Arc::new(Semaphore::new(1)),
             audit_slots: Arc::new(Semaphore::new(1)),
             decision_slots: Arc::new(Semaphore::new(1)),

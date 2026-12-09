@@ -28,7 +28,7 @@ use crate::store::{Caller, Decision, SResult, Store, StoreError};
 pub const MAX_REQUEST: u64 = 8 * 1024 * 1024;
 
 /// Connection ceiling of the rendered systemd socket.
-pub(crate) const MAX_CONNECTIONS: usize = 8;
+pub(crate) const MAX_CONNECTIONS: usize = 9;
 pub(crate) const HELPER_BUSY: &str = "helper_busy";
 
 /// Services the API may restart. nftables is left out on purpose: the
