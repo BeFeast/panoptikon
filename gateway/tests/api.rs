@@ -3125,6 +3125,9 @@ async fn confirming_does_not_wait_for_a_retention_scan() {
     let outcome = pass.join().unwrap();
     assert_eq!(outcome.receipts_deleted, 0, "{outcome:?}");
     assert_eq!(outcome.changes_deleted, 0, "{outcome:?}");
+    // The stalled-scan fixture must not be read again: reading a FIFO
+    // with no writer blocks forever.
+    std::fs::remove_file(&fifo).unwrap();
 
     // Submit and decision receipts both name the change and are stamped;
     // a later submit under another key gets a different change id.
