@@ -241,6 +241,49 @@ struct ObserveState {
     in_flight: Option<(u64, ObserveKey, ObserveRx)>,
 }
 
+/// Background retention of receipts and change records: one bounded pass
+/// in the root helper every [`RETENTION_INTERVAL`], sooner while a pass
+/// leaves candidates. Passes never run on a request path and never take a
+/// helper slot a decision could need; a failure only skips that pass and
+/// is logged once until a pass succeeds again.
+pub async fn retention_task(st: Arc<AppState>) {
+    let mut logged = false;
+    let mut delay = RETENTION_FIRST;
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = RETENTION_INTERVAL;
+        let outcome = st
+            .call_helper(Request::PruneReceipts)
+            .await
+            .map_err(|e| e.message)
+            .and_then(|v| {
+                serde_json::from_value::<crate::retention::Outcome>(v).map_err(|e| e.to_string())
+            });
+        let reason = match outcome {
+            Ok(crate::retention::Outcome {
+                skipped: Some(reason),
+                ..
+            })
+            | Err(reason) => reason,
+            Ok(outcome) => {
+                logged = false;
+                if outcome.more {
+                    delay = RETENTION_AGAIN;
+                }
+                continue;
+            }
+        };
+        if !logged {
+            eprintln!("panoptikon-gw serve: retention pass skipped: {reason}");
+            logged = true;
+        }
+    }
+}
+
+const RETENTION_FIRST: Duration = Duration::from_secs(60);
+const RETENTION_INTERVAL: Duration = Duration::from_secs(600);
+const RETENTION_AGAIN: Duration = Duration::from_secs(5);
+
 pub struct AppState {
     /// `/` on the gateway; a scratch tree in tests.
     pub root: PathBuf,
@@ -250,6 +293,7 @@ pub struct AppState {
     audit_slots: Arc<Semaphore>,
     decision_slots: Arc<Semaphore>,
     sync_slots: Arc<Semaphore>,
+    retention_slots: Arc<Semaphore>,
     observe_ttl: Duration,
     observe_cache: Mutex<ObserveState>,
     pub allowed_cns: BTreeSet<String>,
@@ -269,13 +313,18 @@ impl AppState {
         Arc::new(AppState {
             root,
             helper,
-            // Reserve one slot each for submissions, audit, decisions, and
-            // reconciliation. Leave one spare for systemd to reap helpers.
-            read_slots: Arc::new(Semaphore::new(privileged::MAX_CONNECTIONS - 5)),
+            // Reserve one slot each for submissions, audit, decisions,
+            // reconciliation, and retention. Leave one spare for systemd
+            // to reap helpers.
+            read_slots: Arc::new(Semaphore::new(privileged::MAX_CONNECTIONS - 6)),
             submit_slots: Arc::new(Semaphore::new(1)),
             audit_slots: Arc::new(Semaphore::new(1)),
             decision_slots: Arc::new(Semaphore::new(1)),
             sync_slots: Arc::new(Semaphore::new(1)),
+            // Retention has its own lane: a pass never takes a slot a
+            // submit, decision, audit or sync could need. All lanes
+            // together stay within the socket's MAX_CONNECTIONS.
+            retention_slots: Arc::new(Semaphore::new(1)),
             observe_ttl,
             observe_cache: Mutex::new(ObserveState::default()),
             allowed_cns,
@@ -410,6 +459,7 @@ impl AppState {
             Request::Audit { .. } => (&self.audit_slots, false),
             Request::DecideChange { .. } => (&self.decision_slots, false),
             Request::Sync => (&self.sync_slots, false),
+            Request::PruneReceipts => (&self.retention_slots, true),
         };
         let permit = if shed_load {
             slots.clone().try_acquire_owned().map_err(|_| {
