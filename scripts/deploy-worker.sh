@@ -582,7 +582,9 @@ verify_binary() {
   [[ "$magic" == "7f454c46" ]] || die "Not an ELF binary: $bin"
   [[ "$class" == "02" ]] || die "Not a 64-bit ELF binary: $bin"
   [[ "$machine" == "3e00" ]] || die "Not an x86-64 ELF binary (e_machine=$machine): $bin"
-  chmod +x "$bin" || die "Could not chmod +x $bin"
+  if [[ ${3:-} != read-only ]]; then
+    chmod +x "$bin" || die "Could not chmod +x $bin"
+  fi
 
   local sha
   sha="$(sha256_of "$bin")"
@@ -1070,7 +1072,73 @@ do_watch() {
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+emergency_install() {
+  [[ $# == 4 || ( $# == 5 && $5 == --dry-run ) ]] \
+    || die "Usage: $0 --emergency --source SHA ARTIFACT_DIR [--dry-run]"
+  [[ $2 == --source && $3 =~ ^[0-9a-f]{40}$ ]] || die "Expected a full source SHA"
+  local sha="$3" dir="$4" version digest binary meta rc=0 backup previous live
+  binary="$dir/$BINARY_NAME"
+  meta="$dir/deploy-metadata.json"
+  [[ "$(jq -er '.commit' "$meta")" == "$sha" ]] || die "Artifact source SHA mismatch"
+  version=$(jq -er '.version' "$meta")
+  [[ "$version" =~ $VERSION_RE ]] || die "Invalid release version"
+  digest=$(awk 'NR == 1 {print $1}' "$binary.sha256")
+  [[ "$digest" == "$(sha256_of "$binary")" ]] || die "Artifact digest mismatch"
+  VERIFY_EXEC=off verify_binary "$binary" "$version" read-only
+  if [[ ${5:-} == --dry-run ]]; then
+    printf 'DRY-RUN panoptikon %s %s: verified package for LXC-%s\n' "$sha" "$version" "$LXC_ID" >&3
+    return
+  fi
+
+  ensure_dirs
+  acquire_lock
+  # Capture the running executable itself. Do not fall back to a stale backup.
+  backup=$(mktemp "$ROLLBACK_DIR/emergency.XXXXXXXX")
+  if ! ssh "$DEVBOX" "pct exec $LXC_ID -- bash -s" >"$backup" <<'REMOTE'
+set -euo pipefail
+pid=$(systemctl show --property=MainPID --value panoptikon.service)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+cat "/proc/$pid/exe"
+REMOTE
+  then
+    rm -f -- "$backup"
+    die "Could not capture the running binary"
+  fi
+  VERIFY_EXEC=off verify_binary "$backup" unknown
+  previous=$(sha256_of "$backup")
+  mv -f -- "$backup" "$ROLLBACK_DIR/panoptikon-server"
+  deploy_binary "$binary" "$version" || rc=$?
+  if (( rc == 3 )); then
+    die "Target preflight failed"
+  fi
+  if (( rc == 0 )); then
+    live=$(runtime_digest) || live=
+    if [[ "$live" == "$digest" ]] && health_check; then
+      printf 'INSTALLED: panoptikon %s %s LXC-%s %s\n' "$sha" "$version" "$LXC_ID" "$(date -u +%FT%TZ)" >&3
+      return
+    fi
+  fi
+  log "Emergency deploy did not verify; restoring prior binary"
+  deploy_binary "$ROLLBACK_DIR/panoptikon-server" "" && health_check \
+    && [[ "$(runtime_digest)" == "$previous" ]] || die "Emergency rollback did not verify"
+  die "Emergency deploy failed; restored prior binary"
+}
+
+runtime_digest() {
+  ssh "$DEVBOX" "pct exec $LXC_ID -- bash -s" <<'REMOTE' | awk '{print $1}'
+set -euo pipefail
+pid=$(systemctl show --property=MainPID --value panoptikon.service)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+sha256sum "/proc/$pid/exe"
+REMOTE
+}
+
 main() {
+  if [[ ${1:-} == --emergency ]]; then
+    [[ "$LXC_ID" =~ ^[0-9]+$ ]] || die "LXC_ID must be numeric"
+    emergency_install "$@" 3>&1 >&2
+    return
+  fi
   ensure_dirs
   trap cleanup EXIT
 
