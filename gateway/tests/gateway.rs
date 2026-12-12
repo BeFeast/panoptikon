@@ -1861,7 +1861,7 @@ fn associated_pass_rule_must_match_the_redirect_exactly() {
 
 use panoptikon_gw::apply::{self as gwapply, link_target};
 
-fn wait_for(cond: impl Fn() -> bool, what: &str) {
+fn wait_for(mut cond: impl FnMut() -> bool, what: &str) {
     // 60 s: the shared CI runner is often loaded; 15 s timed out there while
     // the same tests pass in seconds on an idle build host.
     for _ in 0..1200 {
@@ -2006,8 +2006,37 @@ fn unconfirmed_generation_rolls_back_and_prunes_links() {
     let (a, b) = trees(tmp.path());
     let na = apply_confirmed(&root, &a);
     // b drops DDNS: pending, not confirmed -> rolled back to a.
-    let st = start_apply(&root, &b, "2").wait().unwrap();
-    assert_eq!(st.code(), Some(1));
+    // Give apply ample headroom above MIN_ACTION_TIMEOUT (1 s) under heavy CI
+    // load so the deadline cannot expire during activation (which exits 2).
+    let mut child = gw()
+        .args(["apply", "--foreground", "--confirm-timeout", "10", "--root"])
+        .arg(&root)
+        .arg("--rendered")
+        .arg(&b)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut saw_pending = false;
+    wait_for(
+        || {
+            if let Ok(s) = gwapply::read_state(&root) {
+                if s.pending.is_some() && s.applied {
+                    saw_pending = true;
+                    return true;
+                }
+            }
+            child.try_wait().unwrap().is_some()
+        },
+        "pending generation or rollback exit",
+    );
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected rollback exit code 1 (saw_pending={saw_pending}), stderr:\n{stderr}"
+    );
     let s = state_of(&root);
     assert_eq!((s.confirmed, s.pending), (Some(na), None));
     assert_eq!(gwapply::active_gen(&root), Some(na));
