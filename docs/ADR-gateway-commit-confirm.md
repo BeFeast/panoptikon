@@ -356,8 +356,8 @@ guard still finds the record.
 Each apply step has a timeout of 30 s or the time left, whichever is less, so
 routerd normally releases the lock before the deadline. If the lock is still held
 2 s after the deadline (proposed), the guard kills routerd and its child processes
-(`SIGKILL`) and attempts a non-blocking lock (`flock(LOCK_EX | LOCK_NB)`, bounded
-to a 2 s fence grace period). If the lock is acquired, the guard reads the LKG
+(`SIGKILL`) and retries `flock(LOCK_EX | LOCK_NB)` on `EWOULDBLOCK` every 50 ms
+for up to a 2 s fence grace period. If the lock is acquired, the guard reads the LKG
 slots again before it acts: if routerd completed K8 just before it died, the
 change is confirmed and the guard only cleans up; otherwise the guard restores.
 A confirm and a deadline therefore cannot both win.
