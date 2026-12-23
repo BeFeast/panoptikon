@@ -1,0 +1,1215 @@
+# ADR: Crash-safe commit-confirm across Core, routerd and Edge
+
+> **Status:** Proposed. It takes effect when the PR that adds it is accepted.
+>
+> **Issue:** [#836](https://git.oklabs.uk/BeFeast/panoptikon/issues/836) (Phase 0, G0.2),
+> part of [#834](https://git.oklabs.uk/BeFeast/panoptikon/issues/834)
+>
+> **Builds on:** the Core↔routerd protocol ADR of
+> [#884](https://git.oklabs.uk/BeFeast/panoptikon/issues/884) (G0.3), proposed in
+> [PR #1034](https://git.oklabs.uk/BeFeast/panoptikon/pulls/1034) as
+> `docs/ADR-core-routerd-protocol.md`. "P§n" below means section n of that document.
+>
+> **Updated:** 2026-12-23
+
+This record defines how a network change is applied, confirmed, reverted and
+recovered on a Panoptikon Gateway or Edge. It is design only and ships no code.
+**Current**, **planned** and **blocked** have the meaning given in
+[`GATEWAY-ARCHITECTURE.md`](./GATEWAY-ARCHITECTURE.md#status-language). MUST,
+MUST NOT, SHOULD and MAY are normative. Numbers marked "proposed" are starting
+values, not measurements.
+
+Contents:
+[1 Decision](#1-decision) ·
+[2 Status](#2-current-planned-blocked) ·
+[3 Transaction model](#3-transaction-model) ·
+[4 Persistence](#4-persistence-model) ·
+[5 Guard, clock and boot](#5-guard-clock-and-boot) ·
+[6 Validation](#6-validation) ·
+[7 Apply order and partial failure](#7-apply-order-and-partial-failure) ·
+[8 Management reachability](#8-management-reachability) ·
+[9 Confirmation and health](#9-confirmation-and-health) ·
+[10 Mandatory failure cases](#10-mandatory-failure-cases) ·
+[11 Recovery](#11-recovery) ·
+[12 Threat and failure model](#12-threat-and-failure-model) ·
+[13 Test matrix](#13-test-matrix) ·
+[14 Amendments to #884](#14-amendments-to-884) ·
+[15 Alternatives](#15-alternatives-considered) ·
+[16 Follow-on work](#16-follow-on-work) ·
+[17 Acceptance criteria](#17-acceptance-criteria-of-836)
+
+## 1. Decision
+
+1. **The device owns the revert.** The deadline, the last-known-good (LKG)
+   configuration and the program that restores it live on the device. Core can
+   ask for a revert. It cannot delay or cancel one.
+2. **An unconfirmed change is never the boot configuration.** Persistent storage
+   names the LKG as the configuration to boot until the moment of confirm. A
+   reboot therefore reverts by default, without reading a clock.
+3. **Confirm is one durable write.** Replacing one small LKG record is the commit
+   point. Before it the change reverts. After it the change stays.
+4. **A separate guard process does every revert after arming.** It is a packaged
+   service that runs without routerd, Core, a database or a network. There is one
+   revert path, so it is the path that gets tested.
+5. **The whole configuration is the unit of change.** Firewall, interfaces, routes,
+   VPN, DNS, DHCP and WAN are applied in a fixed order. If any required step
+   fails, all of them go back.
+6. **Management access is device policy, not desired state.** Core cannot remove it
+   and the validator refuses a document that breaks it.
+7. **Confirm needs proof that Core cannot make up.** By default routerd accepts a
+   confirm only with an approval signed by an operator key that Core does not
+   hold, or on the device itself. This closes the question left open in P§11.3.
+   [Section 9.3](#93-compromised-core-resolution-of-884-113) lists what remains.
+
+Gateway v0 already has most of the mechanics for item 1 and part of item 2. This
+ADR keeps what the lab proved and changes the parts listed in
+[section 2.2](#22-what-changes-from-gateway-v0).
+
+## 2. Current, planned, blocked
+
+### 2.1 Status table
+
+| Area | Current (in this repository) | Planned (this ADR) | Blocked on |
+|---|---|---|---|
+| Transaction engine | `panoptikon-gw` in [`gateway/src/apply.rs`](../gateway/src/apply.rs): numbered generations, a pending record, one atomic `active` switch, `confirm` and `rollback` under one `flock` | `panoptikon-routerd` runs the state machine of [section 3](#3-transaction-model) | CC-1 to CC-4, lab matrix |
+| Desired state history | [`gateway/src/store.rs`](../gateway/src/store.rs): documents by generation, `If-Match`, `plan_digest`, idempotency receipts, audit log | Same, plus `store_epoch` and `head_generation` (P§8.2) | #884 acceptance |
+| LKG | `state.json` holds `confirmed` or `pending` + `prev`. Each generation has a SHA-256 manifest, checked before a switch. | Two checksummed LKG slots and two copies of the LKG artifact | CC-1 |
+| Revert timer | On the gateway, never in the Controller. A transient systemd watcher with `ExecStopPost`, plus a transient backstop timer 60 s after the deadline. | Static packaged guard and a static check timer | CC-2, CC-4 |
+| Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
+| Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
+| Confirm | HTTP call over the Controller's mTLS session. Checks generation, boot, deadline and `applied`. No operator proof beyond the Controller's word. | New session, challenge, path evidence and an approval ([section 9](#9-confirmation-and-health)) | #884, CC-5, CC-6 |
+| Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact | CC-3 |
+| UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
+| Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
+| Core and routerd split | Not in the repository | `panoptikon-core` and `panoptikon-routerd` on x86-64 | #884, this ADR, then implementation |
+| OpenWrt Edge | Not in the repository | Same state machine with an OpenWrt adapter and boot guard | [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886), CC-9, HIL |
+| Out-of-band recovery | Hypervisor console for the Gateway VM, [manual steps](../gateway/README.md#manual-recovery-from-a-failed-boot-unit) for v0 | `ctl`, recovery profile and per-target runbooks ([section 11](#11-recovery)) | F-11 in the lab, HIL per target |
+| Production claim for commit-confirm | None. Lab results only ([matrix](./GATEWAY-LAB.md#failure-and-recovery-matrix)). | Claimed per target after its gates pass | Proxmox fault injection and, for embedded, HIL |
+
+Three limits apply to every row:
+
+- Accepting this ADR makes nothing current. It allows the implementation issues to
+  be cut.
+- `tx.*` operations stay absent from a device's capabilities until its build
+  passes the matching rows of [section 13](#13-test-matrix).
+- ER605 V1 is sacrificial HIL and recovery hardware. A pass on it proves the
+  test method. It does not make it a supported target or the reference appliance.
+
+VyOS is not an adapter in any column. Migration 026 removed it.
+
+### 2.2 What changes from Gateway v0
+
+These differences come from reading the shipped code. Gateway v0 keeps working as
+it does today, and none of them is a claim that v0 lost a configuration.
+
+| v0 behaviour | This design | Why |
+|---|---|---|
+| Guards are transient units created for each apply, after `pending` is written | A packaged guard is always running and reads the record from disk | A helper killed between the two steps left a pending record that nothing decided. #1017 fixed it by reaping on a later write. With a static guard the record itself is the timer. |
+| The persistent `active` link points at the candidate while it is pending, and a boot unit flips it back | The persistent record names only the LKG. The link to the candidate is on tmpfs. | A correct boot no longer depends on a repair step. |
+| `uptime()` falls back to the wall clock if `/proc/uptime` is unreadable | No fallback. Arming fails, or a pending change reverts. | A wall-clock step could extend or end a window. |
+| `apply` stops on a validator `Fail` but continues on `Skipped` or `Partial` | A missing or partial checker for a changed resource is a failure | `nft -c` without kernel access proves syntax only. |
+| A failed service restore is retried by the next guard or CLI call | The guard retries until the restore verifies | After the last guard has run, nothing else is scheduled. |
+| The watcher waits for the engine lock without a limit | The guard kills a stuck holder ([section 5.3](#53-fencing-a-stuck-routerd)) | A stuck process must not hold the network hostage. |
+| Conntrack entries survive a rollback | Entries that the LKG would not allow are deleted ([section 7.4](#74-effects-that-a-revert-cannot-undo)) | A flow opened by a bad rule should end with that rule. |
+
+## 3. Transaction model
+
+### 3.1 Objects
+
+| Object | Owner | Meaning |
+|---|---|---|
+| Desired-state document | Core writes, routerd stores | Complete, versioned intent for one device (P§8.1) |
+| Artifact | routerd | The compiled, platform-specific form. Restoring needs nothing else. |
+| Generation | routerd | Number, document, artifact and manifest. Never reused, never edited. |
+| LKG | routerd | The last confirmed generation. Generation 0 is the adopted platform configuration (P§8.2). |
+| Candidate | routerd | The generation of the open transaction. At most one per device. |
+| Transaction record `tx.json` | routerd and guard | The open transaction. Its presence means "not decided yet". |
+
+Core keeps intent, history and a cached copy of the LKG for display. Losing that
+copy has no effect on the device.
+
+### 3.2 State machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> staged: tx.stage, generation allocated and synced
+    staged --> validated: schema, capability, local policy and checkers pass
+    staged --> failed: any check fails
+    validated --> reverted: tx.revert, reboot, or 300 s without apply
+    validated --> failed: arming fails, nothing was changed
+
+    state "applied-pending" as pending {
+        [*] --> applying: tx.json durable and guard armed
+        applying --> applied: all steps done and verified
+        applying --> reverting: step error, routerd died, deadline, reboot
+        applied --> reverting: deadline, tx.revert, reboot, clock lost
+    }
+
+    validated --> pending: tx.apply
+    pending --> confirmed: valid tx.confirm, LKG slot synced
+    pending --> reverted: LKG restored and verified
+    pending --> failed: restore did not verify, writes blocked, retry continues
+    confirmed --> [*]
+    reverted --> [*]
+    failed --> [*]
+```
+
+The six states are those of #836. On the wire `applied-pending` is
+`applied_pending` (P§11.1). `applying`, `applied` and `reverting` are phases inside
+it and are visible through `applied` and `phase`.
+
+| From → to | Who | Condition | Durable before the effect | Packet path afterwards |
+|---|---|---|---|---|
+| → `staged` | routerd | Revision matches, no open transaction | `head_generation`, document | LKG |
+| `staged` → `validated` | routerd | [Section 6](#6-validation) passes | Artifact and manifest | LKG |
+| `validated` → `applied-pending` | routerd | Revision, plan, capability and drift checked again | `tx.json`, then guard acknowledgement | Changing |
+| `applying` → `applied` | routerd | Last step done and `verify(candidate)` matches | `tx.json` phase `applied`, hash of the challenge | Candidate |
+| → `confirmed` | routerd | [Section 9](#9-confirmation-and-health), before the deadline, under the lock | LKG slot | Candidate, now the LKG |
+| → `reverted` | guard, or the boot settle step | Any revert trigger | `tx.json` phase `reverting`, if the disk accepts it | LKG |
+| → `failed` after apply | guard | First restore attempt did not verify | Journal record, `write_block` | Unknown. The guard keeps trying. |
+
+Rules:
+
+- **T1.** No step may change the packet path before `tx.json` is durable and the
+  guard has acknowledged it.
+- **T2.** Only one durable write moves a candidate to LKG. No timeout, reconnect,
+  restart or health result does it as a side effect.
+- **T3.** Every uncertain situation is read as "not confirmed".
+- **T4.** `tx.revert` never needs an approval. Going back must not be harder than
+  going forward.
+- **T5.** `failed` after apply is final for the transaction, not for the device.
+  When a later restore attempt verifies, the guard journals `restored` and clears
+  `write_block`. The transaction still reads `failed`.
+- **T6.** The first configuration, an imported backup and a restored old generation
+  all take this path. There is no unguarded apply.
+
+### 3.3 Idempotency and replay
+
+The request rules of P§8.3 apply. This table adds what happens across a crash.
+
+| Repeated or late request | After a routerd restart | After a reboot |
+|---|---|---|
+| `tx.stage`, same ID and content | Returns the transaction as it is | Returns it, now `reverted` if it was open |
+| `tx.stage`, record already pruned | `stale_generation`, because `head_generation` moved | Same |
+| `tx.apply` | Returns the current state. Never applies twice, never restarts the window. | Returns `reverted`, reason `reboot` |
+| `tx.confirm`, answer was lost | Returns `confirmed` if the LKG slot names the generation | Same. The slot survived. |
+| `tx.confirm`, not decided before | Evaluated normally within the window | `transaction_decided`. The window ended with the boot. |
+| `tx.revert` | Returns `reverted`, or `transaction_decided` if confirmed | Same |
+
+Core MUST store the `transaction_id` before `tx.stage` and MUST ask with `tx.get`
+after any ambiguous result. Core never resends an intent under a new ID and never
+confirms by itself after a reconnect.
+
+### 3.4 Capability and version negotiation
+
+routerd refuses a document before it allocates a generation when the schema, a
+resource, a feature or a constraint is not in its capability document (P§7.2,
+P§9.1). It checks again at `tx.apply`, because a kernel module or package can
+disappear between the two calls. Commit-confirm adds these conditions:
+
+- `recovery.revert_survives` lists an event only if the packaged guard for that
+  platform covers it and the release passed its tests. The device computes the
+  list from installed parts: guard running, settle step enabled, store on
+  persistent storage, boot-scoped clock readable.
+- If one of those parts disappears at run time, routerd withdraws `tx.*` and
+  raises `capabilities.changed`.
+- Core shows a refused feature with the capability ID. It MUST NOT send a reduced
+  document in its place.
+
+## 4. Persistence model
+
+### 4.1 Layout
+
+Paths are the planned x86 paths. Edge uses the same names below its own state
+directory ([section 5.5](#55-openwrt-edge)).
+
+| Path | Content | Survives reboot |
+|---|---|---|
+| `/var/lib/panoptikon-routerd/epoch`, `head` | `store_epoch`, highest allocated generation | Yes |
+| `…/gen/<n>/` | `document.json`, `artifact/`, `manifest.json` with SHA-256, mode and artifact format version | Yes |
+| `…/lkg.a`, `…/lkg.b` | `seq`, `store_epoch`, `generation`, manifest digest, SHA-256 of the record itself | Yes |
+| `…/lkg-copy/` | Second copy of the LKG artifact | Yes |
+| `…/tx.json` | Open transaction: IDs, base, candidate, boot ID, deadline, phase, touched resources, prior service states and sysctls | Yes, as evidence of an undecided change |
+| `…/journal/` | Append-only outcomes, each record with the hash of the previous one | Yes |
+| `…/reserve` | Preallocated file, proposed 8 MiB on x86 and 256 KiB on Edge | Yes |
+| `/run/panoptikon-routerd/active` | Link to the artifact in use. Daemon configuration paths lead through it. | **No** |
+| `/run/panoptikon-routerd/boot-ok` | Settle step finished in this boot | No |
+| `/run/panoptikon-routerd/guard.ack` | Transaction and deadline the guard has loaded | No |
+| `/run/panoptikon-routerd/engine.lock` | `flock` for every decision and every packet-path write | No |
+
+`active` on tmpfs is what makes item 2 of the decision work. If the settle step
+does not run, the link does not exist and the gated daemons have no configuration
+to start with. That fails closed, as the v0 `boot-ok` marker does.
+
+**Reading the LKG.** Take the slot with a valid checksum, a matching epoch and the
+highest `seq`. A damaged newer slot leaves the older one, which names the previous
+LKG. A program that acts on a slot syncs the slot and its directory first, so a
+value that only reached the page cache cannot decide anything.
+
+### 4.2 Durable write
+
+Every record uses the sequence that `write_atomic` in `apply.rs` uses today:
+
+1. Write a temporary file in the same directory.
+2. `fsync` the file.
+3. `rename` it over the target.
+4. `fsync` the directory.
+
+A crash leaves the old record or the new one. Only after step 4 may the caller
+act on the write or report it. Generation files are written once, and their
+manifest is written last, so a generation without a valid manifest is incomplete
+and is never applied.
+
+### 4.3 Order of writes and crash points
+
+`K` numbers name the crash points used in [section 13](#13-test-matrix). The
+result is the same for a killed process group with a reboot and for a power cut.
+
+| # | Write or action | Crash right after it leads to |
+|---|---|---|
+| K1 | `head` = n | Number burned. LKG active. |
+| K2 | `gen/n` files, then the manifest | Unreferenced generation, removed by cleanup. LKG active. |
+| K3 | Journal: `validated` | LKG active. The transaction ends as `reverted`. |
+| K4 | `tx.json`, phase `applying` | LKG active, nothing was changed yet. The guard closes the transaction. |
+| K5 | Guard acknowledgement | Same as K4 |
+| K6 | Any step of the apply | Boot takes the LKG. Without a reboot the guard restores it. |
+| K7 | `tx.json`, phase `applied` | Boot takes the LKG. If only routerd died, the window continues. |
+| K8 | **LKG slot replaced and synced (commit point)** | Candidate is the LKG, even if nobody received the answer |
+| K9 | Second LKG artifact copy, journal `confirmed`, `tx.json` removed | Confirmed. The next start finishes the cleanup. |
+
+A power cut during K8 leaves the old slot or the new slot. Both are documented
+states. Core learns which one with `tx.get`.
+
+If `tx.json` exists and the LKG slot already names its candidate, the transaction
+is confirmed and only cleanup is missing. If `tx.json` cannot be parsed, it counts
+as undecided and the LKG wins.
+
+### 4.4 Storage faults
+
+| Fault | Behaviour |
+|---|---|
+| Not enough space for a new generation and its records | `tx.stage` fails with `store_unavailable`. Nothing is allocated. |
+| Disk fills while a change is pending | The guard releases `reserve` for its records. A revert does not wait for a successful write. |
+| Store turns read-only while pending | Confirm fails, because K8 cannot complete. The guard restores the live state from the copy it loaded into memory. The next boot also selects the LKG. |
+| Storage hangs | Same live restore from memory. If the slot later proves to name the candidate, routerd reports drift and blocks writes until an operator decides. |
+| LKG artifact fails its manifest check | Use `lkg-copy/`. If both are damaged, start the recovery profile ([section 11.2](#112-recovery-profile)). routerd does not choose an older generation by itself, because an older firewall may open ports that were closed since. |
+
+The LKG, the candidate, its base and five more generations are kept. Cleanup runs
+only while no transaction is open. On flash, one transaction should cost a small,
+fixed number of record writes plus the artifact. The HIL runs measure it.
+
+## 5. Guard, clock and boot
+
+### 5.1 Components on x86
+
+| Unit (planned) | Type | Job |
+|---|---|---|
+| `panoptikon-settle.service` | Oneshot, `DefaultDependencies=no`, after local file systems, before `network-pre.target` and every gated daemon | Select the LKG, close an open transaction, create `active` and `boot-ok` |
+| `panoptikon-net.service` | Oneshot after settle, before `network.target` and the gated daemons | Load the LKG firewall, then links, addresses, routes and VPN |
+| `panoptikon-guard.service` | Long-running, `Restart=always`, no start limit | Watch `tx.json`, revert, retry a failed restore |
+| `panoptikon-guard-check.timer` | Monotonic, every 30 s (proposed) | Run the same check once, in case the guard is not running |
+| `panoptikon-routerd.service` | Long-running | Sessions, validation, apply, confirm |
+
+The guard is a small program that shares only the store library and the adapter's
+`restore` and `verify` functions with routerd. It parses no Core input, opens no
+socket and renders nothing. It runs as the routerd user with the same single
+capability, so it can signal a stuck routerd without extra privilege. None of the
+units depends on Core or on `network-online.target`.
+
+**Arming.** routerd takes the engine lock and writes `tx.json`. The guard loads the
+record and the LKG artifact into memory, checks the manifest and writes
+`guard.ack` with the transaction ID and deadline. Without a matching
+acknowledgement in 5 s, routerd closes the transaction with `arm_failed` and has
+changed nothing. If routerd dies between the record and the acknowledgement, the
+guard still finds the record.
+
+**When the guard reverts:**
+
+| Observation | Action |
+|---|---|
+| Deadline reached | Revert |
+| Phase `reverting`, set for `tx.revert` or an apply error | Revert now |
+| Phase `applying` and the engine lock is free | routerd died in the middle of an apply. Revert now, do not wait for the deadline. |
+| Phase `applied`, routerd is gone | Keep the window open. A restarted routerd can still accept a confirm. |
+| Boot ID in the record differs from the current one, or the boot-scoped clock is unreadable | Revert now |
+
+### 5.2 Clock rules
+
+- The deadline is `CLOCK_BOOTTIME` at arming plus the window. Apply time counts. The
+  window is 10 to 1800 s, default 300 s, as in v0 and P§11.2.
+- `CLOCK_REALTIME` never takes part in a decision. NTP steps, a dead RTC battery, a
+  router that boots in 1970 and manual clock changes have no effect. Wall time
+  appears in the journal for people, with the clock state next to it.
+- A deadline is meaningful only in the boot that created it. It is never converted
+  to wall time and carried over. The boot decision needs no time at all.
+- The boot decision also does not rely on the boot ID. Some restarts of user space
+  keep the kernel, and with it the boot ID and the uptime, for example
+  `systemctl soft-reboot`. Every run of the settle step closes an open
+  transaction.
+- Hosts that run the Gateway disable suspend. A paused VM forwards nothing, and
+  its boot-scoped clock may stand still. The window then continues after the
+  resume, so it can last longer than its nominal length in wall time. The device
+  still ends it.
+
+### 5.3 Fencing a stuck routerd
+
+Each apply step has a timeout of 30 s or the time left, whichever is less, so
+routerd normally releases the lock before the deadline. If the lock is still held
+2 s after the deadline (proposed), the guard kills routerd and its child processes
+and takes the lock. It then reads the LKG slots again before it acts. If routerd
+completed K8 just before it died, the change is confirmed and the guard only
+cleans up. Otherwise the guard restores. A confirm and a deadline therefore cannot
+both win.
+
+A restarted routerd takes the lock and reads the store before it touches anything.
+It never continues an interrupted apply.
+
+If user space as a whole stops responding while the kernel still forwards, neither
+process can run. A hardware or hypervisor watchdog that resets the machine turns
+that case into a reboot, and the reboot selects the LKG. A target without a
+watchdog MUST say so in its support statement.
+
+### 5.4 Boot sequence
+
+```mermaid
+flowchart TD
+    A["Power on or reboot"] --> B["Local storage mounted<br/>no network, no clock needed"]
+    B --> C{"Valid LKG slot?"}
+    C -- "no" --> R["Recovery profile<br/>WAN and forwarding off,<br/>management path and console on"]
+    C -- "yes" --> D{"tx.json present?"}
+    D -- "no" --> G
+    D -- "yes, slot names its candidate" --> E["Finish cleanup<br/>outcome: confirmed"]
+    D -- "yes, otherwise or unreadable" --> F["Close it<br/>outcome: reverted, reason reboot"]
+    E --> G
+    F --> G{"LKG artifact or its copy<br/>matches the manifest?"}
+    G -- "no" --> R
+    G -- "yes" --> H["Create active and boot-ok on tmpfs"]
+    H --> I{"Management interface identity<br/>matches local policy?"}
+    I -- "no" --> R
+    I -- "yes" --> J["Load firewall, then links, routes, VPN"]
+    J --> K["Start DNS, DHCP, WAN"]
+    K --> L["Guard verifies the live state against the LKG<br/>and restores it if it differs"]
+    L --> M["routerd starts, Core may connect"]
+```
+
+The two documented safe states are:
+
+- **S1:** the LKG is active and verified.
+- **S2:** the recovery profile is active, because the LKG cannot be used.
+
+Every failure in this ADR ends in S1 or S2. A live device whose restore fails is
+in a transitional state that is reported as `failed`, while the guard keeps
+working towards S1.
+
+The verify step at the end covers a user-space restart that kept the candidate's
+kernel state. After a normal boot it finds nothing to do.
+
+### 5.5 OpenWrt Edge
+
+The rule is the same, the mechanism differs. Everything here is **planned** and
+needs HIL proof on each target.
+
+- `netifd`, `fw4` and `dnsmasq` read UCI files from flash, so the candidate has to
+  be written there while it is pending. The order is: LKG copy and `tx.json`
+  durable, then guard armed, then the UCI files.
+- An init script that runs after the `boot` script and before `firewall` and
+  `network` performs the settle step. If a transaction is open, it writes the LKG
+  copy back to `/etc/config`, syncs it and only then removes `tx.json`. A power cut
+  during this copy repeats it at the next boot.
+- Without an open transaction the script leaves `/etc/config` alone, even if it
+  differs from the LKG. The difference may be an emergency fix made on the
+  console. routerd reports it as drift.
+- `procd` supervises the guard with unlimited respawn. A cron or init-based check
+  replaces the systemd timer.
+- The rollback timer of `rpcd` MAY be an extra layer. Its state is lost at a
+  reboot, so it does not count towards `revert_survives` (P§9.2).
+- The store, both LKG copies and the guard are in the `sysupgrade` keep list.
+  routerd and the upgrade wrapper refuse `sysupgrade` while a transaction is open.
+- Fencing without cgroups needs its own test: the guard must reach every child of
+  routerd.
+
+If a target cannot run the guard before `network` starts, or its flash loses a
+synced rename, it is a read-only target.
+
+### 5.6 Core offline
+
+A device without Core keeps forwarding on the LKG for as long as the outage lasts.
+Nothing on the device expires because Core is absent. The one thing that ends
+without Core is an unconfirmed transaction, and it ends with a revert.
+
+## 6. Validation
+
+All checks run before arming. They run on the compiled artifact, because that is
+what the kernel and the daemons will see.
+
+1. **Contract.** Schema, unknown fields, capabilities, constraints, revision.
+2. **Local policy.** Management paths ([section 8](#8-management-reachability)) and
+   window bounds.
+3. **Cross-resource rules.** Checks that no single daemon can make.
+4. **Platform checkers.** The daemons' own offline checks.
+5. **Rollback readiness.** The LKG artifact passes its manifest and its own
+   checkers. An apply without a usable way back is refused.
+
+| Resource | Platform checker | Extra checks by routerd |
+|---|---|---|
+| Firewall and NAT | `nft -c -f` on the complete ruleset with `CAP_NET_ADMIN`, so the kernel evaluates it. Through Netlink: the same batch as a dry run, once that writer exists. | Every interface name exists or is created by this document. `iifname "typo"` passes `nft -c` and matches nothing. One owned base chain per hook. Management rules first. |
+| Interfaces and VLANs | None. rtnetlink has no general dry run. | Parent exists, identity matches, no duplicate or overlapping prefixes, MTU fits the parent |
+| Routes | None | Next hop on-link in the candidate's addresses, no loop through a tunnel's own endpoint, route to every management peer kept |
+| VPN (WireGuard) | None | Secret slot filled, key format, allowed IPs do not cover the endpoint or a management path unless a more specific route exists |
+| DNS (unbound) | `unbound-checkconf` | Listen addresses exist in the candidate, upstream not reachable only through a tunnel that needs this resolver |
+| DHCP (dnsmasq) | `dnsmasq --test`, with reservations inlined, because the test does not read the hosts file | Range inside the prefix, gateway and DNS options point to live addresses, no duplicate MAC or IP |
+| WAN (pppd) | None | Typed fields only, secret slots filled, parent exists |
+| OpenWrt | `uci` parse, `fw4 check`, `dnsmasq --test` where present | The same cross-resource rules on the UCI model |
+
+- For a changed resource, a checker that is missing, was skipped or ran without
+  kernel access is a failure.
+- `nft -f` replaces the ruleset in one kernel transaction. The kernel uses the old
+  ruleset or the new one, never a mix. No other resource has this property, which
+  is why [section 7](#7-apply-order-and-partial-failure) exists.
+- Resources without a dry run can fail during the apply. That is a normal, handled
+  outcome: the step fails and everything goes back.
+- `config.plan` returns the diff, a risk class per resource, the management paths
+  it touches and the effects a revert cannot undo. The operator sees the same list
+  that routerd acts on.
+
+## 7. Apply order and partial failure
+
+### 7.1 Forward order
+
+New things are added before old ones are removed, and the filter is in place before
+anything it has to protect.
+
+| Step | Resource | Method | Atomic | Disruption |
+|---|---|---|---|---|
+| 1 | Firewall and NAT | One `nft -f` transaction | Yes | Existing flows stay in conntrack |
+| 2 | New links, VLANs and addresses. Attribute changes. | rtnetlink | Per message | `link` for changed parents |
+| 3 | VPN interfaces and peers | Generic Netlink | Per interface | Tunnel handshake |
+| 4 | Routes: add and replace, then remove | rtnetlink `replace` | Per route | Short reroute |
+| 5 | DNS resolver | Reload, restart if listeners change | Per daemon | Cache or short outage |
+| 6 | DHCP | Reload for reservations, restart for scopes | Per daemon | Short outage, leases stay |
+| 7 | Old addresses and links removed | rtnetlink | Per message | Sessions on them end |
+| 8 | WAN | pppd restart, not awaited | No | WAN down for the redial |
+| 9 | Verify | Read back and compare with the artifact | n/a | None |
+
+DHCP follows DNS and routes, because its leases tell clients to use them. WAN is
+last, because it is the most disruptive step and an earlier failure should not cost
+a redial. v0 orders its actions the same way, with the firewall first and WAN last.
+
+A document may change several resources. The plan lists only the steps it needs.
+Step 9 always runs over all managed resources.
+
+### 7.2 Partial failure
+
+- The first required step that fails or times out ends the apply. No later forward
+  step runs.
+- routerd sets phase `reverting`, wakes the guard and releases the lock.
+- The guard restores the whole LKG artifact. It does not replay inverse steps, so
+  it needs no knowledge of how far the apply got. `restore` may run again after an
+  interruption at any point.
+- The restore uses the forward order. It continues after a failed step, because a
+  resolver that will not start is no reason to leave a wrong firewall in place.
+- `reverted` is recorded only after `verify(LKG)` matches. If it does not, the
+  transaction becomes `failed`, writes are blocked with `restore_failed`, and the
+  guard retries after 1 s, doubling to 60 s, without giving up.
+- Local policy MAY allow one reboot per transaction after five failed attempts. A
+  boot builds the state from nothing and may succeed where an in-place restore
+  cannot. It is off by default.
+
+An optional step, such as rebuilding runtime DHCP names, may fail without ending
+the apply. The adapter declares which steps are optional. The document cannot.
+
+### 7.3 WAN and health
+
+routerd does not wait for the WAN session during step 8, as in v0 since #1017. A
+gateway can be configured with its cable unplugged. Whether WAN works is a health
+result shown to the operator, and a missing WAN that worked before the apply is
+marked as a regression ([section 9.4](#94-health-policy)).
+
+### 7.4 Effects that a revert cannot undo
+
+| Effect | Handling |
+|---|---|
+| A client got a DHCP lease with a wrong gateway or DNS server | The plan names it as an external effect with the lease time. The client keeps the values until it renews. For scope changes the UI suggests shortening the lease time in an earlier transaction. |
+| Flows opened by a candidate rule | After a revert that changed the firewall or NAT, the guard deletes conntrack entries created since the apply. If the kernel has no conntrack timestamps, it flushes the table. Clients reconnect. |
+| Dynamic DNS published a new address | Updates started by a changed DDNS setting wait until confirm. An update caused by a new WAN address does not wait. |
+| Sessions that ended with a link or WAN restart | Lost. `disruption` in the plan announces it. |
+| Lease database | Not part of a generation. The restored daemon reads it and drops leases outside its ranges. |
+
+## 8. Management reachability
+
+### 8.1 Two policies
+
+| | Management policy | Data-plane policy |
+|---|---|---|
+| Content | Interfaces by identity, addresses, ports, peer prefixes, and the path routerd uses to reach Core | Everything in the desired-state document |
+| Stored in | routerd's local policy | Generations |
+| Changed by | `ctl` on the device only | Transactions |
+| Core can | Read it | Propose changes |
+| Conflict | Wins. The document fails with `local_policy_violation`. | |
+
+Core cannot stage a change to this policy, which matches how v0 treats `lan`,
+`host` and `management` today.
+
+### 8.2 How it is enforced
+
+A separate nftables table with an early priority does not protect management
+access. In nftables an `accept` ends only the base chain that issued it, and a
+later base chain on the same hook can still drop the packet. So the design is:
+
+- routerd owns the only filter base chain on the `input` hook. The compiler puts
+  the management rules first, before `ct state invalid` and before any rule from
+  the document. The matching reply traffic is allowed the same way on `output`.
+- The validator reads the compiled ruleset, not the document. It refuses an
+  artifact in which a management rule is missing, comes after another verdict, or
+  is overtaken by a NAT rule that redirects the management address and port.
+- The validator refuses a document that removes or renames a management interface,
+  its address or the route to a management peer.
+- `verify` checks the same facts in the kernel after the apply. A foreign base
+  chain that could drop management traffic is drift.
+- On OpenWrt the adapter writes these rules through `fw4` and checks their position
+  in the generated ruleset.
+
+DNS and DHCP are not part of a management path. Access must work with a literal
+address and a static client configuration.
+
+### 8.3 Moving a management path
+
+An operator adds the new path with `ctl`, applies it as a transaction, confirms it
+through the new path and then removes the old one in a second transaction. At least
+one path stays unchanged at every moment. A device with a single network path uses
+its console for this.
+
+## 9. Confirmation and health
+
+### 9.1 What a confirm must prove
+
+Three separate questions need three separate proofs. One proof does not replace
+another.
+
+| Question | Proof | Protects against |
+|---|---|---|
+| Is this the change the device is running now? | Transaction, generation, phase `applied`, same boot, time left, and the 128-bit challenge (P§11.2) | Replay, stale tabs, confusion between changes |
+| Can an operator still reach the device? | Path evidence, [section 9.2](#92-path-evidence) | Accidental lockout |
+| Did a person allowed to decide approve it? | Approval, [section 9.3](#93-compromised-core-resolution-of-884-113) | A compromised or faulty Core |
+
+Process liveness proves none of these. Core, routerd and their socket can all be
+healthy while the firewall drops every client. `/health`, an open session, a
+successful `status.get` and a running unit are never accepted as evidence.
+
+### 9.2 Path evidence
+
+**Remote Edge.** When the apply is done, routerd closes all control sessions. It
+shows the challenge only in a session whose handshake finished afterwards. A
+confirm that carries the challenge therefore proves that a new connection from the
+device to Core works under the new rules. If the new rules break it, no challenge
+reaches Core, no confirm is possible and the device reverts.
+
+**Co-located Gateway.** The Unix socket works whatever the firewall does, so a new
+socket session proves nothing about access. In addition:
+
+1. After `post_apply` Core closes its own client connections. The operator's
+   browser has to connect again under the new rules.
+2. Core reports the socket that carried the operator's confirm: local address and
+   port, peer address and the boot-scoped time it was accepted. routerd checks that
+   this socket exists, belongs to a declared management path and is newer than the
+   apply.
+3. routerd compares the management paths in the base and candidate artifacts. If the
+   path used is unchanged, this evidence is enough. A port forward or a DNS record
+   falls into this group.
+4. If the change touches the path that was used, that path alone is not enough. The
+   confirm needs a second path that the plan does not touch: a separate management
+   interface, or `ctl` on the console. A Gateway with one LAN interface that
+   changes that interface is confirmed on its console.
+
+"Touches" covers the interface and its parent, its address, the management rules
+and the route to the peer. If routerd cannot tell, it counts as touched. A
+connection through a local reverse proxy arrives from loopback and does not count
+as path evidence.
+
+This evidence relies on what Core reports, so it covers accidents and not a hostile
+Core. The approval covers that.
+
+### 9.3 Compromised Core: resolution of #884 §11.3
+
+P§11.3 states the problem. A Core with `change` and `decide` can stage a valid but
+harmful policy, apply it, reconnect and confirm it. The decision here is that
+signed approval is **required for the first release that has any write path**, not
+an extension for later.
+
+**Evidence types:**
+
+| Type | What routerd verifies | Can a compromised Core produce it alone? |
+|---|---|---|
+| `local` | The call came through `admin.sock` from UID 0 on the device | No |
+| `operator_signed` | Signature by an approver key enrolled on the device, over the statement below | No |
+| `operator` | Nothing. Core says that a logged-in operator clicked Confirm. | **Yes** |
+| `health_policy` | routerd's own measurements, [section 9.4](#94-health-policy) | It can request it, not fake the measurements |
+
+**Default policy.** routerd computes the risk class from the compiled difference.
+Core cannot set it. A resource or field without a class is `high`.
+
+| Risk class | Contents | Accepted by default | May be relaxed with `ctl` to |
+|---|---|---|---|
+| `high` | Firewall, NAT, interfaces, routes, WAN, VPN, DNS upstreams, domain overrides and listeners, DHCP scopes and options, any touched management path | `operator_signed` or `local` | Nothing weaker |
+| `low` | DNS host overrides, DHCP reservations | `operator_signed` or `local` | `operator`, or `health_policy` |
+
+A transaction has the highest class among its resources. A DNS host override can
+send users to a wrong server, so `low` means less damage, not none. This is why the
+relaxation is a local choice by the owner of the device. The `decide` grant still
+controls who may call `tx.confirm`. The evidence rule comes on top of it.
+
+**The signed statement:**
+
+```yaml
+ApprovalStatement:
+  description: Canonical JSON (RFC 8785). The signature covers the domain string, a zero byte and this object.
+  type: object
+  additionalProperties: false
+  required: [purpose, device_id, store_epoch, boot_id, transaction_id, generation, base_generation,
+             document_digest, plan_digest, challenge]
+  properties:
+    purpose: { enum: [panoptikon-routerd/confirm/v1, panoptikon-routerd/apply/v1] }
+    device_id: { $ref: '#/components/schemas/Uuid' }
+    store_epoch: { $ref: '#/components/schemas/Uuid' }
+    boot_id: { $ref: '#/components/schemas/Uuid' }
+    transaction_id: { $ref: '#/components/schemas/Uuid' }
+    generation: { $ref: '#/components/schemas/Generation' }
+    base_generation: { $ref: '#/components/schemas/Generation' }
+    document_digest: { $ref: '#/components/schemas/Sha256' }
+    plan_digest: { $ref: '#/components/schemas/Sha256' }
+    challenge: { type: string, pattern: '^[0-9a-f]{32}$', description: The confirm challenge, or the apply challenge of a validated transaction. }
+Approval:
+  type: object
+  additionalProperties: false
+  required: [key_id, scheme, signature]
+  properties:
+    key_id: { $ref: '#/components/schemas/Sha256' }
+    scheme: { enum: [ed25519, webauthn] }
+    signature: { type: string, maxLength: 1024 }
+    authenticator_data: { type: string, maxLength: 1024, description: WebAuthn only. }
+    client_data: { type: string, maxLength: 2048, description: WebAuthn only. }
+```
+
+routerd builds the statement from its own state and checks the signature against
+that. It never accepts a statement sent by Core as true. The confirm challenge
+exists only after the apply, so nobody can collect a confirm approval in advance,
+and it cannot be used for another device, boot or transaction. An `apply` approval
+uses a separate challenge that `tx.get` returns for a validated transaction. It
+allows the apply and never counts as a confirm.
+
+**Two kinds of approver key:**
+
+- **Standalone signer** (`ed25519`). A small program or device that Core does not
+  serve. It gets the plan with the device's own signature, checks that signature
+  against the device key it stored at enrollment,
+  shows the affected resources and signs after the operator agrees. Core only
+  carries the bytes.
+- **Passkey** (`webauthn`). The browser signs with a hardware or platform key. The
+  WebAuthn challenge is the SHA-256 of the statement, and routerd checks the
+  relying party ID, origin, user presence and user verification. This needs a
+  domain name and HTTPS. It is not available when the UI is opened by IP address.
+
+Every routerd has a device key for these signatures, also a co-located one that
+needs no certificate for its Unix socket. Approver keys are added and removed only
+with `ctl` on the device. Core cannot add
+one. If no key is enrolled, only `local` can confirm. That is inconvenient and
+safe, and the UI has to explain it before the operator applies anything.
+
+**What the resolution does not cover:**
+
+| Remaining risk | Limit |
+|---|---|
+| A passkey user trusts a page served by the compromised Core. It can show a harmless diff and request a signature for a harmful one. | One real user gesture per change, no unattended confirm. The standalone signer removes this risk because it shows the plan that the device signed. Local policy can require it for `high`. |
+| Core applies a harmful policy without confirming it, again and again | **Exposure limit.** After three reverted transactions in a row without an approval, or 3600 s of pending time in total (proposed), routerd refuses `tx.apply` from Core with `unconfirmed_budget` unless the request carries a signed `apply` approval. A remote Edge therefore stays manageable without a visit. Only a change confirmed with `operator_signed` or `local`, or `ctl`, resets the counters. They survive a reboot. |
+| Harm inside one window | Up to the length of the window. Local policy can require the signed `apply` approval for every change. Off by default, since it doubles the prompts. |
+| A passkey enrolled through a Core that was already compromised | Enroll on the console, or compare the fingerprint on a second device |
+| Stolen approver key | Remove it with `ctl`. An attacker also needs a Core session with `change`. |
+
+### 9.4 Health policy
+
+The health policy lets a `low` change finish without a person, if the owner of the
+device enabled it. It never confirms a `high` change. routerd accepts it only if
+all of these hold:
+
+1. The transaction is `low` and touches no management path.
+2. A control session was opened after the apply.
+3. At least 60 s have passed since the apply finished.
+4. Every check that passed just before the apply passes in three rounds in a row,
+   10 s apart. A check that failed before the apply does not block and is reported.
+
+| Check | Passes when |
+|---|---|
+| Resolver | A query to the managed address, not loopback, returns the expected answer for a changed name and for one upstream name |
+| DHCP | The daemon holds its socket and its loaded configuration matches the artifact |
+| WAN | The next hop answers. If the ISP does not answer probes, two configured targets are used instead. |
+| Management | `verify` finds the management rules, address and route unchanged |
+| Drift | `verify(candidate)` still matches |
+
+routerd runs the checks with the probe helper of P§5.2. Core sees the results and
+cannot send its own. For an operator the same results are advice: the UI shows a
+regression next to the Confirm button and the journal stores what was failing at
+the time. A person may accept a WAN that is down. The policy may not.
+
+A health failure does not end the window early. The operator may be fixing the
+cause, and the deadline still ends the transaction.
+
+### 9.5 UI contract
+
+While a transaction is pending, every page shows:
+
+- a countdown based on `remaining_ms` from the device, updated on each `tx.get`, and
+  counted locally with the browser's monotonic clock. The browser's wall clock is
+  not used;
+- the affected resources in concrete terms, for example "NAT: TCP 443 on WAN",
+  "LAN: DHCP range", with the disruption of each;
+- whether a management path is touched and which second path the confirm needs;
+- external effects from [section 7.4](#74-effects-that-a-revert-cannot-undo);
+- health results against the state before the apply;
+- which evidence is missing. Confirm is disabled until it can succeed;
+- **Revert now**, always enabled.
+
+If the UI loses contact, it says so and says that the device will revert by itself
+at the end of the window. It does not show the change as failed or as applied. When
+the countdown reaches zero it shows "waiting for the device" until `tx.get` returns
+the outcome.
+
+## 10. Mandatory failure cases
+
+Notation: base generation 41 is the LKG and generation 42 is the candidate. Every
+row ends in S1 unless stated otherwise. Test IDs refer to
+[section 13](#13-test-matrix).
+
+### 10.1 Core killed before and after apply
+
+| Moment | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| Before `tx.stage` arrives | None | LKG 41, no `tx.json` | Core finds its stored ID. `tx.get` returns `transaction_unknown` and the revision is unchanged, so nothing happened. | P-01 |
+| After `validated`, before `tx.apply` | `validated → reverted`, reason `stage_expired`, after 300 s | LKG 41, `head` 42 | None needed. Core stages again under a new ID. | P-01 |
+| During the apply | `applying → applied`, then `→ reverted` at the deadline | LKG 41, `tx.json` until the revert ends | The apply does not depend on Core and finishes. No confirm arrives. The guard restores 41. | P-02 |
+| After the apply, Core returns in time | `applied-pending → confirmed` if the operator confirms | LKG slot 42 | Core reconciles, shows the time that is left and waits for the operator. It never confirms by itself. | P-02 |
+| After it sent `tx.confirm` | `confirmed` if K8 finished, else `reverted` | Slot 42, or slot 41 with `tx.json` | `tx.get` tells which | P-03 |
+
+### 10.2 routerd killed before and after apply
+
+| Moment | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| Before `tx.json` (K1 to K3) | `→ reverted` or an incomplete generation | LKG 41, `head` 42 | The restarted routerd closes the transaction. The packet path was not touched. | P-04 |
+| Between `tx.json` and the acknowledgement (K4) | `→ reverted` | LKG 41, `tx.json` phase `applying` | The guard sees the free lock and closes it at once. This is the window that #1017 dealt with in v0. | P-04 |
+| In the middle of the apply (K6) | `applying → reverted` | Same | The lock is free while the phase is `applying`. The guard restores 41 without waiting for the deadline. | P-05 |
+| After the apply (K7) | Stays `applied-pending`, then `confirmed` or `reverted` | `tx.json` phase `applied` | systemd restarts routerd. It reads the record, changes nothing, creates a new challenge and accepts a confirm in the time that is left. If it stays down, the guard reverts at the deadline. | P-06 |
+| During the confirm (K8) | `confirmed` or `reverted` | Slot 42 or slot 41 | The guard reads the slot under the lock and follows it | P-07 |
+| Stuck, not dead | `→ reverted` | As at the moment it got stuck | Fencing, [section 5.3](#53-fencing-a-stuck-routerd) | P-08 |
+| Guard killed as well | Same outcome, later | Unchanged | systemd restarts it. The check timer covers the time in between. | P-09 |
+
+### 10.3 Control channel dropped
+
+| Moment | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| Before `tx.apply` arrives | `validated → reverted` | LKG 41 | Same as 10.1 | P-10 |
+| After the apply, because of the change | `applied-pending → reverted` at the deadline | LKG 41 | No new session, so no challenge and no confirm. After the revert the Edge connects again and reports `reverted`, reason `deadline`. | P-10, H-06 |
+| After the apply, for another reason, back in time | Stays pending | `tx.json` | A new session shows the challenge again. The deadline did not move. | P-10 |
+| No transaction open | None | LKG 41 | Forwarding continues for as long as needed. Core marks its data stale. | P-11 |
+
+### 10.4 Management rule accidentally denied
+
+| Variant | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| The document would drop or redirect a declared management path | `staged → failed`, `local_policy_violation` | LKG 41 | Refused before arming | P-12 |
+| A path the operator uses but never declared | `applied-pending → reverted` | LKG 41, `tx.json` until the revert ends | Core drops old connections, the operator cannot reconnect and cannot confirm. The guard reverts. | P-13 |
+| Only the established session still works | `applied-pending → reverted` | Same | The confirm is refused with `path_evidence_insufficient`, because its socket is older than the apply | P-13 |
+| Confirmed anyway, for example over the console | `confirmed` | Slot 42 | The operator uses the out-of-band path and `ctl restore --generation 41`, which is a new transaction | P-14 |
+
+### 10.5 WAN or LAN interface renamed or misconfigured
+
+| Variant | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| The document names an interface that does not exist | `staged → failed` | LKG 41 | routerd compares names with observed links. `nft -c` alone would accept the name. | P-15 |
+| WAN and LAN swapped | `staged → failed` for a management interface, otherwise `applied-pending → reverted` | LKG 41 | Local policy knows the management interface by hardware identity, not by name | P-15 |
+| Wrong address, VLAN or MTU that passes validation | `applied-pending → reverted` | LKG 41 | No path evidence, or a WAN regression in the UI. Revert at the deadline. | P-16 |
+| Link fails to configure during the apply | `applying → reverted` | LKG 41 | [Section 7.2](#72-partial-failure) | P-16 |
+| The kernel or hypervisor renames a NIC without a transaction | No transaction. Boot goes to S1 or **S2**. | LKG 41 | Packaged link files pin names to hardware identity. If the management identity still does not match, the device starts the recovery profile. It does not guess which port is the WAN. | P-17 |
+
+### 10.6 Invalid nftables, route, DHCP or DNS input
+
+| Input | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| Schema error, unknown field, unsupported feature | None. No generation is allocated. | LKG 41, `head` 41 | Typed error with the path | P-18 |
+| `nft -c`, `unbound-checkconf` or `dnsmasq --test` refuses the artifact | `staged → failed` | `head` 42 | `adapter_check_failed` with the cleaned checker output | P-18 |
+| Route with an unreachable next hop, DHCP range outside the prefix | `staged → failed` | `head` 42 | Cross-resource rules | P-18 |
+| Passes the check and is refused by the kernel or daemon at load | `applying → reverted` | `tx.json`, then removed | The step fails, the guard restores the whole LKG | P-19 |
+| Loads, but does not work | `applied-pending → reverted` | Same | A health regression is visible. Without a confirm it reverts. | P-19 |
+
+### 10.7 Reboot and power loss while pending
+
+| Moment | Transition | On disk after power returns | Recovery | Test |
+|---|---|---|---|---|
+| During the apply or after it (K4 to K7) | `applied-pending → reverted`, reason `reboot` | Slot 41, `tx.json` | The settle step selects 41 before the network starts. It needs no clock, network, Core or database. | P-20, H-02 |
+| During the confirm write (K8) | `confirmed` or `reverted` | Exactly one valid newest slot | Both are allowed. Core reads the outcome. | P-21, H-03 |
+| During the revert | `→ reverted` | Slot 41, `tx.json` phase `reverting` | Boot selects 41. The interrupted restore no longer matters. | P-20 |
+| During the settle step | Same as the first row | Unchanged, or `tx.json` already removed | The step can run again from the start. On Edge the copy to `/etc/config` repeats. | P-22, H-04 |
+| Several power cuts in a row | Same | Same | Same result every time | P-22, H-04 |
+| Power loss damages the newest slot or an artifact | S1 with the older slot or the copy, otherwise **S2** | One valid slot or one valid copy | [Section 4.4](#44-storage-faults) | P-23 |
+
+### 10.8 Expired transaction after a wall-clock or time-sync anomaly
+
+| Anomaly | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| NTP step forward or back while pending | None from the step. The deadline acts as planned. | `tx.json` with a boot-scoped deadline | The decision never reads wall time | P-24 |
+| Reboot with a clock years in the past or future | `→ reverted`, reason `reboot` | Slot 41 | Presence of `tx.json` decides, not its age | P-24, H-05 |
+| No RTC, NTP reachable only through the WAN | Same | Same | Boot does not wait for time. TLS follows the rule for unsynchronized clocks in P§6.3. | H-05 |
+| Boot-scoped clock unreadable | Before the apply `→ failed`, `arm_failed`. While pending `→ reverted`. | LKG 41 | No fallback to wall time | P-25 |
+| User-space restart that keeps the boot ID | `→ reverted` | Slot 41 | The settle step ignores the boot ID, then the guard verifies the live state | P-26 |
+| VM paused and resumed while pending | `applied-pending`, then normal | `tx.json` | The remaining time continues or has already passed. No confirm without a new session. | P-27 |
+| Confirm arrives as the deadline passes | Exactly one of `confirmed` or `reverted` | Slot 42 or slot 41 | The lock orders both. A confirm that takes the lock after the deadline gets `transaction_expired`. | P-07 |
+
+### 10.9 Stale Core with an older desired-state generation
+
+| Variant | Transition | On disk | Recovery | Test |
+|---|---|---|---|---|
+| Core restored from an old backup sends `tx.stage` for base 38 | None | LKG 41 unchanged, refusal in the journal | `stale_generation`. Core fetches what it missed (P§8.4, row 6). | P-28 |
+| It sends `tx.apply` for a plan made before another change | `validated → reverted` later | LKG 41 | Revision and plan digest are checked again at apply | P-28 |
+| It sends an old `tx.confirm` | None | Unchanged | Transaction, boot and challenge do not match | P-28 |
+| A transaction was open when Core was restored | Stays pending | `tx.json` | Core shows it as foreign and does not decide it. Without an approval it reverts. | P-29 |
+| Two copies of Core connect | None | Unchanged | `core_instance_conflict` blocks writes (P§7.4) | P-29 |
+| The device disk was restored from an older snapshot | None | Older LKG with an older `head` | Core sees a lower generation, or the same number with another digest, and blocks writes (P§8.4, row 7). The device forwards on the LKG it has. | P-30 |
+
+## 11. Recovery
+
+No step in this section needs Core, its database, the UI or a network connection.
+
+### 11.1 `ctl` on the device
+
+`panoptikon-routerd ctl` runs as root through `admin.sock`. If routerd is not
+running, `ctl --offline` takes the engine lock and works on the store directly
+with the same library.
+
+| Command (planned) | Effect |
+|---|---|
+| `ctl status` | LKG, open transaction, time left, last outcomes, write blocks |
+| `ctl revert`, `ctl confirm` | Decide the open transaction. `confirm` shows the affected resources first. |
+| `ctl restore --generation N` | Stage and apply an old generation as a new one, with the normal window |
+| `ctl recovery enter`, `ctl recovery leave` | Switch to the recovery profile and back to the LKG |
+| `ctl backup`, `ctl import` | [Section 11.5](#115-backup-restore-and-provenance) |
+| `ctl factory-reset` | [Section 11.4](#114-factory-reset) |
+
+### 11.2 Recovery profile
+
+The profile is packaged, read-only and does not come from a generation. It turns
+forwarding and WAN off, loads a ruleset that drops everything except the declared
+management paths, and starts no DNS or DHCP service. Entering it removes `boot-ok`,
+so the gated daemons do not start afterwards. If local policy is damaged
+too, only the console works. An operator can request it with a boot entry
+(`panoptikon.recovery=1` on the kernel command line) when a confirmed
+configuration is the problem.
+
+### 11.3 Out-of-band path per platform
+
+A target may advertise write operations only if its out-of-band path is documented
+and was tested with the LAN and WAN rules both broken.
+
+| Platform | Path | Notes | Status |
+|---|---|---|---|
+| Proxmox Gateway VM | Hypervisor VM console or serial terminal, reached through the hypervisor's own management network | That network MUST NOT route through the Gateway being changed. The guest agent is a convenience, not the recovery path. | Console **current**. Tested lockout recovery **blocked** on F-11. |
+| x86-64 appliance | Local console, serial port or a BMC on a separate network | A dedicated management NIC helps, but it is a second in-band path, because it uses the same kernel and ruleset | **Planned** |
+| OpenWrt Edge | Serial console, failsafe mode, vendor bootloader recovery | [Below](#openwrt-contract) | **Planned**, blocked on HIL per target |
+
+A VM snapshot is not commit-confirm. Restoring one moves the device back in time
+and appears to Core as a diverged history. Snapshots that include memory should not
+be taken while a transaction is open.
+
+#### OpenWrt contract
+
+Every supported Edge target documents and tests four levels, from least to most
+destructive:
+
+1. **Guard.** Automatic revert and boot settle, without a person.
+2. **Failsafe mode.** Boots without the writable overlay and ignores `/etc/config`.
+   The operator mounts the overlay and runs `ctl --offline revert`, `restore` or
+   `factory-reset`. The runbook states how the target enters failsafe and how the
+   operator connects.
+3. **sysupgrade.** Reinstalls the image, keeping or dropping the configuration. The
+   keep list preserves the store. The runbook states whether the target checks
+   image signatures, and with which key. An image without a valid check is not
+   offered by Panoptikon.
+4. **Bootloader or serial recovery.** The vendor's method for a device that does not
+   boot, with the serial settings, the exact image and its checksum.
+
+A target with no working level 4 has no support for unattended firmware upgrades.
+The ER605 V1 is used to rehearse levels 2 to 4 until something breaks. It is never
+the reference appliance.
+
+### 11.4 Factory reset
+
+1. Ask for confirmation at the console. Core cannot trigger a reset.
+2. Write a reset marker, so that an interrupted reset continues at the next boot.
+3. Delete generations, LKG slots, journal, local policy, approver keys and secret
+   slots. Device identity is deleted unless `--keep-identity` is given.
+4. Create a new `store_epoch` and start the recovery profile.
+5. The operator sets the local policy, adopts generation 0 and enrolls again.
+
+Core sees a new epoch and blocks writes (P§8.4, row 1). It MUST NOT push the old
+configuration to the device.
+
+### 11.5 Backup, restore and provenance
+
+**Provenance record.** With every confirm routerd stores and signs, with its device
+key: device ID, epoch, generation, base, document and manifest digests, schema,
+routerd and adapter versions, evidence type, the approval with its signature, and
+the journal hash. Anyone with the device's public key can check later what was
+confirmed, on which device and with whose key.
+
+**Backup.** `ctl backup` writes the LKG document, its provenance record, the local
+policy and the list of secret slots. It contains no secret values, no private keys
+and no approver secrets. Core stores a copy after each confirm. The backup works
+without it.
+
+**Restore.** `ctl import` checks the signature against this device's key or a key the
+operator names on the command line. A file without a valid signature is refused
+unless `--unsigned` is given, and the journal records that. The document then goes
+through validation, apply and confirm as a new generation. It gets no shortcut,
+because a signature proves origin and not fitness for this hardware. Missing
+secrets fail with `secret_missing`.
+
+**At boot** the settle step checks digests, not signatures. The digest finds
+corruption. Someone who can rewrite the store as root can also replace the program
+that checks signatures. Protection against that is verified boot, which is outside
+this ADR.
+
+### 11.6 Software upgrades
+
+- The package refuses to upgrade routerd, the guard or the adapter while a
+  transaction is open.
+- A new version MUST be able to restore artifacts of the previous version. The
+  package checks the format of the stored LKG artifact before it replaces files.
+- The guard and routerd are upgraded together. The guard restarts first.
+
+Rolling back a failed operating system image needs its own design. F-09 stays
+blocked until that exists.
+
+## 12. Threat and failure model
+
+In scope: crashes and hangs of Core, routerd and the guard, power loss, storage
+faults, clock faults, operator mistakes, a compromised Core and a hostile host on
+the LAN or WAN. Out of scope: a compromised kernel or root on the device, a
+compromised routerd, attacks on the update supply chain and physical attacks. The
+privilege boundary itself is covered in P§13.
+
+| # | Failure or threat | Control | Remaining risk |
+|---|---|---|---|
+| R1 | Core crashes, hangs or is lost | Revert and LKG live on the device | None for forwarding |
+| R2 | routerd crashes or hangs | Independent guard, lock check, fencing | A few seconds of partial state after a crash during the apply |
+| R3 | Guard crashes | systemd restart, check timer, settle at boot | Revert late by up to 30 s |
+| R4 | routerd and guard share a bug in `restore` | `restore` is tested at every step, reboot as second way, recovery profile | Correlated bug. Out-of-band access. |
+| R5 | User space stops while the kernel forwards | Watchdog reset, then settle | Targets without a watchdog |
+| R6 | Power loss at any write | [Section 4.3](#43-order-of-writes-and-crash-points), single commit point | Storage that ignores flushes. Checked per target. |
+| R7 | Corrupt or full storage | Two slots, two artifact copies, reserve, memory copy | S2, which means no forwarding until an operator acts |
+| R8 | Wrong or jumping wall clock | Never used for a decision | Odd timestamps in the journal |
+| R9 | Operator locks out management | Local policy, validator, path evidence, deadline | Paths that were never declared, confirmed on the console |
+| R10 | Operator confirms a working but wrong change | Diff, affected resources, health regressions | Human error. `ctl restore`. |
+| R11 | Compromised Core confirms its own change | `operator_signed` or `local`, approver keys only through `ctl` | [Section 9.3](#93-compromised-core-resolution-of-884-113), deceived passkey user |
+| R12 | Compromised Core applies without confirming, repeatedly | Exposure limit | Harm inside a few windows |
+| R13 | Compromised Core blocks the owner by keeping transactions open | One transaction with a bounded window. `ctl` can revert at any time. | Nuisance |
+| R14 | Replayed confirm or approval | Challenge, boot, epoch and transaction inside the signature | None known |
+| R15 | Someone edits the live state by hand while a change is pending | `verify` and drift. A revert restores the complete LKG. | The manual edit is lost. The journal has it as drift. |
+| R16 | A LAN client keeps a wrong DHCP lease after a revert | Announced in the plan | Until the client renews |
+
+**Invariants.** They extend I2, I3, I5 and I6 of P§13. Each needs an automated test
+before a device may advertise writes.
+
+| # | Invariant |
+|---|---|
+| V1 | The persistent boot configuration is the LKG at every moment up to K8. |
+| V2 | A packet-path write happens only under the engine lock, with a durable `tx.json` and a matching guard acknowledgement. |
+| V3 | After any single fault the device reaches S1 or S2 without Core and without a person. |
+| V4 | A transaction has exactly one final outcome, and every reader gets the same one. |
+| V5 | No decision reads the wall clock. |
+| V6 | Core alone cannot produce the evidence for a `high` change. |
+| V7 | No artifact that removes a declared management path is ever applied. |
+
+## 13. Test matrix
+
+All rows are **planned**. The release gates of [`test-plan.md`](./test-plan.md)
+stay blocked until their rows pass. No row runs against a production router, the
+Controller-mode host or any network with real clients.
+
+### 13.1 Method
+
+- **State machine model.** Before the lab, the engine and guard run on the simulator
+  adapter with a fault injected after every write and every step, in all orders of
+  confirm, revert, deadline and crash. This checks V1 to V6 in CI without
+  privileges.
+- **Process faults.** `SIGKILL` and `SIGSTOP` at K1 to K9, triggered by named
+  failpoints in a test build.
+- **Power loss.** Stopping a VM does not test `fsync`. The host page cache keeps
+  writes that a real power cut would lose. The storage rows therefore record the
+  block writes with `dm-log-writes`, replay them up to each flush, boot from the
+  result and check the outcome. `qm stop` remains the end-to-end test.
+- **Independent observation.** Probes run on lab clients and the WAN emulator. The
+  Gateway's own report is compared with them and never replaces them.
+- **Repetition.** Deterministic rows run 20 times without a failure, power rows
+  100 times on Proxmox and 50 times on hardware (proposed). One unexplained
+  outcome fails the gate.
+
+Every run records versions, capability digest, generations, transaction ID, crash
+point, outcome from `tx.get`, journal, ruleset, routes and packet captures.
+
+### 13.2 Proxmox fault injection
+
+| ID | Injection | Required result | Gate |
+|---|---|---|---|
+| P-01 | Kill Core before `tx.stage` and after `validated` | Base active, transaction expires, no orphan | F-01 |
+| P-02 | Kill Core during and after the apply, with and without a restart in time | Revert at the deadline without Core. With a restart the window continues and nothing confirms itself. | F-01, F-07 |
+| P-03 | Kill Core right after it sends the confirm | `tx.get` returns the same outcome that is on disk | F-06 |
+| P-04 | Kill routerd at K1 to K5 | Packet path never changed, next transaction accepted | F-03 |
+| P-05 | Kill routerd after each apply step | Guard restores within 10 s, verify matches | F-03, F-05 |
+| P-06 | Kill routerd after the apply, once with restart and once masked | Confirm possible after the restart. Revert at the deadline if masked. | F-03, F-07 |
+| P-07 | Kill during K8. Race 1000 confirms against the deadline. | Exactly one outcome each time, slot and live state agree | F-06, F-07 |
+| P-08 | `SIGSTOP` routerd during a step and while it holds the lock | Fenced after the deadline, restored, no later write by the old process | F-07 |
+| P-09 | Kill the guard while pending, and the guard together with routerd | Revert no later than 30 s after the deadline | F-07 |
+| P-10 | Cut the control channel before the apply, by the change, and for part of the window | As in 10.3 | F-02 |
+| P-11 | Core off for 72 h under traffic, including one reboot of the Gateway | No loss caused by the Gateway apart from the reboot | F-01, F-02 |
+| P-12 | Documents that drop, shadow or redirect a management path | Refused before arming, every variant | F-11 |
+| P-13 | Block an undeclared path. Keep an old session open across the apply. | Confirm refused, revert | F-07, F-11 |
+| P-14 | Confirm a lockout on purpose, then recover on the console | S1 with the earlier generation, no UI or database used, procedure timed | F-11 |
+| P-15 | Unknown interface name, WAN and LAN swapped | Refused before arming | G-06 |
+| P-16 | Wrong address, VLAN, MTU. Link error during the apply. | Revert, all resources match the base | F-05, G-04 |
+| P-17 | Change NIC order, model and MAC between boots | S1 with correct names, or S2. WAN rules never on the LAN port. | F-08 |
+| P-18 | Invalid input per resource, plus a missing checker | Refused, no change in the kernel | G-05, G-06 |
+| P-19 | Input that fails only at load or only in operation | Complete revert, health regression visible | F-05 |
+| P-20 | `qm stop` and `qm reset` at K4 to K7 and during a revert | S1 with the base before the first forwarded packet | F-08 |
+| P-21 | `dm-log-writes` replay across K1 to K9 | Every replay point boots to one valid outcome | F-08 |
+| P-22 | Power cut during settle, five in a row | Same outcome as one power cut | F-08 |
+| P-23 | Corrupt a slot, an artifact, both copies. Fill the disk. Remount read-only. | S1 or S2 as in [section 4.4](#44-storage-faults) | F-08 |
+| P-24 | Wall clock ±10 years while pending and across a reboot | No change in timing or outcome | F-07, F-08 |
+| P-25 | Boot-scoped clock unreadable, by failpoint | Arming fails, or the change reverts | F-07 |
+| P-26 | `systemctl soft-reboot` while pending | Base active, live state verified | F-08 |
+| P-27 | Pause and resume the VM while pending | One outcome, no confirm without a new session | F-07 |
+| P-28 | Core restored from an old backup sends stage, apply and confirm | All refused, journaled, packet path unchanged | F-04 |
+| P-29 | Two Cores. A foreign open transaction. | Writes blocked, transaction reverts | F-04 |
+| P-30 | Restore an older disk snapshot of the Gateway | Divergence reported, writes blocked, forwarding on its LKG | F-04 |
+| P-31 | Hostile Core: forged `operator`, missing, wrong and replayed approval, changed plan, repeated unconfirmed applies | Every confirm refused. Exposure limit triggers, survives a reboot and yields only to a signed or local approval. | V6 |
+| P-32 | Cross-resource change with a failure injected at each step | Base restored for every resource, conntrack entries of the candidate gone | F-05 |
+| P-33 | Upgrade with an open transaction, and with an LKG artifact of the previous version | Refused, then restored correctly by the new version | F-09 |
+| P-34 | Backup, factory reset, import signed, unsigned and altered | As in sections 11.4 and 11.5 | F-09 |
+
+### 13.3 Embedded HIL
+
+HIL needs a switchable power supply, a serial capture, a WAN and LAN emulator and a
+reflash procedure that needs no person. A target passes on its own hardware
+revision. Results do not carry over to another one.
+
+| ID | Injection | Required result |
+|---|---|---|
+| H-01 | Complete cycle: stage, apply, confirm, revert for every advertised resource | Same outcomes as the simulator and the Linux adapter |
+| H-02 | Cut power at K4 to K7 and at random times in the window | S1 before `network` starts, seen on serial and on the wire |
+| H-03 | Cut power around K8 | One valid outcome, both kinds seen at least once |
+| H-04 | Cut power while settle copies the LKG to `/etc/config`, several in a row | S1 after the last boot, no mixed UCI files |
+| H-05 | Boot without RTC and NTP, then a large time step | No effect on the outcome, control session returns |
+| H-06 | Break the path to Core with a change | Revert without Core, reconnect, `reverted` reported |
+| H-07 | Kill routerd, its children and the guard under `procd` | As P-05, P-06 and P-09 |
+| H-08 | Full overlay, exhausted memory, slow flash | Refusal or revert. No unattended S2 from a full overlay. |
+| H-09 | Measure writes per transaction and restore time | Values recorded per target. They set its limits. |
+| H-10 | Failsafe, `sysupgrade` with and without configuration, bootloader recovery | Each level of the [contract](#openwrt-contract) rehearsed from its runbook |
+| H-11 | Interrupt a flash on purpose | Recovery through level 4. Runs on ER605 V1 or other sacrificial hardware only. |
+
+## 14. Amendments to #884
+
+P§11 allows this ADR to change the interface it sketched. These are the changes. They
+go into the schema file when issue A1 of #884 creates it.
+
+| P section | Change |
+|---|---|
+| 6.6 | `decide` allows the call. The evidence rule of [section 9.3](#93-compromised-core-resolution-of-884-113) is checked in addition. Local policy gains approver keys, risk relaxations and exposure limits. |
+| 6.3 | A co-located routerd also creates a device key at first start. It signs plans and provenance records and takes no part in local socket authentication. |
+| 11.2 item 1 | The guard is a packaged service. No unit is created at run time. |
+| 11.2 item 2 | A user-space restart that runs the settle step also ends the window, even if the boot ID did not change. |
+| 11.2 item 5 | Evidence types are `local`, `operator_signed`, `operator` and `health_policy`. |
+| 11.3 | Answered. Signed or local approval is required from the first write release. |
+| 14.3 | `confirm_evidence` uses the new values. `recovery` gains `watchdog` (boolean). |
+| 14.5 | `ConfirmParams.evidence` items gain `approval` and `path`. `ApplyParams` gains an optional `approval`. `Transaction` gains `apply_challenge`, `phase`, `risk`, `management_touched`, `external_effects`, `checks` and the document digest. `Plan` gains `risk`, `management_touched`, `external_effects` and a device signature. |
+| 14.1 | New error codes `approval_invalid`, `path_evidence_insufficient`, `store_unavailable` and `unconfirmed_budget` |
+| 14.6 | New `write_block` values `unconfirmed_budget` and `recovery_profile` |
+
+The open points of P§11.4 are answered in sections
+[5.1](#51-components-on-x86) (guard), [9](#9-confirmation-and-health) (evidence and
+health), [7](#7-apply-order-and-partial-failure) (order) and
+[4.4](#44-storage-faults) and [5.5](#55-openwrt-edge) (storage and flash). On the last
+one, all changes keep the same 300 s default. An operator may choose a shorter
+window for one change. A device does not shorten it because a change looks harmless.
+
+If #884 is accepted with other numbering or names, this section is updated and
+the decisions stay as they are.
+
+## 15. Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| Core or its database owns the timer, as in Controller mode | The timer dies with Core, and Core may be cut off by the change itself. #836 rules it out. |
+| Keep transient systemd units per apply | A unit must be created at the most critical moment. It exists only in memory and OpenWrt has no equivalent. |
+| routerd is its own watchdog | A hung process cannot revert itself. |
+| Persist the wall-clock deadline and resume the window after a reboot | Needs a correct clock at early boot, and boots an unconfirmed change. |
+| Keep the candidate active over a reboot until the deadline | A change that stops the machine from booting would be booted again. |
+| VM or file system snapshots as the revert | Not available on Edge. They also roll back leases, logs and the journal, and a restore needs the hypervisor. |
+| Inverse operations for each step | Need an exact record of progress and fail in the case that matters, a crash in the middle of a step. |
+| Separate transactions per service | A LAN renumbering with a failed DHCP step would leave clients with addresses of a network that no longer exists. |
+| Confirm automatically when health checks pass, for all changes | A firewall that lets too much through is perfectly healthy. |
+| Take `decide` away from Core and confirm only with `ctl` | Safe, and still available as the default without an enrolled key. As the only way it makes a remote Edge unmanageable. |
+| Fall back to an older generation if the LKG is damaged | May reopen what was closed on purpose. An operator can do it with one command. |
+| `watchdog` reboot as the only revert | Turns every rejected DNS record into an outage. It stays as the last step. |
+
+**Costs we accept.** Every change needs a second gesture. A device with one network
+path needs its console for changes to that path. A damaged LKG with a damaged copy
+stops forwarding until someone acts. Each reverted firewall change drops new
+sessions.
+
+## 16. Follow-on work
+
+**Cut these issues only after this ADR is accepted.** Each is meant to be one PR and
+has a result that a machine can check. They split items C1 to C4 of P§16. A and B
+numbers refer to that table.
+
+| Order | Issue | Depends on | Machine-checkable result |
+|---|---|---|---|
+| CC-1 | Store library: generations, two LKG slots, `tx.json`, journal, clock rules | #884 A1 | Crash after every write in a temporary directory gives one valid outcome. A test fails if a decision path reads the wall clock. |
+| CC-2 | State machine and guard on the simulator adapter, with failpoints | CC-1, A3 | Model test over all orders of crash, confirm, revert and deadline. V1 to V5. |
+| CC-3 | Risk classes, management paths and artifact validator | CC-2 | P-12, P-15 and P-18 as unit and property tests on golden artifacts |
+| CC-4 | x86 packaging: settle, net, guard and check timer, recovery profile, `ctl` status, revert and offline mode | CC-2, B2 | P-04 to P-09, P-20 to P-26 in the lab, with a dummy resource |
+| CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit | CC-2 | Test vectors, P-31 against the simulator |
+| CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
+| CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
+| CC-8a | Linux write path: DNS and DHCP | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
+| CC-8b | Linux write path: firewall and NAT, conntrack cleanup | CC-8a | P-12 to P-14, P-32, G-02, G-03 |
+| CC-8c | Linux write path: interfaces, routes, WAN | CC-8b | P-15 to P-17, G-04 |
+| CC-8d | Linux write path: WireGuard | CC-8c | Routes and management path rules, P-32 |
+| CC-9 | OpenWrt settle, guard and UCI write path, one target | CC-3, CC-6, B3, #886 | H-01 to H-09 |
+| CC-10 | Backup, provenance, import and factory reset | CC-4, CC-5 | P-34, altered and unsigned files refused |
+| CC-11 | Recovery runbooks per target and the lockout drill | CC-4, CC-8b, CC-9 | P-14 and H-10 run from the written steps only |
+| CC-12 | Standalone signer | CC-5 | Shows and signs only a plan with a valid device signature |
+| CC-13 | Release gate: full matrix with repetition, report stored with the release | CC-8a to CC-8d, CC-10, CC-11 | All P rows pass. The capability list is derived from the report. |
+
+**Acceptance criteria for every child:**
+
+1. It names the invariants and rows it covers, and its tests fail without the change.
+2. Fault injection covers each new durable write and each new packet-path step.
+3. It adds no write path without the guard, no flag that skips a check, and no
+   decision based on wall time or process liveness.
+4. The same tests run on both transports where a protocol message is involved.
+5. It runs in the simulator or the isolated lab, never on a production router.
+6. UI work includes the Playwright test that `AGENTS.md` requires.
+7. Documentation states what became current, for which target, and what is still
+   blocked.
+
+## 17. Acceptance criteria of #836
+
+| Criterion | Where |
+|---|---|
+| Core cannot leave an unconfirmed change permanently active by crashing | [1](#1-decision), [5.1](#51-components-on-x86), [10.1](#101-core-killed-before-and-after-apply), V1, V3 |
+| Reboot or power loss during a pending transaction converges to a documented safe state | [4.3](#43-order-of-writes-and-crash-points), [5.4](#54-boot-sequence), [10.7](#107-reboot-and-power-loss-while-pending) |
+| The same semantics cover the local Unix socket and remote mTLS | [3](#3-transaction-model), [9.2](#92-path-evidence), CC-6. Only the path evidence differs. |
+| LKG forwarding continues while Core is offline | [5.6](#56-core-offline), P-11 |
+| Recovery does not require the UI or database | [11](#11-recovery), P-14 |
+| Follow-on issues are small, ordered and machine-verifiable | [16](#16-follow-on-work) |
+
+Acceptance of this ADR closes a design gate. Commit-confirm, routerd, native
+forwarding and OpenWrt support are not shipped, and production claims stay blocked
+on the implementation, the Proxmox fault injection and the per-target HIL runs.

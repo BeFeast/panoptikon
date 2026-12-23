@@ -148,6 +148,9 @@ invariants are implemented and verified:
 
 - **Commit-confirm:** risky packet-path changes automatically roll back unless the
   operator or an independent reachability check confirms them before a deadline.
+  The **planned** transaction, revert guard, confirmation and recovery design is in
+  [`ADR-gateway-commit-confirm.md`](./ADR-gateway-commit-confirm.md) (proposed,
+  [#836](https://git.oklabs.uk/BeFeast/panoptikon/issues/836)).
 - **Out-of-band recovery:** each supported production target has a documented,
   tested recovery path that does not depend on the configuration being changed.
 - **Atomicity and reconciliation:** partial or ambiguous applies are detected,
