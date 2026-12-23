@@ -130,6 +130,9 @@ unsafe requests before changing the packet path.
 - **OpenWrt Edge:** an OpenWrt adapter integrates with `ubus` and UCI, respecting
   OpenWrt's configuration and service lifecycle. It is separately packaged and
   tested from the x86 build.
+  The **planned** package, firmware profiles, flash recovery and hardware gates are
+  in [`ADR-openwrt-edge.md`](./ADR-openwrt-edge.md) (proposed,
+  [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886)).
 - **Managed routers:** current MikroTik and pfSense integrations continue to use
   their router-native APIs in Controller mode. Removed VyOS code and settings are
   not a supported adapter or Gateway commitment.
