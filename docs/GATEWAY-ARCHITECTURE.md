@@ -79,6 +79,12 @@ validates transactions against the local platform, applies supported operations,
 reports observed state, and performs rollback/recovery actions. Its API must be
 allow-listed and versioned; it is not a general-purpose root command channel.
 
+The **planned** privilege boundary, transports, schemas and failure behavior are
+specified in [`ADR-core-routerd-protocol.md`](./ADR-core-routerd-protocol.md)
+(proposed, [#884](https://git.oklabs.uk/BeFeast/panoptikon/issues/884)). Every
+write path in it stays **blocked** on commit-confirm
+([#836](https://git.oklabs.uk/BeFeast/panoptikon/issues/836)).
+
 ## Transport and identity
 
 - **Local:** a permission-restricted Unix domain socket is the default transport
