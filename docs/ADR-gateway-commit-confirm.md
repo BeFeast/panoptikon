@@ -356,10 +356,22 @@ guard still finds the record.
 Each apply step has a timeout of 30 s or the time left, whichever is less, so
 routerd normally releases the lock before the deadline. If the lock is still held
 2 s after the deadline (proposed), the guard kills routerd and its child processes
-and takes the lock. It then reads the LKG slots again before it acts. If routerd
-completed K8 just before it died, the change is confirmed and the guard only
-cleans up. Otherwise the guard restores. A confirm and a deadline therefore cannot
-both win.
+(`SIGKILL`) and retries `flock(LOCK_EX | LOCK_NB)` on `EWOULDBLOCK` every 50 ms
+for up to a 2 s fence grace period. If the lock is acquired, the guard reads the LKG
+slots again before it acts: if routerd completed K8 just before it died, the
+change is confirmed and the guard only cleans up; otherwise the guard restores.
+A confirm and a deadline therefore cannot both win.
+
+If `routerd` or a child is stuck in uninterruptible sleep (`D` state, for example
+inside a hung `fsync` on stalled storage), `SIGKILL` is deferred by the kernel
+and `flock` stays held indefinitely. The guard MUST NOT block on `flock` or on
+disk reads of the hung store past the 2 s fence grace period. Instead it
+immediately restores the live data plane from the in-memory LKG snapshot loaded
+at arming (K5), writes a taint marker on tmpfs (`/run`) so no new write can start,
+and triggers a watchdog reset/reboot if live verification cannot complete. When
+storage recovers, the pending `SIGKILL` terminates the old `routerd`; if the LKG
+slot later proves to name the candidate, a restarted `routerd` reports drift and
+blocks writes until an operator decides (as in [section 4.4](#44-storage-faults)).
 
 A restarted routerd takes the lock and reads the store before it touches anything.
 It never continues an interrupted apply.
@@ -413,9 +425,15 @@ needs HIL proof on each target.
   be written there while it is pending. The order is: LKG copy and `tx.json`
   durable, then guard armed, then the UCI files.
 - An init script that runs after the `boot` script and before `firewall` and
-  `network` performs the settle step. If a transaction is open, it writes the LKG
-  copy back to `/etc/config`, syncs it and only then removes `tx.json`. A power cut
-  during this copy repeats it at the next boot.
+  `network` performs the settle step using the same K8 commit-point rule as
+  [sections 4.3](#43-order-of-writes-and-crash-points) and
+  [5.4](#54-boot-sequence). If `tx.json` is valid and the LKG slot already names
+  its candidate (power cut between K8 and K9), the transaction is `confirmed`: the
+  script ensures `/etc/config` and `lkg-copy/` match the confirmed candidate,
+  syncs them, records `confirmed`, and only then removes `tx.json`. Only if the
+  LKG slot does not name `tx.json`'s candidate (or `tx.json` is unreadable) does
+  it write the LKG copy back to `/etc/config`, sync it, record `reverted`, and
+  remove `tx.json`. A power cut during either copy repeats it at the next boot.
 - Without an open transaction the script leaves `/etc/config` alone, even if it
   differs from the LKG. The difference may be an emergency fix made on the
   console. routerd reports it as drift.
@@ -1091,6 +1109,7 @@ point, outcome from `tx.get`, journal, ruleset, routes and packet captures.
 | P-32 | Cross-resource change with a failure injected at each step | Base restored for every resource, conntrack entries of the candidate gone | F-05 |
 | P-33 | Upgrade with an open transaction, and with an LKG artifact of the previous version | Refused, then restored correctly by the new version | F-09 |
 | P-34 | Backup, factory reset, import signed, unsigned and altered | As in sections 11.4 and 11.5 | F-09 |
+| P-35 | Stall store I/O (`dm-delay`/`dm-flakey`) while routerd holds `flock` in `fsync` (`D` state) during a pending transaction | Guard sends `SIGKILL`, does not block on `flock` past the 2 s grace period, restores live LKG from memory, taints `/run`, and reconciles drift on recovery | F-07, F-08 |
 
 ### 13.3 Embedded HIL
 
@@ -1111,6 +1130,7 @@ revision. Results do not carry over to another one.
 | H-09 | Measure writes per transaction and restore time | Values recorded per target. They set its limits. |
 | H-10 | Failsafe, `sysupgrade` with and without configuration, bootloader recovery | Each level of the [contract](#openwrt-contract) rehearsed from its runbook |
 | H-11 | Interrupt a flash on purpose | Recovery through level 4. Runs on ER605 V1 or other sacrificial hardware only. |
+| H-12 | Cut power on OpenWrt strictly between K8 (LKG slot synced to candidate) and K9 (`tx.json` removal) | Reboot preserves the confirmed candidate in `/etc/config`, updates `lkg-copy/`, removes `tx.json`, and records outcome `confirmed` |
 
 ## 14. Amendments to #884
 
