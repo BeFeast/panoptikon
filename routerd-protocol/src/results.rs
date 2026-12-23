@@ -1,7 +1,7 @@
-//! Results of read operations whose shape the ADR does not define.
+//! Results of operations whose shape the ADR does not define.
 //!
-//! `state.observe`, `generation.get` and `generation.list` have parameters in the
-//! accepted schema and no result type. These are the proposed ones.
+//! `state.observe`, `generation.get`, `generation.list` and `telemetry.subscribe` have
+//! parameters in the accepted schema and no result type. These are the proposed ones.
 
 use serde::{Deserialize, Serialize};
 
@@ -46,3 +46,9 @@ pub struct GenerationRecord {
 }
 
 impl Wire for GenerationRecord {}
+
+/// Result of `telemetry.subscribe`. The streams follow as soon as there is credit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscribed {}
+
+impl Wire for Subscribed {}

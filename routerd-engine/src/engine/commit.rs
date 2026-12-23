@@ -256,6 +256,7 @@ impl<A: Adapter> RouterdEngine<A> {
                 drift: None,
                 staged: self.now,
                 finished,
+                reported: None,
             });
         }
         self.prune();
@@ -834,6 +835,14 @@ impl<A: Adapter> RouterdEngine<A> {
     /// [`Progress::Applying`], and from time to time otherwise.
     pub fn poll(&mut self, now: Duration) -> Progress {
         self.advance(now);
+        // The guard may have decided. Its outcome comes before what follows.
+        self.report_transactions();
+        let progress = self.poll_apply();
+        self.report_transactions();
+        progress
+    }
+
+    fn poll_apply(&mut self) -> Progress {
         let Some(writes) = &mut self.writes else {
             return Progress::Idle;
         };

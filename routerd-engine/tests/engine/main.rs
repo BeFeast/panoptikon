@@ -7,3 +7,4 @@ mod profiles;
 mod requests;
 mod stage;
 mod support;
+mod telemetry;

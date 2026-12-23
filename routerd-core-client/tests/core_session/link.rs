@@ -3,21 +3,24 @@
 use std::time::Duration;
 
 use routerd_core_client::manager::{Answer, ApplyRequest, ConfirmRequest, Outcome, StageRequest};
-use routerd_core_client::record::KnownConfig;
+use routerd_core_client::record::{KnownConfig, LostEvents};
 use routerd_core_client::snapshot::{BlockReason, Connection, PendingTransaction, WriteAccess};
 use routerd_core_client::{
     CoreEvent, CoreSessionManager, DeviceRecord, Finding, GatewaySessionSnapshot, ManagerConfig,
-    Refused,
+    Refused, TelemetryConfig,
 };
 use routerd_engine::engine::commit::Progress;
+use routerd_engine::engine::report;
 use routerd_engine::host::Target;
-use routerd_engine::{Host, Session};
+use routerd_engine::telemetry::SavedEvents;
+use routerd_engine::{Host, Session, TelemetryStreams};
 use routerd_protocol::common::{Actor, FrameLimit, RequestId, Text, Uuid};
 use routerd_protocol::framing::encode_frame;
 use routerd_protocol::handshake::{
     AuthContext, ClockState, Close, CloseCode, Hello, ProtocolVersion, SUPPORTED_PROTOCOLS,
 };
 use routerd_protocol::session::RouterdConfig;
+use routerd_protocol::telemetry::{CreditBytes, Event, Samples, Topic, TopicSubscription};
 use routerd_protocol::transaction::{
     ConfirmEvidence, ConfirmWindowSeconds, PlanReport, TransactionState, TransactionStatus,
 };
@@ -57,6 +60,19 @@ pub struct Link {
     /// What the database of Core has.
     pub saved: DeviceRecord,
     pub time: Duration,
+    /// Whether routerd has telemetry, and how many events it keeps.
+    pub max_events: Option<usize>,
+    /// What the next routerd finds of the events of the last one.
+    pub kept: Option<SavedEvents>,
+    /// Core does not get to its events.
+    pub stalled: bool,
+    /// Core stops before it can acknowledge what it saved.
+    pub never_ack: bool,
+    /// What the database of Core has about events, also after a restart of Core.
+    pub stored: Vec<Event>,
+    pub lost: Vec<LostEvents>,
+    pub samples: Vec<Samples>,
+    stream_ids: u64,
     sessions: u64,
     next_session_id: Option<Uuid>,
 }
@@ -67,6 +83,15 @@ fn manager(record: DeviceRecord, instance: u64, now: Duration) -> CoreSessionMan
         core_instance_id: uuid(0xc000 + instance),
         protocols: SUPPORTED_PROTOCOLS.to_vec(),
         max_frame_bytes: FrameLimit::MAX,
+        telemetry: TelemetryConfig {
+            topics: [Topic::Events, Topic::SystemLoad]
+                .map(|topic| TopicSubscription {
+                    topic,
+                    min_interval_ms: None,
+                })
+                .to_vec(),
+            window: CreditBytes::MIN,
+        },
         random: Box::new(|| u32::MAX),
     };
     CoreSessionManager::new(config, record, now)
@@ -85,6 +110,14 @@ impl Link {
             events: Vec::new(),
             saved: record,
             time: CORE_START,
+            max_events: Some(1000),
+            kept: None,
+            stalled: false,
+            never_ack: false,
+            stored: Vec::new(),
+            lost: Vec::new(),
+            samples: Vec::new(),
+            stream_ids: 0,
             sessions: 0,
             next_session_id: None,
         }
@@ -143,7 +176,36 @@ impl Link {
         self.device.is_some()
     }
 
+    pub fn streams(&mut self) -> &mut TelemetryStreams {
+        let streams = self.world.engine().telemetry_mut();
+        streams.expect("telemetry is enabled")
+    }
+
+    /// A new routerd gets its telemetry before anyone connects.
+    fn equip(&mut self) {
+        let (Some(engine), Some(max_events)) = (&mut self.world.engine, self.max_events) else {
+            return;
+        };
+        if engine.telemetry().is_some() {
+            return;
+        }
+        self.stream_ids += 1;
+        let mut next = 0x57_0000 + self.stream_ids * 0x100;
+        engine
+            .enable_telemetry(report::TelemetryConfig {
+                stream_ids: Box::new(move || {
+                    next += 1;
+                    uuid(next)
+                }),
+                max_events,
+                max_samples: 1000,
+                saved: self.kept.take(),
+            })
+            .unwrap();
+    }
+
     fn connect(&mut self) {
+        self.equip();
         let now = self.world.now();
         if !self.up || self.world.engine.is_none() {
             self.core.connect_failed(self.time);
@@ -165,6 +227,9 @@ impl Link {
             minimum,
             auth: auth.clone(),
         };
+        if let Some(streams) = self.world.engine().telemetry_mut() {
+            streams.end_session();
+        }
         self.device = Some(DeviceEnd {
             session: RouterdSession::new(config, now).unwrap(),
             auth,
@@ -173,15 +238,41 @@ impl Link {
         self.core.connected(self.time).unwrap();
     }
 
-    fn drain(&mut self) {
+    /// Returns whether there was something.
+    fn drain(&mut self) -> bool {
+        if self.stalled {
+            return false;
+        }
+        let mut any = false;
         while let Some(event) = self.core.poll_event() {
-            if event == CoreEvent::RecordChanged {
+            any = true;
+            let stores = match &event {
+                CoreEvent::RecordChanged => true,
+                CoreEvent::DeviceEvent(event) => {
+                    self.stored.push(event.as_ref().clone());
+                    true
+                }
+                CoreEvent::EventsLost(lost) => {
+                    self.lost.push(lost.clone());
+                    true
+                }
+                CoreEvent::Samples(samples) => {
+                    self.samples.push(samples.as_ref().clone());
+                    false
+                }
+                _ => false,
+            };
+            if stores {
                 // Through JSON, as a database keeps it.
                 let text = serde_json::to_string(self.core.record()).unwrap();
                 self.saved = serde_json::from_str(&text).unwrap();
             }
             self.events.push(event);
         }
+        if any && !self.never_ack {
+            self.core.events_saved(&self.saved, self.time);
+        }
+        any
     }
 
     /// Move bytes until both sides are quiet.
@@ -195,9 +286,17 @@ impl Link {
             }
             let mut to_core = Vec::new();
             if let Some(device) = &mut self.device {
-                to_core = std::iter::from_fn(|| device.session.poll_transmit())
-                    .flatten()
-                    .collect();
+                let now = self.world.now();
+                let mut streams = self.world.engine.as_mut().and_then(|e| e.telemetry_mut());
+                loop {
+                    to_core.extend(std::iter::from_fn(|| device.session.poll_transmit()).flatten());
+                    // Only when nothing else is left to write.
+                    let next = streams.as_mut().and_then(|s| s.next_frame(now));
+                    let Some(frame) = next.filter(|_| device.session.negotiated().is_some()) else {
+                        break;
+                    };
+                    device.session.send(&frame).unwrap();
+                }
             }
             for piece in to_core.chunks(1000) {
                 self.core.receive(piece, self.time);
@@ -210,8 +309,8 @@ impl Link {
                 self.device = None;
                 self.core.disconnected(self.time);
             }
-            self.drain();
-            if to_device.is_empty() && to_core.is_empty() {
+            let handled = self.drain();
+            if to_device.is_empty() && to_core.is_empty() && !handled {
                 return;
             }
         }
@@ -257,6 +356,8 @@ impl Link {
                     }
                 }
                 CoreFrame::Close(_) => {}
+                CoreFrame::Credit(credit) => self.streams().credit(&credit),
+                CoreFrame::Ack(ack) => self.streams().ack(&ack).unwrap(),
                 other => panic!("{other:?}"),
             }
         }
@@ -265,6 +366,7 @@ impl Link {
     /// Let time pass everywhere.
     pub fn step(&mut self, time: Duration) {
         self.time += time;
+        self.equip();
         let (_, progress) = self.world.tick(time);
         if self.world.engine.is_none() && self.device.is_some() {
             self.cut();

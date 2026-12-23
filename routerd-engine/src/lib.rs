@@ -26,6 +26,12 @@
 //! All of it runs on the [simulated host](simulated_host) so far. No daemon uses it, and
 //! it says nothing about a real disk or kernel.
 //!
+//! # Telemetry
+//!
+//! [`RouterdEngine::enable_telemetry`] adds [`telemetry`]: events and samples in bounded
+//! buffers, sent as far as Core gives credit. The engine reports transactions, drift and
+//! capabilities itself. Everything else comes from its caller.
+//!
 //! # What an adapter cannot do
 //!
 //! The engine checks the contract, the management policy and the cross-resource rules
@@ -49,6 +55,7 @@ pub mod settle;
 pub mod simulated_host;
 pub mod simulator;
 pub mod store;
+pub mod telemetry;
 
 pub use adapter::{Adapter, Context, Probe, Shared, WriteAdapter};
 pub use confirm::{CommitConfirm, ConfirmRules, Session};
@@ -61,3 +68,4 @@ pub use routerd_protocol::results;
 pub use simulated_host::SimulatedHost;
 pub use simulator::{Profile, SimulatorAdapter, SimulatorSigner};
 pub use store::Store;
+pub use telemetry::TelemetryStreams;

@@ -10,4 +10,5 @@ mod support;
 mod link;
 mod reconciliation;
 mod sessions;
+mod telemetry;
 mod transactions;

@@ -8,8 +8,8 @@ Network controller (discovery, asset intelligence, telemetry, MikroTik and pfSen
 - `web/` — Next.js frontend (TypeScript, shadcn/ui); `web/tests/e2e/` Playwright tests, `web/e2e/fixtures.ts` shared fixtures (login, setup)
 - `agent/` — Rust metrics-collector agent (`panoptikon-agent`); `android/` — Android app (Gradle)
 - `routerd-protocol/` — Rust contract types, framing and session state machines for the planned Core↔routerd protocol; pure library, no I/O, nothing uses it at run time yet
-- `routerd-engine/` — Rust decision engine (generations, idempotency, `config.plan`), commit-confirm (store, guard, boot settle, transactions) and simulator for the planned `panoptikon-routerd`; pure library, no I/O, no privileges, refuses every write unless commit-confirm is armed
-- `routerd-core-client/` — Rust Core side of the planned Core↔routerd protocol: session manager, reconciliation table and UI snapshot; pure library, no I/O, tested in memory against `routerd-engine`, nothing uses it at run time yet
+- `routerd-engine/` — Rust decision engine (generations, idempotency, `config.plan`), commit-confirm (store, guard, boot settle, transactions), event and telemetry streams and simulator for the planned `panoptikon-routerd`; pure library, no I/O, no privileges, refuses every write unless commit-confirm is armed
+- `routerd-core-client/` — Rust Core side of the planned Core↔routerd protocol: session manager, reconciliation table, event and telemetry consumer and UI snapshot; pure library, no I/O, tested in memory against `routerd-engine`, nothing uses it at run time yet
 - `scripts/` — build and deploy scripts
 - `.forgejo/workflows/` — Forgejo Actions CI (`ci.yml`, `release.yml`, `version-bump.yml`)
 
