@@ -1,7 +1,7 @@
 //! Frames in each direction and the closed list of operations.
 //!
-//! This is the JSON object inside a frame. Length prefixes and sessions belong to
-//! the transport.
+//! This is the JSON object inside a frame. [`framing`](crate::framing) adds the length
+//! prefix and [`session`](crate::session) decides when a frame is valid.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

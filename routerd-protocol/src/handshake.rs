@@ -69,6 +69,18 @@ fn check_ranges(ranges: &[ProtocolRange]) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+/// Check the versions a peer or a configuration offers. There must be at least one.
+pub(crate) fn check_offer(ranges: &[ProtocolRange]) -> Result<(), ProtocolError> {
+    if ranges.is_empty() {
+        return Err(ProtocolError::at(
+            ErrorCode::SchemaInvalid,
+            "",
+            "expected at least one item",
+        ));
+    }
+    check_ranges(ranges)
+}
+
 /// Core's choice: the highest common major, then the lower of the highest minors.
 ///
 /// There is no fallback to a lower major when the minors of the highest common one
@@ -136,14 +148,7 @@ pub struct Hello {
 
 impl Wire for Hello {
     fn validate(&self) -> Result<(), ProtocolError> {
-        if self.protocols.is_empty() {
-            return Err(ProtocolError::at(
-                ErrorCode::SchemaInvalid,
-                "/protocols",
-                "expected at least one item",
-            ));
-        }
-        check_ranges(&self.protocols).map_err(|e| e.within("/protocols"))?;
+        check_offer(&self.protocols).map_err(|e| e.within("/protocols"))?;
         self.revision.validate().map_err(|e| e.within("/revision"))
     }
 }
