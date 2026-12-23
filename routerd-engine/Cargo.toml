@@ -1,0 +1,17 @@
+[package]
+name = "routerd-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unprivileged decision engine and simulator adapter for the planned panoptikon-routerd"
+
+[lib]
+name = "routerd_engine"
+path = "src/lib.rs"
+
+# Pure logic: no runtime, socket, netlink or process dependency belongs here.
+[dependencies]
+routerd-protocol = { path = "../routerd-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.9"
