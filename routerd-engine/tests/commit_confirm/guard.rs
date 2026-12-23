@@ -1,0 +1,268 @@
+//! Deadlines, clocks, races and fencing.
+
+use std::time::Duration;
+
+use routerd_engine::engine::commit::Progress;
+use routerd_engine::guard::GuardState;
+use routerd_engine::host::{CrashPoint, File, Target};
+use routerd_engine::simulated_host::Crash;
+use routerd_engine::Host;
+use routerd_protocol::transaction::{EndReason, TransactionState};
+use routerd_protocol::ErrorCode;
+
+use crate::support::*;
+
+const TEN_YEARS_MS: i64 = 10 * 365 * 24 * 3600 * 1000;
+
+/// The wall clock jumps while a change is pending and across a reboot.
+#[test]
+fn the_wall_clock_changes_neither_the_time_nor_the_outcome() {
+    for target in TARGETS {
+        for jump in [0, TEN_YEARS_MS, -TEN_YEARS_MS] {
+            let mut world = World::new(target);
+            world.host.step_wall_clock(jump);
+            let transaction = world.stage(100, &candidate(target, 1));
+            let armed = world.now();
+            world.start_apply(&transaction);
+            world.host.step_wall_clock(-2 * jump);
+            world.tick(armed + secs(WINDOW.into()) - ms(1) - world.now());
+            assert!(world.runs(&candidate(target, 1)), "{jump}");
+            world.host.step_wall_clock(2 * jump);
+            world.tick(ms(1));
+            assert!(world.runs(&base_doc(target)), "{jump}");
+            assert_eq!(world.look(100).reason, Some(EndReason::Deadline));
+
+            let transaction = world.pending(101, &candidate(target, 2));
+            world.host.step_wall_clock(jump);
+            world.confirm(&transaction).unwrap();
+            assert_eq!(world.lkg(), 3);
+
+            world.pending(102, &candidate(target, 3));
+            world.host.cut_power();
+            world.host.step_wall_clock(-jump);
+            let decided = world.boot().decided.unwrap();
+            assert_eq!(decided.reason, Some(EndReason::Reboot));
+            world.converge();
+            world.assert_at_rest();
+            // The journal shows it to people.
+            assert!(world
+                .journal()
+                .entries
+                .iter()
+                .all(|e| e.wall_unix_ms.is_some()));
+        }
+    }
+}
+
+/// Around the deadline, in both orders. The lock lets exactly one of them win.
+#[test]
+fn a_confirm_and_the_deadline_never_both_win() {
+    let target = Target::Linux;
+    let mut confirmed = 0;
+    let mut reverted = 0;
+    for before in 0..=6u64 {
+        for guard_first in [false, true] {
+            let mut world = World::new(target);
+            let transaction = world.stage(100, &candidate(target, 1));
+            let deadline = world.now() + secs(WINDOW.into());
+            world.start_apply(&transaction);
+            // 3 ms before the deadline to 3 ms after it.
+            let at = deadline + ms(3) - ms(before);
+            world.host.advance(at - ms(1) - world.now());
+            let evidence = world.signed();
+            let params = world.confirm_request(&transaction, evidence);
+            world.host.advance(ms(1));
+            if guard_first {
+                world.poll_guard();
+            }
+            let answer = world.send_confirm(&core(1), &params);
+            world.poll_guard();
+            let in_time = world.now() < deadline;
+            assert_eq!(answer.is_ok(), in_time, "{before} {guard_first}");
+            world.converge();
+            world.assert_at_rest();
+            let outcome = world.outcome(100).unwrap();
+            if in_time {
+                assert_eq!(outcome, TransactionState::Confirmed);
+                assert_eq!(world.lkg(), 2);
+                confirmed += 1;
+            } else {
+                assert_eq!(outcome, TransactionState::Reverted);
+                assert_eq!(world.lkg(), 1);
+                reverted += 1;
+            }
+            let decisions = world.journal().entries.len();
+            world.tick(secs(1000));
+            assert_eq!(world.journal().entries.len(), decisions, "decided once");
+        }
+    }
+    assert!(confirmed > 0 && reverted > 0);
+}
+
+/// routerd passed K8 and died with the lock. The guard at the deadline follows the slot.
+#[test]
+fn the_guard_reads_the_slot_again_before_it_reverts() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        let transaction = world.pending(100, &candidate(target, 1));
+        world.host.crash_at(CrashPoint::K8, Crash::Process);
+        assert!(world.confirm(&transaction).is_err());
+        assert!(world.engine.is_none());
+        world.tick(secs(WINDOW.into()));
+        assert_eq!(world.outcome(100), Some(TransactionState::Confirmed));
+        assert!(world.runs(&candidate(target, 1)));
+        world.converge();
+        world.assert_at_rest();
+    }
+}
+
+/// `SIGSTOP` in the middle of an apply: the process keeps the lock and does nothing.
+#[test]
+fn a_stopped_routerd_is_killed_after_the_deadline() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        let transaction = world.stage(100, &candidate(target, 1));
+        let deadline = world.now() + secs(WINDOW.into());
+        let params = world.apply_request(&transaction);
+        world.try_apply(&core(1), &params).unwrap();
+        for _ in 0..3 {
+            world.tick(ms(50));
+        }
+        let mut stopped = world.engine.take().unwrap();
+        world.host.advance(deadline - world.now());
+        let mut killed_at = None;
+        for _ in 0..100 {
+            let report = world.poll_guard().unwrap();
+            if !world.routerd.is_running() && killed_at.is_none() {
+                killed_at = Some(world.now());
+            }
+            if report.state == GuardState::Idle {
+                break;
+            }
+            world.host.advance(report.next);
+        }
+        assert_eq!(killed_at, Some(deadline + secs(2)));
+        assert!(world.runs(&base_doc(target)));
+        assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+
+        // Whatever is left of the old process writes nothing.
+        let now = world.now();
+        assert_eq!(stopped.poll(now), Progress::Halted);
+        assert!(world.runs(&base_doc(target)));
+        world.converge();
+        world.assert_at_rest();
+    }
+}
+
+/// No fallback to another clock: nothing starts, and what is pending goes back.
+#[test]
+fn an_unreadable_boot_clock_means_no_change() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        let transaction = world.stage(100, &candidate(target, 1));
+        world.host.set_clock_readable(false);
+        let params = world.apply_request(&transaction);
+        let ended = world.try_apply(&core(1), &params).unwrap();
+        assert_eq!(ended.state, TransactionState::Failed);
+        assert_eq!(ended.reason, Some(EndReason::ArmFailed));
+        assert_eq!(world.host.peek(File::Tx), None);
+        assert!(world.runs(&base_doc(target)));
+
+        world.host.set_clock_readable(true);
+        world.pending(101, &candidate(target, 1));
+        world.host.set_clock_readable(false);
+        world.poll_guard();
+        assert!(world.runs(&base_doc(target)));
+        assert_eq!(world.outcome(101), Some(TransactionState::Reverted));
+
+        // The same while routerd has the lock. Nobody can measure how long.
+        world.host.set_clock_readable(true);
+        world.converge();
+        let transaction = world.stage(102, &candidate(target, 2));
+        let params = world.apply_request(&transaction);
+        world.try_apply(&core(1), &params).unwrap();
+        world.tick(ms(50));
+        world.tick(ms(50));
+        world.host.set_clock_readable(false);
+        for _ in 0..3 {
+            world.poll_guard();
+        }
+        assert!(!world.routerd.is_running());
+        assert!(world.runs(&base_doc(target)));
+        assert_eq!(world.outcome(102), Some(TransactionState::Reverted));
+    }
+}
+
+#[test]
+fn a_restarted_guard_takes_over() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        let transaction = world.pending(100, &candidate(target, 1));
+        world.kill_guard();
+        world.host.advance(secs(20));
+        world.start_guard();
+        assert_eq!(world.poll_guard().unwrap().state, GuardState::Armed);
+        world.confirm(&transaction).unwrap();
+
+        // Down over the deadline. The next one reverts at once.
+        world.pending(101, &candidate(target, 2));
+        world.kill_guard();
+        world.kill_routerd();
+        world.host.advance(secs(WINDOW.into()) + secs(30));
+        assert!(world.runs(&candidate(target, 2)));
+        world.start_guard();
+        world.poll_guard();
+        assert!(world.runs(&candidate(target, 1)));
+        assert_eq!(world.outcome(101), Some(TransactionState::Reverted));
+    }
+}
+
+/// `systemctl soft-reboot`: same kernel, same boot ID, same uptime, same tmpfs.
+#[test]
+fn a_user_space_restart_ends_the_window() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        world.pending(100, &candidate(target, 1));
+        let boot = world.host.boot_id();
+        world.host.soft_reboot();
+        world.engine = None;
+        world.guard = None;
+        assert_eq!(world.host.boot_id(), boot);
+        let decided = world.finish_boot().decided.unwrap();
+        assert_eq!(decided.state, TransactionState::Reverted);
+        world.converge();
+        world.assert_at_rest();
+        assert!(world.runs(&base_doc(target)));
+    }
+}
+
+/// The network step did not work. Writes wait until the guard has seen the LKG run.
+#[test]
+fn the_guard_repairs_the_live_state_after_a_boot() {
+    let mut world = World::new(Target::Linux);
+    world.boot();
+    world.live.lock().running_mut().dns_resolver = None;
+    world.start_routerd().unwrap();
+    let e = world
+        .try_stage(100, &candidate(Target::Linux, 1))
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::WriteBlocked);
+    world.poll_guard();
+    world.assert_at_rest();
+    world.stage(101, &candidate(Target::Linux, 1));
+}
+
+/// A machine that was paused resumes in the window or after it.
+#[test]
+fn a_long_pause_ends_in_one_outcome() {
+    let mut world = World::new(Target::Linux);
+    let transaction = world.pending(100, &candidate(Target::Linux, 1));
+    let evidence = world.signed();
+    let params = world.confirm_request(&transaction, evidence);
+    world.host.advance(Duration::from_secs(86_400));
+    let e = world.send_confirm(&core(1), &params).unwrap_err();
+    assert_eq!(e.code, ErrorCode::TransactionExpired);
+    world.converge();
+    world.assert_at_rest();
+    assert_eq!(world.lkg(), 1);
+}

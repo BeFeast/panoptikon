@@ -1,0 +1,498 @@
+//! A whole device: routerd, the guard, the boot and the disk, each of which can fail.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use routerd_engine::confirm::{
+    CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedChallenges, SocketTable,
+};
+use routerd_engine::engine::commit::Progress;
+use routerd_engine::guard::Report;
+use routerd_engine::host::{File, Target};
+use routerd_engine::settle::{load, settle, SafeState, Settled};
+use routerd_engine::store::{Image, Journal};
+use routerd_engine::{
+    EngineConfig, Guard, Host, Profile, ReplayLimits, RouterdEngine, Session, Shared,
+    SimulatedHost, SimulatorAdapter, SimulatorSigner, Store,
+};
+use routerd_protocol::common::{Actor, Ip, Port, ResourceKind};
+use routerd_protocol::desired_state::Resources;
+use routerd_protocol::handshake::{AuthContext, Principal};
+use routerd_protocol::transaction::{
+    Approval, ApprovalPurpose, ConfigApply, ConfigConfirm, ConfirmEvidence, ConfirmWindowSeconds,
+    EvidenceType, PathEvidence, TransactionState, TransactionStatus,
+};
+use routerd_protocol::{ProtocolError, Wire};
+use serde_json::{json, Value};
+
+use crate::base::{confirmed, device, lan_policy, linux_json, openwrt_json};
+pub use crate::base::{core, document, generation, revert_request, stage_request, uuid, Random};
+
+pub type Live = Shared<SimulatorAdapter>;
+pub type Engine = RouterdEngine<Live>;
+
+pub const TARGETS: [Target; 2] = [Target::Linux, Target::OpenWrt];
+pub const WINDOW: u32 = 300;
+/// Secret of the approver that the device knows.
+pub const OPERATOR: &str = "operator key";
+
+pub const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+pub const fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+pub fn local() -> AuthContext {
+    AuthContext {
+        principal: Principal::LocalAdmin,
+        ..core(1)
+    }
+}
+
+pub fn base_doc(target: Target) -> Value {
+    match target {
+        Target::Linux => linux_json(),
+        Target::OpenWrt => openwrt_json(),
+    }
+}
+
+/// A high-risk change of four resources that leaves management access alone.
+pub fn candidate(target: Target, n: u64) -> Value {
+    let mut doc = base_doc(target);
+    let resources = &mut doc["resources"];
+    resources["firewall.filter"]["rules"][1]["description"] = json!(format!("Guests {n}"));
+    resources["firewall.nat"]["port_forwards"][0]["target_port"] = json!(9000 + n);
+    resources["dhcp.v4"]["scopes"][0]["lease_seconds"] = json!(3600 + n);
+    resources["dns.resolver"]["host_overrides"][0]["addresses"] =
+        json!([format!("192.0.2.{}", 30 + n % 60)]);
+    doc
+}
+
+/// Number of apply steps of [`candidate`].
+pub const STEPS: usize = 4;
+
+/// A low-risk change.
+pub fn low_risk(target: Target, n: u64) -> Value {
+    let mut doc = base_doc(target);
+    doc["resources"]["dns.resolver"]["host_overrides"][0]["addresses"] =
+        json!([format!("192.0.2.{}", 30 + n % 60)]);
+    doc
+}
+
+#[derive(Clone, Default)]
+pub struct Sockets(Arc<Mutex<Vec<PathEvidence>>>);
+
+impl SocketTable for Sockets {
+    fn is_established(&self, path: &PathEvidence) -> bool {
+        self.0.lock().unwrap().contains(path)
+    }
+}
+
+pub struct World {
+    pub target: Target,
+    pub host: SimulatedHost,
+    pub live: Live,
+    /// What the platform configures without routerd.
+    pub platform: Resources,
+    pub rules: ConfirmRules,
+    pub sockets: Sockets,
+    pub engine: Option<Engine>,
+    pub routerd: SimulatedHost,
+    pub guard: Option<Guard<Live>>,
+    pub guard_process: SimulatedHost,
+    starts: u64,
+}
+
+impl World {
+    /// A booted device that runs its confirmed generation 1.
+    pub fn new(target: Target) -> Self {
+        let base = document(&base_doc(target));
+        Self::with(target, confirmed(&base), base.resources)
+    }
+
+    pub fn with(target: Target, history: routerd_engine::History, running: Resources) -> Self {
+        let profile = match target {
+            Target::Linux => Profile::Linux,
+            Target::OpenWrt => Profile::OpenWrt,
+        };
+        let host = SimulatedHost::new(target);
+        let mut store = Store::new(Box::new(host.start_process()));
+        store.create(&uuid(0xe), &history).unwrap();
+        let mut world = Self {
+            target,
+            live: Shared::new(device(profile)),
+            platform: running.clone(),
+            rules: ConfirmRules::default(),
+            sockets: Sockets::default(),
+            engine: None,
+            routerd: host.clone(),
+            guard: None,
+            guard_process: host.clone(),
+            starts: 0,
+            host,
+        };
+        world.write_boot_config(&running);
+        let settled = world.boot();
+        assert!(matches!(settled.state, SafeState::Lkg(_)), "{settled:?}");
+        world.start_routerd().unwrap();
+        assert!(!world.guard.as_mut().unwrap().poll().reset);
+        world
+    }
+
+    fn write_boot_config(&self, resources: &Resources) {
+        if self.target == Target::OpenWrt {
+            let map = serde_json::to_value(resources).unwrap();
+            for kind in ResourceKind::ALL {
+                let text = map
+                    .get(kind.as_str())
+                    .map(|v| routerd_engine::canonical::to_canonical(v).unwrap());
+                self.host.edit(File::Uci(kind), text);
+            }
+        }
+    }
+
+    /// Start the device after a power cut, up to the guard. routerd is not started.
+    pub fn boot(&mut self) -> Settled {
+        self.engine = None;
+        self.guard = None;
+        self.host.power_on();
+        // On OpenWrt everything comes from `/etc/config`.
+        let platform = match self.target {
+            Target::Linux => self.platform.clone(),
+            Target::OpenWrt => Resources::default(),
+        };
+        self.live.lock().reboot(platform);
+        self.finish_boot()
+    }
+
+    pub fn finish_boot(&mut self) -> Settled {
+        let settled = settle(Box::new(self.host.start_process()), true);
+        if self.host.is_powered() {
+            // On OpenWrt the platform loads its files itself, without this adapter.
+            let ignored = self.live.lock().faults_mut().ignore;
+            if self.target == Target::OpenWrt {
+                self.live.lock().faults_mut().ignore = None;
+            }
+            load(&settled, &mut self.live);
+            self.live.lock().faults_mut().ignore = ignored;
+            self.start_guard();
+        }
+        settled
+    }
+
+    pub fn start_guard(&mut self) {
+        self.guard_process = self.host.start_process();
+        self.guard = Some(Guard::new(
+            self.live.clone(),
+            Box::new(self.guard_process.clone()),
+        ));
+    }
+
+    pub fn start_routerd(&mut self) -> Result<(), ProtocolError> {
+        self.engine = None;
+        self.starts += 1;
+        self.routerd = self.host.start_routerd();
+        let store = Store::new(Box::new(self.routerd.clone()));
+        let mut approvals = SimulatedApprovers::default();
+        approvals.enroll(OPERATOR).unwrap();
+        let config = EngineConfig {
+            store_epoch: store.epoch()?,
+            boot_id: self.host.boot_id(),
+            policy: lan_policy(),
+            history: store.history()?,
+            replay: ReplayLimits::default(),
+            signer: Box::new(SimulatorSigner),
+        };
+        let commit = CommitConfirm {
+            store,
+            device_id: uuid(0xd),
+            rules: self.rules,
+            approvals: Box::new(approvals),
+            sockets: Box::new(self.sockets.clone()),
+            challenges: Box::new(SimulatedChallenges::new(ms(self.starts))),
+        };
+        let started = Engine::with_commit_confirm(self.live.clone(), config, commit);
+        if started.is_err() {
+            self.routerd.kill();
+        }
+        self.engine = Some(started?);
+        Ok(())
+    }
+
+    pub fn kill_routerd(&mut self) {
+        self.routerd.kill();
+        self.engine = None;
+    }
+
+    pub fn kill_guard(&mut self) {
+        self.guard_process.kill();
+        self.guard = None;
+    }
+
+    pub fn now(&self) -> Duration {
+        self.host.boottime().unwrap_or_default()
+    }
+
+    pub fn engine(&mut self) -> &mut Engine {
+        self.engine.as_mut().expect("routerd runs")
+    }
+
+    pub fn poll_guard(&mut self) -> Option<Report> {
+        let report = self.guard.as_mut().map(Guard::poll);
+        if !self.guard_process.is_running() {
+            self.guard = None;
+        }
+        report
+    }
+
+    /// One call of routerd. A process that has ended is dropped.
+    pub fn poll_routerd(&mut self) -> Option<Progress> {
+        let now = self.now();
+        let progress = self.engine.as_mut().map(|engine| engine.poll(now));
+        if !self.routerd.is_running() {
+            self.engine = None;
+        }
+        progress
+    }
+
+    pub fn tick(&mut self, time: Duration) -> (Option<Report>, Option<Progress>) {
+        self.host.advance(time);
+        (self.poll_guard(), self.poll_routerd())
+    }
+
+    pub fn try_stage(&mut self, id: u64, doc: &Value) -> Result<TransactionStatus, ProtocolError> {
+        let now = self.now();
+        let engine = self.engine();
+        let mut params = stage_request(id, engine.revision(), doc);
+        params.drift_digest = engine.status(now)?.drift.digest;
+        let result = engine.stage(&core(1), &params, now)?;
+        result.validate().unwrap();
+        Ok(result.transaction.expect("the document changes something"))
+    }
+
+    pub fn stage(&mut self, id: u64, doc: &Value) -> TransactionStatus {
+        let transaction = self.try_stage(id, doc).unwrap();
+        assert_eq!(
+            transaction.state,
+            TransactionState::Validated,
+            "{:?}",
+            transaction.error
+        );
+        transaction
+    }
+
+    pub fn apply_request(&self, transaction: &TransactionStatus) -> ConfigApply {
+        ConfigApply {
+            transaction_id: transaction.transaction_id.clone(),
+            generation: transaction.generation,
+            plan_digest: transaction.plan_digest.clone().unwrap(),
+            confirm_window_seconds: ConfirmWindowSeconds::new(WINDOW).unwrap(),
+            actor: Actor::new("operator@example.test").unwrap(),
+            approval: None,
+        }
+    }
+
+    pub fn try_apply(
+        &mut self,
+        auth: &AuthContext,
+        params: &ConfigApply,
+    ) -> Result<TransactionStatus, ProtocolError> {
+        let now = self.now();
+        let transaction = self.engine().apply(auth, params, now)?;
+        transaction.validate().unwrap();
+        Ok(transaction)
+    }
+
+    /// Start an apply and let it finish, or stop where a process ended.
+    pub fn start_apply(&mut self, transaction: &TransactionStatus) -> Option<Progress> {
+        let params = self.apply_request(transaction);
+        let started = self.try_apply(&core(1), &params);
+        if !self.routerd.is_running() {
+            self.engine = None;
+            return None;
+        }
+        started.unwrap();
+        self.finish_apply()
+    }
+
+    pub fn finish_apply(&mut self) -> Option<Progress> {
+        for _ in 0..200 {
+            match self.tick(ms(50)).1 {
+                Some(Progress::Applying) => {}
+                progress => return progress,
+            }
+        }
+        panic!("the apply does not end");
+    }
+
+    /// Stage and apply a document that is not confirmed yet.
+    pub fn pending(&mut self, id: u64, doc: &Value) -> TransactionStatus {
+        let transaction = self.stage(id, doc);
+        assert_eq!(
+            self.start_apply(&transaction),
+            Some(Progress::CloseSessions)
+        );
+        self.host.advance(ms(10));
+        transaction
+    }
+
+    /// The operator opens a connection over the LAN.
+    pub fn connect(&self) -> PathEvidence {
+        let path = PathEvidence {
+            local_address: Ip::new("192.0.2.1").unwrap(),
+            local_port: Port::new(443).unwrap(),
+            peer_address: Ip::new("192.0.2.50").unwrap(),
+            accepted_boot_ms: u64::try_from(self.now().as_millis()).unwrap(),
+        };
+        self.sockets.0.lock().unwrap().push(path.clone());
+        path
+    }
+
+    pub fn sign(&mut self, secret: &str, purpose: ApprovalPurpose) -> Approval {
+        let statement = self.engine().approval_statement(purpose).unwrap();
+        SimulatedApprovers::sign(secret, &statement).unwrap()
+    }
+
+    /// The transaction as a session opened now sees it.
+    pub fn look(&mut self, id: u64) -> TransactionStatus {
+        let (auth, now) = (core(1), self.now());
+        let request = serde_json::from_value::<routerd_protocol::RequestEnvelope>(json!({
+            "id": 1, "op": "tx.get", "params": {"transaction_id": uuid(id)}
+        }))
+        .unwrap()
+        .into_request()
+        .unwrap();
+        let session = Session {
+            auth: &auth,
+            opened: now,
+        };
+        self.engine()
+            .handle_session(session, &request, now)
+            .into_result()
+            .unwrap()
+    }
+
+    pub fn signed(&mut self) -> ConfirmEvidence {
+        ConfirmEvidence {
+            kind: EvidenceType::OperatorSigned,
+            policy_id: None,
+            approval: Some(self.sign(OPERATOR, ApprovalPurpose::Confirm)),
+            path: Some(self.connect()),
+        }
+    }
+
+    pub fn confirm_request(
+        &mut self,
+        transaction: &TransactionStatus,
+        evidence: ConfirmEvidence,
+    ) -> ConfigConfirm {
+        let statement = self.engine().approval_statement(ApprovalPurpose::Confirm);
+        ConfigConfirm {
+            transaction_id: transaction.transaction_id.clone(),
+            generation: transaction.generation,
+            confirm_challenge: statement.unwrap().challenge,
+            evidence: vec![evidence],
+            actor: Actor::new("operator@example.test").unwrap(),
+        }
+    }
+
+    /// Confirm in a session opened now.
+    pub fn send_confirm(
+        &mut self,
+        auth: &AuthContext,
+        params: &ConfigConfirm,
+    ) -> Result<TransactionStatus, ProtocolError> {
+        let now = self.now();
+        let session = Session { auth, opened: now };
+        let result = self.engine().confirm(session, params, now);
+        if !self.routerd.is_running() {
+            self.engine = None;
+        }
+        result
+    }
+
+    /// Confirm as Core does, with a signed approval and a new connection.
+    pub fn confirm(
+        &mut self,
+        transaction: &TransactionStatus,
+    ) -> Result<TransactionStatus, ProtocolError> {
+        let evidence = self.signed();
+        let params = self.confirm_request(transaction, evidence);
+        self.send_confirm(&core(1), &params)
+    }
+
+    /// The store as it is on disk, whatever runs.
+    pub fn store(&self) -> Store {
+        Store::new(Box::new(self.host.inspect()))
+    }
+
+    pub fn lkg(&self) -> u64 {
+        self.store().lkg().unwrap().unwrap().record.generation.get()
+    }
+
+    pub fn journal(&self) -> Journal {
+        self.store().journal().unwrap()
+    }
+
+    pub fn outcome(&self, id: u64) -> Option<TransactionState> {
+        self.journal().decision(&uuid(id)).map(|d| d.state)
+    }
+
+    pub fn runs(&self, doc: &Value) -> bool {
+        let image = Image::managed(&document(doc).resources);
+        let live = self.live.lock();
+        image.differences(live.running()).unwrap().is_empty()
+    }
+
+    /// Let everything run until nothing is open. Starts what is not running, as a
+    /// service manager does.
+    pub fn converge(&mut self) {
+        for _ in 0..1000 {
+            if !self.host.is_powered() {
+                self.boot();
+                continue;
+            }
+            if self.guard.is_none() {
+                self.start_guard();
+            }
+            if self.engine.is_none() {
+                let _ = self.start_routerd();
+            }
+            self.tick(secs(1));
+            let now = self.now();
+            let Some(engine) = &mut self.engine else {
+                continue;
+            };
+            let status = engine.status(now).unwrap();
+            if status.open_transaction.is_none() && self.host.peek(File::Tx).is_none() {
+                return;
+            }
+        }
+        panic!("the device does not come to rest");
+    }
+
+    /// S1: the LKG is what runs, what boots and what routerd reports.
+    pub fn assert_at_rest(&mut self) {
+        let store = self.store();
+        let lkg = store.lkg().unwrap().unwrap();
+        let image = store.artifact(&lkg).unwrap();
+        let running = self.live.lock().running().clone();
+        assert_eq!(image.differences(&running).unwrap(), [], "the LKG runs");
+        if self.target == Target::OpenWrt {
+            let boots = store.boot_config().unwrap();
+            assert_eq!(image.differences(&boots.resources).unwrap(), []);
+        }
+        assert_eq!(self.host.peek(File::Tx), None);
+        assert!(!self.live.lock().in_recovery());
+        assert!(!self.host.is_locked());
+        let now = self.now();
+        let status = self.engine().status(now).unwrap();
+        status.validate().unwrap();
+        assert_eq!(status.revision.confirmed_generation, lkg.record.generation);
+        assert_eq!(status.applied_generation, lkg.record.generation);
+        assert_eq!(status.drift.items, []);
+        assert_eq!(status.write_block, None);
+    }
+}

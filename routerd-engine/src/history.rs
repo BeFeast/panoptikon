@@ -18,8 +18,8 @@ pub struct StoredGeneration {
     pub document: DesiredState,
 }
 
-/// What survives a restart of routerd. The store that makes it durable is not part of
-/// this crate.
+/// What survives a restart of routerd. [`Store::history`](crate::store::Store::history)
+/// reads it from the commit-confirm store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct History {
     /// Whether generation 0, the configuration before routerd, was captured. Without
@@ -51,7 +51,7 @@ pub(crate) struct Entry {
 
 /// Generations in memory, with the rules that keep the numbers unique.
 ///
-/// `confirmed` has no setter. Only a commit point may move it, and there is none yet.
+/// Only [`confirm`](Self::confirm) moves `confirmed`, after the commit point of the store.
 pub(crate) struct Ledger {
     adopted: bool,
     head: Generation,
@@ -182,6 +182,43 @@ impl Ledger {
             self.entries.remove(&old);
         }
         Ok(generation)
+    }
+
+    /// Forget a candidate that could not be stored. Its number stays used.
+    pub fn forget(&mut self, generation: Generation) {
+        if generation != self.confirmed {
+            self.entries.remove(&generation);
+        }
+    }
+
+    /// Continue with a candidate that was applied before routerd restarted.
+    pub fn resume(&mut self, generation: Generation) -> Result<(), ProtocolError> {
+        let confirmed = self.confirmed;
+        let entry = self
+            .entries
+            .get_mut(&generation)
+            .filter(|_| generation > confirmed)
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::StoreUnavailable,
+                    "the open candidate is not stored",
+                )
+            })?;
+        entry.stored.state = TransactionState::AppliedPending;
+        Ok(())
+    }
+
+    /// Take over the commit point. The store has made the candidate the LKG already.
+    pub fn confirm(&mut self, generation: Generation) -> Result<(), ProtocolError> {
+        let entry = self.entries.get_mut(&generation).ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, "the confirmed candidate is unknown")
+        })?;
+        entry.stored.state = entry
+            .stored
+            .state
+            .transition_to(TransactionState::Confirmed)?;
+        self.confirmed = generation;
+        Ok(())
     }
 
     /// Record how far a candidate got. It can never become the last-known-good one

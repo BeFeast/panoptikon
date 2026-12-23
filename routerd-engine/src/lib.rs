@@ -5,19 +5,26 @@
 //! [`Adapter`] describes the platform. Nothing here needs a privilege, and no daemon
 //! uses the crate yet.
 //!
-//! # No write path
+//! # Commit-confirm
 //!
-//! A change needs the commit-confirm guard, which does not exist yet. Until it does:
+//! A change needs a revert that works without routerd. An engine made with
+//! [`RouterdEngine::new`] has none, so it is read-only: [`RouterdEngine::handle`]
+//! refuses `tx.stage`, `tx.apply`, `tx.confirm` and `tx.revert` with `write_blocked`, and
+//! the capability report lists no `tx.*`.
 //!
-//! * [`RouterdEngine::handle`] refuses `tx.stage`, `tx.apply`, `tx.confirm` and
-//!   `tx.revert` with `write_blocked`, and the capability report lists no `tx.*`.
-//! * [`Adapter`] has no function that changes a device, so the engine cannot call one.
-//! * No function moves the last-known-good generation. It comes from the [`History`]
-//!   the engine starts with.
+//! [`RouterdEngine::with_commit_confirm`] adds the write path. Four parts share a
+//! [`Host`], which has the files, the lock and the boot-scoped clock:
 //!
-//! [`RouterdEngine::stage`] and [`RouterdEngine::abandon`] are the in-process half of
-//! a transaction, for the commit-confirm engine to build on. They allocate a number,
-//! keep a candidate in memory and never touch the packet path.
+//! * [`store`] has the records. One durable write to a last-known-good slot is the only
+//!   thing that confirms a change.
+//! * [`engine::commit`] stages, applies and confirms. It changes the device only with a
+//!   durable `tx.json`, an acknowledgement of the guard and the lock.
+//! * [`guard`] is another process. It restores the last-known-good configuration at the
+//!   deadline, on request, and when routerd dies or hangs.
+//! * [`settle`] selects the configuration at every boot and closes an open transaction.
+//!
+//! All of it runs on the [simulated host](simulated_host) so far. No daemon uses it, and
+//! it says nothing about a real disk or kernel.
 //!
 //! # What an adapter cannot do
 //!
@@ -29,17 +36,28 @@
 pub mod adapter;
 pub mod canonical;
 mod check;
+pub mod confirm;
 pub mod diff;
 pub mod engine;
+pub mod guard;
 pub mod history;
+pub mod host;
 mod net;
 pub mod policy;
 pub mod results;
 mod sections;
+pub mod settle;
+pub mod simulated_host;
 pub mod simulator;
+pub mod store;
 
-pub use adapter::{Adapter, Context, Probe};
+pub use adapter::{Adapter, Context, Probe, Shared, WriteAdapter};
+pub use confirm::{CommitConfirm, ConfirmRules, Session};
 pub use engine::{DeviceSigner, EngineConfig, ReplayLimits, RouterdEngine};
+pub use guard::Guard;
 pub use history::{History, StoredGeneration};
+pub use host::Host;
 pub use policy::{LocalPolicy, ManagementPath};
+pub use simulated_host::SimulatedHost;
 pub use simulator::{Profile, SimulatorAdapter, SimulatorSigner};
+pub use store::Store;

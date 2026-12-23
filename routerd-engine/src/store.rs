@@ -1,0 +1,878 @@
+//! Records of the commit-confirm store and the rules for reading them.
+//!
+//! The store names the last-known-good generation (LKG) as the boot configuration until
+//! one write, `Store::commit`, replaces a slot. Everything else can be derived from
+//! the slots, `tx.json` and the journal after a crash at any point.
+
+use std::time::Duration;
+
+use routerd_protocol::common::{Generation, ResourceKind, Sha256, Uuid};
+use routerd_protocol::desired_state::{DesiredState, Resources};
+use routerd_protocol::transaction::{
+    EndReason, EvidenceType, Phase, TransactionState, TransactionStatus,
+};
+use routerd_protocol::ProtocolError;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::canonical::{digest, to_canonical};
+use crate::diff::APPLY_ORDER;
+use crate::history::{History, StoredGeneration};
+use crate::host::{File, Host, Slot, StoreFault, Target};
+use crate::sections::{copy, is_managed, to_map};
+
+/// Version of the stored artifact form.
+const ARTIFACT_FORMAT: u32 = 1;
+
+const RESERVE: &str = "reserved";
+
+/// Sections to put on a device. This is the compiled form of a document, as far as the
+/// simulator has one: restoring it needs nothing else.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    /// Sections the image decides about, in [`APPLY_ORDER`]. Others stay as they are.
+    pub kinds: Vec<ResourceKind>,
+    /// A kind without a section here means that the device has no configuration for it.
+    pub resources: Resources,
+}
+
+impl Image {
+    pub fn of(from: &Resources, wanted: impl Fn(ResourceKind) -> bool) -> Self {
+        let mut image = Self::default();
+        for kind in APPLY_ORDER.into_iter().filter(|kind| wanted(*kind)) {
+            image.kinds.push(kind);
+            copy(from, &mut image.resources, kind);
+        }
+        image
+    }
+
+    /// What a document manages.
+    pub fn managed(document: &Resources) -> Self {
+        Self::of(document, |kind| is_managed(document, kind))
+    }
+
+    /// Add the sections of `other` that this image does not decide about.
+    pub fn or(&self, other: &Self) -> Self {
+        let mut merged = other.resources.clone();
+        for kind in &self.kinds {
+            copy(&self.resources, &mut merged, *kind);
+        }
+        Self::of(&merged, |kind| {
+            self.kinds.contains(&kind) || other.kinds.contains(&kind)
+        })
+    }
+
+    /// Sections in which a device differs from the image.
+    pub fn differences(&self, running: &Resources) -> Result<Vec<ResourceKind>, ProtocolError> {
+        let (wanted, found) = (to_map(&self.resources)?, to_map(running)?);
+        Ok(self
+            .kinds
+            .iter()
+            .copied()
+            .filter(|kind| wanted.get(kind.as_str()) != found.get(kind.as_str()))
+            .collect())
+    }
+}
+
+/// `tx.json`. While it exists the transaction is not decided.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxRecord {
+    pub transaction_id: Uuid,
+    pub generation: Generation,
+    pub base_generation: Generation,
+    /// The deadline means something only in this boot.
+    pub boot_id: Uuid,
+    pub armed_ms: u64,
+    pub deadline_ms: u64,
+    pub phase: Phase,
+    pub applied_ms: Option<u64>,
+    /// Digest of the confirm challenge.
+    pub challenge: Option<Sha256>,
+    /// An operator approved the apply, so it does not use up the exposure limit.
+    pub approved: bool,
+    /// Why it is being reverted.
+    pub reason: Option<EndReason>,
+    /// A restore did not verify. The outcome is `failed` and the guard keeps trying.
+    pub failed: bool,
+}
+
+/// One last-known-good slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LkgRecord {
+    pub seq: u64,
+    pub store_epoch: Uuid,
+    pub generation: Generation,
+    pub artifact_digest: Sha256,
+    /// What confirmed it. Kept here because the journal entry comes later.
+    pub evidence: Option<EvidenceType>,
+}
+
+/// The slot that counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lkg {
+    pub slot: Slot,
+    pub record: LkgRecord,
+    /// The other slot is damaged. It may have been the newer one.
+    pub other_damaged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Head {
+    store_epoch: Uuid,
+    generation: Generation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Manifest {
+    format: u32,
+    generation: Generation,
+    base_generation: Generation,
+    document_digest: Sha256,
+    artifact_digest: Sha256,
+}
+
+/// `lkg-copy/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LkgCopy {
+    generation: Generation,
+    artifact: Image,
+    /// Sections the platform owns under the LKG, as they were before the open candidate
+    /// took them over. Only a revert of that candidate uses them.
+    prior: Image,
+}
+
+/// Final outcome of a transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub transaction_id: Uuid,
+    pub generation: Generation,
+    pub state: TransactionState,
+    pub reason: Option<EndReason>,
+    pub evidence: Option<EvidenceType>,
+    /// Time the candidate may have been active without the approval of an operator.
+    /// `None` if it was approved or never applied.
+    pub exposure_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// The store was created.
+    Created,
+    /// A generation from before this store.
+    Imported {
+        generation: Generation,
+        state: TransactionState,
+    },
+    /// A candidate was validated, or failed to.
+    Staged {
+        transaction: Box<TransactionStatus>,
+        fingerprint: Sha256,
+        staged_ms: u64,
+    },
+    Decided(Decision),
+    /// A restore that had failed has verified. The transaction stays `failed`.
+    Restored {
+        transaction_id: Uuid,
+    },
+    /// An operator reset the exposure limit on the device.
+    ExposureReset,
+    /// An operator took note that the store and the live state disagree.
+    TaintCleared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub seq: u64,
+    /// Digest of the entry before.
+    pub previous: Option<Sha256>,
+    pub boot_id: Uuid,
+    pub boot_ms: Option<u64>,
+    /// For people. No decision reads it.
+    pub wall_unix_ms: Option<i64>,
+    pub event: Event,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Journal {
+    pub entries: Vec<JournalEntry>,
+    /// The hash chain has no gap. An incomplete last line is not a gap.
+    pub intact: bool,
+    last: Option<Sha256>,
+    ends_in_newline: bool,
+}
+
+/// How much an unapproved Core has used the packet path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Exposure {
+    /// Transactions in a row that ended without a confirm.
+    pub reverted: u32,
+    pub pending: Duration,
+}
+
+impl Journal {
+    pub fn decision(&self, id: &Uuid) -> Option<&Decision> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.event {
+                Event::Decided(decision) if decision.transaction_id == *id => Some(decision),
+                _ => None,
+            })
+    }
+
+    /// The validated transaction that has no outcome yet.
+    pub fn undecided(&self) -> Option<&TransactionStatus> {
+        let last = self
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.event {
+                Event::Staged { transaction, .. } => Some(transaction),
+                _ => None,
+            })?;
+        let open = !last.state.is_decided() && self.decision(&last.transaction_id).is_none();
+        open.then_some(last.as_ref())
+    }
+
+    /// `None` if entries are missing, because then nobody knows.
+    pub fn exposure(&self) -> Option<Exposure> {
+        let mut used = Exposure::default();
+        for entry in &self.entries {
+            match &entry.event {
+                Event::Decided(Decision {
+                    state: TransactionState::Confirmed,
+                    evidence: Some(EvidenceType::OperatorSigned | EvidenceType::Local),
+                    ..
+                })
+                | Event::ExposureReset => used = Exposure::default(),
+                Event::Decided(Decision {
+                    state,
+                    exposure_ms: Some(ms),
+                    ..
+                }) => {
+                    used.pending = used.pending.saturating_add(Duration::from_millis(*ms));
+                    if *state != TransactionState::Confirmed {
+                        used.reverted = used.reverted.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.intact.then_some(used)
+    }
+
+    fn state_of(&self, number: Generation) -> Option<TransactionState> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.event {
+                Event::Decided(d) if d.generation == number => Some(d.state),
+                Event::Imported { generation, state } if *generation == number => Some(*state),
+                Event::Staged { transaction, .. }
+                    if transaction.generation == number && transaction.state.is_decided() =>
+                {
+                    Some(transaction.state)
+                }
+                _ => None,
+            })
+    }
+}
+
+/// `active` on tmpfs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Active {
+    Generation(Generation),
+    Recovery,
+}
+
+/// `boot-ok` on tmpfs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootOk {
+    /// The guard still has to compare the live state with the LKG.
+    pub verify: bool,
+    /// The settle step closed a transaction, so sections it had taken over from the
+    /// platform go back too.
+    pub reverted: bool,
+}
+
+/// `guard.ack` on tmpfs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardAck {
+    pub transaction_id: Uuid,
+    pub deadline_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertRequest {
+    pub transaction_id: Uuid,
+    pub reason: EndReason,
+}
+
+/// Marker for a live restore that the store did not take part in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taint {
+    pub transaction_id: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sealed {
+    record: Value,
+    sha256: Sha256,
+}
+
+fn corrupt<E>(_: E) -> StoreFault {
+    StoreFault::Corrupt
+}
+
+fn seal(record: &impl Serialize) -> Result<(String, Sha256), StoreFault> {
+    let record = serde_json::to_value(record).map_err(corrupt)?;
+    let sha256 = digest(&record).map_err(corrupt)?;
+    let sealed = Sealed {
+        record,
+        sha256: sha256.clone(),
+    };
+    Ok((to_canonical(&sealed).map_err(corrupt)?, sha256))
+}
+
+fn unseal<T: DeserializeOwned>(text: &str) -> Result<(T, Sha256), StoreFault> {
+    let sealed: Sealed = serde_json::from_str(text).map_err(corrupt)?;
+    if digest(&sealed.record).map_err(corrupt)? != sealed.sha256 {
+        return Err(StoreFault::Corrupt);
+    }
+    let record = serde_json::from_value(sealed.record).map_err(corrupt)?;
+    Ok((record, sealed.sha256))
+}
+
+pub(crate) fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Typed access to the files of a [`Host`].
+pub struct Store {
+    host: Box<dyn Host + Send>,
+    /// Give up the reserve when the disk is full. Only for the guard and the settle
+    /// step: routerd must not use it up for a new change.
+    use_reserve: bool,
+}
+
+impl Store {
+    /// The store as routerd uses it.
+    pub fn new(host: Box<dyn Host + Send>) -> Self {
+        Self {
+            host,
+            use_reserve: false,
+        }
+    }
+
+    /// The store as the guard and the settle step use it.
+    pub(crate) fn for_recovery(host: Box<dyn Host + Send>) -> Self {
+        Self {
+            host,
+            use_reserve: true,
+        }
+    }
+
+    /// Set up an empty store on an adopted device.
+    pub fn create(&mut self, epoch: &Uuid, history: &History) -> Result<(), ProtocolError> {
+        if !history.adopted {
+            return Err(StoreFault::Corrupt.into());
+        }
+        self.append(Event::Created)?;
+        let adopted = Image::default();
+        let mut confirmed = digest(&adopted)?;
+        if history.confirmed == Generation::MIN {
+            self.replace(File::Artifact(Generation::MIN), &adopted)?;
+        }
+        for stored in &history.generations {
+            let artifact =
+                self.write_generation(stored.generation, stored.base_generation, &stored.document)?;
+            if stored.generation == history.confirmed {
+                confirmed = artifact;
+            }
+            self.append(Event::Imported {
+                generation: stored.generation,
+                state: stored.state,
+            })?;
+        }
+        self.replace(File::Reserve, &RESERVE)?;
+        self.replace(
+            File::Head,
+            &Head {
+                store_epoch: epoch.clone(),
+                generation: history.head,
+            },
+        )?;
+        let record = LkgRecord {
+            seq: 1,
+            store_epoch: epoch.clone(),
+            generation: history.confirmed,
+            artifact_digest: confirmed,
+            evidence: None,
+        };
+        self.replace(File::Lkg(Slot::A), &record)?;
+        let lkg = self.lkg()?.ok_or(StoreFault::Corrupt)?;
+        self.write_copy(&lkg, Image::default())?;
+        Ok(())
+    }
+
+    pub(crate) fn host(&self) -> &dyn Host {
+        self.host.as_ref()
+    }
+
+    pub(crate) fn host_mut(&mut self) -> &mut (dyn Host + Send) {
+        self.host.as_mut()
+    }
+
+    pub fn epoch(&self) -> Result<Uuid, StoreFault> {
+        self.read::<Head>(File::Head)?
+            .map(|head| head.store_epoch)
+            .ok_or(StoreFault::Corrupt)
+    }
+
+    /// What [`EngineConfig`](crate::EngineConfig) needs after a restart. A generation
+    /// without an outcome is reverted.
+    pub fn history(&self) -> Result<History, StoreFault> {
+        let head: Head = self.read(File::Head)?.ok_or(StoreFault::Corrupt)?;
+        let lkg = self.lkg()?.ok_or(StoreFault::Corrupt)?;
+        let journal = self.journal()?;
+        let mut generations = Vec::new();
+        for file in self.host.list()? {
+            let File::Manifest(number) = file else {
+                continue;
+            };
+            let Ok((manifest, document)) = self.generation(number) else {
+                continue;
+            };
+            let state = if number == lkg.record.generation {
+                TransactionState::Confirmed
+            } else {
+                journal
+                    .state_of(number)
+                    .unwrap_or(TransactionState::Reverted)
+            };
+            generations.push(StoredGeneration {
+                generation: number,
+                base_generation: manifest.base_generation,
+                state,
+                document,
+            });
+        }
+        Ok(History {
+            adopted: true,
+            head: head.generation,
+            confirmed: lkg.record.generation,
+            generations,
+        })
+    }
+
+    fn generation(&self, number: Generation) -> Result<(Manifest, DesiredState), StoreFault> {
+        let missing = StoreFault::Corrupt;
+        let manifest: Manifest = self.read(File::Manifest(number))?.ok_or(missing)?;
+        let document: DesiredState = self.read(File::Document(number))?.ok_or(missing)?;
+        let fits = manifest.generation == number
+            && digest(&document).map_err(corrupt)? == manifest.document_digest;
+        if fits {
+            Ok((manifest, document))
+        } else {
+            Err(StoreFault::Corrupt)
+        }
+    }
+
+    pub(crate) fn read<T: DeserializeOwned>(&self, file: File) -> Result<Option<T>, StoreFault> {
+        self.host
+            .read(file)?
+            .map(|text| unseal(&text).map(|(record, _)| record))
+            .transpose()
+    }
+
+    /// Read a file on tmpfs. A damaged one counts as absent only where that is safe, so
+    /// the caller decides.
+    pub(crate) fn exists(&self, file: File) -> bool {
+        !matches!(self.host.read(file), Ok(None))
+    }
+
+    pub(crate) fn replace(
+        &mut self,
+        file: File,
+        record: &impl Serialize,
+    ) -> Result<(), StoreFault> {
+        let (text, _) = seal(record)?;
+        self.with_reserve(|host| host.replace(file, &text))
+    }
+
+    pub(crate) fn remove(&mut self, file: File) -> Result<(), StoreFault> {
+        self.host.remove(file)
+    }
+
+    fn with_reserve(
+        &mut self,
+        mut write: impl FnMut(&mut dyn Host) -> Result<(), StoreFault>,
+    ) -> Result<(), StoreFault> {
+        match write(self.host.as_mut()) {
+            Err(StoreFault::Full) if self.use_reserve => {
+                self.host.remove(File::Reserve)?;
+                write(self.host.as_mut())
+            }
+            result => result,
+        }
+    }
+
+    /// Make sure that there is room for a transaction and for its revert.
+    pub(crate) fn ensure_reserve(&mut self) -> Result<(), StoreFault> {
+        // Written every time: a disk that takes the reserve takes the records too.
+        self.replace(File::Reserve, &RESERVE)
+    }
+
+    pub(crate) fn allocate(&mut self, generation: Generation) -> Result<(), StoreFault> {
+        let store_epoch = self.epoch()?;
+        self.replace(
+            File::Head,
+            &Head {
+                store_epoch,
+                generation,
+            },
+        )
+    }
+
+    /// Store a generation, manifest last. Returns the digest of its artifact.
+    pub(crate) fn write_generation(
+        &mut self,
+        generation: Generation,
+        base_generation: Generation,
+        document: &DesiredState,
+    ) -> Result<Sha256, StoreFault> {
+        let artifact = Image::managed(&document.resources);
+        let manifest = Manifest {
+            format: ARTIFACT_FORMAT,
+            generation,
+            base_generation,
+            document_digest: digest(document).map_err(corrupt)?,
+            artifact_digest: digest(&artifact).map_err(corrupt)?,
+        };
+        self.replace(File::Document(generation), document)?;
+        self.replace(File::Artifact(generation), &artifact)?;
+        self.replace(File::Manifest(generation), &manifest)?;
+        Ok(manifest.artifact_digest)
+    }
+
+    /// Remove generations that neither the caller nor a slot needs. Only while no
+    /// transaction is open.
+    pub(crate) fn prune(&mut self, keep: impl Fn(Generation) -> bool) -> Result<(), StoreFault> {
+        let mut named = Vec::new();
+        for slot in Slot::ALL {
+            if let Ok(Some(record)) = self.read::<LkgRecord>(File::Lkg(slot)) {
+                named.push(record.generation);
+            }
+        }
+        let mut old: Vec<File> = self
+            .host
+            .list()?
+            .into_iter()
+            .filter(|file| match file {
+                File::Document(n) | File::Artifact(n) | File::Manifest(n) => {
+                    !keep(*n) && !named.contains(n)
+                }
+                _ => false,
+            })
+            .collect();
+        // Manifests first, so that no complete-looking generation lacks a file.
+        old.sort_by_key(|file| !matches!(file, File::Manifest(_)));
+        old.into_iter().try_for_each(|file| self.host.remove(file))
+    }
+
+    /// The valid slot of this epoch with the highest `seq`.
+    pub fn lkg(&self) -> Result<Option<Lkg>, StoreFault> {
+        // Without a readable epoch the checksums still decide. The device has to boot.
+        let epoch = match self.epoch() {
+            Err(fault) if fault.is_fatal() => return Err(fault),
+            epoch => epoch.ok(),
+        };
+        let mut best: Option<(Slot, LkgRecord)> = None;
+        let mut damaged = false;
+        for slot in Slot::ALL {
+            match self.read::<LkgRecord>(File::Lkg(slot)) {
+                Ok(Some(record)) => {
+                    let fits = epoch.as_ref().is_none_or(|e| *e == record.store_epoch);
+                    let newer = best.as_ref().is_none_or(|(_, b)| record.seq > b.seq);
+                    if fits && newer {
+                        best = Some((slot, record));
+                    }
+                }
+                Ok(None) => {}
+                Err(StoreFault::Corrupt) => damaged = true,
+                Err(fault) => return Err(fault),
+            }
+        }
+        Ok(best.map(|(slot, record)| Lkg {
+            slot,
+            record,
+            other_damaged: damaged,
+        }))
+    }
+
+    /// **The commit point.** Make a stored generation the LKG with one durable write.
+    ///
+    /// It goes to the slot that does not count, so the current record is never at risk.
+    pub(crate) fn commit(
+        &mut self,
+        generation: Generation,
+        evidence: EvidenceType,
+    ) -> Result<(), StoreFault> {
+        let current = self.lkg()?.ok_or(StoreFault::Corrupt)?;
+        let manifest: Manifest = self
+            .read(File::Manifest(generation))?
+            .ok_or(StoreFault::Corrupt)?;
+        let artifact: Image = self
+            .read(File::Artifact(generation))?
+            .ok_or(StoreFault::Corrupt)?;
+        // What is damaged now could not be restored later.
+        if digest(&artifact).map_err(corrupt)? != manifest.artifact_digest {
+            return Err(StoreFault::Corrupt);
+        }
+        let slot = match current.slot {
+            Slot::A => Slot::B,
+            Slot::B => Slot::A,
+        };
+        self.replace(
+            File::Lkg(slot),
+            &LkgRecord {
+                seq: current.record.seq + 1,
+                store_epoch: current.record.store_epoch,
+                generation,
+                artifact_digest: manifest.artifact_digest,
+                evidence: Some(evidence),
+            },
+        )
+    }
+
+    fn copy(&self, lkg: &Lkg) -> Result<Option<LkgCopy>, StoreFault> {
+        match self.read::<LkgCopy>(File::LkgCopy) {
+            Ok(copy) => Ok(copy.filter(|c| c.generation == lkg.record.generation)),
+            Err(StoreFault::Corrupt) => Ok(None),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    /// Artifact of the LKG, from its generation or from the copy. `Corrupt` if both are
+    /// damaged. An older generation is never taken instead.
+    pub fn artifact(&self, lkg: &Lkg) -> Result<Image, StoreFault> {
+        let fits =
+            |image: &Image| digest(image).is_ok_and(|actual| actual == lkg.record.artifact_digest);
+        match self.read::<Image>(File::Artifact(lkg.record.generation)) {
+            Ok(Some(image)) if fits(&image) => return Ok(image),
+            Err(fault) if fault.is_fatal() => return Err(fault),
+            _ => {}
+        }
+        self.copy(lkg)?
+            .map(|copy| copy.artifact)
+            .filter(fits)
+            .ok_or(StoreFault::Corrupt)
+    }
+
+    /// What a revert puts back: the LKG, and the platform's own configuration of the
+    /// sections that the candidate took over.
+    pub fn restore_image(&self, lkg: &Lkg) -> Result<Image, StoreFault> {
+        let artifact = self.artifact(lkg)?;
+        Ok(match self.copy(lkg)? {
+            Some(copy) => artifact.or(&copy.prior),
+            None => artifact,
+        })
+    }
+
+    /// Bring the second copy up to date. Writes nothing if it is.
+    pub(crate) fn write_copy(&mut self, lkg: &Lkg, prior: Image) -> Result<(), StoreFault> {
+        let wanted = LkgCopy {
+            generation: lkg.record.generation,
+            artifact: self.artifact(lkg)?,
+            prior,
+        };
+        if self.copy(lkg)?.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
+        self.replace(File::LkgCopy, &wanted)
+    }
+
+    /// The open transaction. `Corrupt` means that there is one and nobody knows which.
+    pub fn tx(&self) -> Result<Option<TxRecord>, StoreFault> {
+        self.read(File::Tx)
+    }
+
+    pub(crate) fn write_tx(&mut self, tx: &TxRecord) -> Result<(), StoreFault> {
+        self.replace(File::Tx, tx)
+    }
+
+    pub fn journal(&self) -> Result<Journal, StoreFault> {
+        let text = self.host.read(File::Journal)?;
+        let mut journal = Journal {
+            entries: Vec::new(),
+            intact: text.is_some(),
+            last: None,
+            ends_in_newline: text.as_ref().is_none_or(|t| t.ends_with('\n')),
+        };
+        for line in text.iter().flat_map(|t| t.lines()) {
+            // An append that was cut short. If more than that is missing, the next
+            // entry does not fit.
+            let Ok((entry, sha256)) = unseal::<JournalEntry>(line) else {
+                continue;
+            };
+            journal.intact &= entry.previous == journal.last;
+            journal.last = Some(sha256);
+            journal.entries.push(entry);
+        }
+        journal.intact &= !journal.entries.is_empty();
+        Ok(journal)
+    }
+
+    pub(crate) fn append(&mut self, event: Event) -> Result<(), StoreFault> {
+        let journal = self.journal()?;
+        let entry = JournalEntry {
+            seq: journal.entries.last().map_or(1, |entry| entry.seq + 1),
+            previous: journal.last,
+            boot_id: self.host.boot_id(),
+            boot_ms: self.host.boottime().map(millis),
+            wall_unix_ms: self.host.wall_clock(),
+            event,
+        };
+        let (line, _) = seal(&entry)?;
+        let start = if journal.ends_in_newline { "" } else { "\n" };
+        let text = format!("{start}{line}\n");
+        self.with_reserve(|host| host.append(File::Journal, &text))
+    }
+
+    /// Record an outcome once. If there is one, it stays and is returned.
+    pub(crate) fn decide(&mut self, decision: Decision) -> Result<Decision, StoreFault> {
+        if let Some(earlier) = self.journal()?.decision(&decision.transaction_id) {
+            return Ok(earlier.clone());
+        }
+        self.append(Event::Decided(decision.clone()))?;
+        Ok(decision)
+    }
+
+    /// Write an image to `/etc/config` on a target that boots from there. Files that are
+    /// right already are not written again.
+    pub(crate) fn write_boot_config(&mut self, image: &Image) -> Result<(), StoreFault> {
+        if self.host.target() != Target::OpenWrt {
+            return Ok(());
+        }
+        let sections = to_map(&image.resources).map_err(corrupt)?;
+        for kind in &image.kinds {
+            let file = File::Uci(*kind);
+            match sections.get(kind.as_str()) {
+                Some(section) => {
+                    let text = to_canonical(section).map_err(corrupt)?;
+                    if self.host.read(file)?.as_ref() != Some(&text) {
+                        self.with_reserve(|host| host.replace(file, &text))?;
+                    }
+                }
+                None => self.host.remove(file)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// What `/etc/config` says, for every resource.
+    pub fn boot_config(&self) -> Result<Image, StoreFault> {
+        let mut sections = Map::new();
+        for kind in ResourceKind::ALL {
+            if let Some(text) = self.host.read(File::Uci(kind))? {
+                let section = serde_json::from_str(&text).map_err(corrupt)?;
+                sections.insert(kind.as_str().to_owned(), section);
+            }
+        }
+        let resources = serde_json::from_value(Value::Object(sections)).map_err(corrupt)?;
+        Ok(Image::of(&resources, |_| true))
+    }
+
+    /// Finish the open transaction: `confirmed` if the LKG slot names its candidate,
+    /// otherwise `reverted`. Every process that finds an undecided `tx.json` uses this,
+    /// so all of them come to the same outcome. It can be repeated after a crash at any
+    /// point, because `tx.json` goes last.
+    ///
+    /// On OpenWrt `/etc/config` gets the matching configuration first.
+    ///
+    /// `tx` is `None` if `tx.json` cannot be read. The journal then knows the
+    /// transaction, because it was validated before.
+    pub(crate) fn close(
+        &mut self,
+        tx: Option<&TxRecord>,
+        lkg: &Lkg,
+        reason: EndReason,
+    ) -> Result<Option<Decision>, StoreFault> {
+        let open = match tx {
+            Some(tx) => Some((tx.transaction_id.clone(), tx.generation)),
+            None => self
+                .journal()?
+                .undecided()
+                .map(|t| (t.transaction_id.clone(), t.generation)),
+        };
+        let confirmed = open
+            .as_ref()
+            .is_some_and(|(_, generation)| *generation == lkg.record.generation);
+        if self.host.target() == Target::OpenWrt {
+            match self.restore_image(lkg) {
+                Ok(image) => self.write_boot_config(&image)?,
+                // The candidate is there since the apply.
+                Err(StoreFault::Corrupt) if confirmed => {}
+                Err(fault) => return Err(fault),
+            }
+        }
+        if confirmed {
+            match self.write_copy(lkg, Image::default()) {
+                // Nothing is left to copy from. The outcome does not depend on it.
+                Ok(()) | Err(StoreFault::Corrupt) => {}
+                Err(fault) => return Err(fault),
+            }
+        }
+        let mut decision = None;
+        if let Some((transaction_id, generation)) = open {
+            let made = self.decide(Decision {
+                transaction_id: transaction_id.clone(),
+                generation,
+                state: if confirmed {
+                    TransactionState::Confirmed
+                } else {
+                    TransactionState::Reverted
+                },
+                reason: (!confirmed).then_some(reason),
+                evidence: lkg.record.evidence.filter(|_| confirmed),
+                exposure_ms: tx.map_or(Some(0), |tx| self.exposure_of(tx)),
+            })?;
+            if made.state == TransactionState::Failed {
+                self.append(Event::Restored { transaction_id })?;
+            }
+            decision = Some(made);
+        }
+        self.host.remove(File::Tx)?;
+        self.host.remove(File::RevertRequest)?;
+        self.host.remove(File::GuardAck)?;
+        Ok(decision)
+    }
+
+    /// Record that a restore failed. The outcome stays `failed`, whatever happens later.
+    pub(crate) fn fail(&mut self, tx: &TxRecord) -> Result<Decision, StoreFault> {
+        self.decide(Decision {
+            transaction_id: tx.transaction_id.clone(),
+            generation: tx.generation,
+            state: TransactionState::Failed,
+            reason: Some(EndReason::RestoreFailed),
+            evidence: None,
+            exposure_ms: self.exposure_of(tx),
+        })
+    }
+
+    /// Time a candidate was pending. The full window if that is not known.
+    pub(crate) fn exposure_of(&self, tx: &TxRecord) -> Option<u64> {
+        if tx.approved {
+            return None;
+        }
+        let end = self
+            .host
+            .boottime()
+            .filter(|_| self.host.boot_id() == tx.boot_id)
+            .map_or(tx.deadline_ms, |now| millis(now).min(tx.deadline_ms));
+        Some(end.saturating_sub(tx.armed_ms))
+    }
+}

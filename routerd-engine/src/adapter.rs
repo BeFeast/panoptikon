@@ -1,13 +1,18 @@
 //! The interface between the engine and a platform.
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
 use routerd_protocol::capabilities::{
     Backend, CapabilityReport, Limits, Recovery, ResourceCapability,
 };
+use routerd_protocol::common::ResourceKind;
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::ProtocolError;
 
 use crate::diff::ResourcePlan;
 use crate::policy::LocalPolicy;
+use crate::store::Image;
 
 /// What an adapter found out about its device.
 ///
@@ -31,8 +36,8 @@ pub struct Context<'a> {
 
 /// A platform, as far as reading and planning go.
 ///
-/// There is deliberately no function that changes the device. Those come with the
-/// commit-confirm engine, which arms a revert before it calls one.
+/// There is deliberately no function that changes the device. Those are in
+/// [`WriteAdapter`], which only the commit-confirm code uses.
 pub trait Adapter {
     /// Capabilities of the device right now. They may differ between two calls.
     fn probe(&self) -> Probe;
@@ -56,4 +61,105 @@ pub trait Adapter {
         current: &Resources,
         desired: &Resources,
     ) -> Result<ResourcePlan, ProtocolError>;
+}
+
+/// A platform that can be changed.
+///
+/// The engine calls it only with a durable `tx.json`, a matching acknowledgement of the
+/// guard and the engine lock. The guard and the boot use it to restore.
+pub trait WriteAdapter: Adapter {
+    /// Put one section of an image on the device. An image without a section for this
+    /// kind removes the configuration. It can be repeated after an interruption.
+    ///
+    /// It gives up after `limit`.
+    fn apply_step(
+        &mut self,
+        image: &Image,
+        kind: ResourceKind,
+        limit: Duration,
+    ) -> Result<(), ProtocolError>;
+
+    /// Forwarding and WAN off, only management access left.
+    fn enter_recovery(&mut self);
+
+    /// Whether the live state matches an image. A state that cannot be read does not.
+    fn verify(&self, image: &Image) -> bool {
+        self.observe()
+            .and_then(|running| image.differences(&running))
+            .is_ok_and(|different| different.is_empty())
+    }
+
+    /// Put a whole image on the device. A failed step does not stop the others, because
+    /// one broken service is no reason to leave a wrong firewall in place.
+    ///
+    /// Returns whether the live state matches afterwards, whatever the steps reported.
+    fn restore(&mut self, image: &Image) -> bool {
+        for kind in &image.kinds {
+            // The comparison below decides, so an error here needs no handling.
+            let _ = self.apply_step(image, *kind, STEP_LIMIT);
+        }
+        self.verify(image)
+    }
+}
+
+/// Longest time for one step.
+pub const STEP_LIMIT: Duration = Duration::from_secs(30);
+
+/// One device used by several processes, as the kernel is by routerd and the guard.
+#[derive(Debug, Default)]
+pub struct Shared<A>(Arc<Mutex<A>>);
+
+impl<A> Clone for Shared<A> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<A> Shared<A> {
+    pub fn new(adapter: A) -> Self {
+        Self(Arc::new(Mutex::new(adapter)))
+    }
+
+    /// Do not hold the result while the engine or the guard runs.
+    pub fn lock(&self) -> MutexGuard<'_, A> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<A: Adapter> Adapter for Shared<A> {
+    fn probe(&self) -> Probe {
+        self.lock().probe()
+    }
+
+    fn observe(&self) -> Result<Resources, ProtocolError> {
+        self.lock().observe()
+    }
+
+    fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {
+        self.lock().validate(context, desired)
+    }
+
+    fn plan(
+        &self,
+        context: Context<'_>,
+        current: &Resources,
+        desired: &Resources,
+    ) -> Result<ResourcePlan, ProtocolError> {
+        self.lock().plan(context, current, desired)
+    }
+}
+
+impl<A: WriteAdapter> WriteAdapter for Shared<A> {
+    fn apply_step(
+        &mut self,
+        image: &Image,
+        kind: ResourceKind,
+        limit: Duration,
+    ) -> Result<(), ProtocolError> {
+        self.lock().apply_step(image, kind, limit)
+    }
+
+    fn enter_recovery(&mut self) {
+        self.lock().enter_recovery();
+    }
 }
