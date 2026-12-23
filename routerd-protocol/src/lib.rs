@@ -45,6 +45,7 @@ pub mod desired_state;
 pub mod frame;
 pub mod framing;
 pub mod handshake;
+pub mod results;
 pub mod session;
 pub mod telemetry;
 pub mod transaction;
