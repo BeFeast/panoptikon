@@ -1,0 +1,16 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": null
+  },
+  "frame": {
+    "kind": "response",
+    "id": 7,
+    "result": {},
+    "error": {
+      "code": "busy",
+      "message": "x",
+      "retryable": true
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "kind": "request",
+  "id": 7,
+  "op": "action.run",
+  "params": {
+    "action_id": "00000000-0000-4000-8000-000000000042",
+    "actor": "operator@example.test",
+    "action": {
+      "type": "probe",
+      "probe": "ping",
+      "target": "2001:db8::1"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "response",
+  "id": 7,
+  "error": {
+    "code": "from_a_newer_minor",
+    "message": "x",
+    "retryable": true,
+    "details": [
+      {
+        "path": "/params",
+        "capability": "firewall.nat",
+        "message": "y"
+      }
+    ]
+  }
+}

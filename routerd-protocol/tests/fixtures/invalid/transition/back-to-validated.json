@@ -1,0 +1,8 @@
+{
+  "expect": {
+    "code": "internal",
+    "path": null
+  },
+  "from": "applied_pending",
+  "to": "validated"
+}

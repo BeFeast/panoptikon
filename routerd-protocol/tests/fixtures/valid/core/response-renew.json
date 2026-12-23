@@ -1,0 +1,7 @@
+{
+  "kind": "response",
+  "id": 3,
+  "result": {
+    "certificate_chain_pem": "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n"
+  }
+}

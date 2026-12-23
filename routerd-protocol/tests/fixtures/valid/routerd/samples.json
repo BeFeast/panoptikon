@@ -1,0 +1,31 @@
+{
+  "kind": "samples",
+  "stream_id": "00000000-0000-4000-8000-000000000051",
+  "seq": 1,
+  "topic": "wan_quality",
+  "dropped": 3,
+  "items": [
+    {
+      "at": {
+        "boot_id": "00000000-0000-4000-8000-000000000170",
+        "boot_ms": 86400000
+      },
+      "labels": {
+        "interface": "ppp0"
+      },
+      "values": {
+        "latency_ms": 12.5,
+        "loss_percent": 0
+      }
+    },
+    {
+      "at": {
+        "boot_id": "00000000-0000-4000-8000-000000000170",
+        "boot_ms": 86400000
+      },
+      "values": {
+        "latency_ms": 13
+      }
+    }
+  ]
+}

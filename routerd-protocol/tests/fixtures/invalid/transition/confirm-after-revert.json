@@ -1,0 +1,8 @@
+{
+  "expect": {
+    "code": "transaction_decided",
+    "path": null
+  },
+  "from": "reverted",
+  "to": "confirmed"
+}

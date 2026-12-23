@@ -26,6 +26,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY server ./server
 COPY agent ./agent
 COPY gateway ./gateway
+COPY routerd-protocol ./routerd-protocol
 # Provide the built frontend so rust-embed can embed it into the binary.
 COPY --from=frontend-builder /app/web/out ./web/out
 RUN cargo build --release --locked --bin panoptikon-server
