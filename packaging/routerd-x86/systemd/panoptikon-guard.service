@@ -1,0 +1,48 @@
+# PLANNED x86-64 Gateway packaging, not active. See ../README.md.
+#
+# Independent revert guard (#836 section 5.1). Runs as the routerd user, so it can
+# signal a stuck routerd without CAP_KILL. It is ordered after settle and net but
+# does not require them: a failed network step is when the guard is needed most.
+[Unit]
+Description=Panoptikon commit-confirm revert guard
+After=panoptikon-settle.service panoptikon-net.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/panoptikon/panoptikon-guard run
+Restart=always
+RestartSec=1s
+User=panoptikon-routerd
+Group=panoptikon-routerd
+# The whole privilege of this unit (#884 section 5.2). An operation that needs
+# more moves to a one-shot helper; this line does not grow.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/panoptikon-routerd /run/panoptikon-routerd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Left off on purpose: net.* sysctls are written under CAP_NET_ADMIN. Other
+# sysctls stay read-only for a non-root user.
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

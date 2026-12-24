@@ -1,0 +1,28 @@
+// PLANNED x86-64 Gateway packaging, not active. See ../../README.md.
+//
+// The panoptikon-routerd user may start, stop, restart and reload the gated
+// network units (#884 section 5.2). Every other polkit action of that user is
+// refused, including other verbs (kill, set-property) on the same units.
+//
+// Other users are not handled here, so this file neither grants them anything
+// nor overrides the rules that follow it. Keep to ES5: polkit runs Duktape.
+polkit.addRule(function (action, subject) {
+    var UNITS = [
+        "nftables.service",
+        "unbound.service",
+        "dnsmasq.service",
+        "chrony.service",
+        "ppp@wan.service"
+    ];
+    var VERBS = ["start", "stop", "restart", "reload"];
+
+    if (subject.user !== "panoptikon-routerd") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        UNITS.indexOf(action.lookup("unit")) !== -1 &&
+        VERBS.indexOf(action.lookup("verb")) !== -1) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NO;
+});
