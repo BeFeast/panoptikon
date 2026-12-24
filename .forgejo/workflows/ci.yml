@@ -627,7 +627,7 @@ jobs:
         run: bunx playwright test --workers=2
 
       # I8: the background scanner completed its cycles without a capability.
-      # "Ping sweep failed" means no probe of a subnet could be sent.
+      # "Ping sweep failed" means a probe of a subnet could not be sent.
       - name: Check scans completed without capabilities
         run: |
           set -euo pipefail

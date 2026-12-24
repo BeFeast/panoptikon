@@ -88,8 +88,9 @@ pub struct DiscoveredDevice {
 #[derive(Debug)]
 pub struct ArpScan {
     pub devices: Vec<DiscoveredDevice>,
-    /// `false` if at least one subnet could not be probed at all. A device
-    /// missing from `devices` may then still be online.
+    /// `false` if at least one address could not be probed because of an error
+    /// on this host. A device missing from `devices` may then still be online.
+    /// Hosts that were probed and did not answer do not make a scan incomplete.
     pub complete: bool,
 }
 
@@ -122,6 +123,7 @@ async fn scan_subnets_with(
     for subnet in subnets {
         if let Err(e) = arp::ping_sweep(ping_program, subnet).await {
             warn!(subnet = %subnet, error = %format!("{e:#}"), "Ping sweep failed");
+            // Keep going: whatever is in the neighbour table is still valid.
             complete = false;
         }
     }
@@ -1613,6 +1615,23 @@ mod tests {
         );
     }
 
+    const EMPTY_ARP_TABLE: &str =
+        "IP address       HW type     Flags       HW address            Mask     Device\n";
+
+    /// Insert device `stale`: online, last seen an hour ago.
+    async fn seed_stale_online_device(pool: &SqlitePool) {
+        let stale = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at, is_online) \
+             VALUES ('stale', 'aa:bb:cc:dd:ee:0f', ?, ?, 1)",
+        )
+        .bind(&stale)
+        .bind(&stale)
+        .execute(pool)
+        .await
+        .expect("seed stale online device");
+    }
+
     /// Neither ping nor UDP can send (255.255.255.255 without `SO_BROADCAST` is
     /// refused with EACCES) and the neighbour table is readable but empty.
     /// Nobody was asked, so nobody may be declared offline.
@@ -1623,23 +1642,10 @@ mod tests {
         let ctx = ScanContext::default();
         let dir = tempfile::tempdir().expect("tempdir");
         let table = dir.path().join("arp");
-        std::fs::write(
-            &table,
-            "IP address       HW type     Flags       HW address            Mask     Device\n",
-        )
-        .expect("write header-only table");
+        std::fs::write(&table, EMPTY_ARP_TABLE).expect("write header-only table");
         let table = table.to_str().expect("utf-8 path");
 
-        let stale = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        sqlx::query(
-            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at, is_online) \
-             VALUES ('stale', 'aa:bb:cc:dd:ee:0f', ?, ?, 1)",
-        )
-        .bind(&stale)
-        .bind(&stale)
-        .execute(&pool)
-        .await
-        .expect("seed stale online device");
+        seed_stale_online_device(&pool).await;
 
         // (online devices, offline events, offline state changes, alerts)
         const STATE: &str = "SELECT \
@@ -1684,6 +1690,74 @@ mod tests {
             .await
             .expect("query state");
         assert_eq!(state, (0, 1, 1, 1));
+    }
+
+    /// One sweep in which one probe is sent (127.255.255.254) and one is
+    /// refused on this host (the loopback broadcast address, EACCES without
+    /// `SO_BROADCAST`). Absence proves nothing, but presence still counts.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_partly_denied_sweep_keeps_discoveries_but_takes_nobody_offline() {
+        let pool = test_pool().await;
+        let ws_hub = WsHub::new();
+        let ctx = ScanContext::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path().join("arp");
+        let subnets = ["127.255.255.254/31".to_string()];
+        seed_stale_online_device(&pool).await;
+
+        let one_neighbour = format!(
+            "{EMPTY_ARP_TABLE}192.0.2.1        0x1         0x2         \
+             aa:bb:cc:dd:ee:01     *        eth0\n"
+        );
+        // (table, devices found, MACs online afterwards)
+        let cases = [
+            (EMPTY_ARP_TABLE, 0, vec!["aa:bb:cc:dd:ee:0f"]),
+            (
+                one_neighbour.as_str(),
+                1,
+                vec!["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:0f"],
+            ),
+        ];
+        for (content, found, expected_online) in cases {
+            std::fs::write(&table, content).expect("write neighbour table");
+            let scan = scan_subnets_with(
+                "/nonexistent/ping",
+                table.to_str().expect("utf-8 path"),
+                &subnets,
+                0,
+            )
+            .await
+            .expect("the table is readable");
+            assert_eq!(scan.devices.len(), found);
+            assert!(!scan.complete);
+
+            let grace = scan.offline_grace(60);
+            let summary = process_scan_results(&pool, &scan.devices, grace, &ws_hub, &ctx)
+                .await
+                .expect("process incomplete scan");
+            assert_eq!(summary.new_devices as usize, found);
+            assert_eq!(summary.offline_devices, 0);
+
+            let online: Vec<String> =
+                sqlx::query_scalar("SELECT mac FROM devices WHERE is_online = 1 ORDER BY mac")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("query online devices");
+            assert_eq!(online, expected_online);
+
+            // (offline events, offline state changes, offline alerts)
+            let offline: (i64, i64, i64) = sqlx::query_as(
+                "SELECT \
+                 (SELECT COUNT(*) FROM device_events WHERE event_type = 'offline'), \
+                 (SELECT COUNT(*) FROM device_state_log WHERE state = 'offline'), \
+                 (SELECT COUNT(*) FROM alerts WHERE type = 'device_offline')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("query offline records");
+            assert_eq!(offline, (0, 0, 0));
+        }
     }
 
     #[tokio::test]

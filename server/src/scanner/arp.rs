@@ -77,9 +77,10 @@ impl SweepProbe {
 /// discovers all active devices on the subnet.
 ///
 /// Each ping is launched as a child process (`ping -c 1 -W 1 <ip>`).
-/// Hosts that do not answer are normal and never fail the sweep. It is an
-/// error only if nothing was probed: the CIDR is invalid, or every probe failed
-/// locally. The neighbour table then says nothing about who is absent.
+/// Hosts that do not answer are normal and never fail the sweep. It is an error
+/// if any host was not probed: the CIDR is invalid, or a probe failed locally.
+/// The neighbour table then says nothing about who is absent. Every other host
+/// is still probed, so entries that are in the table remain valid.
 pub(super) async fn ping_sweep(ping_program: &'static str, subnet: &str) -> Result<()> {
     let network: IpNetwork = subnet.parse().context("invalid subnet CIDR")?;
 
@@ -166,10 +167,8 @@ pub(super) async fn ping_sweep(ping_program: &'static str, subnet: &str) -> Resu
         last_error,
     } = tally;
     if let Some(e) = last_error {
-        if sent == 0 {
-            bail!("none of {failed} probes could be sent, last error: {e}");
-        }
-        debug!(subnet = %subnet, sent, failed, last_error = %e, "Some probes could not be sent");
+        let total = sent + failed;
+        bail!("{failed} of {total} probes could not be sent, last error: {e}");
     }
 
     info!(subnet = %subnet, "Ping sweep complete");
@@ -372,15 +371,22 @@ truncated line
         assert_eq!(SweepProbe::select("true").await, SweepProbe::Ping);
     }
 
-    /// Without `SO_BROADCAST` the kernel refuses 255.255.255.255 with EACCES,
-    /// the same error a denied sender gets. Nothing listens on the loopback
-    /// port: that probe is sent and stays unanswered.
+    /// Without `SO_BROADCAST` the kernel refuses broadcast addresses with
+    /// EACCES, the same error a denied sender gets. Nothing listens on the
+    /// loopback port: that probe is sent and stays unanswered.
     #[tokio::test]
-    async fn sweep_fails_when_nothing_was_sent_but_not_when_unanswered() {
+    async fn sweep_fails_on_any_local_error_but_not_when_unanswered() {
         let ping = "/nonexistent/ping";
         assert!(ping_sweep(ping, "255.255.255.255/32").await.is_err());
         assert!(ping_sweep(ping, "not-a-subnet").await.is_err());
         ping_sweep(ping, "127.0.0.1/32").await.unwrap();
+
+        // 127.255.255.254 is sent, the loopback broadcast address is refused.
+        #[cfg(target_os = "linux")]
+        {
+            let mixed = ping_sweep(ping, "127.255.255.254/31").await.unwrap_err();
+            assert!(mixed.to_string().starts_with("1 of 2 probes"), "{mixed}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -394,7 +400,6 @@ truncated line
         assert!(ping_outcome(ExitStatus::from_raw(9)).is_err());
     }
 
-    /// One probe that left the host is enough for a usable sweep.
     #[test]
     fn tally_counts_sent_and_failed_probes() {
         let mut tally = SweepTally::default();
