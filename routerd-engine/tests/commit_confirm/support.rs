@@ -3,9 +3,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use routerd_engine::adapter::{Adapter, Context, Probe, WriteAdapter};
 use routerd_engine::confirm::{
-    CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedChallenges, SocketTable,
+    ApprovalVerifier, CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedChallenges,
+    SocketTable,
 };
+use routerd_engine::diff::ResourcePlan;
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::guard::Report;
 use routerd_engine::host::{File, Target};
@@ -16,7 +19,7 @@ use routerd_engine::{
     SimulatedHost, SimulatorAdapter, SimulatorSigner, Store,
 };
 use routerd_protocol::common::{Actor, Ip, Port, ResourceKind};
-use routerd_protocol::desired_state::Resources;
+use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::handshake::{AuthContext, Principal};
 use routerd_protocol::transaction::{
     Approval, ApprovalPurpose, ConfigApply, ConfigConfirm, ConfirmEvidence, ConfirmWindowSeconds,
@@ -29,7 +32,7 @@ use crate::base::{confirmed, device, lan_policy, linux_json, openwrt_json};
 pub use crate::base::{core, document, generation, revert_request, stage_request, uuid, Random};
 
 pub type Live = Shared<SimulatorAdapter>;
-pub type Engine = RouterdEngine<Live>;
+pub type Engine = RouterdEngine<SlowDevice>;
 
 pub const TARGETS: [Target; 2] = [Target::Linux, Target::OpenWrt];
 pub const WINDOW: u32 = 300;
@@ -90,6 +93,105 @@ impl SocketTable for Sockets {
     }
 }
 
+/// Time that passes inside one call which routerd makes while it holds the lock.
+#[derive(Clone)]
+pub struct Delay {
+    host: SimulatedHost,
+    time: Arc<Mutex<Duration>>,
+    stops_clock: Arc<Mutex<bool>>,
+}
+
+impl Delay {
+    fn new(host: &SimulatedHost) -> Self {
+        Self {
+            host: host.clone(),
+            time: Arc::default(),
+            stops_clock: Arc::default(),
+        }
+    }
+
+    pub fn set(&self, time: Duration) {
+        *self.time.lock().unwrap() = time;
+    }
+
+    /// Make the clock unreadable when the time passes.
+    pub fn stop_clock(&self) {
+        *self.stops_clock.lock().unwrap() = true;
+    }
+
+    /// Whether the time has passed.
+    pub fn is_over(&self) -> bool {
+        self.time.lock().unwrap().is_zero()
+    }
+
+    fn pass(&self) {
+        if self.host.is_locked() {
+            let time = std::mem::take(&mut *self.time.lock().unwrap());
+            self.host.advance(time);
+            if std::mem::take(&mut *self.stops_clock.lock().unwrap()) {
+                self.host.set_clock_readable(false);
+            }
+        }
+    }
+}
+
+struct SlowApprovers {
+    keys: SimulatedApprovers,
+    delay: Delay,
+}
+
+impl ApprovalVerifier for SlowApprovers {
+    fn verify(&self, message: &[u8], approval: &Approval) -> Result<(), ProtocolError> {
+        self.delay.pass();
+        self.keys.verify(message, approval)
+    }
+}
+
+/// The device as routerd sees it: reading the live state can take time.
+pub struct SlowDevice {
+    live: Live,
+    delay: Delay,
+}
+
+impl Adapter for SlowDevice {
+    fn probe(&self) -> Probe {
+        self.live.probe()
+    }
+
+    fn observe(&self) -> Result<Resources, ProtocolError> {
+        self.delay.pass();
+        self.live.observe()
+    }
+
+    fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {
+        self.live.validate(context, desired)
+    }
+
+    fn plan(
+        &self,
+        context: Context<'_>,
+        current: &Resources,
+        desired: &Resources,
+    ) -> Result<ResourcePlan, ProtocolError> {
+        self.live.plan(context, current, desired)
+    }
+}
+
+impl WriteAdapter for SlowDevice {
+    fn apply_step(
+        &mut self,
+        image: &Image,
+        kind: ResourceKind,
+        limit: Duration,
+    ) -> Result<(), ProtocolError> {
+        self.live.apply_step(image, kind, limit)
+    }
+
+    fn enter_recovery(&mut self) {
+        self.live.enter_recovery();
+    }
+}
+
 pub struct World {
     pub target: Target,
     pub host: SimulatedHost,
@@ -98,6 +200,8 @@ pub struct World {
     pub platform: Resources,
     pub rules: ConfirmRules,
     pub sockets: Sockets,
+    pub slow_approval: Delay,
+    pub slow_observation: Delay,
     pub engine: Option<Engine>,
     pub routerd: SimulatedHost,
     pub guard: Option<Guard<Live>>,
@@ -126,6 +230,8 @@ impl World {
             platform: running.clone(),
             rules: ConfirmRules::default(),
             sockets: Sockets::default(),
+            slow_approval: Delay::new(&host),
+            slow_observation: Delay::new(&host),
             engine: None,
             routerd: host.clone(),
             guard: None,
@@ -209,11 +315,18 @@ impl World {
             store,
             device_id: uuid(0xd),
             rules: self.rules,
-            approvals: Box::new(approvals),
+            approvals: Box::new(SlowApprovers {
+                keys: approvals,
+                delay: self.slow_approval.clone(),
+            }),
             sockets: Box::new(self.sockets.clone()),
             challenges: Box::new(SimulatedChallenges::new(ms(self.starts))),
         };
-        let started = Engine::with_commit_confirm(self.live.clone(), config, commit);
+        let device = SlowDevice {
+            live: self.live.clone(),
+            delay: self.slow_observation.clone(),
+        };
+        let started = Engine::with_commit_confirm(device, config, commit);
         if started.is_err() {
             self.routerd.kill();
         }
