@@ -8,6 +8,7 @@ use routerd_protocol::{ErrorCode, ProtocolError};
 use routerd_transport::policy::{
     AuthorizedDevice, CertSerial, DeviceTrust, InvalidSerial, TlsName, TlsPeer, UnixPeer,
 };
+use routerd_transport::renew::RenewOnlyPolicy;
 use routerd_transport::{
     authorize_peer, AuthError, DevicePolicy, LocalSocketPolicy, PeerAudit, PeerIdentity,
     RemoteCorePolicy,
@@ -47,6 +48,8 @@ fn remote(name: TlsName, letter: char) -> PeerIdentity {
         name,
         pin: pin(letter),
         serial: CertSerial::from_bytes(&[0, 0x0a, 0xff]),
+        not_after: u64::MAX,
+        is_expired: false,
     })
 }
 
@@ -168,7 +171,7 @@ fn name_and_pin_of_core_both_have_to_match() {
 #[test]
 fn a_device_needs_a_record_and_an_active_pin_that_is_not_revoked() {
     let first = DeviceTrust {
-        pins: BTreeSet::from([pin('a'), pin('b'), pin('r')]),
+        pins: BTreeSet::from([pin('a'), pin('r')]),
         revoked_pins: BTreeSet::from([pin('r'), pin('s')]),
         revoked_serials: BTreeSet::new(),
     };
@@ -182,7 +185,6 @@ fn a_device_needs_a_record_and_an_active_pin_that_is_not_revoked() {
     };
     for (name, letter, expected) in [
         (TlsName::Routerd(uuid(1)), 'a', Ok(uuid(1))),
-        (TlsName::Routerd(uuid(1)), 'b', Ok(uuid(1))),
         // The key of another device.
         (TlsName::Routerd(uuid(1)), 'c', Err(AuthError::WrongPin)),
         // Revoked, whether it is still listed as active or not.
@@ -203,6 +205,38 @@ fn a_device_needs_a_record_and_an_active_pin_that_is_not_revoked() {
         let result = authorize_peer(&remote(name.clone(), letter), &policy);
         let expected = expected.map(|device_id| AuthorizedDevice { device_id });
         assert_eq!(result, expected, "{name:?} {letter}");
+    }
+}
+
+/// Two pins are a change of keys. A third one is a mistake, and then none of them counts.
+#[test]
+fn more_than_two_active_pins_let_nobody_in() {
+    for (letters, expected) in [("ab", None), ("abc", Some(AuthError::TooManyPins))] {
+        let pins: BTreeSet<SpkiPin> = letters.chars().map(pin).collect();
+        let core_policy = RemoteCorePolicy {
+            pins: pins.clone(),
+            ..remote_policy()
+        };
+        let trust = DeviceTrust {
+            pins,
+            ..DeviceTrust::default()
+        };
+        let devices = DevicePolicy {
+            devices: [(uuid(2), trust)].into(),
+        };
+        // The record as Core reads it back after a restart.
+        let text = serde_json::to_string(&devices).unwrap();
+        let restored: DevicePolicy = serde_json::from_str(&text).unwrap();
+        for letter in letters.chars() {
+            let core = remote(TlsName::Core(uuid(1)), letter);
+            assert_eq!(authorize_peer(&core, &core_policy).err(), expected);
+            let device = remote(TlsName::Routerd(uuid(2)), letter);
+            for policy in [&devices, &restored] {
+                assert_eq!(authorize_peer(&device, policy).err(), expected);
+                let renewing = authorize_peer(&device, &RenewOnlyPolicy(policy));
+                assert_eq!(renewing.err(), expected);
+            }
+        }
     }
 }
 

@@ -11,6 +11,10 @@
 //!   both peers, and the pin of the key decides.
 //! * [`admission`] is the result of the decision, which is made before a byte of the
 //!   protocol is read.
+//! * [`mod@enroll`] gives a new device its certificate, for a one-time token.
+//! * [`renew`] replaces the certificate, also one that has expired.
+//! * [`registry`] is what Core knows about its devices, with approval and revocation.
+//! * [`identity`] has the keys and certificates of devices.
 //! * [`connection`] moves whole frames out and bytes in, with a limit on the time that a
 //!   peer may take to read.
 //! * [`link`] runs a [`RouterdSession`] or [`CoreSession`] on a connection.
@@ -25,8 +29,9 @@
 //! [`Connection::peer`] when its policy changes. Approver keys, risk relaxations and
 //! exposure limits are local policy too, and `routerd-engine` enforces them.
 //!
-//! Enrollment, renewal and the storage of pins and keys. A device whose certificate has
-//! expired cannot connect until they exist, not even to renew it.
+//! The files or tables behind [`RegistryStore`] and [`DeviceIdentity`], and the change of
+//! the key of Core (`identity.core_pin`). The Core session manager does not renew
+//! certificates yet. A [`CoreLink`] or [`RenewalLink`] can.
 //!
 //! [`RouterdSession`]: routerd_protocol::RouterdSession
 //! [`CoreSession`]: routerd_protocol::CoreSession
@@ -35,17 +40,25 @@
 
 pub mod admission;
 pub mod connection;
+pub mod enroll;
+pub mod identity;
 pub mod link;
 pub mod mtls;
 pub mod policy;
+pub mod registry;
+pub mod renew;
 pub mod unix;
 
 pub use admission::{Accepted, Admission};
 pub use connection::{Connection, Progress};
+pub use enroll::{enroll, EnrollmentListener, EnrollmentTarget, EnrollmentToken};
+pub use identity::{DeviceCa, DeviceIdentity, DeviceKey};
 pub use link::{CoreLink, LinkEnd, RouterdLink};
 pub use mtls::{CoreListener, RouterdDialer, TlsCredentials};
 pub use policy::{
     authorize_peer, AuthError, DevicePolicy, LocalSocketPolicy, PeerAudit, PeerIdentity,
     RemoteCorePolicy,
 };
+pub use registry::{DeviceRegistry, RegistryState, RegistryStore};
+pub use renew::RenewalLink;
 pub use unix::{connect, RouterdListener, SocketConfig, SocketMode};
