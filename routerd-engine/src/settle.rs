@@ -17,7 +17,8 @@ use crate::store::{Active, BootOk, Decision, Image, Store};
 pub enum RecoveryReason {
     /// Neither slot is usable.
     NoLkg,
-    /// The LKG artifact and its copy are both damaged.
+    /// The LKG artifact and its copy are both damaged, or the copy is and only it had the
+    /// platform sections that an open candidate took over.
     ArtifactDamaged,
     /// The store failed in a way that leaves the boot configuration in doubt.
     Store(StoreFault),
@@ -91,9 +92,13 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
     let edge = store.host().target() == Target::OpenWrt;
     // Before the transaction is closed, because this needs its copy of the sections
     // that the candidate took over.
-    let image = match &tx {
-        Some(_) => store.restore_image(&lkg),
-        None => store.artifact(&lkg),
+    let taken = match &tx {
+        Some(tx) => store.taken(tx.as_ref(), &lkg),
+        None => Ok(Vec::new()),
+    };
+    let image = match &taken {
+        Ok(taken) => store.restore_image(&lkg, taken),
+        Err(fault) => Err(*fault),
     };
     let damaged = matches!(image, Err(StoreFault::Corrupt));
     let mut decided = None;
@@ -133,7 +138,7 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
     };
     let boot = BootOk {
         verify: !edge || tx.is_some(),
-        reverted: tx.is_some(),
+        taken: taken.unwrap_or_default(),
     };
     store
         .replace(File::Active, &Active::Generation(lkg.record.generation))

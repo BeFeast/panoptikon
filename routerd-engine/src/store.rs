@@ -85,6 +85,9 @@ pub struct TxRecord {
     pub boot_id: Uuid,
     pub armed_ms: u64,
     pub deadline_ms: u64,
+    /// Sections the candidate writes. Those that the LKG does not manage come from the
+    /// platform, and a revert has to find them in `lkg-copy/`.
+    pub touched: Vec<ResourceKind>,
     pub phase: Phase,
     pub applied_ms: Option<u64>,
     /// Digest of the confirm challenge.
@@ -289,13 +292,13 @@ pub enum Active {
 }
 
 /// `boot-ok` on tmpfs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootOk {
     /// The guard still has to compare the live state with the LKG.
     pub verify: bool,
-    /// The settle step closed a transaction, so sections it had taken over from the
-    /// platform go back too.
-    pub reverted: bool,
+    /// Sections that the transaction closed by the settle step had taken over from the
+    /// platform. They go back too.
+    pub taken: Vec<ResourceKind>,
 }
 
 /// `guard.ack` on tmpfs.
@@ -613,39 +616,61 @@ impl Store {
         }))
     }
 
-    /// **The commit point.** Make a stored generation the LKG with one durable write.
-    ///
-    /// It goes to the slot that does not count, so the current record is never at risk.
-    pub(crate) fn commit(
-        &mut self,
-        generation: Generation,
-        evidence: EvidenceType,
-    ) -> Result<(), StoreFault> {
-        let current = self.lkg()?.ok_or(StoreFault::Corrupt)?;
+    /// Artifact of any stored generation and its digest, checked with the manifest.
+    fn stored_artifact(&self, generation: Generation) -> Result<(Image, Sha256), StoreFault> {
         let manifest: Manifest = self
             .read(File::Manifest(generation))?
             .ok_or(StoreFault::Corrupt)?;
         let artifact: Image = self
             .read(File::Artifact(generation))?
             .ok_or(StoreFault::Corrupt)?;
-        // What is damaged now could not be restored later.
         if digest(&artifact).map_err(corrupt)? != manifest.artifact_digest {
             return Err(StoreFault::Corrupt);
         }
+        Ok((artifact, manifest.artifact_digest))
+    }
+
+    /// Whether a transaction can still be confirmed: the same boot, a readable clock and
+    /// time left.
+    pub(crate) fn in_window(&self, tx: &TxRecord) -> bool {
+        self.host.boot_id() == tx.boot_id
+            && self
+                .host
+                .boottime()
+                .is_some_and(|now| millis(now) < tx.deadline_ms)
+    }
+
+    /// **The commit point.** Make the candidate the LKG with one durable write.
+    ///
+    /// It goes to the slot that does not count, so the current record is never at risk.
+    ///
+    /// Everything before the write can take long, so the window is checked right before
+    /// it. `false` means that the window is over and nothing was written. Once the write
+    /// has started, only the slot decides.
+    pub(crate) fn commit(
+        &mut self,
+        tx: &TxRecord,
+        evidence: EvidenceType,
+    ) -> Result<bool, StoreFault> {
+        let current = self.lkg()?.ok_or(StoreFault::Corrupt)?;
+        // What is damaged now could not be restored later.
+        let (_, artifact_digest) = self.stored_artifact(tx.generation)?;
         let slot = match current.slot {
             Slot::A => Slot::B,
             Slot::B => Slot::A,
         };
-        self.replace(
-            File::Lkg(slot),
-            &LkgRecord {
-                seq: current.record.seq + 1,
-                store_epoch: current.record.store_epoch,
-                generation,
-                artifact_digest: manifest.artifact_digest,
-                evidence: Some(evidence),
-            },
-        )
+        let record = LkgRecord {
+            seq: current.record.seq + 1,
+            store_epoch: current.record.store_epoch,
+            generation: tx.generation,
+            artifact_digest,
+            evidence: Some(evidence),
+        };
+        if !self.in_window(tx) {
+            return Ok(false);
+        }
+        self.replace(File::Lkg(slot), &record)?;
+        Ok(true)
     }
 
     fn copy(&self, lkg: &Lkg) -> Result<Option<LkgCopy>, StoreFault> {
@@ -672,14 +697,68 @@ impl Store {
             .ok_or(StoreFault::Corrupt)
     }
 
-    /// What a revert puts back: the LKG, and the platform's own configuration of the
-    /// sections that the candidate took over.
-    pub fn restore_image(&self, lkg: &Lkg) -> Result<Image, StoreFault> {
+    /// Sections that the open candidate took over from the platform: it writes them and
+    /// the LKG does not manage them. None if the candidate is the LKG by now.
+    ///
+    /// `tx` is `None` if `tx.json` cannot be read. No number is allocated while it
+    /// exists, so the highest one is its candidate. `Corrupt` if nothing is left that
+    /// tells the sections.
+    pub(crate) fn taken(
+        &self,
+        tx: Option<&TxRecord>,
+        lkg: &Lkg,
+    ) -> Result<Vec<ResourceKind>, StoreFault> {
+        let candidate = match tx {
+            Some(tx) => Some(tx.generation),
+            None => match self.read::<Head>(File::Head) {
+                Err(fault) if fault.is_fatal() => return Err(fault),
+                head => head.ok().flatten().map(|head| head.generation),
+            },
+        };
+        if candidate == Some(lkg.record.generation) {
+            return Ok(Vec::new());
+        }
+        let touched = match (tx, candidate) {
+            (Some(tx), _) => Some(tx.touched.clone()),
+            (None, Some(candidate)) => match self.stored_artifact(candidate) {
+                Err(fault) if fault.is_fatal() => return Err(fault),
+                stored => stored.ok().map(|(artifact, _)| artifact.kinds),
+            },
+            (None, None) => None,
+        };
+        let Some(mut taken) = touched else {
+            let copy = self.copy(lkg)?.ok_or(StoreFault::Corrupt)?;
+            return Ok(copy.prior.kinds);
+        };
+        let own = self.artifact(lkg)?.kinds;
+        taken.retain(|kind| !own.contains(kind));
+        Ok(taken)
+    }
+
+    /// The LKG and the platform's own configuration of the sections in `taken`.
+    ///
+    /// Only `lkg-copy/` has the latter. If one is missing there, this is `Corrupt`: the
+    /// LKG alone would leave the section of the candidate in place.
+    pub fn restore_image(&self, lkg: &Lkg, taken: &[ResourceKind]) -> Result<Image, StoreFault> {
         let artifact = self.artifact(lkg)?;
-        Ok(match self.copy(lkg)? {
-            Some(copy) => artifact.or(&copy.prior),
-            None => artifact,
-        })
+        if taken.is_empty() {
+            return Ok(artifact);
+        }
+        let prior = self.copy(lkg)?.ok_or(StoreFault::Corrupt)?.prior;
+        if taken.iter().any(|kind| !prior.kinds.contains(kind)) {
+            return Err(StoreFault::Corrupt);
+        }
+        Ok(artifact.or(&Image::of(&prior.resources, |kind| taken.contains(&kind))))
+    }
+
+    /// What a revert of the open transaction puts back. `tx` as for [`taken`](Self::taken).
+    pub(crate) fn revert_image(
+        &self,
+        tx: Option<&TxRecord>,
+        lkg: &Lkg,
+    ) -> Result<Image, StoreFault> {
+        let taken = self.taken(tx, lkg)?;
+        self.restore_image(lkg, &taken)
     }
 
     /// Bring the second copy up to date. Writes nothing if it is.
@@ -812,7 +891,7 @@ impl Store {
             .as_ref()
             .is_some_and(|(_, generation)| *generation == lkg.record.generation);
         if self.host.target() == Target::OpenWrt {
-            match self.restore_image(lkg) {
+            match self.revert_image(tx, lkg) {
                 Ok(image) => self.write_boot_config(&image)?,
                 // The candidate is there since the apply.
                 Err(StoreFault::Corrupt) if confirmed => {}
