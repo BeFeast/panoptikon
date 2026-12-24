@@ -1,0 +1,25 @@
+[package]
+name = "routerd-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local Unix socket transport and peer authorization for the planned Core-routerd protocol"
+
+[lib]
+name = "routerd_transport"
+path = "src/lib.rs"
+
+# Sockets only: no netlink, process or privilege dependency belongs here.
+[dependencies]
+routerd-protocol = { path = "../routerd-protocol" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["net", "time"] }
+
+# The tests run Core against the real engine on its simulated device.
+[dev-dependencies]
+routerd-core-client = { path = "../routerd-core-client" }
+routerd-engine = { path = "../routerd-engine" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "test-util"] }

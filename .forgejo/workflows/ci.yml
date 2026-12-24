@@ -392,9 +392,10 @@ jobs:
           cargo test -p panoptikon-gw -- --test-threads=2
 
       # Adds the wire fixtures in routerd-protocol/tests to the unit tests above, and
-      # the engine and Core session tests, which run on a simulated device without
-      # privileges.
-      - name: Test Core-routerd contract, engine and Core session (routerd-*)
+      # the engine, Core session and Unix socket tests, which run on a simulated device
+      # without privileges. As root, the socket tests start themselves again as an
+      # ordinary user, because the socket refuses UID 0.
+      - name: Test Core-routerd contract, engine, Core session and transport (routerd-*)
         env:
           LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
         run: |
@@ -404,7 +405,7 @@ jobs:
             export CARGO_PROFILE_DEV_DEBUG=0
             export CARGO_PROFILE_TEST_DEBUG=0
           fi
-          cargo test -p routerd-protocol -p routerd-engine -p routerd-core-client
+          cargo test -p routerd-protocol -p routerd-engine -p routerd-core-client -p routerd-transport
 
       - name: Package isolated fixtures for Gateway Playwright tests
         env:
