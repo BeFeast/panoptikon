@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use routerd_protocol::common::Uuid;
+use routerd_protocol::common::{Generation, Uuid};
 use routerd_protocol::transaction::{EndReason, Phase};
 
 use crate::adapter::WriteAdapter;
@@ -61,9 +61,11 @@ pub struct Report {
     pub decided: Option<Decision>,
 }
 
-/// Everything a revert needs without the disk.
+/// Everything a revert needs without the disk. It is the way back of one transaction to
+/// one LKG and must not be used for any other.
 struct Armed {
-    tx: TxRecord,
+    transaction_id: Uuid,
+    lkg: Generation,
     image: Image,
 }
 
@@ -71,6 +73,8 @@ struct Fence {
     since: Option<Duration>,
     killed: Option<Duration>,
     attempts: u32,
+    /// The store does not answer. It is not asked again before the lock is free.
+    hung: bool,
 }
 
 pub struct Guard<A> {
@@ -110,18 +114,25 @@ impl<A: WriteAdapter> Guard<A> {
             self.forget();
             return report(GuardState::Recovery, IDLE_POLL);
         }
+        if self.fence.as_ref().is_some_and(|fence| fence.hung) {
+            return self.poll_hung();
+        }
         let tx = match self.store.tx() {
             Ok(None) => return self.idle(),
-            Ok(Some(tx)) => Some(tx),
+            Ok(Some(tx)) => tx,
             // Undecided, and nobody knows until when. The LKG wins.
-            Err(StoreFault::Corrupt) => return self.revert(EndReason::ApplyError, None),
-            // The copy in memory still has the deadline.
-            Err(_) => self.armed.as_ref().map(|armed| armed.tx.clone()),
+            Err(StoreFault::Corrupt) => {
+                let ack = self.store.read::<GuardAck>(File::GuardAck).ok().flatten();
+                self.keep_only(ack.map(|ack| ack.transaction_id).as_ref());
+                return self.revert(EndReason::ApplyError, None);
+            }
+            Err(StoreFault::Dead) => return report(GuardState::Idle, IDLE_POLL),
+            Err(_) => return self.poll_hung(),
         };
-        let Some(tx) = tx else {
-            return report(GuardState::Idle, IDLE_POLL);
-        };
+        self.keep_only(Some(&tx.transaction_id));
         if let Some((reason, due)) = self.trigger(&tx) {
+            // Fencing may end without the disk. If this fails, so does the revert.
+            let _ = self.prepare(&tx);
             return self.revert(reason, due);
         }
         // routerd holds the lock from before it writes this phase until it leaves it. If
@@ -141,24 +152,75 @@ impl<A: WriteAdapter> Guard<A> {
         self.arm(tx)
     }
 
+    /// The store hangs. The acknowledgement on tmpfs still tells which transaction is
+    /// open and until when, also to a guard that has just started.
+    fn poll_hung(&mut self) -> Report {
+        let due = match self.store.read::<GuardAck>(File::GuardAck) {
+            // routerd changes nothing without it, and it goes last when a transaction ends.
+            Ok(None) => {
+                self.forget();
+                return report(GuardState::Idle, IDLE_POLL);
+            }
+            Ok(Some(ack)) => {
+                self.keep_only(Some(&ack.transaction_id));
+                if self.restored_live.is_some() {
+                    Some((EndReason::Deadline, None))
+                } else {
+                    self.overdue(&ack.transaction_id, ack.deadline_ms)
+                }
+            }
+            // Something is open, and nobody knows until when.
+            Err(_) => {
+                self.keep_only(None);
+                Some((EndReason::Deadline, None))
+            }
+        };
+        let Some((reason, due)) = due else {
+            let state = if self.armed.is_some() {
+                GuardState::Armed
+            } else {
+                GuardState::Unready
+            };
+            return report(state, IDLE_POLL);
+        };
+        let result = self.revert(reason, due);
+        if let Some(fence) = &mut self.fence {
+            fence.hung = true;
+        }
+        result
+    }
+
+    /// Drop what belongs to another transaction than the open one.
+    fn keep_only(&mut self, open: Option<&Uuid>) {
+        let armed = self.armed.as_ref().map(|armed| &armed.transaction_id);
+        let mut known = armed.into_iter().chain(&self.restored_live);
+        if known.any(|id| Some(id) != open) {
+            self.forget();
+        }
+    }
+
     /// Why the transaction has to go back now, and since when.
     fn trigger(&self, tx: &TxRecord) -> Option<(EndReason, Option<Duration>)> {
-        let host = self.store.host();
-        if tx.boot_id != host.boot_id() {
+        if tx.boot_id != self.store.host().boot_id() {
             return Some((EndReason::Reboot, None));
         }
-        let Some(now) = host.boottime() else {
-            return Some((EndReason::Deadline, None));
-        };
         if tx.phase == Phase::Reverting {
             return Some((tx.reason.unwrap_or(EndReason::ApplyError), None));
         }
+        self.overdue(&tx.transaction_id, tx.deadline_ms)
+    }
+
+    /// The part of [`trigger`](Self::trigger) that needs no disk.
+    fn overdue(&self, id: &Uuid, deadline_ms: u64) -> Option<(EndReason, Option<Duration>)> {
+        let Some(now) = self.store.host().boottime() else {
+            return Some((EndReason::Deadline, None));
+        };
         if let Ok(Some(request)) = self.store.read::<RevertRequest>(File::RevertRequest) {
-            if request.transaction_id == tx.transaction_id {
+            if request.transaction_id == *id {
                 return Some((request.reason, None));
             }
         }
-        let deadline = Duration::from_millis(tx.deadline_ms);
+        let deadline = Duration::from_millis(deadline_ms);
         (now >= deadline).then_some((EndReason::Deadline, Some(deadline)))
     }
 
@@ -169,24 +231,47 @@ impl<A: WriteAdapter> Guard<A> {
         self.restored_live = None;
     }
 
+    /// Load the way back of the open transaction, unless it is in memory. The LKG can
+    /// change only by confirming this transaction, so nothing is read again for that.
+    fn prepare(&mut self, tx: &TxRecord) -> Result<(), StoreFault> {
+        if self.armed.is_none() {
+            let lkg = self.store.lkg()?.ok_or(StoreFault::Corrupt)?;
+            self.load(Some(tx), &lkg)?;
+        }
+        Ok(())
+    }
+
+    /// Read the way back, and keep it if the transaction is known.
+    fn load(&mut self, tx: Option<&TxRecord>, lkg: &Lkg) -> Result<Image, StoreFault> {
+        self.armed = None;
+        let image = self.store.revert_image(tx, lkg)?;
+        self.armed = tx.map(|tx| Armed {
+            transaction_id: tx.transaction_id.clone(),
+            lkg: lkg.record.generation,
+            image: image.clone(),
+        });
+        Ok(image)
+    }
+
+    /// The way back under the lock. The copy in memory counts only if it was made for
+    /// this transaction and for the LKG that the slot names now.
+    fn way_back(&mut self, tx: Option<&TxRecord>, lkg: Option<&Lkg>) -> Result<Image, StoreFault> {
+        let fits = |armed: &&Armed| {
+            tx.is_none_or(|tx| tx.transaction_id == armed.transaction_id)
+                && lkg.is_none_or(|lkg| lkg.record.generation == armed.lkg)
+        };
+        if let Some(armed) = self.armed.as_ref().filter(fits) {
+            return Ok(armed.image.clone());
+        }
+        self.armed = None;
+        self.load(tx, lkg.ok_or(StoreFault::Corrupt)?)
+    }
+
     /// Load the way back and tell routerd.
     fn arm(&mut self, tx: TxRecord) -> Report {
         self.fence = None;
-        let known = |armed: &Armed| armed.tx.transaction_id == tx.transaction_id;
-        if !self.armed.as_ref().is_some_and(known) {
-            self.armed = None;
-            let image = self
-                .store
-                .lkg()
-                .and_then(|lkg| lkg.ok_or(StoreFault::Corrupt))
-                .and_then(|lkg| self.store.restore_image(&lkg));
-            let Ok(image) = image else {
-                return report(GuardState::Unready, LOCK_RETRY);
-            };
-            self.armed = Some(Armed {
-                tx: tx.clone(),
-                image,
-            });
+        if self.prepare(&tx).is_err() {
+            return report(GuardState::Unready, LOCK_RETRY);
         }
         let ack = GuardAck {
             transaction_id: tx.transaction_id.clone(),
@@ -201,11 +286,11 @@ impl<A: WriteAdapter> Guard<A> {
                 return report(GuardState::Unready, LOCK_RETRY);
             }
         }
-        let applying = tx.phase == Phase::Applying;
-        if let Some(armed) = &mut self.armed {
-            armed.tx = tx;
-        }
-        let next = if applying { LOCK_RETRY } else { IDLE_POLL };
+        let next = if tx.phase == Phase::Applying {
+            LOCK_RETRY
+        } else {
+            IDLE_POLL
+        };
         report(GuardState::Armed, next)
     }
 
@@ -228,8 +313,7 @@ impl<A: WriteAdapter> Guard<A> {
             return report(GuardState::Restoring, LOCK_RETRY);
         }
         let image = match self.store.lkg() {
-            Ok(Some(lkg)) if boot.reverted => self.store.restore_image(&lkg),
-            Ok(Some(lkg)) => self.store.artifact(&lkg),
+            Ok(Some(lkg)) => self.store.restore_image(&lkg, &boot.taken),
             Ok(None) => Err(StoreFault::Corrupt),
             Err(fault) => Err(fault),
         };
@@ -295,6 +379,7 @@ impl<A: WriteAdapter> Guard<A> {
             since: due.or(now),
             killed: None,
             attempts: 0,
+            hung: false,
         });
         let passed = |since: Option<Duration>, limit: Duration| match (now, since) {
             (Some(now), Some(since)) => now.saturating_sub(since) >= limit,
@@ -328,12 +413,13 @@ impl<A: WriteAdapter> Guard<A> {
     fn restore_from_memory(&mut self) -> Report {
         let mut result = report(GuardState::Restoring, IDLE_POLL);
         let Some(armed) = &self.armed else {
-            // This guard started when the store hung already.
+            // This guard started when the store hung already. The live state is not the
+            // LKG and nothing here can change that, so there is nothing to mark either.
             result.reset = true;
             return result;
         };
         let taint = Taint {
-            transaction_id: armed.tx.transaction_id.clone(),
+            transaction_id: armed.transaction_id.clone(),
         };
         // tmpfs. If even that fails, `tx.json` still blocks every new transaction.
         let _ = self.store.replace(File::Taint, &taint);
@@ -381,6 +467,11 @@ impl<A: WriteAdapter> Guard<A> {
             Some(tx) => Some(tx.generation),
             None => self.store.journal()?.undecided().map(|t| t.generation),
         };
+        // Before anything else, because from here on a hang falls back to this copy.
+        let image = match self.way_back(tx.as_ref(), lkg.as_ref()) {
+            Err(fault) if fault.is_fatal() => return Err(fault),
+            image => image,
+        };
         if let Some(lkg) = lkg
             .as_ref()
             .filter(|lkg| candidate == Some(lkg.record.generation))
@@ -400,11 +491,6 @@ impl<A: WriteAdapter> Guard<A> {
                 _ => {}
             }
         }
-        let image = match (&self.armed, &lkg) {
-            (Some(armed), _) => Ok(armed.image.clone()),
-            (None, Some(lkg)) => self.store.restore_image(lkg),
-            (None, None) => Err(StoreFault::Corrupt),
-        };
         let image = match image {
             Ok(image) => image,
             Err(StoreFault::Corrupt) => {
@@ -438,7 +524,7 @@ impl<A: WriteAdapter> Guard<A> {
             Err(_) => {
                 let id = tx.map(|tx| tx.transaction_id).or_else(|| {
                     let armed = self.armed.as_ref()?;
-                    Some(armed.tx.transaction_id.clone())
+                    Some(armed.transaction_id.clone())
                 });
                 if let Some(transaction_id) = id {
                     let taint = Taint {
