@@ -760,6 +760,7 @@ impl<A: Adapter> RouterdEngine<A> {
             boot_id: writes.commit.store.host().boot_id(),
             armed_ms: millis(armed),
             deadline_ms: millis(armed.saturating_add(window)),
+            touched: image.kinds.clone(),
             phase: Phase::Applying,
             applied_ms: None,
             challenge: None,
@@ -1090,11 +1091,7 @@ impl<A: Adapter> RouterdEngine<A> {
             return refuse(ErrorCode::ConfirmNotReady, "the change is being reverted");
         }
         // Read after the lock was taken. The time of the request can be older.
-        let in_time = store
-            .host()
-            .boottime()
-            .is_some_and(|now| millis(now) < tx.deadline_ms);
-        if !in_time || tx.boot_id != store.host().boot_id() {
+        if !store.in_window(&tx) {
             return refuse(ErrorCode::TransactionExpired, "the confirm window is over");
         }
 
@@ -1114,7 +1111,11 @@ impl<A: Adapter> RouterdEngine<A> {
             );
         }
 
-        writes.store(|store| store.commit(tx.generation, evidence))?;
+        // The checks above can take longer than the window. The guard cannot step in while
+        // this process has the lock, so the store looks at the clock once more.
+        if !writes.store(|store| store.commit(&tx, evidence))? {
+            return refuse(ErrorCode::TransactionExpired, "the confirm window is over");
+        }
         let survived = writes.store(|store| store.host_mut().reached(CrashPoint::K8));
         self.finish(&Decision {
             transaction_id: tx.transaction_id.clone(),

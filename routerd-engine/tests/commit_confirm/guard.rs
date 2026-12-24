@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::guard::GuardState;
-use routerd_engine::host::{CrashPoint, File, Target};
-use routerd_engine::simulated_host::Crash;
+use routerd_engine::host::{CrashPoint, File, Slot, Target};
+use routerd_engine::simulated_host::{Crash, DiskFault};
 use routerd_engine::Host;
 use routerd_protocol::transaction::{EndReason, TransactionState};
 use routerd_protocol::ErrorCode;
@@ -97,6 +97,133 @@ fn a_confirm_and_the_deadline_never_both_win() {
         }
     }
     assert!(confirmed > 0 && reverted > 0);
+}
+
+/// The window ends while routerd checks the evidence or reads the live state. The guard
+/// cannot get the lock then, so routerd itself has to notice before K8.
+#[test]
+fn a_confirm_that_outlasts_the_window_in_its_checks_is_refused_before_k8() {
+    for target in TARGETS {
+        for in_approval in [true, false] {
+            for unreadable in [false, true] {
+                let mut world = World::new(target);
+                let transaction = world.stage(100, &candidate(target, 1));
+                let deadline = world.now() + secs(WINDOW.into());
+                world.start_apply(&transaction);
+                world.host.advance(deadline - ms(5) - world.now());
+                let evidence = world.signed();
+                let params = world.confirm_request(&transaction, evidence);
+                // Less than the patience of the guard after the deadline.
+                let delay = if in_approval {
+                    world.slow_approval.clone()
+                } else {
+                    world.slow_observation.clone()
+                };
+                delay.set(ms(500));
+                let slots = [Slot::A, Slot::B].map(|slot| world.host.peek(File::Lkg(slot)));
+                let what = format!("{target:?} {in_approval} {unreadable}");
+                if unreadable {
+                    delay.stop_clock();
+                }
+
+                assert!(world.now() < deadline);
+                let e = world.send_confirm(&core(1), &params).unwrap_err();
+                assert!(delay.is_over(), "{what}: the call was made");
+                assert_eq!(e.code, ErrorCode::TransactionExpired, "{what}");
+                assert!(!world.host.reached().contains(&CrashPoint::K8), "{what}");
+                let after = [Slot::A, Slot::B].map(|slot| world.host.peek(File::Lkg(slot)));
+                assert_eq!(after, slots, "{what}");
+                assert!(!world.host.is_locked());
+
+                world.poll_guard();
+                assert!(world.runs(&base_doc(target)), "{what}");
+                assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+                world.host.set_clock_readable(true);
+                world.converge();
+                world.assert_at_rest();
+                assert_eq!(world.lkg(), 1);
+            }
+        }
+    }
+}
+
+/// The same delay inside the window changes nothing.
+#[test]
+fn a_slow_confirm_inside_the_window_is_accepted() {
+    let target = Target::Linux;
+    let mut world = World::new(target);
+    let transaction = world.pending(100, &candidate(target, 1));
+    world.slow_approval.set(secs(5));
+    world.slow_observation.set(secs(5));
+    world.confirm(&transaction).unwrap();
+    assert!(world.slow_approval.is_over() && world.slow_observation.is_over());
+    assert_eq!(world.lkg(), 2);
+}
+
+/// The guard has the way back of A in memory, and never saw that A was confirmed. The
+/// next transaction must not go back to where A started.
+#[test]
+fn a_snapshot_of_an_earlier_transaction_never_undoes_a_confirmed_change() {
+    for target in TARGETS {
+        for unreadable in [false, true] {
+            let mut world = World::new(target);
+            let first = world.pending(100, &candidate(target, 1));
+            assert_eq!(world.poll_guard().unwrap().state, GuardState::Armed);
+            world.confirm(&first).unwrap();
+            assert!(world.host.reached().contains(&CrashPoint::K9));
+            assert_eq!(world.lkg(), 2);
+
+            // No poll of the guard between K9 of A and K4 of B.
+            let second = world.stage(101, &candidate(target, 2));
+            world.host.crash_at(CrashPoint::K4, Crash::Process);
+            let params = world.apply_request(&second);
+            assert!(world.try_apply(&core(1), &params).is_err());
+            assert!(!world.routerd.is_running() && !world.host.is_locked());
+            world.engine = None;
+            if unreadable {
+                world.host.corrupt(File::Tx);
+            }
+
+            let what = format!("{target:?} {unreadable}");
+            let report = world.poll_guard().unwrap();
+            assert_eq!(report.state, GuardState::Idle, "{what}");
+            assert!(world.runs(&candidate(target, 1)), "{what}");
+            assert_eq!(world.lkg(), 2);
+            assert_eq!(world.outcome(100), Some(TransactionState::Confirmed));
+            assert_eq!(world.outcome(101), Some(TransactionState::Reverted));
+            assert_eq!(world.host.peek(File::Taint), None);
+            world.converge();
+            world.assert_at_rest();
+        }
+    }
+}
+
+/// The same with a disk that hangs right after K4. B has no acknowledgement, so nothing
+/// was changed, and the old deadline of A means nothing any more.
+#[test]
+fn a_snapshot_of_an_earlier_transaction_is_not_used_when_the_store_hangs() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        let first = world.pending(100, &candidate(target, 1));
+        world.poll_guard();
+        world.confirm(&first).unwrap();
+        let second = world.stage(101, &candidate(target, 2));
+        world.host.crash_at(CrashPoint::K4, Crash::Process);
+        let params = world.apply_request(&second);
+        assert!(world.try_apply(&core(1), &params).is_err());
+        world.engine = None;
+        world.host.set_fault(Some(DiskFault::Hung));
+        world.host.advance(secs(WINDOW.into()) + secs(10));
+        for _ in 0..200 {
+            world.poll_guard();
+            world.host.advance(ms(50));
+            assert!(world.runs(&candidate(target, 1)), "{target:?}");
+        }
+        world.host.recover(false);
+        world.converge();
+        world.assert_at_rest();
+        assert_eq!(world.lkg(), 2);
+    }
 }
 
 /// routerd passed K8 and died with the lock. The guard at the deadline follows the slot.
