@@ -1,8 +1,7 @@
-//! A whole change: Core, two connections to the real socket, and the engine with
+//! A whole change over either transport: Core, two real connections, and the engine with
 //! commit-confirm on a simulated device.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use routerd_core_client::manager::{Answer, ApplyRequest, ConfirmRequest, Outcome, StageRequest};
@@ -23,9 +22,9 @@ use routerd_protocol::transaction::{ConfirmWindowSeconds, TransactionState};
 use routerd_protocol::{CoreFrame, RouterdFrame};
 use routerd_transport::policy::Decision;
 use routerd_transport::{
-    connect, Accepted, Connection, LinkEnd, PeerAudit, PeerIdentity, Progress, RouterdLink,
-    RouterdListener,
+    Accepted, Admission, Connection, LinkEnd, PeerAudit, Progress, RouterdLink,
 };
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
 
 use crate::base::source;
@@ -56,13 +55,12 @@ async fn next_frame(session: &mut Option<Active>) -> Result<CoreFrame, LinkEnd> 
 }
 
 impl Device<'_> {
-    async fn run(mut self, listener: &RouterdListener) {
+    async fn run(mut self, mut arrivals: UnboundedReceiver<Admission>) {
         let mut ticks = interval(ms(1));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                admission = listener.accept() => {
-                    let admission = admission.unwrap();
+                Some(admission) = arrivals.recv() => {
                     self.audits.borrow_mut().push(admission.audit().clone());
                     self.accept(accepted(admission));
                 }
@@ -152,16 +150,18 @@ impl Device<'_> {
     }
 }
 
-/// The session manager on real connections.
-struct Core {
+/// The session manager on real connections. Its wish for one makes both sides connect, in
+/// the direction of the transport.
+struct Core<'a> {
     manager: CoreSessionManager,
     connection: Option<Connection>,
-    path: PathBuf,
+    wire: &'a Wire,
+    device: UnboundedSender<Admission>,
     start: Instant,
     events: Vec<CoreEvent>,
 }
 
-impl Core {
+impl Core<'_> {
     fn now(&self) -> Duration {
         self.start.elapsed()
     }
@@ -170,13 +170,10 @@ impl Core {
         let now = self.now();
         self.manager.handle_timeout(now);
         if self.connection.is_none() && self.manager.wants_connection(now) {
-            match connect(&self.path, own().uid).await {
-                Ok(connection) => {
-                    self.connection = Some(connection);
-                    self.manager.connected(now).unwrap();
-                }
-                Err(_) => self.manager.connect_failed(now),
-            }
+            let sides = tokio::join!(self.wire.routerd_side(), self.wire.core_side());
+            self.device.send(sides.0).unwrap();
+            self.connection = Some(sides.1);
+            self.manager.connected(self.now()).unwrap();
         }
         while let Some(event) = self.manager.poll_event() {
             self.events.push(event);
@@ -230,11 +227,7 @@ impl Core {
     }
 }
 
-#[tokio::test]
-async fn a_change_is_confirmed_over_a_second_connection() {
-    if !is_ordinary_user("change::a_change_is_confirmed_over_a_second_connection") {
-        return;
-    }
+pub async fn a_change_is_confirmed_over_a_second_connection(kind: Kind) {
     let mut world = World::new(Target::Linux);
     let mut streams = 0x57_0000;
     let telemetry = report::TelemetryConfig {
@@ -254,8 +247,8 @@ async fn a_change_is_confirmed_over_a_second_connection() {
     };
     let world = RefCell::new(world);
     let audits = RefCell::new(Vec::new());
-    let place = Place::new();
-    let listener = place.listen(own_policy()).await;
+    let wire = kind.wire().await;
+    let (sender, arrivals) = unbounded_channel();
     let device = Device {
         world: &world,
         audits: &audits,
@@ -273,20 +266,21 @@ async fn a_change_is_confirmed_over_a_second_connection() {
     let core = Core {
         manager: CoreSessionManager::new(config, record, Duration::ZERO),
         connection: None,
-        path: place.path().clone(),
+        wire: &wire,
+        device: sender,
         start: Instant::now(),
         events: Vec::new(),
     };
     tokio::select! {
-        () = device.run(&listener) => {}
+        () = device.run(arrivals) => {}
         () = operate(core, &world) => {}
     }
 
-    // Two connections of this process, and the kernel said whose they are.
+    // Two connections, and the transport said whose they are.
     let audits = audits.into_inner();
     assert_eq!(audits.len(), 2);
     for audit in audits {
-        assert_eq!(audit.peer, PeerIdentity::UnixSocket(own()));
+        assert_eq!(audit.peer, wire.core());
         let Decision::Accepted { principal, grants } = audit.decision else {
             panic!("{audit:?}");
         };
@@ -296,7 +290,7 @@ async fn a_change_is_confirmed_over_a_second_connection() {
     world.into_inner().assert_at_rest();
 }
 
-async fn operate(mut core: Core, world: &RefCell<World>) {
+async fn operate(mut core: Core<'_>, world: &RefCell<World>) {
     let actor = || Actor::new("operator@example.test").unwrap();
     let first = core
         .wait("reconciled session", |core| {

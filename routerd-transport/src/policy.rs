@@ -1,11 +1,18 @@
-//! Who may use the control socket of routerd, and for what.
+//! Who a peer may be, and what it may do.
 //!
-//! The policy is on the device. Core can read its own grants in `ready` and cannot change
-//! them.
+//! [`authorize_peer`] is the one decision for every transport and both sides. routerd
+//! asks it about Core, over the local socket with a [`LocalSocketPolicy`] and over TLS with
+//! a [`RemoteCorePolicy`]. Both give the same [`AuthContext`]. Core asks it about a remote
+//! device with a [`DevicePolicy`].
+//!
+//! The grants are in the policy on the device. Core can read its own grants in `ready` and
+//! cannot change them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
+use std::str::FromStr;
 
-use routerd_protocol::common::Uuid;
+use routerd_protocol::common::{SpkiPin, Uuid};
 use routerd_protocol::handshake::{AuthContext, Grant, Principal, Transport};
 use routerd_protocol::{ErrorCode, ProtocolError};
 use serde::Serialize;
@@ -16,7 +23,6 @@ use serde::Serialize;
 #[non_exhaustive]
 pub enum PeerIdentity {
     UnixSocket(UnixPeer),
-    /// Placeholder for the remote transport. No policy accepts it yet.
     MutualTls(TlsPeer),
 }
 
@@ -30,10 +36,62 @@ pub struct UnixPeer {
     pub pid: Option<i32>,
 }
 
-/// The Core that a verified certificate and its pin belong to.
+/// What a certificate says that was issued by the CA of the installation and whose key the
+/// peer has. That alone allows nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TlsPeer {
-    pub core_id: Uuid,
+    #[serde(flatten)]
+    pub name: TlsName,
+    pub pin: SpkiPin,
+    pub serial: CertSerial,
+}
+
+/// Role and ID from the URI name of a certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "role", content = "id", rename_all = "snake_case")]
+pub enum TlsName {
+    /// `urn:panoptikon:core:<core_id>`
+    Core(Uuid),
+    /// `urn:panoptikon:routerd:<device_id>`
+    Routerd(Uuid),
+}
+
+/// Serial number of a certificate in lowercase hexadecimal, without leading zeros.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct CertSerial(String);
+
+impl CertSerial {
+    /// From the big-endian bytes in the certificate.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut text = String::new();
+        for byte in bytes {
+            let _ = write!(text, "{byte:02x}");
+        }
+        Self(text.trim_start_matches('0').to_owned())
+    }
+}
+
+impl fmt::Display for CertSerial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a serial number has only hexadecimal digits, with or without colons")]
+pub struct InvalidSerial;
+
+/// Reads what `openssl x509 -serial` and `-text` print.
+impl FromStr for CertSerial {
+    type Err = InvalidSerial;
+
+    fn from_str(text: &str) -> Result<Self, InvalidSerial> {
+        let digits = text.replace(':', "").to_ascii_lowercase();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(InvalidSerial);
+        }
+        Ok(Self(digits.trim_start_matches('0').to_owned()))
+    }
 }
 
 /// The one Core that may use the local control socket.
@@ -52,6 +110,38 @@ pub struct LocalSocketPolicy {
     pub grants: BTreeSet<Grant>,
 }
 
+/// The one Core that this device obeys over TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCorePolicy {
+    pub core_id: Uuid,
+    /// Active pins of Core: one, or two while its key changes.
+    pub pins: BTreeSet<SpkiPin>,
+    /// What Core may do. No grant implies another one.
+    pub grants: BTreeSet<Grant>,
+}
+
+/// The devices that Core knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevicePolicy {
+    pub devices: BTreeMap<Uuid, DeviceTrust>,
+}
+
+/// What Core trusts of one device. What is revoked wins over what is active.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceTrust {
+    /// Active pins: one, two while the key changes, or none if the device is revoked.
+    pub pins: BTreeSet<SpkiPin>,
+    pub revoked_pins: BTreeSet<SpkiPin>,
+    /// Single certificates of a key that is still good.
+    pub revoked_serials: BTreeSet<CertSerial>,
+}
+
+/// A device that Core lets in. Its `hello` has to name the same ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedDevice {
+    pub device_id: Uuid,
+}
+
 /// Why a peer is refused. The peer itself only learns `peer_not_authorized`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +154,16 @@ pub enum AuthError {
     WrongGid,
     #[error("the policy is for another transport")]
     WrongTransport,
+    #[error("the certificate is of another Core, or of a peer with another role")]
+    WrongName,
+    #[error("the key of the peer is not pinned")]
+    WrongPin,
+    #[error("Core has no record of the device")]
+    UnknownDevice,
+    #[error("the key of the device is revoked")]
+    RevokedPin,
+    #[error("the certificate of the device is revoked")]
+    RevokedSerial,
 }
 
 impl From<AuthError> for ProtocolError {
@@ -72,29 +172,123 @@ impl From<AuthError> for ProtocolError {
     }
 }
 
-/// Decide about a peer. Call it before reading from the peer.
-pub fn authorize_peer(
+/// What a peer has to be. Use it through [`authorize_peer`].
+pub trait PeerPolicy {
+    /// What a peer gets that is let in.
+    type Granted: Granted;
+
+    fn decide(&self, peer: &PeerIdentity) -> Result<Self::Granted, AuthError>;
+}
+
+/// The part of a decision that belongs in the audit record.
+pub trait Granted {
+    fn principal(&self) -> String;
+    fn grants(&self) -> BTreeSet<Grant>;
+}
+
+impl Granted for AuthContext {
+    fn principal(&self) -> String {
+        self.principal.to_string()
+    }
+
+    fn grants(&self) -> BTreeSet<Grant> {
+        self.grants.clone()
+    }
+}
+
+/// A device has no grants at Core. It only answers.
+impl Granted for AuthorizedDevice {
+    fn principal(&self) -> String {
+        format!("routerd:{}", self.device_id)
+    }
+
+    fn grants(&self) -> BTreeSet<Grant> {
+        BTreeSet::new()
+    }
+}
+
+/// Decide about a peer. Call it before reading from the peer, and again for a live
+/// connection when the policy has changed.
+pub fn authorize_peer<P: PeerPolicy>(
     peer: &PeerIdentity,
-    policy: &LocalSocketPolicy,
-) -> Result<AuthContext, AuthError> {
-    let PeerIdentity::UnixSocket(peer) = peer else {
-        return Err(AuthError::WrongTransport);
-    };
-    // First, so that no policy can let root in.
-    if peer.uid == 0 {
-        return Err(AuthError::RootRefused);
+    policy: &P,
+) -> Result<P::Granted, AuthError> {
+    policy.decide(peer)
+}
+
+impl PeerPolicy for LocalSocketPolicy {
+    type Granted = AuthContext;
+
+    fn decide(&self, peer: &PeerIdentity) -> Result<AuthContext, AuthError> {
+        let PeerIdentity::UnixSocket(peer) = peer else {
+            return Err(AuthError::WrongTransport);
+        };
+        // First, so that no policy can let root in.
+        if peer.uid == 0 {
+            return Err(AuthError::RootRefused);
+        }
+        if peer.uid != self.allowed_uid {
+            return Err(AuthError::WrongUid);
+        }
+        if peer.gid != self.allowed_gid {
+            return Err(AuthError::WrongGid);
+        }
+        Ok(AuthContext {
+            principal: Principal::Core(self.core_id.clone()),
+            grants: self.grants.clone(),
+            transport: Transport::UnixSocket,
+        })
     }
-    if peer.uid != policy.allowed_uid {
-        return Err(AuthError::WrongUid);
+}
+
+impl PeerPolicy for RemoteCorePolicy {
+    type Granted = AuthContext;
+
+    fn decide(&self, peer: &PeerIdentity) -> Result<AuthContext, AuthError> {
+        let PeerIdentity::MutualTls(peer) = peer else {
+            return Err(AuthError::WrongTransport);
+        };
+        if peer.name != TlsName::Core(self.core_id.clone()) {
+            return Err(AuthError::WrongName);
+        }
+        if !self.pins.contains(&peer.pin) {
+            return Err(AuthError::WrongPin);
+        }
+        Ok(AuthContext {
+            principal: Principal::Core(self.core_id.clone()),
+            grants: self.grants.clone(),
+            transport: Transport::MutualTls,
+        })
     }
-    if peer.gid != policy.allowed_gid {
-        return Err(AuthError::WrongGid);
+}
+
+impl PeerPolicy for DevicePolicy {
+    type Granted = AuthorizedDevice;
+
+    fn decide(&self, peer: &PeerIdentity) -> Result<AuthorizedDevice, AuthError> {
+        let PeerIdentity::MutualTls(peer) = peer else {
+            return Err(AuthError::WrongTransport);
+        };
+        let TlsName::Routerd(device_id) = &peer.name else {
+            return Err(AuthError::WrongName);
+        };
+        let trust = self
+            .devices
+            .get(device_id)
+            .ok_or(AuthError::UnknownDevice)?;
+        if trust.revoked_pins.contains(&peer.pin) {
+            return Err(AuthError::RevokedPin);
+        }
+        if trust.revoked_serials.contains(&peer.serial) {
+            return Err(AuthError::RevokedSerial);
+        }
+        if !trust.pins.contains(&peer.pin) {
+            return Err(AuthError::WrongPin);
+        }
+        Ok(AuthorizedDevice {
+            device_id: device_id.clone(),
+        })
     }
-    Ok(AuthContext {
-        principal: Principal::Core(policy.core_id.clone()),
-        grants: policy.grants.clone(),
-        transport: Transport::UnixSocket,
-    })
 }
 
 /// Audit record about one connection. The caller adds the time and writes the journal.
@@ -118,11 +312,11 @@ pub enum Decision {
 }
 
 impl PeerAudit {
-    pub fn new(peer: PeerIdentity, result: &Result<AuthContext, AuthError>) -> Self {
+    pub fn new<G: Granted>(peer: PeerIdentity, result: &Result<G, AuthError>) -> Self {
         let decision = match result {
-            Ok(auth) => Decision::Accepted {
-                principal: auth.principal.to_string(),
-                grants: auth.grants.clone(),
+            Ok(granted) => Decision::Accepted {
+                principal: granted.principal(),
+                grants: granted.grants(),
             },
             Err(reason) => Decision::Refused { reason: *reason },
         };

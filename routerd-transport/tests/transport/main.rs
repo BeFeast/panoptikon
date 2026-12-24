@@ -1,5 +1,5 @@
-//! The local transport: who is let in, the socket file, sessions over real sockets, and a
-//! whole change from Core to the engine.
+//! Both transports: who is let in, sessions over real sockets and a whole change from Core
+//! to the engine. `conformance` lists what has to be the same for both.
 
 #[path = "../../../routerd-engine/tests/engine/support.rs"]
 #[allow(dead_code, unused_imports)]
@@ -9,7 +9,9 @@ mod base;
 mod support;
 
 mod change;
+mod conformance;
 mod policy;
+mod remote;
 mod session;
 mod setup;
 mod socket;

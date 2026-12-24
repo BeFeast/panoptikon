@@ -390,8 +390,8 @@ jobs:
           cargo test -p panoptikon-gw
 
       # Adds the wire fixtures in routerd-protocol/tests to the unit tests above, and
-      # the engine, Core session and Unix socket tests, which run on a simulated device
-      # without privileges. As root, the socket tests start themselves again as an
+      # the engine, Core session and transport tests (Unix socket, and mutual TLS on the
+      # loopback interface), which run on a simulated device without privileges. As root, the socket tests start themselves again as an
       # ordinary user, because the socket refuses UID 0.
       - name: Test Core-routerd contract, engine, Core session and transport (routerd-*)
         env:

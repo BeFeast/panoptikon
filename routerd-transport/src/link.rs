@@ -11,11 +11,14 @@ use routerd_protocol::common::{Text, Uuid};
 use routerd_protocol::handshake::{Close, CloseCode, Hello, ProtocolVersion};
 use routerd_protocol::session::{CloseReason, CoreConfig, NegotiatedSession, Phase, RouterdConfig};
 use routerd_protocol::telemetry::Status;
-use routerd_protocol::{CoreFrame, CoreSession, ProtocolError, RouterdFrame, RouterdSession};
+use routerd_protocol::{
+    CoreFrame, CoreSession, ErrorCode, ProtocolError, RouterdFrame, RouterdSession,
+};
 use tokio::time::Instant;
 
+use crate::admission::Accepted;
 use crate::connection::{Connection, Progress};
-use crate::unix::Accepted;
+use crate::policy::{PeerIdentity, TlsName, TlsPeer};
 
 /// Time to tell the peer why the session ended.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -167,7 +170,8 @@ impl<S: LinkSession> SessionLink<S> {
     /// Write what is queued, answer `ping`, and wait for a frame from the peer.
     ///
     /// Frames of the handshake are returned too, and `close` is not: it ends the link. The
-    /// error comes after the reason was sent to the peer, or after [`CLOSE_TIMEOUT`].
+    /// error comes after the reason was sent to the peer, or after [`CLOSE_TIMEOUT`]. A
+    /// remote peer also has this long to take the reason and close its end.
     ///
     /// Cancel safe, so it can be a branch of `select!` next to a timer of the engine.
     pub async fn next(&mut self) -> Result<S::Received, LinkEnd> {
@@ -182,15 +186,16 @@ impl<S: LinkSession> SessionLink<S> {
             }
             let writing = self.connection.is_writing();
             if self.session.phase().is_terminal() {
+                let by = *self
+                    .close_by
+                    .get_or_insert_with(|| Instant::now() + CLOSE_TIMEOUT);
                 if !writing {
                     if self.is_flushed {
+                        self.connection.finish(by).await;
                         return Err(self.end());
                     }
                     continue;
                 }
-                let by = *self
-                    .close_by
-                    .get_or_insert_with(|| Instant::now() + CLOSE_TIMEOUT);
                 match self.connection.exchange(false, Some(by)).await? {
                     Progress::Written => continue,
                     _ => return Err(self.end()),
@@ -282,8 +287,23 @@ impl SessionLink<RouterdSession> {
 }
 
 impl SessionLink<CoreSession> {
-    /// Start a session with the routerd that [`connect`](crate::connect) found.
-    pub fn new(connection: Connection, config: CoreConfig) -> Result<Self, ProtocolError> {
+    /// Start a session with a routerd: the one that [`connect`](crate::connect) found, or
+    /// one that [`AuthenticatedDevice::admit`](crate::mtls::AuthenticatedDevice::admit)
+    /// let in. The latter has to say `hello` with the ID of its certificate, also if
+    /// `config` expects no particular device.
+    pub fn new(connection: Connection, mut config: CoreConfig) -> Result<Self, ProtocolError> {
+        if let PeerIdentity::MutualTls(TlsPeer {
+            name: TlsName::Routerd(device),
+            ..
+        }) = connection.peer()
+        {
+            if *config.expected_device.get_or_insert_with(|| device.clone()) != *device {
+                return Err(ProtocolError::new(
+                    ErrorCode::IdentityMismatch,
+                    "the certificate is of another device",
+                ));
+            }
+        }
         let session = CoreSession::new(config, Duration::ZERO)?;
         Ok(Self::start(connection, session))
     }
