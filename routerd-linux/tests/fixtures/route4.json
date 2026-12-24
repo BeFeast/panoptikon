@@ -1,0 +1,71 @@
+[
+  {
+    "dst": "default",
+    "gateway": "198.51.100.1",
+    "dev": "eth0",
+    "metric": 100,
+    "flags": []
+  },
+  {
+    "dst": "10.0.0.0/8",
+    "flags": [],
+    "nexthops": [
+      {
+        "gateway": "192.0.2.2",
+        "dev": "br-lan",
+        "weight": 1,
+        "flags": []
+      },
+      {
+        "gateway": "192.0.2.3",
+        "dev": "br-lan",
+        "weight": 2,
+        "flags": []
+      }
+    ]
+  },
+  {
+    "dst": "100.64.0.0/10",
+    "via": {
+      "family": "inet6",
+      "host": "2001:db8:1::9"
+    },
+    "dev": "br-lan",
+    "flags": []
+  },
+  {
+    "type": "unreachable",
+    "dst": "172.16.0.0/12",
+    "flags": []
+  },
+  {
+    "dst": "192.0.2.0/24",
+    "dev": "br-lan",
+    "protocol": "kernel",
+    "scope": "link",
+    "prefsrc": "192.0.2.1",
+    "flags": []
+  },
+  {
+    "dst": "192.0.2.200",
+    "dev": "br-lan",
+    "scope": "link",
+    "flags": []
+  },
+  {
+    "dst": "198.51.100.0/24",
+    "dev": "eth0",
+    "protocol": "kernel",
+    "scope": "link",
+    "prefsrc": "198.51.100.2",
+    "flags": []
+  },
+  {
+    "dst": "203.0.113.0/25",
+    "dev": "eth0.20",
+    "protocol": "kernel",
+    "scope": "link",
+    "prefsrc": "203.0.113.1",
+    "flags": []
+  }
+]
