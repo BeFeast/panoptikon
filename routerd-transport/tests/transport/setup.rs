@@ -6,8 +6,9 @@ use std::fs::{self, Permissions};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{chown, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -58,6 +59,24 @@ pub fn own() -> UnixPeer {
     }
 }
 
+/// A single shared copy of the test binary readable by `USER`.
+///
+/// Copying the executable once before any child is spawned prevents parallel tests
+/// from racing `fs::copy` against `fork`/`exec` and failing with `ETXTBSY`.
+fn shared_test_exe(user: u32) -> &'static Path {
+    static SHARED: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+    let (_, program) = SHARED.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tests");
+        fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+        chown(dir.path(), Some(user), Some(user)).unwrap();
+        (dir, program)
+    });
+    program.as_path()
+}
+
 /// Whether the test can go on here. The socket never lets root in, and CI runs as root. In
 /// that case the test runs again as an ordinary user, and the caller returns.
 pub fn is_ordinary_user(test: &str) -> bool {
@@ -65,11 +84,9 @@ pub fn is_ordinary_user(test: &str) -> bool {
     if own().uid != 0 {
         return true;
     }
-    let home = tempfile::tempdir().unwrap();
     // The build directory may be closed for others.
-    let program = home.path().join("tests");
-    fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
-    fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+    let program = shared_test_exe(USER);
+    let home = tempfile::tempdir().unwrap();
     chown(home.path(), Some(USER), Some(USER)).unwrap();
     let output = Command::new(program)
         .args(["--exact", test])
