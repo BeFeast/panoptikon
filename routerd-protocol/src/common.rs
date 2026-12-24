@@ -93,6 +93,8 @@ fn is_dns_name(s: &str) -> bool {
         && parents.is_none_or(|p| p.split('.').all(|label| is_dns_label(label, b"_", b"_-")))
 }
 
+/// Pins are compared as text, so a digest has exactly one valid form: the bits that the
+/// last digit does not need are zero.
 fn is_spki_pin(s: &str) -> bool {
     s.strip_prefix("sha256/")
         .and_then(|rest| rest.strip_suffix('='))
@@ -101,6 +103,7 @@ fn is_spki_pin(s: &str) -> bool {
                 && b64
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+                && b64.ends_with(|last| "AEIMQUYcgkosw048".contains(last))
         })
 }
 
@@ -670,6 +673,7 @@ mod tests {
         assert!(MacAddr::new("02:00:00:00:00:0G").is_err());
         assert!(SpkiPin::new(format!("sha256/{}=", "A".repeat(43))).is_ok());
         assert!(SpkiPin::new(format!("sha1/{}=", "A".repeat(43))).is_err());
+        assert!(SpkiPin::new(format!("sha256/{}B=", "A".repeat(42))).is_err());
         assert!(Uuid::new("0C7F2A52-55a0-4f0a-8b43-3d9a6b1f7c10").is_err());
     }
 

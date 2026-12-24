@@ -2590,14 +2590,20 @@ dependencies = [
 name = "routerd-transport"
 version = "0.6.194"
 dependencies = [
+ "base64 0.22.1",
+ "rcgen",
  "routerd-core-client",
  "routerd-engine",
  "routerd-protocol",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]

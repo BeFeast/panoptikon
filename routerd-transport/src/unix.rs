@@ -5,14 +5,13 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use routerd_protocol::common::{FrameLimit, Text};
-use routerd_protocol::framing::encode_frame;
-use routerd_protocol::handshake::{AuthContext, Close, CloseCode};
-use routerd_protocol::{ProtocolError, RouterdFrame};
 use tokio::net::{UnixListener, UnixSocket, UnixStream};
 
+use crate::admission::{refusal_frame, Accepted, Admission};
 use crate::connection::Connection;
-use crate::policy::{authorize_peer, LocalSocketPolicy, PeerAudit, PeerIdentity, UnixPeer};
+use crate::policy::{
+    authorize_peer, AuthError, LocalSocketPolicy, PeerAudit, PeerIdentity, UnixPeer,
+};
 
 /// Where the packaged service listens.
 pub const DEFAULT_PATH: &str = "/run/panoptikon-routerd/routerd.sock";
@@ -132,32 +131,6 @@ async fn remove_stale(path: &Path) -> Result<(), BindError> {
     }
 }
 
-/// A peer that the policy lets in. Nothing was read from it yet.
-#[derive(Debug)]
-pub struct Accepted {
-    pub connection: Connection,
-    pub auth: AuthContext,
-    pub audit: PeerAudit,
-}
-
-/// Decision about one connection. Write its audit record either way.
-#[derive(Debug)]
-#[must_use = "the decision belongs in the audit journal"]
-pub enum Admission {
-    Accepted(Accepted),
-    /// The connection is closed already.
-    Refused(PeerAudit),
-}
-
-impl Admission {
-    pub fn audit(&self) -> &PeerAudit {
-        match self {
-            Self::Accepted(accepted) => &accepted.audit,
-            Self::Refused(audit) => audit,
-        }
-    }
-}
-
 /// The control socket of routerd. The file goes away with it.
 #[derive(Debug)]
 pub struct RouterdListener {
@@ -214,19 +187,18 @@ impl RouterdListener {
     /// listener stays usable. Wait a moment before the next call. Cancel safe.
     pub async fn accept(&self) -> io::Result<Admission> {
         let (stream, _) = self.listener.accept().await?;
-        let unix = credentials(&stream)?;
-        let peer = PeerIdentity::UnixSocket(unix);
+        let peer = PeerIdentity::UnixSocket(credentials(&stream)?);
         let result = authorize_peer(&peer, &self.policy);
         let audit = PeerAudit::new(peer, &result);
         match result {
             Ok(auth) => Ok(Admission::Accepted(Accepted {
-                connection: Connection::new(stream, unix),
+                connection: Connection::new(stream, audit.peer.clone()),
                 auth,
                 audit,
             })),
             Err(reason) => {
                 // The peer may be gone. It is refused in any case.
-                let _ = send_refusal(stream, reason.into());
+                let _ = send_refusal(stream, reason);
                 Ok(Admission::Refused(audit))
             }
         }
@@ -234,16 +206,8 @@ impl RouterdListener {
 }
 
 /// The buffer of a new connection has room for this, so it never waits.
-fn send_refusal(stream: UnixStream, error: ProtocolError) -> io::Result<()> {
-    let close = RouterdFrame::Close(Close {
-        code: CloseCode::PeerNotAuthorized,
-        message: Text::new(error.message).ok(),
-        protocols: Vec::new(),
-    });
-    let frame = close
-        .encode(FrameLimit::MIN)
-        .and_then(|payload| encode_frame(&payload, FrameLimit::MIN))
-        .map_err(io::Error::other)?;
+fn send_refusal(stream: UnixStream, reason: AuthError) -> io::Result<()> {
+    let frame = refusal_frame(reason).map_err(io::Error::other)?;
     stream.into_std()?.write_all(&frame)
 }
 
@@ -273,5 +237,5 @@ pub async fn connect(path: &Path, routerd_uid: u32) -> Result<Connection, Connec
     if peer.uid != routerd_uid {
         return Err(ConnectError::WrongUid { found: peer.uid });
     }
-    Ok(Connection::new(stream, peer))
+    Ok(Connection::new(stream, PeerIdentity::UnixSocket(peer)))
 }
