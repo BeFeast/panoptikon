@@ -4,10 +4,13 @@ use routerd_engine::guard::{GuardState, FENCE_GRACE, LOCK_PATIENCE};
 use routerd_engine::host::{CrashPoint, File, Slot, Target};
 use routerd_engine::settle::{settle, RecoveryReason, SafeState};
 use routerd_engine::simulated_host::{Crash, DiskFault};
+use routerd_engine::History;
 use routerd_protocol::common::ResourceKind;
 use routerd_protocol::telemetry::{DriftState, WriteBlock};
-use routerd_protocol::transaction::{Phase, TransactionState};
-use routerd_protocol::ErrorCode;
+use routerd_protocol::transaction::{
+    ConfirmEvidence, EvidenceType, Phase, TransactionState, TransactionStatus,
+};
+use routerd_protocol::{ErrorCode, ProtocolError};
 
 use crate::support::*;
 
@@ -160,6 +163,94 @@ fn p35_a_hang_during_the_apply() {
         world.converge();
         world.assert_at_rest();
         assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    }
+}
+
+/// P-35 with a guard that was restarted after K8 hung. It has nothing in memory and the
+/// store does not answer. The acknowledgement on tmpfs still tells it the deadline.
+#[test]
+fn p35_a_guard_restarted_during_the_hang_fences_and_asks_for_a_reset() {
+    for target in TARGETS {
+        // Restarted before the deadline and after it.
+        for late in [false, true] {
+            let mut world = World::new(target);
+            let transaction = world.stage(100, &candidate(target, 1));
+            let deadline = world.now() + secs(WINDOW.into());
+            world.start_apply(&transaction);
+            world.host.advance(deadline - secs(1) - world.now());
+            world.poll_guard();
+            let evidence = world.signed();
+            let params = world.confirm_request(&transaction, evidence);
+            world.host.hang_at_write(1);
+            world.send_confirm(&core(1), &params).unwrap_err();
+            assert!(world.routerd.is_blocked() && world.host.is_locked());
+
+            world.kill_guard();
+            if late {
+                world.host.advance(secs(1));
+            }
+            world.start_guard();
+            let limit = deadline + LOCK_PATIENCE + FENCE_GRACE;
+            let mut fenced = false;
+            loop {
+                let report = world.poll_guard().unwrap();
+                if report.reset {
+                    break;
+                }
+                let expected = if world.now() < deadline {
+                    GuardState::Unready
+                } else {
+                    GuardState::Fencing
+                };
+                assert_eq!(report.state, expected, "{target:?} {late}");
+                if report.state == GuardState::Fencing && !fenced {
+                    fenced = true;
+                    // From here on only the lock and tmpfs are looked at.
+                    world.host.watch_reads();
+                }
+                assert!(world.now() < limit, "the guard waits too long");
+                world.host.advance(report.next);
+            }
+            assert!(fenced);
+            assert_eq!(world.now(), limit, "{target:?} {late}");
+            assert_eq!(world.host.reads(), 0, "the hung store is left alone");
+            // The request stays until somebody follows it.
+            assert!(world.tick(secs(1)).0.unwrap().reset);
+
+            world.host.set_fault(None);
+            world.boot();
+            world.converge();
+            world.assert_at_rest();
+            assert_eq!(world.lkg(), 1);
+            assert!(world.runs(&base_doc(target)));
+            assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+        }
+    }
+}
+
+/// The disk comes back before anybody resets the machine.
+#[test]
+fn p35_a_guard_restarted_during_the_hang_goes_on_when_the_disk_works_again() {
+    for target in TARGETS {
+        for landed in [false, true] {
+            let mut world = World::new(target);
+            let transaction = world.pending(100, &candidate(target, 1));
+            world.host.hang_at_write(1);
+            assert!(world.confirm(&transaction).is_err());
+            world.kill_guard();
+            world.start_guard();
+            world.host.advance(secs(WINDOW.into()) + secs(10));
+            let asked = (0..100).any(|_| {
+                world.host.advance(ms(50));
+                world.poll_guard().unwrap().reset
+            });
+            assert!(asked, "{target:?} {landed}");
+            world.host.recover(landed);
+            world.engine = None;
+            world.converge();
+            world.assert_at_rest();
+            assert_eq!(world.lkg(), if landed { 2 } else { 1 });
+        }
     }
 }
 
@@ -358,6 +449,138 @@ fn a_revert_uses_the_copy_in_memory() {
         world.tick(secs(WINDOW.into()));
         assert!(world.live.lock().in_recovery());
         assert_eq!(world.outcome(101), Some(TransactionState::Failed));
+    }
+}
+
+/// A device whose first change took sections over from the platform, applied through K7.
+fn first_change(target: Target) -> World {
+    let own = document(&base_doc(target)).resources;
+    let mut world = World::with(target, History::adopted(), own);
+    let transaction = world.pending(100, &candidate(target, 1));
+    assert_eq!(transaction.base_generation, generation(0));
+    assert!(world.host.reached().contains(&CrashPoint::K7));
+    world
+}
+
+/// The first change touches the management path, so it takes a person at the device.
+fn confirm_at_the_console(world: &mut World) -> Result<TransactionStatus, ProtocolError> {
+    let transaction = world.look(100);
+    let evidence = ConfirmEvidence {
+        kind: EvidenceType::Local,
+        policy_id: None,
+        approval: None,
+        path: None,
+    };
+    let params = world.confirm_request(&transaction, evidence);
+    world.send_confirm(&local(), &params)
+}
+
+/// Generation 0 is empty, so only `lkg-copy/` knows what the platform had. Without it
+/// the candidate in `/etc/config` must not boot as if it had been reverted.
+#[test]
+fn a_lost_platform_configuration_starts_the_recovery_profile() {
+    let target = Target::OpenWrt;
+    for unreadable in [false, true] {
+        let mut world = first_change(target);
+        world.host.corrupt(File::LkgCopy);
+        if unreadable {
+            world.host.corrupt(File::Tx);
+        }
+        world.host.cut_power();
+        // The second boot must not come to another result.
+        for _ in 0..2 {
+            let settled = world.boot();
+            assert_eq!(
+                settled.state,
+                SafeState::Recovery(RecoveryReason::ArtifactDamaged),
+                "{unreadable}"
+            );
+            assert!(world.live.lock().in_recovery());
+            assert!(!world.runs(&candidate(target, 1)));
+            assert_eq!(world.host.peek(File::BootOk), None);
+            assert!(world.host.peek(File::Tx).is_some(), "still undecided");
+            assert_ne!(world.outcome(100), Some(TransactionState::Reverted));
+            assert_eq!(world.poll_guard().unwrap().state, GuardState::Recovery);
+        }
+    }
+}
+
+/// The same without a boot: a guard that has nothing in memory does not report a revert
+/// that left the sections of the candidate in place.
+#[test]
+fn a_restarted_guard_does_not_revert_without_the_platform_configuration() {
+    for target in TARGETS {
+        let mut world = first_change(target);
+        world.host.corrupt(File::LkgCopy);
+        world.kill_guard();
+        world.start_guard();
+        assert_eq!(world.poll_guard().unwrap().state, GuardState::Unready);
+        world.tick(secs(WINDOW.into()));
+        assert!(world.live.lock().in_recovery(), "{target:?}");
+        assert_eq!(world.outcome(100), Some(TransactionState::Failed));
+    }
+}
+
+/// The newer slot is damaged too, and the older LKG manages less than the base of the
+/// candidate did. What is missing counts from the LKG that boots.
+#[test]
+fn an_older_lkg_without_the_platform_configuration_starts_the_recovery_profile() {
+    let target = Target::OpenWrt;
+    let mut world = first_change(target);
+    confirm_at_the_console(&mut world).unwrap();
+    world.converge();
+    world.pending(101, &candidate(target, 2));
+    world.host.corrupt(File::Lkg(Slot::B));
+    world.host.cut_power();
+    let settled = world.boot();
+    assert!(settled.slot_damaged);
+    assert_eq!(
+        settled.state,
+        SafeState::Recovery(RecoveryReason::ArtifactDamaged)
+    );
+}
+
+/// H-12 on the first change: after K8 nobody needs the platform sections any more.
+#[test]
+fn h12_a_damaged_copy_after_k8_keeps_the_confirmed_first_change() {
+    let target = Target::OpenWrt;
+    for unreadable in [false, true] {
+        let mut world = first_change(target);
+        world.host.crash_at(CrashPoint::K8, Crash::Power);
+        assert!(confirm_at_the_console(&mut world).is_err());
+        assert!(world.host.reached().contains(&CrashPoint::K8));
+        world.host.corrupt(File::LkgCopy);
+        if unreadable {
+            world.host.corrupt(File::Tx);
+        }
+        let settled = world.boot();
+        assert!(matches!(settled.state, SafeState::Lkg(_)), "{settled:?}");
+        assert_eq!(settled.decided.unwrap().state, TransactionState::Confirmed);
+        assert!(world.runs(&candidate(target, 1)));
+        world.converge();
+        world.assert_at_rest();
+        assert_eq!(world.lkg(), 1);
+    }
+}
+
+/// A candidate that takes nothing over needs no copy.
+#[test]
+fn a_damaged_copy_alone_does_not_stop_a_revert() {
+    for target in TARGETS {
+        for unreadable in [false, true] {
+            let mut world = World::new(target);
+            world.pending(100, &candidate(target, 1));
+            world.host.corrupt(File::LkgCopy);
+            if unreadable {
+                world.host.corrupt(File::Tx);
+            }
+            world.host.cut_power();
+            let settled = world.boot();
+            assert!(matches!(settled.state, SafeState::Lkg(_)), "{settled:?}");
+            assert!(world.runs(&base_doc(target)));
+            world.converge();
+            world.assert_at_rest();
+        }
     }
 }
 
