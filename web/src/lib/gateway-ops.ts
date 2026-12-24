@@ -444,7 +444,7 @@ export function summarizeStateDiff(diff: string | null | undefined): string | nu
   return `${label} ${verb}: ${key}`;
 }
 
-/** Changes this tab asked to roll back (the rest rolled back by deadline). */
+/** Changes whose rollback request from this tab the Gateway accepted. */
 const rolledBackByOperator = new Set<string>();
 
 export type GatewayChangeRequest =
@@ -510,8 +510,10 @@ export async function confirmGatewayChange(id: string): Promise<Change> {
 }
 
 export async function rollbackGatewayChange(id: string): Promise<Change> {
+  const { data } = await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}/rollback`, { method: "POST" });
+  // Only an accepted request counts: a refused or lost one did not end the change.
   rolledBackByOperator.add(id);
-  return toChange((await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}/rollback`, { method: "POST" })).data);
+  return toChange(data);
 }
 
 const STEP_LABELS: Record<string, string> = {
@@ -551,12 +553,16 @@ function defaultTitle(c: GatewayChange): string {
   }
 }
 
-/** Who or what ended the change: the device's `reason`, else what this tab knows. */
+/**
+ * Who or what ended the change. The device's `reason` always wins; a Gateway
+ * that sends none falls back to the rollback this tab got accepted.
+ */
 function resolvedBy(c: GatewayChange): Change["resolved_by"] {
   if (c.status === "confirmed") return "operator";
   if (c.status === "failed") return "apply_failed";
   if (c.status !== "rolled_back") return null;
-  if (rolledBackByOperator.has(c.id) || c.reason === "requested") return "operator";
+  if (!c.reason) return rolledBackByOperator.has(c.id) ? "operator" : "timer";
+  if (c.reason === "requested") return "operator";
   if (c.reason === "reboot") return "restart";
   return c.reason === "apply_error" ? "apply_failed" : "timer";
 }

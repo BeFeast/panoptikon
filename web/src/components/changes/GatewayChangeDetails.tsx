@@ -42,6 +42,27 @@ export function AffectedBadges({ info, className }: { info: GatewayConfirmInfo; 
   );
 }
 
+/**
+ * Checks that passed before the apply and fail now, shown next to Confirm.
+ * Advice only: a person may accept them (ADR #836 §9.4).
+ */
+export function HealthRegressions({ info, className }: { info: GatewayConfirmInfo | undefined; className?: string }) {
+  const regressions = info?.checks.filter((k) => k.regression) ?? [];
+  if (regressions.length === 0) return null;
+  return (
+    <p
+      data-testid="change-regressions"
+      title="Passed before the apply, fails now. You can still confirm."
+      className={cn("flex items-start gap-1.5 rounded border px-2 py-1 text-xs", WARN, className)}
+    >
+      <TriangleAlert aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+      <span className="min-w-0 break-words">
+        Health regression (advisory): {regressions.map((k) => (k.detail ? `${k.name} (${k.detail})` : k.name)).join(", ")}
+      </span>
+    </p>
+  );
+}
+
 const REACH_ICON = {
   verified: Check,
   reconnecting: CircleDashed,
@@ -87,6 +108,7 @@ function Section({ title, testId, children }: { title: string; testId: string; c
 const NOT_REPORTED = "Not reported by this Gateway.";
 
 function approvalText(info: GatewayConfirmInfo): string {
+  if (info.localOnly) return "Only on the device's local console. This Gateway refuses remote decisions for this change.";
   const a = info.approval;
   const kind = a?.type ? EVIDENCE_LABELS[a.type] ?? a.type.replace(/_/g, " ") : "approval";
   if (a?.accepted) {

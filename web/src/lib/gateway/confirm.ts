@@ -60,6 +60,8 @@ export interface GatewayConfirmInfo {
   approval: { accepted: boolean; type?: string; actor?: string; keyId?: string } | null;
   /** Who submitted the change. */
   actor: string | null;
+  /** Started on the device: the API refuses remote decisions (409 `local_transaction`). */
+  localOnly: boolean;
 }
 
 const SURFACES: Record<string, string> = {
@@ -141,7 +143,9 @@ function reportedAffected(list: NonNullable<GatewayConfirmFields["affected"]>, d
   return Array.from(out.values());
 }
 
-export function confirmInfo(c: GatewayConfirmFields & { state_diff?: string; actor?: string | null }): GatewayConfirmInfo {
+export function confirmInfo(
+  c: GatewayConfirmFields & { state_diff?: string; actor?: string | null; decision_scope?: string },
+): GatewayConfirmInfo {
   const derived = affectedFromDiff(c.state_diff);
   return {
     affected: Array.isArray(c.affected) ? reportedAffected(c.affected, derived) : derived,
@@ -171,6 +175,7 @@ export function confirmInfo(c: GatewayConfirmFields & { state_diff?: string; act
       ? { accepted: c.approval.status === "accepted", type: c.approval.type, actor: c.approval.actor, keyId: c.approval.key_id }
       : null,
     actor: c.actor ?? null,
+    localOnly: c.decision_scope === "local",
   };
 }
 
@@ -205,12 +210,19 @@ export interface ConfirmGate {
 }
 
 const CONSOLE_HINT = "Use the device's out-of-band console.";
+const CONSOLE_MISSING = "Access through the device console";
 
 function reachOf(info: GatewayConfirmInfo | undefined, contactLost: boolean): ConfirmGate["reach"] {
   if (contactLost) {
     return {
       state: "lost",
       text: `No contact with the Gateway. Reconnecting to verify reachability… Unless confirmed, the device reverts by itself when the window ends. If it stays unreachable: ${CONSOLE_HINT.toLowerCase()}`,
+    };
+  }
+  if (info?.localOnly) {
+    return {
+      state: "console",
+      text: "This change was started on the device and can only be decided there. Confirm it or roll it back on the device's local console.",
     };
   }
   const p = info?.path;
@@ -253,8 +265,13 @@ export function confirmGate(change: Change, remainingMs: number | null, contactL
   const reach = contactLost || !(applying || reverting) ? reachOf(info, contactLost) : null;
   if (reach && reach.state !== "verified" && reach.state !== "unreported") {
     missing.push(
-      { lost: "Contact with the Gateway", reconnecting: "A new connection after the apply", second_path: "A management path that the change does not touch", console: "Access through the device console" }[reach.state],
+      { lost: "Contact with the Gateway", reconnecting: "A new connection after the apply", second_path: "A management path that the change does not touch", console: CONSOLE_MISSING }[reach.state],
     );
+  }
+  // The local console is the only approval; nothing else can be missing.
+  if (info?.localOnly) {
+    const local = "A decision on the device's local console";
+    return { canConfirm: false, missing: [...missing.filter((m) => m !== CONSOLE_MISSING), local], reach };
   }
   const required = info?.requiredEvidence;
   const accepted = info?.approval?.accepted === true;

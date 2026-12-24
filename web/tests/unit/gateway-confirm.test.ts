@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { anchorRemaining, nextAnchor, type Change } from "@/lib/changes";
-import { toChange, type GatewayChange } from "@/lib/gateway-ops";
+import { describe, expect, it, vi } from "vitest";
+import { anchorRemaining, nextAnchor, statusLabel, type Change } from "@/lib/changes";
+import { rollbackGatewayChange, toChange, type GatewayChange } from "@/lib/gateway-ops";
 import { affectedFromDiff, affectedText, confirmGate } from "@/lib/gateway/confirm";
 
 const base: GatewayChange = {
@@ -86,6 +86,23 @@ describe("confirm gate", () => {
     expect(confirmGate(change({ required_evidence: ["operator"] }), 100_000).canConfirm).toBe(true);
   });
 
+  it("never offers a remote Confirm for a v1.1 local recovery", () => {
+    // The exact shape of `local_change` in gateway/src/changes.rs.
+    const local = toChange({
+      id: "local-6", operation: "local_recovery", status: "pending", source: "local_recovery",
+      generation: 6, base_generation: 5, decision_scope: "local", server_time: 1000, created_at: 990, deadline: 1290,
+      steps: [], failure: null, state_diff: "", rendered_diff: "",
+    });
+    expect(local.gateway?.localOnly).toBe(true);
+    const gate = confirmGate(local, 200_000);
+    expect(gate).toMatchObject({ canConfirm: false, missing: ["A decision on the device's local console"], reach: { state: "console" } });
+    expect(gate.reach?.text).toContain("local console");
+    const approved = change({ decision_scope: "local", path_evidence: { state: "verified" }, approval: { status: "accepted" } });
+    expect(confirmGate(approved, 200_000).canConfirm).toBe(false);
+    expect(confirmGate(local, 200_000, true).reach?.state).toBe("lost");
+    expect(change().gateway?.localOnly).toBe(false);
+  });
+
   it("keeps the rules of other modules, including a failed restore", () => {
     const mesh = { ...change(), module: "mesh", gateway: undefined } as Change;
     expect(confirmGate(mesh, 100_000)).toEqual({ canConfirm: true, missing: [], reach: null });
@@ -114,10 +131,44 @@ describe("countdown", () => {
     expect(nextAnchor(null, change({ status: "confirmed" }), 0)).toBeNull();
   });
 
+  it("does not call a change applied without contact or after the window", () => {
+    const label = (contactLost: boolean, remainingMs: number | null, c = change()) => statusLabel(c, { contactLost, remainingMs });
+    expect(label(false, 100_000)).toBe("applied, awaiting confirm");
+    expect(label(true, 100_000)).toBe("no contact, outcome unknown");
+    expect(label(true, 0)).toBe("no contact, outcome unknown");
+    expect(label(false, 0)).toBe("waiting for the device");
+    expect(label(true, null, change({ status: "applying" }))).toBe("no contact, outcome unknown");
+    expect(label(false, null, change({ status: "confirmed" }))).toBe("confirmed");
+    expect(label(false, 0, { ...change(), module: "mesh" })).toBe("applied, awaiting confirm");
+  });
+
   it("maps the device's revert reason", () => {
     const by = (reason?: string) => change({ status: "rolled_back", deadline: null, reason }).resolved_by;
     expect([by("requested"), by("reboot"), by("apply_error"), by("deadline"), by()]).toEqual([
       "operator", "restart", "apply_failed", "timer", "timer",
     ]);
+  });
+
+  it("prefers the device's reason and falls back only to an acknowledged rollback", async () => {
+    const by = (id: string, reason?: string) => change({ id, status: "rolled_back", deadline: null, reason }).resolved_by;
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      // Lost and refused requests did not end the change.
+      fetcher.mockRejectedValueOnce(new TypeError("network"));
+      await expect(rollbackGatewayChange("chg-lost")).rejects.toThrow();
+      expect(by("chg-lost")).toBe("timer");
+      fetcher.mockResolvedValueOnce(Response.json({ code: "transaction_decided", message: "decided" }, { status: 409 }));
+      await expect(rollbackGatewayChange("chg-refused")).rejects.toMatchObject({ status: 409 });
+      expect(by("chg-refused")).toBe("timer");
+
+      fetcher.mockResolvedValueOnce(Response.json({ ...base, id: "chg-ack", status: "rolled_back", deadline: null }, { status: 202 }));
+      expect((await rollbackGatewayChange("chg-ack")).resolved_by).toBe("operator");
+      expect([by("chg-ack"), by("chg-ack", "reboot"), by("chg-ack", "deadline"), by("chg-ack", "apply_error")]).toEqual([
+        "operator", "restart", "timer", "apply_failed",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -301,6 +301,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
     if (cm) {
       const c = changes.get(decodeURIComponent(cm[1]));
       if (!c) return errorBody(404, "not_found", "No such change");
+      if (cm[2] && c.decision_scope === "local") return errorBody(409, "local_transaction", "Decide this change locally on the gateway.");
       if (cm[2] === "/confirm") {
         if (c.status !== "pending") return errorBody(409, "change_decided", "The change was already decided");
         settle(c.id as string, "confirmed");

@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 import { formatBps, formatBytes, timeAgo } from "@/lib/format";
 import type { Alert, MeshManageState } from "@/lib/types";
 import { MODULE_LABELS, type Change } from "@/lib/changes";
-import { ChangeDiffDialog, ChangeStatusPill, formatCountdown, useChangeCountdown, useConfirmGate, useOptionalChange } from "@/components/changes";
+import { ChangeDiffDialog, ChangeStatusPill, formatCountdown, HealthRegressions, useChangeCountdown, useConfirmGate, useOptionalChange } from "@/components/changes";
 import {
   meshFieldLabel,
   meshNodeDown,
@@ -648,7 +648,7 @@ export function PendingChangeCard({ lastConfirmed }: { lastConfirmed: Change | n
         {MODULE_LABELS[pending.module] ?? pending.module} · {pending.target}
       </div>
       <div style={{ marginTop: 8 }} className="flex flex-wrap items-center gap-2">
-        <ChangeStatusPill change={pending} />
+        <ChangeStatusPill change={pending} view={{ contactLost: ctx?.contactLost ?? false, remainingMs: remaining }} />
         {pending.deadline ? (
           <>
             <span className={s.mono} data-testid="pending-countdown">
@@ -661,6 +661,7 @@ export function PendingChangeCard({ lastConfirmed }: { lastConfirmed: Change | n
         )}
       </div>
       <div className="mt-2.5 flex flex-wrap gap-2">
+        <HealthRegressions info={pending.gateway} className="w-full" />
         <button type="button" className={cn(s.btn, s.sm)} onClick={() => setDiffOpen(true)}>
           Diff
         </button>

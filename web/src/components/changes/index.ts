@@ -21,7 +21,7 @@ export {
   type ChangeContextValue,
 } from "./ChangeProvider";
 export { ChangeBanner, ChangeSteps, ChangeStatusPill, ChangeDiffDialog, PendingChangePill } from "./ChangeBanner";
-export { GatewayChangeDetails } from "./GatewayChangeDetails";
+export { GatewayChangeDetails, HealthRegressions } from "./GatewayChangeDetails";
 export { ApplyChangeDialog } from "./ApplyChangeDialog";
 export { GatewayApplyDialog } from "./GatewayApplyDialog";
 export { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";

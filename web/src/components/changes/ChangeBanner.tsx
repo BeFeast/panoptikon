@@ -6,10 +6,10 @@ import { Check, CircleDashed, Minus, RotateCcw, TriangleAlert, X } from "lucide-
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { MODULE_LABELS, restoreFailed, statusLabel, type Change, type ChangeStep } from "@/lib/changes";
+import { MODULE_LABELS, pendingDoubt, restoreFailed, statusLabel, type Change, type ChangeStep, type PendingView } from "@/lib/changes";
 import { formatCountdown, useChange, useChangeCountdown, useConfirmGate } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
-import { AffectedBadges, GatewayChangeDetails, ReachStatus, RolledBackSummary } from "./GatewayChangeDetails";
+import { AffectedBadges, GatewayChangeDetails, HealthRegressions, ReachStatus, RolledBackSummary } from "./GatewayChangeDetails";
 
 function StepIcon({ state }: { state: ChangeStep["state"] }) {
   const cls = "h-3.5 w-3.5 shrink-0";
@@ -59,23 +59,26 @@ const PILL: Record<Change["status"], string> = {
 
 export function ChangeStatusPill({
   change,
+  view,
   className,
 }: {
   change: Pick<Change, "status" | "resolved_by"> & { restore_state?: Change["restore_state"] };
+  /** For the tracked pending change: lost contact and a closed window change the label. */
+  view?: PendingView;
   className?: string;
 }) {
   const failedRestore = restoreFailed(change);
   return (
     <span
       data-testid="change-status"
-      data-status={failedRestore ? "restore_failed" : change.status}
+      data-status={failedRestore ? "restore_failed" : pendingDoubt(change, view) ?? change.status}
       className={cn(
         "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold",
         failedRestore ? PILL.failed : PILL[change.status],
         className,
       )}
     >
-      {statusLabel(change)}
+      {statusLabel(change, view)}
     </span>
   );
 }
@@ -157,6 +160,7 @@ function DecisionButtons() {
   if (!pending || !gate) return null;
   return (
     <>
+      <HealthRegressions info={pending.gateway} className="w-full" />
       <Button
         size="sm"
         variant="outline"
@@ -186,7 +190,7 @@ function DecisionButtons() {
  * One component for every module (Ingress now, DNS / Gateway next).
  */
 export function ChangeBanner() {
-  const { pending, outcome, dismissOutcome } = useChange();
+  const { pending, outcome, contactLost, dismissOutcome } = useChange();
   const [diffOpen, setDiffOpen] = useState(false);
   // By id: the panel must not open by itself for the next change.
   const [detailsFor, setDetailsFor] = useState<string | null>(null);
@@ -247,7 +251,7 @@ export function ChangeBanner() {
             <span data-testid="change-title" className="font-semibold text-mesh-text">
               {change.title}
             </span>
-            <ChangeStatusPill change={change} />
+            <ChangeStatusPill change={change} view={{ contactLost, remainingMs: remaining }} />
             <span className="text-sm text-mesh-text-mute">
               · {moduleLabel} · {change.target}
             </span>
@@ -303,7 +307,7 @@ export function ChangeBanner() {
           )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 md:max-w-sm md:justify-end">
           {info && (
             <Button size="sm" variant={isPending ? "outline" : "ghost"} onClick={() => setDetailsFor(change.id)}>
               Details

@@ -67,6 +67,7 @@ test.describe("Gateway confirm UI", () => {
     gw.patchPending({ remaining_ms: 0 });
     await expect(countdown).toHaveAttribute("data-urgency", "expired");
     await expect(countdown).toHaveText("0:00");
+    await expect(banner(page).getByTestId("change-status")).toHaveText("waiting for the device");
     await expect(banner(page).getByTestId("change-note")).toContainText("Waiting for the device");
     await expect(banner(page)).toHaveAttribute("data-state", "pending");
     await expect(confirmButton(page)).toBeDisabled();
@@ -133,6 +134,8 @@ test.describe("Gateway confirm UI", () => {
     gw.setUnreachable(true);
     const reach = banner(page).getByTestId("change-reach");
     await expect(reach).toHaveAttribute("data-reach", "lost");
+    const pill = banner(page).getByTestId("change-status");
+    await expect(pill).toHaveText("no contact, outcome unknown");
     await expect(reach).toContainText("the device reverts by itself when the window ends");
     await expect(reach).toContainText("out-of-band console");
     await expect(banner(page)).toHaveAttribute("data-state", "pending");
@@ -144,7 +147,47 @@ test.describe("Gateway confirm UI", () => {
 
     gw.setUnreachable(false);
     await expect(reach).toHaveCount(0);
+    await expect(pill).toHaveText("applied, awaiting confirm");
     await expect(confirmButton(page)).toBeEnabled();
+  });
+
+  test("a health regression shows next to Confirm without opening Details, and does not block it", async ({ authenticatedPage: page }) => {
+    const gw = await openChange(page);
+    await expect(banner(page).getByTestId("change-regressions")).toHaveCount(0);
+    gw.patchPending({
+      checks: [
+        { name: "WAN next hop", before: "pass", after: "fail", detail: "no reply" },
+        { name: "Resolver", before: "pass", after: "pass" },
+        { name: "DHCP", before: "fail", after: "fail" },
+      ],
+    });
+    const regressions = banner(page).getByTestId("change-regressions");
+    await expect(regressions).toBeVisible();
+    await expect(regressions).toHaveText("Health regression (advisory): WAN next hop (no reply)");
+    await expect(page.getByTestId("gateway-change-details")).toHaveCount(0);
+    await expect(confirmButton(page)).toBeEnabled();
+    await screenshotThemes(page, "gateway-confirm-regression");
+    await confirmButton(page).click();
+    await expect(banner(page)).toHaveAttribute("data-state", "confirmed");
+  });
+
+  test("a v1.1 local recovery sends the operator to the device console", async ({ authenticatedPage: page }) => {
+    const gw = await openChange(page);
+    gw.patchPending({ operation: "local_recovery", source: "local_recovery", decision_scope: "local", steps: [] });
+    const reach = banner(page).getByTestId("change-reach");
+    await expect(reach).toHaveAttribute("data-reach", "console");
+    await expect(reach).toContainText("device's local console");
+    await expect(banner(page).getByTestId("change-missing")).toHaveText("Confirm needs: A decision on the device's local console");
+    await expect(page.getByTestId("change-countdown")).toHaveText(/^[45]:\d\d$/);
+    await expect(confirmButton(page)).toBeDisabled();
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-local-only.png" });
+
+    // Decided on the console: the Gateway no longer knows the change.
+    await page.route("**/api/v1/gateway/changes/*", (route) =>
+      route.fulfill({ status: 404, json: { code: "not_found", message: "Unknown change" } }),
+    );
+    await expect(banner(page)).toHaveCount(0);
+    expect(gw.requests.filter((r) => r.path.endsWith("/confirm"))).toHaveLength(0);
   });
 
   test("the summary survives navigation and reload; a rollback says exactly what went back", async ({ authenticatedPage: page }) => {

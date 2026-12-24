@@ -162,7 +162,15 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
         // A refusal (4xx) is an answer; anything else means no contact. The
         // change stays pending on screen: the outcome is not known.
         const refused = e instanceof GatewayApiError && e.status < 500;
-        if (pendingRef.current?.id === prev.id) setContactLost(!refused);
+        if (pendingRef.current?.id !== prev.id) return;
+        // The Gateway forgets a local change once it is decided on its console.
+        if (prev.gateway?.localOnly && refused && e.status === 404) {
+          setPending(null);
+          bump();
+          toast.info("The local change ended on the device. See Gateway history for the outcome.");
+          return;
+        }
+        setContactLost(!refused);
         return;
       }
       if (pendingRef.current?.id !== prev.id) return;
@@ -257,7 +265,14 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
       try {
         const next = await (current.module === "gateway" ? gatewayFn : fn)(current.id);
         // A poll, or a rollback sent during a slow Confirm, already resolved it.
-        if (pendingRef.current?.id !== current.id) return;
+        if (pendingRef.current?.id !== current.id) {
+          // The poll may have seen the revert before this rollback was
+          // acknowledged; only the acknowledgement names who asked for it.
+          if (next.status === "rolled_back") {
+            setOutcome((o) => (o?.id === next.id && o.status === "rolled_back" ? next : o));
+          }
+          return;
+        }
         // A Gateway rollback is accepted first and restores in the background.
         if (next.status === "pending") {
           setPending(next);

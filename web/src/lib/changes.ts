@@ -320,9 +320,32 @@ export function formatFieldValue(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** What this tab knows about a pending change right now. */
+export interface PendingView {
+  contactLost: boolean;
+  remainingMs: number | null;
+}
+
+/**
+ * A pending Gateway change whose real state this tab cannot tell: no contact
+ * (`unknown`), or the window closed and the device has not reported yet
+ * (`waiting`). Neither may read as applied or failed (ADR #836 §9.5).
+ */
+export function pendingDoubt(
+  c: Pick<Change, "status"> & { module?: string; restore_state?: string | null },
+  view: PendingView | undefined,
+): "unknown" | "waiting" | null {
+  if (!view || c.module !== "gateway" || c.status !== "pending" || c.restore_state === "restore_failed") return null;
+  if (view.contactLost) return "unknown";
+  return view.remainingMs === 0 ? "waiting" : null;
+}
+
 export function statusLabel(
   c: Pick<Change, "status" | "resolved_by"> & { deadline?: string | null; module?: string; restore_state?: string | null },
+  view?: PendingView,
 ): string {
+  const doubt = pendingDoubt(c, view);
+  if (doubt) return doubt === "unknown" ? "no contact, outcome unknown" : "waiting for the device";
   switch (c.status) {
     case "pending":
       if (c.restore_state === "restore_failed") return "restore failed, retrying";
