@@ -10,6 +10,7 @@
  * shared `Change` shape the banner renders.
  */
 import type { Change, ChangeStep, FieldChange } from "./changes";
+import { confirmInfo, type GatewayConfirmFields } from "./gateway/confirm";
 
 const PREFIX = "/api/v1/gateway";
 
@@ -102,7 +103,7 @@ export interface CommandResult {
   output: string;
 }
 
-export interface GatewayChange {
+export interface GatewayChange extends GatewayConfirmFields {
   id: string;
   operation: string;
   status: GatewayChangeStatus;
@@ -492,7 +493,7 @@ export async function submitGatewayChange(
 }
 
 export async function fetchGatewayChange(id: string): Promise<Change> {
-  return toChange((await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}`)).data);
+  return toChange((await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}`, { timeoutMs: 8_000 })).data);
 }
 
 /** The change awaiting a decision (or still applying), mapped; null when none. */
@@ -550,6 +551,16 @@ function defaultTitle(c: GatewayChange): string {
   }
 }
 
+/** Who or what ended the change: the device's `reason`, else what this tab knows. */
+function resolvedBy(c: GatewayChange): Change["resolved_by"] {
+  if (c.status === "confirmed") return "operator";
+  if (c.status === "failed") return "apply_failed";
+  if (c.status !== "rolled_back") return null;
+  if (rolledBackByOperator.has(c.id) || c.reason === "requested") return "operator";
+  if (c.reason === "reboot") return "restart";
+  return c.reason === "apply_error" ? "apply_failed" : "timer";
+}
+
 const iso = (secs: number) => new Date(secs * 1000).toISOString();
 
 /** Gateway change resource → the shared `Change` the banner renders. */
@@ -564,6 +575,8 @@ export function toChange(c: GatewayChange): Change {
         ? "direct command, no new generation"
         : `generation ${c.base_generation ?? "?"}`;
   const sub = submissionOf(c.id);
+  const remainingMs =
+    c.status !== "pending" ? null : c.remaining_ms ?? (c.deadline ? Math.max(0, (c.deadline - c.server_time) * 1000) : null);
   let result = "";
   if (c.failure) result = c.failure.message ?? c.failure.code ?? "failed";
   else if (c.status === "confirmed")
@@ -577,7 +590,7 @@ export function toChange(c: GatewayChange): Change {
     title: sub?.title ?? defaultTitle(c),
     summary: target,
     status,
-    resolved_by: c.status === "rolled_back" ? (rolledBackByOperator.has(c.id) ? "operator" : "timer") : c.status === "failed" ? "apply_failed" : c.status === "confirmed" ? "operator" : null,
+    resolved_by: resolvedBy(c),
     result,
     host_ids: [],
     steps: c.steps.map((s) => ({
@@ -592,10 +605,12 @@ export function toChange(c: GatewayChange): Change {
     created_at: iso(c.created_at),
     // Only an open decision window has a deadline; validating, applying or a
     // running direct command shows no countdown and no Confirm.
-    deadline: c.status === "pending" && c.deadline ? iso(c.deadline) : null,
+    deadline: remainingMs === null ? null : iso(c.deadline ?? c.server_time + remainingMs / 1000),
     resolved_at: null,
-    remaining_ms: c.status === "pending" && c.deadline ? Math.max(0, (c.deadline - c.server_time) * 1000) : null,
+    remaining_ms: remainingMs,
     server_time: iso(c.server_time),
+    // A direct command opens no decision window.
+    gateway: c.decision_scope === "none" ? undefined : confirmInfo(c),
   };
 }
 

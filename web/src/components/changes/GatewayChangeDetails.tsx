@@ -1,0 +1,250 @@
+"use client";
+
+import { Check, CircleDashed, RotateCcw, ShieldAlert, TerminalSquare, TriangleAlert, Unplug } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { cn } from "@/lib/utils";
+import { restoreFailed, type Change } from "@/lib/changes";
+import { affectedText, DISRUPTION_LABELS, EVIDENCE_LABELS, type ConfirmGate, type GatewayConfirmInfo } from "@/lib/gateway/confirm";
+import { ChangeFieldsTable } from "./ChangeDiff";
+
+const WARN = "border-status-warning/50 bg-status-warning/15 text-status-warning";
+const BAD = "border-status-offline/50 bg-status-offline/15 text-status-offline";
+
+/** Affected surfaces plus the two facts an operator must not miss. */
+export function AffectedBadges({ info, className }: { info: GatewayConfirmInfo; className?: string }) {
+  const effects = info.externalEffects?.length ?? 0;
+  if (info.affected.length === 0 && !info.managementTouched && effects === 0) return null;
+  return (
+    <div data-testid="change-affected" className={cn("flex flex-wrap items-center gap-1.5", className)}>
+      {info.managementTouched && (
+        <Badge data-testid="change-management-touched" variant="outline" className={cn("gap-1", BAD)}>
+          <ShieldAlert aria-hidden className="h-3 w-3" />
+          Management path touched
+        </Badge>
+      )}
+      {effects > 0 && (
+        <Badge data-testid="change-external-effects" variant="outline" className={cn("gap-1", WARN)}>
+          <TriangleAlert aria-hidden className="h-3 w-3" />
+          {effects === 1 ? "1 effect" : `${effects} effects`} a revert cannot undo
+        </Badge>
+      )}
+      {info.affected.map((a) => (
+        <Badge key={a.surface} data-testid="change-affected-item" data-surface={a.surface} className="max-w-full">
+          <span className="truncate" title={a.items.join(", ") || undefined}>
+            {a.label}
+            {a.items.length > 0 && `: ${a.items[0]}`}
+            {a.items.length > 1 && ` +${a.items.length - 1}`}
+          </span>
+        </Badge>
+      ))}
+    </div>
+  );
+}
+
+const REACH_ICON = {
+  verified: Check,
+  reconnecting: CircleDashed,
+  lost: Unplug,
+  second_path: ShieldAlert,
+  console: TerminalSquare,
+  unreported: CircleDashed,
+};
+
+export function ReachStatus({ reach, className }: { reach: NonNullable<ConfirmGate["reach"]>; className?: string }) {
+  const Icon = REACH_ICON[reach.state];
+  return (
+    <p
+      data-testid="change-reach"
+      data-reach={reach.state}
+      className={cn(
+        "flex items-start gap-1.5 text-xs",
+        reach.state === "verified"
+          ? "text-status-online"
+          : reach.state === "unreported"
+            ? "text-mesh-text-mute"
+            : reach.state === "reconnecting"
+              ? "text-status-warning"
+              : "text-status-offline",
+        className,
+      )}
+    >
+      <Icon aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+      <span>{reach.text}</span>
+    </p>
+  );
+}
+
+function Section({ title, testId, children }: { title: string; testId: string; children: React.ReactNode }) {
+  return (
+    <section data-testid={testId} className="grid gap-1.5 text-sm text-mesh-text-dim">
+      <h3 className="font-semibold text-mesh-text">{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+const NOT_REPORTED = "Not reported by this Gateway.";
+
+function approvalText(info: GatewayConfirmInfo): string {
+  const a = info.approval;
+  const kind = a?.type ? EVIDENCE_LABELS[a.type] ?? a.type.replace(/_/g, " ") : "approval";
+  if (a?.accepted) {
+    return `Accepted: ${kind}${a.actor ? ` by ${a.actor}` : ""}${a.keyId ? `, key ${a.keyId.slice(0, 12)}` : ""}.`;
+  }
+  if (info.requiredEvidence?.length) {
+    return `Accepts: ${info.requiredEvidence.map((e) => EVIDENCE_LABELS[e] ?? e.replace(/_/g, " ")).join(" or ")}.`;
+  }
+  return "This Gateway accepts the Confirm button as the approval.";
+}
+
+/** Side panel with everything the operator needs to decide on a Gateway change. */
+export function GatewayChangeDetails({
+  change,
+  info,
+  gate,
+  open,
+  onOpenChange,
+  actions,
+}: {
+  change: Change;
+  info: GatewayConfirmInfo;
+  /** null once the change is resolved. */
+  gate: ConfirmGate | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Countdown, Roll back and Confirm: the same controls as in the banner. */
+  actions?: React.ReactNode;
+}) {
+  const rolledBack = change.status === "rolled_back";
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent
+        data-testid="gateway-change-details"
+        className="flex w-full flex-col gap-0 border-mesh-border-strong p-0 sm:max-w-lg"
+      >
+        <SheetHeader className="border-b border-mesh-border p-5 pr-12 text-left">
+          <SheetTitle className="text-mesh-text">{change.title}</SheetTitle>
+          <SheetDescription>
+            Gateway · {change.target}
+            {info.actor ? ` · submitted by ${info.actor}` : ""}
+          </SheetDescription>
+        </SheetHeader>
+
+        <div className="grid min-h-0 flex-1 content-start gap-5 overflow-y-auto p-5">
+          <Section title={rolledBack ? "Rolled back" : "Affected resources"} testId="details-affected">
+            {info.affected.length === 0 ? (
+              <p>{NOT_REPORTED} See Diff for the configuration.</p>
+            ) : (
+              <ul className="grid gap-1.5">
+                {info.affected.map((a) => (
+                  <li key={a.surface} data-surface={a.surface} className="rounded-md border border-mesh-border bg-mesh-bg px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-mesh-text">{a.label}</span>
+                      {a.disruption && (
+                        <span className={cn("text-xs", a.disruption === "none" ? "text-mesh-text-mute" : "text-status-warning")}>
+                          {DISRUPTION_LABELS[a.disruption] ?? a.disruption}
+                        </span>
+                      )}
+                    </div>
+                    {a.items.map((item) => (
+                      <div key={item} className="break-words font-mono text-xs">
+                        {item}
+                      </div>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {change.fields.length > 0 && <ChangeFieldsTable fields={change.fields} className="mt-1" />}
+          </Section>
+
+          {gate && !restoreFailed(change) && (
+            <Section title="Confirm needs" testId="details-missing">
+              {gate.canConfirm ? (
+                <p className="text-status-online">Nothing else. Confirm is available.</p>
+              ) : (
+                <ul className="list-disc pl-5 text-status-warning">
+                  {gate.missing.map((m) => (
+                    <li key={m}>{m}</li>
+                  ))}
+                </ul>
+              )}
+            </Section>
+          )}
+
+          <Section title="Management path" testId="details-management">
+            <p className={info.managementTouched ? "text-status-offline" : undefined}>
+              {info.managementTouched === null
+                ? `Whether it is touched: ${NOT_REPORTED.toLowerCase()}`
+                : info.managementTouched
+                  ? "This change touches a management path. Confirm needs a second path that the change does not touch."
+                  : "Not touched by this change."}
+            </p>
+            {gate?.reach && <ReachStatus reach={gate.reach} />}
+          </Section>
+
+          <Section title="Approval" testId="details-approval">
+            <p>
+              {approvalText(info)}
+              {info.risk ? ` Risk class: ${info.risk}.` : ""}
+            </p>
+          </Section>
+
+          <Section title="Effects a revert cannot undo" testId="details-external">
+            {info.externalEffects === null ? (
+              <p>{NOT_REPORTED}</p>
+            ) : info.externalEffects.length === 0 ? (
+              <p>None.</p>
+            ) : (
+              <ul className="list-disc pl-5 text-status-warning">
+                {info.externalEffects.map((e) => (
+                  <li key={e}>{e}</li>
+                ))}
+              </ul>
+            )}
+          </Section>
+
+          {info.checks.length > 0 && (
+            <Section title="Health, before and after the apply" testId="details-checks">
+              <ul className="grid gap-1">
+                {info.checks.map((k) => (
+                  <li key={k.name} data-regression={k.regression} className={k.regression ? "text-status-offline" : undefined}>
+                    <span className="font-semibold">{k.name}</span>: {k.before} → {k.after}
+                    {k.regression ? " (regression)" : ""}
+                    {k.detail ? `. ${k.detail}` : ""}
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          )}
+
+          {gate && (
+            <p data-testid="details-recovery" className="rounded-md border border-mesh-accent/40 bg-mesh-accent/10 p-3 text-xs text-mesh-text">
+              If you lose access, wait: the device reverts by itself when the window ends. If it does not come back, use its
+              out-of-band console (hypervisor, serial or local).
+            </p>
+          )}
+        </div>
+        {actions && <div className="flex flex-wrap items-center gap-2 border-t border-mesh-border p-4">{actions}</div>}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/** Outcome line of a reverted change: exactly what went back. */
+export function RolledBackSummary({ info }: { info: GatewayConfirmInfo }) {
+  const effects = info.externalEffects ?? [];
+  if (info.affected.length === 0 && effects.length === 0) return null;
+  return (
+    <div data-testid="change-rolled-back" className="mt-1 grid gap-0.5 text-xs text-mesh-text-dim">
+      {info.affected.length > 0 && (
+        <p className="flex items-start gap-1.5">
+          <RotateCcw aria-hidden className="mt-0.5 h-3 w-3 shrink-0" />
+          <span>Rolled back: {affectedText(info.affected)}</span>
+        </p>
+      )}
+      {effects.length > 0 && <p className="text-status-warning">Not undone: {effects.join("; ")}</p>}
+    </div>
+  );
+}

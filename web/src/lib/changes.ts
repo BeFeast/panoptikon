@@ -16,6 +16,7 @@
  *   GET  /api/v1/ingress/state                     desired / applied / observed
  */
 import { apiGet, apiPost } from "./api";
+import type { GatewayConfirmInfo } from "./gateway/confirm";
 
 export type ChangeStatus = "pending" | "confirmed" | "rolled_back" | "failed";
 export type ChangeStepState = "ok" | "warn" | "failed" | "skipped" | "active";
@@ -65,6 +66,35 @@ export interface Change {
   restore_attempts?: number;
   /** When the server retries the restore. */
   next_restore_at?: string | null;
+  /** Gateway changes only: what a confirm affects and still needs. */
+  gateway?: GatewayConfirmInfo;
+}
+
+/** The device's `remaining_ms` pinned to the browser's monotonic clock. */
+export interface CountdownAnchor {
+  id: string;
+  remainingMs: number;
+  /** `performance.now()` when the answer arrived. */
+  at: number;
+}
+
+/**
+ * Re-anchor the countdown on each answer of the server. The browser's wall
+ * clock is never read. A server clock with one-second resolution reports up
+ * to a second too much, so a rise of at most one second is rounding and the
+ * local count stays.
+ */
+export function nextAnchor(prev: CountdownAnchor | null, change: Change | null, at: number): CountdownAnchor | null {
+  if (!change || change.status !== "pending" || !change.deadline) return null;
+  const reported = Math.max(0, change.remaining_ms ?? Date.parse(change.deadline) - Date.parse(change.server_time));
+  if (!Number.isFinite(reported)) return null;
+  const local = prev?.id === change.id ? anchorRemaining(prev, at) : null;
+  const keep = local !== null && reported > local && reported - local <= 1000;
+  return { id: change.id, remainingMs: keep ? local : reported, at };
+}
+
+export function anchorRemaining(anchor: CountdownAnchor, now: number): number {
+  return Math.max(0, anchor.remainingMs - Math.max(0, now - anchor.at));
 }
 
 /** The automatic restore failed and is retried; the change stays pending. */

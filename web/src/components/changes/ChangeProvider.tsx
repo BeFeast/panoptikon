@@ -18,20 +18,25 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  anchorRemaining,
   confirmChange,
   fetchChange,
   fetchPendingChange,
+  nextAnchor,
   rollbackChange,
   submitIngressChange,
   type Change,
+  type CountdownAnchor,
   type IngressChangeRequest,
 } from "@/lib/changes";
 import {
   confirmGatewayChange,
   fetchGatewayChange,
   fetchGatewayPending,
+  GatewayApiError,
   rollbackGatewayChange,
 } from "@/lib/gateway-ops";
+import { confirmGate, type ConfirmGate } from "@/lib/gateway/confirm";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
 const POLL_PENDING_MS = 1_000;
@@ -42,10 +47,14 @@ export interface ChangeContextValue {
   pending: Change | null;
   /** The last change this tab saw resolve (until dismissed). */
   outcome: Change | null;
-  /** server clock − local clock, ms (for the countdown). */
-  clockOffsetMs: number;
+  /** The pending change's window on the monotonic clock; read it with `useChangeCountdown`. */
+  countdown: CountdownAnchor | null;
+  /** The pending Gateway change cannot be read right now. */
+  contactLost: boolean;
   /** A transition is in flight (apply / confirm / rollback). */
   busy: boolean;
+  /** A rollback request is in flight. Unlike `busy`, a slow Confirm does not set it. */
+  rollingBack: boolean;
   /** Increments on every transition. */
   revision: number;
   /** Apply an Ingress change; it becomes the pending change. Throws on error. */
@@ -71,19 +80,27 @@ export function useOptionalChange(): ChangeContextValue | null {
   return useContext(ChangeContext);
 }
 
-/** Milliseconds left until the pending change's deadline, ticking every second. */
-export function useChangeCountdown(change: Change | null, clockOffsetMs: number): number | null {
+/**
+ * Milliseconds left in the pending change's window, or null. Counts from the
+ * server's `remaining_ms` with the monotonic clock (ADR #836 §9.5).
+ */
+export function useChangeCountdown(): number | null {
+  const anchor = useContext(ChangeContext)?.countdown ?? null;
   const [now, setNow] = useState(0);
-  const active = change?.status === "pending";
+  const active = anchor !== null;
   useEffect(() => {
     if (!active) return;
-    const id = setInterval(() => setNow(Date.now()), 250);
+    const id = setInterval(() => setNow(performance.now()), 250);
     return () => clearInterval(id);
   }, [active]);
-  if (!change || !active || !change.deadline) return null;
-  // Before the first tick, use the server's own figure.
-  if (now === 0) return change.remaining_ms ?? null;
-  return Math.max(0, Date.parse(change.deadline) - (now + clockOffsetMs));
+  return anchor ? anchorRemaining(anchor, now) : null;
+}
+
+/** Whether the pending change can be confirmed now, and what is missing. */
+export function useConfirmGate(): ConfirmGate | null {
+  const ctx = useContext(ChangeContext);
+  const remaining = useChangeCountdown();
+  return ctx?.pending ? confirmGate(ctx.pending, remaining, ctx.contactLost) : null;
 }
 
 export function formatCountdown(ms: number): string {
@@ -97,10 +114,13 @@ function errorText(e: unknown): string {
 }
 
 export function ChangeProvider({ children }: { children: React.ReactNode }) {
-  const [pending, setPending] = useState<Change | null>(null);
+  const [pending, setPendingState] = useState<Change | null>(null);
   const [outcome, setOutcome] = useState<Change | null>(null);
-  const [clockOffsetMs, setClockOffsetMs] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [countdown, setCountdown] = useState<CountdownAnchor | null>(null);
+  const [contactLost, setContactLost] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const busy = working || rollingBack;
   const [revision, setRevision] = useState(0);
   const pendingRef = useRef<Change | null>(null);
   const { data: modules } = useModuleConfiguration();
@@ -112,14 +132,22 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
 
   const bump = useCallback(() => setRevision((r) => r + 1), []);
 
+  /** Every fresh answer about the pending change goes through here. */
+  const setPending = useCallback((change: Change | null) => {
+    const at = performance.now();
+    pendingRef.current = change;
+    setPendingState(change);
+    setCountdown((prev) => nextAnchor(prev, change, at));
+    setContactLost(false);
+  }, []);
+
   const settle = useCallback(
     (resolved: Change) => {
-      pendingRef.current = null;
       setPending(null);
       setOutcome(resolved);
       bump();
     },
-    [bump],
+    [bump, setPending],
   );
 
   const refresh = useCallback(async () => {
@@ -130,13 +158,15 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
       let c: Change;
       try {
         c = await fetchGatewayChange(prev.id);
-      } catch {
+      } catch (e) {
+        // A refusal (4xx) is an answer; anything else means no contact. The
+        // change stays pending on screen: the outcome is not known.
+        const refused = e instanceof GatewayApiError && e.status < 500;
+        if (pendingRef.current?.id === prev.id) setContactLost(!refused);
         return;
       }
       if (pendingRef.current?.id !== prev.id) return;
-      setClockOffsetMs(Date.parse(c.server_time) - Date.now());
       if (c.status === "pending") {
-        pendingRef.current = c;
         setPending(c);
       } else {
         settle(c);
@@ -149,12 +179,10 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
     } catch {
       return; // offline or logged out: keep the last known state
     }
-    setClockOffsetMs(Date.parse(res.server_time) - Date.now());
     let next = res.change;
     if (!next && gatewayRef.current) {
       try {
         next = await fetchGatewayPending();
-        if (next) setClockOffsetMs(Date.parse(next.server_time) - Date.now());
       } catch {
         // Gateway unreachable: Controller changes still work
       }
@@ -169,10 +197,9 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
     }
     if (next) {
       if (!prev || prev.id !== next.id) bump();
-      pendingRef.current = next;
       setPending(next);
     }
-  }, [bump, settle]);
+  }, [bump, setPending, settle]);
 
   useEffect(() => {
     let cancelled = false;
@@ -192,21 +219,19 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
   const track = useCallback(
     (change: Change) => {
       if (change.status === "pending") {
-        pendingRef.current = change;
         setPending(change);
         setOutcome(null);
-        setClockOffsetMs(Date.parse(change.server_time) - Date.now());
         bump();
       } else {
         settle(change);
       }
     },
-    [bump, settle],
+    [bump, setPending, settle],
   );
 
   const apply = useCallback(
     async (req: IngressChangeRequest) => {
-      setBusy(true);
+      setWorking(true);
       try {
         const res = await submitIngressChange(req);
         if (!res.change) throw new Error("the server did not open a change");
@@ -214,22 +239,27 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
         if (res.change.status === "failed") toast.error(res.change.result || "Change failed");
         return res.change;
       } finally {
-        setBusy(false);
+        setWorking(false);
       }
     },
     [track],
   );
 
   const act = useCallback(
-    async (fn: (id: string) => Promise<Change>, gatewayFn: (id: string) => Promise<Change>) => {
+    async (
+      fn: (id: string) => Promise<Change>,
+      gatewayFn: (id: string) => Promise<Change>,
+      setInFlight: (on: boolean) => void,
+    ) => {
       const current = pendingRef.current;
       if (!current) return;
-      setBusy(true);
+      setInFlight(true);
       try {
         const next = await (current.module === "gateway" ? gatewayFn : fn)(current.id);
+        // A poll, or a rollback sent during a slow Confirm, already resolved it.
+        if (pendingRef.current?.id !== current.id) return;
         // A Gateway rollback is accepted first and restores in the background.
         if (next.status === "pending") {
-          pendingRef.current = next;
           setPending(next);
           bump();
         } else {
@@ -239,22 +269,24 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
         toast.error(errorText(e));
         await refresh();
       } finally {
-        setBusy(false);
+        setInFlight(false);
       }
     },
-    [bump, refresh, settle],
+    [bump, refresh, setPending, settle],
   );
 
-  const confirm = useCallback(() => act(confirmChange, confirmGatewayChange), [act]);
-  const rollback = useCallback(() => act(rollbackChange, rollbackGatewayChange), [act]);
+  const confirm = useCallback(() => act(confirmChange, confirmGatewayChange, setWorking), [act]);
+  const rollback = useCallback(() => act(rollbackChange, rollbackGatewayChange, setRollingBack), [act]);
   const dismissOutcome = useCallback(() => setOutcome(null), []);
 
   const value = useMemo<ChangeContextValue>(
     () => ({
       pending,
       outcome,
-      clockOffsetMs,
+      countdown,
+      contactLost,
       busy,
+      rollingBack,
       revision,
       apply,
       confirm,
@@ -263,7 +295,7 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
       refresh,
       dismissOutcome,
     }),
-    [pending, outcome, clockOffsetMs, busy, revision, apply, confirm, rollback, track, refresh, dismissOutcome],
+    [pending, outcome, countdown, contactLost, busy, rollingBack, revision, apply, confirm, rollback, track, refresh, dismissOutcome],
   );
 
   return <ChangeContext.Provider value={value}>{children}</ChangeContext.Provider>;
