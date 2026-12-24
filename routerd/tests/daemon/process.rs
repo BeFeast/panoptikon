@@ -1,21 +1,18 @@
 //! The process: its command line, its socket, its signals and its log.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
-use std::time::Duration;
 
 use routerd_engine::telemetry::SavedEvents;
 use routerd_protocol::common::Text;
 use routerd_protocol::handshake::{Close, CloseCode};
 use routerd_protocol::session::CloseReason;
-use routerd_transport::unix::ConnectError;
 use routerd_transport::{connect, CoreLink, LinkEnd};
 use serde_json::json;
-use tokio::time::sleep;
 
 use crate::base::uuid;
-use crate::core::RawCore;
+use crate::core::{connect_when_accepted, RawCore};
 use crate::daemon::{is_ordinary_user, refused, Place};
 use crate::setup::{assert_refusal, core_config, own};
 
@@ -251,6 +248,42 @@ async fn a_start_that_fails_keeps_the_stored_events() {
 }
 
 #[tokio::test]
+async fn a_file_that_only_has_the_name_of_the_stored_events_is_kept() {
+    if !is_ordinary_user("process::a_file_that_only_has_the_name_of_the_stored_events_is_kept") {
+        return;
+    }
+    let place = Place::new();
+    let state = place.path("state");
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let events = state.join("events.json");
+    // The last one has the right fields, and an acknowledged event that never was.
+    let unfounded = json!({"stream_id": uuid(1), "acked": 1, "last_seq": 0, "events": []});
+    for content in ["", "[]", "precious", "{\"a\": 1}", &unfounded.to_string()] {
+        fs::write(&events, content).unwrap();
+        for _ in 0..2 {
+            let text = refused(&mut place.simulator());
+            assert!(
+                text.contains("events.json in the state directory"),
+                "{text}"
+            );
+            assert!(!text.contains("precious"), "{text}");
+            assert_eq!(fs::read_to_string(&events).unwrap(), content);
+        }
+    }
+    // The refusal comes before anything else is made there.
+    let mut names: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["events.json", "lock"]);
+
+    fs::remove_file(&events).unwrap();
+    place.start(&mut place.simulator()).stop();
+    assert!(events.exists());
+}
+
+#[tokio::test]
 async fn sessions_that_replace_each_other_do_not_pile_up() {
     if !is_ordinary_user("process::sessions_that_replace_each_other_do_not_pile_up") {
         return;
@@ -261,17 +294,7 @@ async fn sessions_that_replace_each_other_do_not_pile_up() {
     // Nobody reads on these, and they stay open on this side.
     let mut connections = Vec::new();
     for _ in 0..200 {
-        let connection = loop {
-            match connect(&place.socket(), own().uid).await {
-                Ok(connection) => break connection,
-                // This is faster than the daemon accepts.
-                Err(ConnectError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
-                    sleep(Duration::from_millis(1)).await;
-                }
-                Err(other) => panic!("{other}"),
-            }
-        };
-        connections.push(connection);
+        connections.push(connect_when_accepted(&place.socket()).await);
     }
     let mut core = RawCore::connect(&place.socket()).await;
     core.ask("status.get", json!({}))

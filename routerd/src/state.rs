@@ -142,15 +142,26 @@ impl StateDir {
 
     /// Events of the last clean stop. Call [`forget_events`](Self::forget_events) before
     /// the first session: the events after them would get the same numbers again.
+    ///
+    /// A file with anything else is an error, because it would be removed after this.
     pub fn events(&self) -> Result<Option<SavedEvents>> {
         let text = self
             .directory
             .read(EVENTS)
             .context("cannot read the stored events")?;
-        // They are only events. A damaged file is reported as a new stream.
-        Ok(text
-            .and_then(|text| serde_json::from_str::<SavedEvents>(&text).ok())
-            .filter(|saved| saved.validate().is_ok()))
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        // The reason could quote the file, so it is not in the error.
+        let saved = serde_json::from_str::<SavedEvents>(&text)
+            .ok()
+            .filter(|saved| saved.validate().is_ok());
+        ensure!(
+            saved.is_some(),
+            "{EVENTS} in the state directory does not have the stored events of a routerd, \
+             it was left as it is: move it away to start with a new event stream"
+        );
+        Ok(saved)
     }
 
     pub fn forget_events(&self) -> Result<()> {

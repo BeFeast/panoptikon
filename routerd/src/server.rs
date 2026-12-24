@@ -508,13 +508,15 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             approver,
         } => {
             let state = StateDir::open(&state_dir)?;
+            // If the file is not from here, nothing else is made next to it.
+            let saved = state.events()?;
             let id = state.device_id(device_id.as_ref())?;
             let links = Links::open(local, remote).await?;
             state.keep_device_id(&id)?;
             if approver.is_none() {
                 tracing::warn!("no approver is enrolled, so no change can be confirmed");
             }
-            let device = Device::simulator(&state, id, approver.as_deref())?;
+            let device = Device::simulator(&state, id, approver.as_deref(), saved)?;
             log_start(Mode::Simulator, &device, &links)?;
             // From here on new events get numbers.
             state.forget_events()?;

@@ -140,10 +140,17 @@ impl Directory {
     }
 
     /// Append to a file and sync it. It is created if it is missing.
+    ///
+    /// This writes in place, so a file with another hard link is refused: the other name
+    /// can be a backup.
     pub fn append(&self, name: &str, text: &[u8]) -> io::Result<()> {
         let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE;
         let mut file = check(open(&self.0, name, flags)?, false)?;
-        if file.metadata()?.len() + text.len() as u64 > MAX_FILE {
+        let found = file.metadata()?;
+        if found.nlink() != 1 {
+            return Err(unexpected("it has another hard link"));
+        }
+        if found.len() + text.len() as u64 > MAX_FILE {
             return Err(ErrorKind::StorageFull.into());
         }
         file.write_all(text)?;
@@ -250,6 +257,27 @@ mod tests {
         fs::set_permissions(path("directory"), Permissions::from_mode(0o777)).unwrap();
         assert!(directory.subdirectory("directory").is_err());
         assert!(directory.create_subdirectory("directory").is_err());
+    }
+
+    #[test]
+    fn a_file_with_another_hard_link_is_not_written_in_place() {
+        let place = tempfile::tempdir().unwrap();
+        let path = |name: &str| place.path().join(name);
+        let directory = Directory::open(place.path()).unwrap();
+        directory.append("journal", b"old").unwrap();
+        fs::hard_link(path("journal"), path("backup")).unwrap();
+        let inode = fs::metadata(path("backup")).unwrap().ino();
+
+        let refused = directory.append("journal", b"new").unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(path("backup")).unwrap(), "old");
+
+        // This makes a new file, so the backup keeps the old one.
+        directory.replace("journal", b"new").unwrap();
+        directory.append("journal", b"er").unwrap();
+        assert_eq!(fs::read_to_string(path("journal")).unwrap(), "newer");
+        assert_eq!(fs::read_to_string(path("backup")).unwrap(), "old");
+        assert_eq!(fs::metadata(path("backup")).unwrap().ino(), inode);
     }
 
     #[test]

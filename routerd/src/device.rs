@@ -107,8 +107,13 @@ impl Device<Shared<SimulatorAdapter>> {
     /// Boot the simulated device. This closes a change that was open when the last process
     /// ended, like a reboot.
     ///
-    /// The stored events are in the device then, and also still in the state directory.
-    pub fn simulator(state: &StateDir, id: Uuid, approver: Option<&str>) -> Result<Self> {
+    /// The device continues the stream of the `saved` events.
+    pub fn simulator(
+        state: &StateDir,
+        id: Uuid,
+        approver: Option<&str>,
+        saved: Option<SavedEvents>,
+    ) -> Result<Self> {
         let host = state.host()?;
         let mut adapter = Shared::new(simulated_adapter()?);
         let settled = settle(Box::new(host.clone()), true);
@@ -155,7 +160,7 @@ impl Device<Shared<SimulatorAdapter>> {
         };
         let mut engine = RouterdEngine::with_commit_confirm(adapter, config, commit)
             .context("the engine does not start with this store")?;
-        engine.enable_telemetry(telemetry(state.events()?))?;
+        engine.enable_telemetry(telemetry(saved))?;
         Ok(Self {
             engine,
             guard: Some(guard),
@@ -387,7 +392,7 @@ mod tests {
     fn a_suspend_does_not_extend_the_confirm_window() {
         let place = tempfile::tempdir().unwrap();
         let state = StateDir::open(&place.path().join("state")).unwrap();
-        let mut device = Device::simulator(&state, uuid(0xd), None).unwrap();
+        let mut device = Device::simulator(&state, uuid(0xd), None, None).unwrap();
         let Clock::Simulated(host) = &device.clock else {
             panic!("a simulated device has its own clock");
         };

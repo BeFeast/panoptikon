@@ -1,6 +1,7 @@
 //! Core: the session manager of `routerd-core-client` on a real connection.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use routerd_core_client::manager::{
@@ -21,6 +22,7 @@ use routerd_protocol::transaction::{
     TransactionState, TransactionStatus,
 };
 use routerd_protocol::{CoreFrame, RouterdFrame};
+use routerd_transport::unix::ConnectError;
 use routerd_transport::{connect, Connection, CoreLink, Progress};
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout, Instant};
@@ -272,6 +274,25 @@ pub fn stage_params(id: Uuid, expected: &Value) -> Value {
     })
 }
 
+/// Connect to a daemon that may accept more slowly than this side connects.
+pub async fn connect_when_accepted(socket: &Path) -> Connection {
+    let connecting = async {
+        loop {
+            match connect(socket, own().uid).await {
+                Ok(connection) => return connection,
+                // The backlog of the socket is full.
+                Err(ConnectError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+    };
+    timeout(PATIENCE, connecting)
+        .await
+        .expect("the daemon accepts no connection")
+}
+
 /// Core without the session manager, which would not even send what is refused here.
 pub struct RawCore {
     pub link: CoreLink,
@@ -279,8 +300,8 @@ pub struct RawCore {
 }
 
 impl RawCore {
-    pub async fn connect(socket: &std::path::Path) -> Self {
-        Self::on(connect(socket, own().uid).await.unwrap()).await
+    pub async fn connect(socket: &Path) -> Self {
+        Self::on(connect_when_accepted(socket).await).await
     }
 
     /// Finish the handshake: `hello`, `welcome` and `ready`.
