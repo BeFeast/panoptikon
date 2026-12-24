@@ -253,7 +253,8 @@ export function ChangeBanner() {
             </span>
           </div>
           <ChangeSteps steps={change.steps} className="mt-1" />
-          {info && <AffectedBadges info={info} className="mt-1.5" />}
+          {/* A revert names the same resources in its summary below. */}
+          {info && change.status !== "rolled_back" && <AffectedBadges info={info} className="mt-1.5" />}
           {failedRestore ? (
             <p data-testid="change-restore-failed" role="alert" className="mt-1 text-xs text-status-offline">
               Automatic restore failed{change.restore_error ? `: ${change.restore_error}` : ""}. Retrying

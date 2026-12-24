@@ -176,7 +176,7 @@ export function GatewayChangeDetails({
           <Section title="Management path" testId="details-management">
             <p className={info.managementTouched ? "text-status-offline" : undefined}>
               {info.managementTouched === null
-                ? `Whether it is touched: ${NOT_REPORTED.toLowerCase()}`
+                ? `Whether this change touches it: ${NOT_REPORTED.replace("Not", "not")}`
                 : info.managementTouched
                   ? "This change touches a management path. Confirm needs a second path that the change does not touch."
                   : "Not touched by this change."}
