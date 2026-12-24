@@ -1,10 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use ipnetwork::IpNetwork;
+use std::io;
 use std::net::Ipv4Addr;
+use std::process::ExitStatus;
 use std::sync::Once;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tracing::{debug, info, warn};
 
 use super::DiscoveredDevice;
@@ -21,7 +23,7 @@ const UDP_PROBE_PORT: u16 = 9;
 const UDP_PROBE_HOLD: Duration = Duration::from_secs(1);
 
 /// The kernel neighbour table; world-readable, needs no capability.
-const PROC_NET_ARP: &str = "/proc/net/arp";
+pub(super) const PROC_NET_ARP: &str = "/proc/net/arp";
 
 /// How a sweep makes the kernel resolve its neighbours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,25 +73,21 @@ impl SweepProbe {
 /// not usable, with an unprivileged UDP datagram.
 ///
 /// The purpose is **not** to confirm reachability — it is purely to populate
-/// the kernel ARP table so that the subsequent `read_arp_table()` call
+/// the kernel ARP table so that the subsequent `read_neighbours()` call
 /// discovers all active devices on the subnet.
 ///
 /// Each ping is launched as a child process (`ping -c 1 -W 1 <ip>`).
-/// Per-host failures are intentionally ignored.
-pub async fn ping_sweep(subnet: &str) {
-    let network: IpNetwork = match subnet.parse() {
-        Ok(n) => n,
-        Err(e) => {
-            warn!(subnet = %subnet, error = %e, "Failed to parse subnet CIDR for ping sweep");
-            return;
-        }
-    };
+/// Hosts that do not answer are normal and never fail the sweep. It is an
+/// error only if nothing was probed: the CIDR is invalid, or every probe failed
+/// locally. The neighbour table then says nothing about who is absent.
+pub(super) async fn ping_sweep(ping_program: &'static str, subnet: &str) -> Result<()> {
+    let network: IpNetwork = subnet.parse().context("invalid subnet CIDR")?;
 
     let v4net = match network {
         IpNetwork::V4(v4) => v4,
         IpNetwork::V6(_) => {
             debug!(subnet = %subnet, "Skipping ping sweep for IPv6 subnet");
-            return;
+            return Ok(());
         }
     };
 
@@ -117,7 +115,7 @@ pub async fn ping_sweep(subnet: &str) {
         v4net.size().saturating_sub(2)
     };
 
-    let probe = SweepProbe::select("ping").await;
+    let probe = SweepProbe::select(ping_program).await;
 
     info!(
         subnet = %subnet,
@@ -126,61 +124,107 @@ pub async fn ping_sweep(subnet: &str) {
         "Starting ping sweep"
     );
 
-    let mut join_set: JoinSet<()> = JoinSet::new();
+    let mut join_set: JoinSet<io::Result<()>> = JoinSet::new();
+    let mut tally = SweepTally::default();
 
     for ip in host_iter {
         // Limit concurrency: wait for one to finish before spawning another.
         if join_set.len() >= PING_CONCURRENCY {
-            let _ = join_set.join_next().await;
+            if let Some(result) = join_set.join_next().await {
+                tally.record(result);
+            }
         }
 
         if probe == SweepProbe::Udp {
             join_set.spawn(async move {
-                match udp_probe(ip, UDP_PROBE_PORT).await {
-                    Ok(()) => tokio::time::sleep(UDP_PROBE_HOLD).await,
-                    Err(e) => debug!(ip = %ip, error = %e, "UDP probe failed"),
-                }
+                udp_probe(ip, UDP_PROBE_PORT).await?;
+                tokio::time::sleep(UDP_PROBE_HOLD).await;
+                Ok(())
             });
             continue;
         }
 
-        let ip_str = ip.to_string();
         join_set.spawn(async move {
-            match tokio::process::Command::new("ping")
-                .args(["-c", "1", "-W", "1", &ip_str])
+            let status = tokio::process::Command::new(ping_program)
+                .args(["-c", "1", "-W", "1", &ip.to_string()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .output()
-                .await
-            {
-                Ok(_) => {} // exit code ignored intentionally — any response populates ARP
-                Err(e) => debug!(ip = %ip_str, error = %e, "ping process failed to spawn"),
-            }
+                .status()
+                .await?;
+            ping_outcome(status)
         });
     }
 
-    // Wait for all remaining pings to complete.
-    while join_set.join_next().await.is_some() {}
+    // Wait for all remaining probes to complete.
+    while let Some(result) = join_set.join_next().await {
+        tally.record(result);
+    }
+
+    let SweepTally {
+        sent,
+        failed,
+        last_error,
+    } = tally;
+    if let Some(e) = last_error {
+        if sent == 0 {
+            bail!("none of {failed} probes could be sent, last error: {e}");
+        }
+        debug!(subnet = %subnet, sent, failed, last_error = %e, "Some probes could not be sent");
+    }
 
     info!(subnet = %subnet, "Ping sweep complete");
+    Ok(())
+}
+
+/// Probes of one sweep, split by whether they left this host.
+#[derive(Default)]
+struct SweepTally {
+    /// Sent, whether or not the target answered.
+    sent: usize,
+    /// Failed locally: bind, send or process error.
+    failed: usize,
+    last_error: Option<io::Error>,
+}
+
+impl SweepTally {
+    fn record(&mut self, result: Result<io::Result<()>, JoinError>) {
+        match result.unwrap_or_else(|e| Err(e.into())) {
+            Ok(()) => self.sent += 1,
+            Err(e) => {
+                self.failed += 1;
+                self.last_error = Some(e);
+            }
+        }
+    }
+}
+
+/// Tell an unanswered ping (`Ok`) from one that failed on this host (`Err`).
+///
+/// Linux ping exits with 1 when no reply came and with 2 on any other error.
+/// BSD and macOS use 2 for "no reply".
+fn ping_outcome(status: ExitStatus) -> io::Result<()> {
+    match status.code() {
+        Some(0 | 1) => Ok(()),
+        Some(2) if !cfg!(target_os = "linux") => Ok(()),
+        _ => Err(io::Error::other(format!("ping failed ({status})"))),
+    }
 }
 
 /// Send one empty UDP datagram to `ip`, which makes the kernel resolve its MAC.
-async fn udp_probe(ip: Ipv4Addr, port: u16) -> std::io::Result<()> {
+async fn udp_probe(ip: Ipv4Addr, port: u16) -> io::Result<()> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     socket.send_to(&[], (ip, port)).await?;
     Ok(())
 }
 
-/// Read the system neighbour table: `/proc/net/arp`, else the `arp` command.
+/// Read the system neighbour table: `proc_path`, else the `arp` command.
 ///
 /// Neither needs a capability. If both are unavailable this is an error, not
 /// an empty table: an empty result would mark every known device offline.
-pub async fn read_arp_table() -> Result<Vec<DiscoveredDevice>> {
-    read_neighbours(PROC_NET_ARP, "arp").await
-}
-
-async fn read_neighbours(proc_path: &str, arp_program: &str) -> Result<Vec<DiscoveredDevice>> {
+pub(super) async fn read_neighbours(
+    proc_path: &str,
+    arp_program: &str,
+) -> Result<Vec<DiscoveredDevice>> {
     match tokio::fs::read_to_string(proc_path).await {
         Ok(content) => Ok(parse_proc_net_arp(&content)),
         Err(e) => {
@@ -227,7 +271,7 @@ async fn read_arp_command(program: &str) -> Result<Vec<DiscoveredDevice>> {
         .output()
         .await
         .context("no readable neighbour table and the arp command did not start")?;
-    anyhow::ensure!(
+    ensure!(
         output.status.success(),
         "no readable neighbour table and the arp command failed ({})",
         output.status
@@ -326,6 +370,38 @@ truncated line
         );
         assert_eq!(SweepProbe::select("false").await, SweepProbe::Udp);
         assert_eq!(SweepProbe::select("true").await, SweepProbe::Ping);
+    }
+
+    /// Without `SO_BROADCAST` the kernel refuses 255.255.255.255 with EACCES,
+    /// the same error a denied sender gets. Nothing listens on the loopback
+    /// port: that probe is sent and stays unanswered.
+    #[tokio::test]
+    async fn sweep_fails_when_nothing_was_sent_but_not_when_unanswered() {
+        let ping = "/nonexistent/ping";
+        assert!(ping_sweep(ping, "255.255.255.255/32").await.is_err());
+        assert!(ping_sweep(ping, "not-a-subnet").await.is_err());
+        ping_sweep(ping, "127.0.0.1/32").await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ping_outcome_separates_no_reply_from_local_errors() {
+        use std::os::unix::process::ExitStatusExt;
+        // Wait statuses: the exit code is in the high byte, a signal in the low.
+        assert!(ping_outcome(ExitStatus::from_raw(0)).is_ok());
+        assert!(ping_outcome(ExitStatus::from_raw(1 << 8)).is_ok());
+        assert!(ping_outcome(ExitStatus::from_raw(2 << 8)).is_err());
+        assert!(ping_outcome(ExitStatus::from_raw(9)).is_err());
+    }
+
+    /// One probe that left the host is enough for a usable sweep.
+    #[test]
+    fn tally_counts_sent_and_failed_probes() {
+        let mut tally = SweepTally::default();
+        tally.record(Ok(Err(io::ErrorKind::PermissionDenied.into())));
+        tally.record(Ok(Ok(())));
+        assert_eq!((tally.sent, tally.failed), (1, 1));
+        assert!(tally.last_error.is_some());
     }
 
     #[tokio::test]

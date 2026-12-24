@@ -84,19 +84,46 @@ pub struct DiscoveredDevice {
     pub mac: String,
 }
 
+/// What one ARP scan found, and whether absence from it means anything.
+#[derive(Debug)]
+pub struct ArpScan {
+    pub devices: Vec<DiscoveredDevice>,
+    /// `false` if at least one subnet could not be probed at all. A device
+    /// missing from `devices` may then still be online.
+    pub complete: bool,
+}
+
+impl ArpScan {
+    /// The grace period for [`process_scan_results`]: `None` after an
+    /// incomplete scan, which must not take devices offline.
+    pub fn offline_grace(&self, grace_secs: u64) -> Option<u64> {
+        self.complete.then_some(grace_secs)
+    }
+}
+
 /// Run an ARP scan on the specified subnets.
 ///
 /// First performs an active ping sweep on each configured subnet to populate
 /// the kernel ARP table with entries for all reachable hosts, then reads the
 /// ARP table. This discovers devices that would otherwise be invisible to
 /// passive ARP cache reading.
-pub async fn scan_subnets(
+pub async fn scan_subnets(subnets: &[String], arp_settle_millis: u64) -> Result<ArpScan> {
+    scan_subnets_with("ping", arp::PROC_NET_ARP, subnets, arp_settle_millis).await
+}
+
+async fn scan_subnets_with(
+    ping_program: &'static str,
+    arp_table: &str,
     subnets: &[String],
     arp_settle_millis: u64,
-) -> Result<Vec<DiscoveredDevice>> {
+) -> Result<ArpScan> {
     // Phase 0: Active ping sweep — populate the ARP table.
+    let mut complete = true;
     for subnet in subnets {
-        arp::ping_sweep(subnet).await;
+        if let Err(e) = arp::ping_sweep(ping_program, subnet).await {
+            warn!(subnet = %subnet, error = %format!("{e:#}"), "Ping sweep failed");
+            complete = false;
+        }
     }
 
     // Wait for the kernel to finish updating ARP entries.
@@ -106,8 +133,8 @@ pub async fn scan_subnets(
     }
 
     // Phase 1: Read the (now enriched) ARP cache.
-    let devices = arp::read_arp_table().await?;
-    Ok(devices)
+    let devices = arp::read_neighbours(arp_table, "arp").await?;
+    Ok(ArpScan { devices, complete })
 }
 
 /// Start the periodic ARP scanner as a background tokio task.
@@ -144,9 +171,15 @@ pub fn start_scanner_task(
             let cycle_started = tokio::time::Instant::now();
 
             match scan_subnets(&subnets, arp_settle_millis).await {
-                Ok(devices) => {
-                    info!(count = devices.len(), "ARP scan completed");
-                    if let Err(e) = process_scan_results(&db, &devices, grace, &ws_hub, &ctx).await
+                Ok(scan) => {
+                    info!(
+                        count = scan.devices.len(),
+                        complete = scan.complete,
+                        "ARP scan completed"
+                    );
+                    let grace = scan.offline_grace(grace);
+                    if let Err(e) =
+                        process_scan_results(&db, &scan.devices, grace, &ws_hub, &ctx).await
                     {
                         error!("Failed to process scan results: {e}");
                     }
@@ -246,6 +279,9 @@ async fn update_hostname(
 
 /// Process ARP scan results: upsert devices, detect state changes, create alerts.
 ///
+/// `offline_grace_secs` is how long a device may be missing before it is marked
+/// offline. `None` skips offline detection; see [`ArpScan::offline_grace`].
+///
 /// All database mutations (device upserts, state changes, alerts, offline detection)
 /// are wrapped in a single SQLite transaction for:
 /// 1. **Atomicity** — if the process is killed mid-scan, the DB won't be left in an
@@ -259,7 +295,7 @@ async fn update_hostname(
 pub async fn process_scan_results(
     db: &SqlitePool,
     discovered: &[DiscoveredDevice],
-    offline_grace_secs: u64,
+    offline_grace_secs: Option<u64>,
     ws_hub: &WsHub,
     ctx: &ScanContext,
 ) -> Result<ScanSummary> {
@@ -528,21 +564,27 @@ pub async fn process_scan_results(
     // --- Phase 2: Mark stale devices as offline ---
     // Devices that are currently online but haven't been seen within the grace period.
     // This runs inside the same transaction so it sees Phase 1's updates.
-    let grace_cutoff =
-        (Utc::now() - chrono::Duration::seconds(offline_grace_secs as i64)).to_rfc3339();
-
-    let stale_devices: Vec<(String, String)> =
-        sqlx::query("SELECT id, mac FROM devices WHERE is_online = 1 AND last_seen_at < ?")
-            .bind(&grace_cutoff)
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(|row| {
-                let id: String = sqlx::Row::get(&row, "id");
-                let mac: String = sqlx::Row::get(&row, "mac");
-                (id, mac)
-            })
-            .collect();
+    let stale_devices: Vec<(String, String)> = match offline_grace_secs {
+        Some(grace_secs) => {
+            let grace_cutoff =
+                (Utc::now() - chrono::Duration::seconds(grace_secs as i64)).to_rfc3339();
+            sqlx::query("SELECT id, mac FROM devices WHERE is_online = 1 AND last_seen_at < ?")
+                .bind(&grace_cutoff)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    let id: String = sqlx::Row::get(&row, "id");
+                    let mac: String = sqlx::Row::get(&row, "mac");
+                    (id, mac)
+                })
+                .collect()
+        }
+        None => {
+            warn!("Scan incomplete; offline detection skipped for this cycle");
+            Vec::new()
+        }
+    };
 
     for (device_id, mac) in &stale_devices {
         // Mark offline.
@@ -1016,7 +1058,7 @@ mod tests {
             mac: "aa:bb:cc:dd:ee:03".to_string(),
         }];
 
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("process_scan_results should succeed");
 
@@ -1067,7 +1109,7 @@ mod tests {
             ip: "10.0.0.2".to_string(),
             mac: mac.to_string(),
         }];
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("initial scan");
 
@@ -1079,7 +1121,7 @@ mod tests {
             .expect("backdate last_seen_at");
 
         // Run scan with no devices (empty) → should mark device offline.
-        process_scan_results(&pool, &[], 60, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &[], Some(60), &ws_hub, &ScanContext::default())
             .await
             .expect("empty scan");
 
@@ -1091,7 +1133,7 @@ mod tests {
         assert_eq!(is_online, 0, "Device should be offline after grace period");
 
         // Step 3: Device reappears.
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("re-discovery scan");
 
@@ -1147,9 +1189,15 @@ mod tests {
         );
 
         // Phase 1–2: process scan results (upsert devices, detect state changes).
-        process_scan_results(&pool, &discovered, 300, &ws_hub, &ScanContext::default())
-            .await
-            .expect("process_scan_results should succeed");
+        process_scan_results(
+            &pool,
+            &discovered,
+            Some(300),
+            &ws_hub,
+            &ScanContext::default(),
+        )
+        .await
+        .expect("process_scan_results should succeed");
 
         // Verify all 5 devices were inserted and are online.
         let device_count: i32 =
@@ -1223,7 +1271,7 @@ mod tests {
 
         // Run the same scan 3 times.
         for i in 0..3 {
-            process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+            process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
                 .await
                 .unwrap_or_else(|e| panic!("scan {i} failed: {e}"));
         }
@@ -1277,7 +1325,7 @@ mod tests {
             ip: "10.0.0.50".to_string(),
             mac: mac.to_string(),
         }];
-        process_scan_results(&pool, &scan1, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &scan1, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("scan 1");
 
@@ -1286,7 +1334,7 @@ mod tests {
             ip: "10.0.0.60".to_string(),
             mac: mac.to_string(),
         }];
-        process_scan_results(&pool, &scan2, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &scan2, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("scan 2");
 
@@ -1341,7 +1389,7 @@ mod tests {
             },
         ];
 
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("process_scan_results");
 
@@ -1400,7 +1448,7 @@ mod tests {
             ip: "10.0.0.5".to_string(),
             mac: mac.to_string(),
         }];
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("initial scan");
 
@@ -1425,7 +1473,7 @@ mod tests {
             .expect("clear alerts");
 
         // Step 4: Device reappears — should not create device_online alert (muted).
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("re-discovery scan");
 
@@ -1463,9 +1511,15 @@ mod tests {
                 mac: "aa:bb:cc:44:55:03".to_string(),
             },
         ];
-        process_scan_results(&pool, &all_devices, 300, &ws_hub, &ScanContext::default())
-            .await
-            .expect("initial scan");
+        process_scan_results(
+            &pool,
+            &all_devices,
+            Some(300),
+            &ws_hub,
+            &ScanContext::default(),
+        )
+        .await
+        .expect("initial scan");
 
         let online_count: i32 =
             sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE is_online = 1")
@@ -1487,9 +1541,15 @@ mod tests {
             ip: "10.0.0.12".to_string(),
             mac: "aa:bb:cc:44:55:03".to_string(),
         }];
-        process_scan_results(&pool, &remaining, 60, &ws_hub, &ScanContext::default())
-            .await
-            .expect("scan with missing devices");
+        process_scan_results(
+            &pool,
+            &remaining,
+            Some(60),
+            &ws_hub,
+            &ScanContext::default(),
+        )
+        .await
+        .expect("scan with missing devices");
 
         // Step 4: Verify 2 devices went offline, 1 remains online.
         let online_count: i32 =
@@ -1553,6 +1613,79 @@ mod tests {
         );
     }
 
+    /// Neither ping nor UDP can send (255.255.255.255 without `SO_BROADCAST` is
+    /// refused with EACCES) and the neighbour table is readable but empty.
+    /// Nobody was asked, so nobody may be declared offline.
+    #[tokio::test]
+    async fn test_denied_probes_do_not_take_devices_offline() {
+        let pool = test_pool().await;
+        let ws_hub = WsHub::new();
+        let ctx = ScanContext::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path().join("arp");
+        std::fs::write(
+            &table,
+            "IP address       HW type     Flags       HW address            Mask     Device\n",
+        )
+        .expect("write header-only table");
+        let table = table.to_str().expect("utf-8 path");
+
+        let stale = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at, is_online) \
+             VALUES ('stale', 'aa:bb:cc:dd:ee:0f', ?, ?, 1)",
+        )
+        .bind(&stale)
+        .bind(&stale)
+        .execute(&pool)
+        .await
+        .expect("seed stale online device");
+
+        // (online devices, offline events, offline state changes, alerts)
+        const STATE: &str = "SELECT \
+             (SELECT COUNT(*) FROM devices WHERE is_online = 1), \
+             (SELECT COUNT(*) FROM device_events WHERE event_type = 'offline'), \
+             (SELECT COUNT(*) FROM device_state_log WHERE state = 'offline'), \
+             (SELECT COUNT(*) FROM alerts)";
+
+        // The second subnet is probed fine; one failed subnet is enough.
+        let denied = "255.255.255.255/32".to_string();
+        let probed = "127.0.0.1/32".to_string();
+        for subnets in [vec![denied.clone()], vec![denied, probed.clone()]] {
+            let scan = scan_subnets_with("/nonexistent/ping", table, &subnets, 0)
+                .await
+                .expect("the table is readable");
+            assert!(scan.devices.is_empty());
+            assert!(!scan.complete);
+            let grace = scan.offline_grace(60);
+            let summary = process_scan_results(&pool, &scan.devices, grace, &ws_hub, &ctx)
+                .await
+                .expect("process incomplete scan");
+            assert_eq!(summary.offline_devices, 0);
+            let state: (i64, i64, i64, i64) = sqlx::query_as(STATE)
+                .fetch_one(&pool)
+                .await
+                .expect("query state");
+            assert_eq!(state, (1, 0, 0, 0));
+        }
+
+        // Control: probes were sent and stayed unanswered, so the same device
+        // does go offline.
+        let scan = scan_subnets_with("/nonexistent/ping", table, &[probed], 0)
+            .await
+            .expect("the table is readable");
+        assert!(scan.complete);
+        let grace = scan.offline_grace(60);
+        process_scan_results(&pool, &scan.devices, grace, &ws_hub, &ctx)
+            .await
+            .expect("process complete scan");
+        let state: (i64, i64, i64, i64) = sqlx::query_as(STATE)
+            .fetch_one(&pool)
+            .await
+            .expect("query state");
+        assert_eq!(state, (0, 1, 1, 1));
+    }
+
     #[tokio::test]
     async fn test_stale_device_comes_back_online() {
         // Integration test: a device that went offline due to missed scans
@@ -1567,7 +1700,7 @@ mod tests {
             ip: "10.0.0.20".to_string(),
             mac: mac.to_string(),
         }];
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("initial scan");
 
@@ -1577,7 +1710,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("backdate");
-        process_scan_results(&pool, &[], 60, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &[], Some(60), &ws_hub, &ScanContext::default())
             .await
             .expect("offline scan");
 
@@ -1589,7 +1722,7 @@ mod tests {
         assert_eq!(is_online, 0);
 
         // Step 3: Device reappears.
-        process_scan_results(&pool, &devices, 300, &ws_hub, &ScanContext::default())
+        process_scan_results(&pool, &devices, Some(300), &ws_hub, &ScanContext::default())
             .await
             .expect("re-discovery scan");
 
@@ -1645,14 +1778,26 @@ mod tests {
         let scan1_devices = arp::parse_arp_output(ARP_FIXTURE);
 
         // Scan 1: initial discovery.
-        process_scan_results(&pool, &scan1_devices, 300, &ws_hub, &ScanContext::default())
-            .await
-            .expect("scan 1");
+        process_scan_results(
+            &pool,
+            &scan1_devices,
+            Some(300),
+            &ws_hub,
+            &ScanContext::default(),
+        )
+        .await
+        .expect("scan 1");
 
         // Scan 2: same devices (deduplication check).
-        process_scan_results(&pool, &scan1_devices, 300, &ws_hub, &ScanContext::default())
-            .await
-            .expect("scan 2");
+        process_scan_results(
+            &pool,
+            &scan1_devices,
+            Some(300),
+            &ws_hub,
+            &ScanContext::default(),
+        )
+        .await
+        .expect("scan 2");
 
         // Still only 5 unique devices.
         let count: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
@@ -1676,9 +1821,15 @@ mod tests {
         .await
         .expect("backdate missing devices");
 
-        process_scan_results(&pool, &scan3_devices, 60, &ws_hub, &ScanContext::default())
-            .await
-            .expect("scan 3 - partial network");
+        process_scan_results(
+            &pool,
+            &scan3_devices,
+            Some(60),
+            &ws_hub,
+            &ScanContext::default(),
+        )
+        .await
+        .expect("scan 3 - partial network");
 
         // 2 online, 3 offline.
         let online: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE is_online = 1")
@@ -1700,9 +1851,15 @@ mod tests {
 ? (10.10.0.50) at aa:bb:cc:dd:ee:ff [ether] on wlan0";
         let scan4_devices = arp::parse_arp_output(scan4_arp);
 
-        process_scan_results(&pool, &scan4_devices, 300, &ws_hub, &ScanContext::default())
-            .await
-            .expect("scan 4 - device returns");
+        process_scan_results(
+            &pool,
+            &scan4_devices,
+            Some(300),
+            &ws_hub,
+            &ScanContext::default(),
+        )
+        .await
+        .expect("scan 4 - device returns");
 
         let online: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE is_online = 1")
             .fetch_one(&pool)

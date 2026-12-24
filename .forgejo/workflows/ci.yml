@@ -627,13 +627,16 @@ jobs:
         run: bunx playwright test --workers=2
 
       # I8: the background scanner completed its cycles without a capability.
+      # "Ping sweep failed" means no probe of a subnet could be sent.
       - name: Check scans completed without capabilities
         run: |
           set -euo pipefail
           grep -q "empty capability set" /tmp/panoptikon-e2e.log
           grep -q "Ping sweep complete" /tmp/panoptikon-e2e.log
           grep -q "ARP scan completed" /tmp/panoptikon-e2e.log
-          ! grep "ARP scan failed" /tmp/panoptikon-e2e.log
+          if grep -E "Ping sweep failed|ARP scan failed" /tmp/panoptikon-e2e.log; then
+            exit 1
+          fi
 
       - name: Download isolated Gateway test fixture
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
