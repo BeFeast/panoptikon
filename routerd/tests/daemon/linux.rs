@@ -1,14 +1,13 @@
 //! The host that runs the tests, which is only read.
 
 use routerd_core_client::snapshot::{BlockReason, Connection, WriteAccess};
-use routerd_engine::canonical::digest;
 use routerd_protocol::capabilities::{Access, BackendKind, CapabilityReport};
 use routerd_protocol::results::ObservedState;
 use routerd_protocol::ErrorCode;
 use serde_json::json;
 
-use crate::base::{document, linux_json, uuid};
-use crate::core::{Core, RawCore};
+use crate::base::uuid;
+use crate::core::{stage_params, Core, RawCore};
 use crate::daemon::{is_ordinary_user, Daemon, Place};
 
 fn start(place: &Place, grants: &[&str]) -> Daemon {
@@ -46,7 +45,6 @@ async fn the_host_is_read_and_every_change_is_unsupported() {
         .unwrap();
 
     let before = core.ask("status.get", json!({})).await.result.unwrap();
-    let state = document(&linux_json());
     let decide = json!({"transaction_id": uuid(100), "generation": 1, "actor": "operator"});
     let mut apply = decide.clone();
     apply["plan_digest"] = json!("3".repeat(64));
@@ -54,17 +52,20 @@ async fn the_host_is_read_and_every_change_is_unsupported() {
     let mut confirm = decide.clone();
     confirm["confirm_challenge"] = json!("4".repeat(32));
     confirm["evidence"] = json!([{"type": "local"}]);
-    let stage = json!({
-        "transaction_id": uuid(100),
-        "expected": before["revision"],
-        "desired": {"state": state, "digest": digest(&state).unwrap()},
+    let stage = stage_params(uuid(100), &before["revision"]);
+    let action = json!({
+        "action_id": uuid(0x40),
         "actor": "operator",
+        "action": {"type": "service_restart", "service": "dns"},
     });
+    let pin = json!({"next_pin": format!("sha256/{}=", "A".repeat(43))});
     for (op, params) in [
         ("tx.stage", stage),
         ("tx.apply", apply),
         ("tx.confirm", confirm),
         ("tx.revert", decide),
+        ("action.run", action),
+        ("identity.core_pin", pin),
     ] {
         let error = core.ask(op, params).await.error.unwrap();
         assert_eq!(error.code, ErrorCode::OperationUnsupported, "{op}");

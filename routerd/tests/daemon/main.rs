@@ -13,6 +13,7 @@ mod support;
 mod core;
 mod daemon;
 mod linux;
+mod probe;
 mod process;
 mod remote;
 mod simulator;

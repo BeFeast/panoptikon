@@ -11,8 +11,9 @@ use routerd_core_client::{
     CoreEvent, CoreSessionManager, DeviceRecord, GatewaySessionSnapshot, ManagerConfig,
     TelemetryConfig,
 };
+use routerd_engine::canonical::digest;
 use routerd_engine::confirm::SimulatedApprovers;
-use routerd_protocol::common::{Actor, FrameLimit, RequestId};
+use routerd_protocol::common::{Actor, FrameLimit, RequestId, Uuid};
 use routerd_protocol::frame::{RequestEnvelope, Response};
 use routerd_protocol::handshake::SUPPORTED_PROTOCOLS;
 use routerd_protocol::transaction::{
@@ -24,8 +25,8 @@ use routerd_transport::{connect, Connection, CoreLink, Progress};
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout, Instant};
 
-use crate::base::{document, source, uuid};
-use crate::setup::{core_config, own};
+use crate::base::{document, linux_json, source, uuid};
+use crate::setup::{accepted, core_config, own, Remote};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -33,16 +34,32 @@ fn actor() -> Actor {
     Actor::new("operator@example.test").unwrap()
 }
 
+/// How this Core and the daemon find each other.
+enum Way {
+    /// Core connects to the socket.
+    Socket(PathBuf),
+    /// Core waits until the daemon dials.
+    Remote(Box<Remote>),
+}
+
 pub struct Core {
     manager: CoreSessionManager,
     connection: Option<Connection>,
-    socket: PathBuf,
+    way: Way,
     start: Instant,
     pub events: Vec<CoreEvent>,
 }
 
 impl Core {
     pub fn new(socket: PathBuf) -> Self {
+        Self::over(Way::Socket(socket))
+    }
+
+    pub fn remote(remote: Remote) -> Self {
+        Self::over(Way::Remote(Box::new(remote)))
+    }
+
+    fn over(way: Way) -> Self {
         let config = ManagerConfig {
             core_id: uuid(1),
             core_instance_id: uuid(0xc),
@@ -54,7 +71,7 @@ impl Core {
         Self {
             manager: CoreSessionManager::new(config, DeviceRecord::default(), Duration::ZERO),
             connection: None,
-            socket,
+            way,
             start: Instant::now(),
             events: Vec::new(),
         }
@@ -73,12 +90,16 @@ impl Core {
         let now = self.now();
         self.manager.handle_timeout(now);
         if self.connection.is_none() && self.manager.wants_connection(now) {
-            match connect(&self.socket, own().uid).await {
-                Ok(connection) => {
+            let connection = match &self.way {
+                Way::Socket(socket) => connect(socket, own().uid).await.ok(),
+                Way::Remote(remote) => Some(accepted(remote.admit().await).connection),
+            };
+            match connection {
+                Some(connection) => {
                     self.connection = Some(connection);
                     self.manager.connected(self.now()).unwrap();
                 }
-                Err(_) => self.manager.connect_failed(now),
+                None => self.manager.connect_failed(now),
             }
         }
         while let Some(event) = self.manager.poll_event() {
@@ -240,6 +261,17 @@ impl Core {
     }
 }
 
+/// Parameters of `tx.stage` with the complete document.
+pub fn stage_params(id: Uuid, expected: &Value) -> Value {
+    let state = document(&linux_json());
+    json!({
+        "transaction_id": id,
+        "expected": expected,
+        "desired": {"state": state, "digest": digest(&state).unwrap()},
+        "actor": "operator",
+    })
+}
+
 /// Core without the session manager, which would not even send what is refused here.
 pub struct RawCore {
     pub link: CoreLink,
@@ -258,6 +290,14 @@ impl RawCore {
             timeout(PATIENCE, link.next()).await.unwrap().unwrap();
         }
         Self { link, last: 0 }
+    }
+
+    /// Stage the complete document on a device that has nothing yet.
+    pub async fn stage(&mut self, id: Uuid) {
+        let status = self.ask("status.get", json!({})).await.result.unwrap();
+        let params = stage_params(id, &status["revision"]);
+        let staged = self.ask("tx.stage", params).await;
+        assert!(staged.error.is_none(), "{:?}", staged.error);
     }
 
     pub async fn ask(&mut self, op: &str, params: Value) -> Response {

@@ -11,9 +11,11 @@
 //! The parts:
 //!
 //! * [`cli`] turns the command line into a checked [`cli::Config`].
-//! * [`state`] has the state directory and the files of the commit-confirm store.
+//! * [`state`] has the state directory and the files of the commit-confirm store, and
+//!   [`files`] is how it opens them.
 //! * [`device`] has the engine, and in the simulator the guard too.
 //! * [`server`] runs the sessions and the clock of the device.
+//! * [`reader`] reads the host in a thread of its own, within a deadline.
 //! * [`remote`] dials Core over mutual TLS.
 //!
 //! # What is not here
@@ -30,8 +32,17 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod clock;
 pub mod device;
+pub mod files;
 pub mod random;
+pub mod reader;
 pub mod remote;
 pub mod server;
 pub mod state;
+
+/// Documents and requests of the engine tests.
+#[cfg(test)]
+#[path = "../../routerd-engine/tests/engine/support.rs"]
+#[allow(dead_code, unused_imports)]
+mod base;

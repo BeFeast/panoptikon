@@ -20,7 +20,28 @@ const POLL: Duration = Duration::from_millis(2);
 
 /// Reads the host this process runs on, with the rights it has.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct HostProbe;
+pub struct HostProbe {
+    /// For all commands together. Each one has [`TIMEOUT`] on top.
+    deadline: Option<Instant>,
+}
+
+impl HostProbe {
+    /// A probe whose commands are all over at this time. One that would start later is a
+    /// [`ProbeError::Timeout`].
+    pub fn until(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+        }
+    }
+
+    fn time_left(&self) -> Duration {
+        self.deadline.map_or(TIMEOUT, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(TIMEOUT)
+        })
+    }
+}
 
 fn find(tool: Tool) -> Option<&'static str> {
     tool.paths().iter().copied().find(|path| {
@@ -104,7 +125,11 @@ impl SystemProbe for HostProbe {
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {
         let name = command.tool().name();
         let path = find(command.tool()).ok_or(ProbeError::Missing(name))?;
-        let (output, code) = capture(Path::new(path), command.args(), name, TIMEOUT, MAX_OUTPUT)?;
+        let time = self.time_left();
+        if time.is_zero() {
+            return Err(ProbeError::Timeout(name));
+        }
+        let (output, code) = capture(Path::new(path), command.args(), name, time, MAX_OUTPUT)?;
         match code {
             Some(0) => Ok(output),
             Some(_) if command.accepts_failure() => Ok(output),
@@ -151,6 +176,25 @@ mod tests {
         let floods = try_capture("/bin/cat", &["/dev/zero"], TIMEOUT, 1000);
         assert_eq!(floods, Err(ProbeError::TooLarge("test")));
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_deadline_holds_for_all_commands_together() {
+        assert_eq!(HostProbe::default().time_left(), TIMEOUT);
+        let far = HostProbe::until(Instant::now() + 2 * TIMEOUT);
+        assert_eq!(far.time_left(), TIMEOUT);
+        let near = HostProbe::until(Instant::now() + Duration::from_secs(1));
+        assert!(near.time_left() <= Duration::from_secs(1));
+        let over = HostProbe::until(Instant::now());
+        for command in ReadCommand::ALL {
+            let name = command.tool().name();
+            let expected = if over.installed(command.tool()) {
+                ProbeError::Timeout(name)
+            } else {
+                ProbeError::Missing(name)
+            };
+            assert_eq!(over.run(command), Err(expected));
+        }
     }
 
     #[test]

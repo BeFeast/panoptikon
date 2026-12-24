@@ -8,7 +8,8 @@
 //! [`SystemProbe`] takes a [`ReadCommand`] or a [`SystemFile`], and both are closed
 //! enums. There is no way to pass it a program, an argument or a path. [`HostProbe`]
 //! runs the commands without a shell, with an absolute path, an empty environment, a
-//! timeout and an output limit.
+//! timeout and an output limit. A [`Reading`] is the result of all of them, taken once
+//! and within one deadline.
 //!
 //! # What it reports
 //!
@@ -29,11 +30,13 @@
 mod adapter;
 mod host;
 mod parse;
+mod reading;
 mod state;
 mod system;
 
 pub use adapter::LinuxReadOnlyAdapter;
 pub use host::HostProbe;
+pub use reading::Reading;
 pub use state::{
     Address, Conntrack, Firewall, Link, LinuxState, NextHop, RouteEntry, ServiceHealth, Table,
     VlanTag, UNASSIGNED_ZONE,

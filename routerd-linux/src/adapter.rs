@@ -25,7 +25,9 @@ const PRESENCE: &str =
 
 /// Reads a Linux host and refuses to change it.
 ///
-/// It reads the host again on every call and remembers nothing.
+/// It asks its [`SystemProbe`] again on every call and remembers nothing. With a
+/// [`HostProbe`] a call can therefore take several seconds. Use a [`Reading`](crate::Reading)
+/// where nothing may wait that long.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LinuxReadOnlyAdapter<P = HostProbe> {
     system: P,
@@ -34,13 +36,17 @@ pub struct LinuxReadOnlyAdapter<P = HostProbe> {
 impl LinuxReadOnlyAdapter {
     /// The host this process runs on.
     pub fn host() -> Self {
-        Self::new(HostProbe)
+        Self::new(HostProbe::default())
     }
 }
 
 impl<P: SystemProbe> LinuxReadOnlyAdapter<P> {
     pub fn new(system: P) -> Self {
         Self { system }
+    }
+
+    pub fn system(&self) -> &P {
+        &self.system
     }
 
     /// Everything the adapter can read, with what the contract has no field for.

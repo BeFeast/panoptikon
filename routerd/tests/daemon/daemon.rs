@@ -84,13 +84,19 @@ impl Place {
         path
     }
 
-    /// Core has the ID 1 and the device the ID 0xd.
-    pub fn command(&self) -> Command {
+    /// Core has the ID 1. The device has to find out its own.
+    pub fn without_id(&self) -> Command {
         let mut command = Command::new(binary());
         command
             .args(["--core-id", uuid(1).as_str()])
-            .args(["--device-id", uuid(0xd).as_str()])
             .stdin(Stdio::null());
+        command
+    }
+
+    /// Core has the ID 1 and the device the ID 0xd.
+    pub fn command(&self) -> Command {
+        let mut command = self.without_id();
+        command.args(["--device-id", uuid(0xd).as_str()]);
         command
     }
 
@@ -182,6 +188,12 @@ impl Daemon {
             assert!(start.elapsed() < PATIENCE, "{}", self.log());
             sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Files and sockets that the process has open.
+    pub fn open_files(&self) -> usize {
+        let files = fs::read_dir(format!("/proc/{}/fd", self.child.id()));
+        files.unwrap().count()
     }
 
     pub fn stop(mut self) {

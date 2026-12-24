@@ -1,7 +1,7 @@
 //! The engine with its device, and in the simulator the guard and the boot.
 
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use routerd_engine::confirm::{CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedSockets};
@@ -14,14 +14,15 @@ use routerd_engine::{
     EngineConfig, Guard, History, Host, LocalPolicy, Profile, ReplayLimits, RouterdEngine, Session,
     Shared, SimulatorAdapter, SimulatorSigner, Store, TelemetryStreams, WriteAdapter,
 };
-use routerd_linux::LinuxReadOnlyAdapter;
+use routerd_linux::{LinuxReadOnlyAdapter, Reading};
 use routerd_protocol::capabilities::CapabilityReport;
 use routerd_protocol::common::{IfName, SlotName, Text, Uuid};
 use routerd_protocol::frame::{RequestEnvelope, Response};
 use routerd_protocol::handshake::{ClockState, Hello, SUPPORTED_PROTOCOLS};
 use routerd_protocol::telemetry::Status;
-use routerd_protocol::{ErrorCode, Operation, ProtocolError};
+use routerd_protocol::{CoreFrame, ErrorCode, Operation, ProtocolError};
 
+use crate::clock;
 use crate::random::{new_uuid, Challenges};
 use crate::state::{FileHost, StateDir};
 
@@ -38,8 +39,26 @@ const APPLY_POLL: Duration = Duration::from_millis(10);
 enum Clock {
     /// The simulated device boots with this process.
     Simulated(FileHost),
-    /// Uptime of the host at the start, and the time since then.
-    Host { uptime: Duration, start: Instant },
+    /// The one of the host.
+    Host,
+}
+
+/// A platform whose state can come from a [`Reading`].
+pub trait Platform: WriteAdapter {
+    /// Take a new reading of the host. `None` means that the host did not answer.
+    fn refresh(&mut self, reading: Option<Reading>);
+}
+
+/// The simulated device is in memory and there is nothing to read.
+impl Platform for Shared<SimulatorAdapter> {
+    fn refresh(&mut self, _reading: Option<Reading>) {}
+}
+
+impl Platform for LinuxReadOnlyAdapter<Reading> {
+    fn refresh(&mut self, reading: Option<Reading>) {
+        let reading = reading.unwrap_or_else(|| self.system().clone().unanswered());
+        *self = Self::new(reading);
+    }
 }
 
 /// What the loop has to do after a [`tick`](Device::tick).
@@ -48,6 +67,9 @@ pub struct Tick {
     pub progress: Progress,
     /// Call again after this time at the latest.
     pub next: Duration,
+    /// It is time for [`check_platform`](Device::check_platform), after a
+    /// [`refresh`](Device::refresh) if the device has a host. It is said once.
+    pub check: bool,
 }
 
 pub struct Device<A> {
@@ -84,11 +106,9 @@ fn simulated_adapter() -> Result<SimulatorAdapter> {
 impl Device<Shared<SimulatorAdapter>> {
     /// Boot the simulated device. This closes a change that was open when the last process
     /// ended, like a reboot.
-    pub fn simulator(state: &StateDir, id: Option<Uuid>, approver: Option<&str>) -> Result<Self> {
-        let id = match id {
-            Some(id) => id,
-            None => state.device_id()?,
-        };
+    ///
+    /// The stored events are in the device then, and also still in the state directory.
+    pub fn simulator(state: &StateDir, id: Uuid, approver: Option<&str>) -> Result<Self> {
         let host = state.host()?;
         let mut adapter = Shared::new(simulated_adapter()?);
         let settled = settle(Box::new(host.clone()), true);
@@ -135,11 +155,7 @@ impl Device<Shared<SimulatorAdapter>> {
         };
         let mut engine = RouterdEngine::with_commit_confirm(adapter, config, commit)
             .context("the engine does not start with this store")?;
-        if let Some(saved) = state.take_events()? {
-            engine.enable_telemetry(telemetry(Some(saved)))?;
-        } else {
-            engine.enable_telemetry(telemetry(None))?;
-        }
+        engine.enable_telemetry(telemetry(state.events()?))?;
         Ok(Self {
             engine,
             guard: Some(guard),
@@ -151,19 +167,12 @@ impl Device<Shared<SimulatorAdapter>> {
     }
 }
 
-impl Device<LinuxReadOnlyAdapter> {
+impl Device<LinuxReadOnlyAdapter<Reading>> {
     /// The host this process runs on. There is no store, no guard and no write path.
-    pub fn linux_read_only(id: Uuid) -> Result<Self> {
+    pub fn linux_read_only(id: Uuid, reading: Reading) -> Result<Self> {
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .context("cannot read the boot ID")?;
         let boot_id = Uuid::new(boot_id.trim()).context("the boot ID is malformed")?;
-        let uptime = fs::read_to_string("/proc/uptime").context("cannot read the uptime")?;
-        let uptime = uptime
-            .split_whitespace()
-            .next()
-            .and_then(|seconds| seconds.parse().ok())
-            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            .context("the uptime is malformed")?;
         let config = EngineConfig {
             // Without a store there is nothing that could be lost. A constant keeps Core
             // from taking every restart for a replaced device.
@@ -174,15 +183,12 @@ impl Device<LinuxReadOnlyAdapter> {
             replay: ReplayLimits::default(),
             signer: Box::new(SimulatorSigner),
         };
-        let mut engine = RouterdEngine::new(LinuxReadOnlyAdapter::host(), config)?;
+        let mut engine = RouterdEngine::new(LinuxReadOnlyAdapter::new(reading), config)?;
         engine.enable_telemetry(telemetry(None))?;
         Ok(Self {
             engine,
             guard: None,
-            clock: Clock::Host {
-                uptime,
-                start: Instant::now(),
-            },
+            clock: Clock::Host,
             id,
             boot_id,
             checked: None,
@@ -211,12 +217,30 @@ fn changes_something(operation: &Operation) -> bool {
     }
 }
 
-impl<A: WriteAdapter> Device<A> {
+/// Whether the answer to a frame depends on the state of the host.
+pub fn reads_host(frame: &CoreFrame) -> bool {
+    match frame {
+        // The answer is `ready`, with the capabilities and the status.
+        CoreFrame::HelloAck(_) => true,
+        CoreFrame::Request(request) => matches!(
+            request.op.as_str(),
+            "capabilities.get" | "status.get" | "state.observe" | "config.plan"
+        ),
+        _ => false,
+    }
+}
+
+impl<A: Platform> Device<A> {
+    /// Take a new reading of the host, which everything uses until the next one.
+    pub fn refresh(&mut self, reading: Option<Reading>) {
+        self.engine.adapter_mut().refresh(reading);
+    }
+
     /// Boot-scoped time.
     pub fn now(&self) -> Duration {
         match &self.clock {
             Clock::Simulated(host) => host.boottime().unwrap_or_default(),
-            Clock::Host { uptime, start } => *uptime + start.elapsed(),
+            Clock::Host => clock::boottime(),
         }
     }
 
@@ -289,15 +313,24 @@ impl<A: WriteAdapter> Device<A> {
         let due = self
             .checked
             .is_none_or(|last| now.saturating_sub(last) >= PLATFORM_CHECK);
-        if due && progress == Progress::Idle {
+        let check = due && progress == Progress::Idle;
+        if check {
             self.checked = Some(now);
-            if let Err(error) = self.engine.check_platform(now) {
-                tracing::warn!(code = error.code.as_str(), "cannot check the platform");
-            }
         }
         // Zero would mean a loop without a pause.
         next = next.max(Duration::from_millis(1));
-        Ok(Tick { progress, next })
+        Ok(Tick {
+            progress,
+            next,
+            check,
+        })
+    }
+
+    /// Report drift and changed capabilities as events.
+    pub fn check_platform(&mut self) {
+        if let Err(error) = self.engine.check_platform(self.now()) {
+            tracing::warn!(code = error.code.as_str(), "cannot check the platform");
+        }
     }
 
     pub fn streams(&mut self) -> Option<&mut TelemetryStreams> {
@@ -307,5 +340,87 @@ impl<A: WriteAdapter> Device<A> {
     /// Whether the device has a write path at all.
     pub fn can_change(&self) -> bool {
         self.guard.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use routerd_protocol::common::RequestId;
+    use routerd_protocol::frame::Request;
+    use routerd_protocol::transaction::{
+        ConfigApply, ConfirmWindowSeconds, EndReason, StageResult, TransactionState,
+        TransactionStatus,
+    };
+
+    use super::*;
+    use crate::base::{core, linux_json, stage_request, uuid};
+
+    type Simulated = Device<Shared<SimulatorAdapter>>;
+
+    fn ask(device: &mut Simulated, operation: Operation) -> Response {
+        let request = Request {
+            id: RequestId::new(1).unwrap(),
+            operation,
+        };
+        let auth = core(1);
+        let session = Session {
+            auth: &auth,
+            opened: Duration::ZERO,
+        };
+        device.answer(session, request.to_envelope().unwrap())
+    }
+
+    /// Let the device work until nothing happens any more.
+    fn run(device: &mut Simulated) {
+        for _ in 0..1000 {
+            if matches!(
+                device.tick().unwrap().progress,
+                Progress::Idle | Progress::Pending
+            ) {
+                return;
+            }
+        }
+        panic!("the apply does not end");
+    }
+
+    #[test]
+    fn a_suspend_does_not_extend_the_confirm_window() {
+        let place = tempfile::tempdir().unwrap();
+        let state = StateDir::open(&place.path().join("state")).unwrap();
+        let mut device = Device::simulator(&state, uuid(0xd), None).unwrap();
+        let Clock::Simulated(host) = &device.clock else {
+            panic!("a simulated device has its own clock");
+        };
+        let host = host.clone();
+        run(&mut device);
+
+        let stage = stage_request(100, device.engine.revision(), &linux_json());
+        let staged: StageResult = ask(&mut device, Operation::TxStage(stage))
+            .into_result()
+            .unwrap();
+        let staged = staged.transaction.unwrap();
+        let apply = ConfigApply {
+            transaction_id: staged.transaction_id,
+            generation: staged.generation,
+            plan_digest: staged.plan_digest.unwrap(),
+            confirm_window_seconds: ConfirmWindowSeconds::new(300).unwrap(),
+            actor: staged.actor,
+            approval: None,
+        };
+        ask(&mut device, Operation::TxApply(apply))
+            .into_result::<TransactionStatus>()
+            .unwrap();
+        run(&mut device);
+        let shown = |device: &Simulated| device.engine.transaction(&uuid(100)).unwrap();
+        host.suspend(Duration::from_secs(200));
+        run(&mut device);
+        assert_eq!(shown(&device).state, TransactionState::AppliedPending);
+
+        // The process has run for a moment, and the window is over.
+        host.suspend(Duration::from_secs(101));
+        run(&mut device);
+        let ended = shown(&device);
+        assert_eq!(ended.state, TransactionState::Reverted);
+        assert_eq!(ended.reason, Some(EndReason::Deadline));
     }
 }

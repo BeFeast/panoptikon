@@ -1,0 +1,287 @@
+//! Files in directories that only this user can write.
+//!
+//! A path is resolved once, for the state directory. After that every access is one name
+//! in an open directory, and a symbolic link is never followed. What is not a plain file
+//! or directory of this user is refused and left as it is.
+
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use rustix::fs::{mkdirat, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags, CWD};
+use rustix::io::Errno;
+use rustix::path::Arg;
+use rustix::process::geteuid;
+
+use routerd_protocol::common::Uuid;
+
+use crate::random::new_uuid;
+
+/// Longest file. The saved events are the largest one, with 64 MiB on the wire.
+pub const MAX_FILE: u64 = 128 * 1024 * 1024;
+
+const TEMPORARY: &str = ".tmp";
+
+fn unexpected(message: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+fn open(parent: impl std::os::fd::AsFd, path: impl Arg, flags: OFlags) -> io::Result<File> {
+    // Without NONBLOCK a FIFO would stop the process.
+    let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match openat(parent, path, flags, Mode::RUSR | Mode::WUSR) {
+        Ok(opened) => Ok(File::from(opened)),
+        Err(Errno::LOOP | Errno::NOTDIR | Errno::ISDIR | Errno::NXIO) => {
+            Err(unexpected("it is a link or has the wrong type"))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Look at what is open, not at the name, which could be something else by now.
+fn check(opened: File, is_directory: bool) -> io::Result<File> {
+    let found = opened.metadata()?;
+    let right_type = if is_directory {
+        found.is_dir()
+    } else {
+        found.is_file()
+    };
+    if !right_type {
+        return Err(unexpected("it has the wrong type"));
+    }
+    if found.uid() != geteuid().as_raw() || found.mode() & 0o022 != 0 {
+        return Err(unexpected(
+            "it has to be writable for this user and no other",
+        ));
+    }
+    Ok(opened)
+}
+
+/// The file that a temporary file was going to replace. `None` if the name is not one that
+/// [`Directory::replace`] makes.
+pub fn target_of(name: &str) -> Option<&str> {
+    let (target, id) = name.strip_suffix(TEMPORARY)?.rsplit_once('.')?;
+    Uuid::new(id).ok().map(|_| target)
+}
+
+/// An open directory.
+#[derive(Debug)]
+pub struct Directory(File);
+
+impl Directory {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let opened = open(CWD, path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        check(opened, true).map(Self)
+    }
+
+    /// A directory in this one, `None` if there is nothing with this name.
+    pub fn subdirectory(&self, name: &str) -> io::Result<Option<Self>> {
+        match open(&self.0, name, OFlags::RDONLY | OFlags::DIRECTORY) {
+            Ok(opened) => check(opened, true).map(Self).map(Some),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Make a new directory. It is an error if there is anything with this name.
+    pub fn create_subdirectory(&self, name: &str) -> io::Result<Self> {
+        mkdirat(&self.0, name, Mode::RWXU)?;
+        self.subdirectory(name)?
+            .ok_or_else(|| ErrorKind::NotFound.into())
+    }
+
+    /// Remove a directory that has only files.
+    pub fn remove_subdirectory(&self, name: &str) -> io::Result<()> {
+        let Some(directory) = self.subdirectory(name)? else {
+            return Ok(());
+        };
+        for file in directory.names()? {
+            unlinkat(&directory.0, &file, AtFlags::empty())?;
+        }
+        Ok(unlinkat(&self.0, name, AtFlags::REMOVEDIR)?)
+    }
+
+    /// Give an entry another name, durably.
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        renameat(&self.0, from, &self.0, to)?;
+        self.sync()
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+
+    /// Open a file to hold a lock on it. It is created if it is missing.
+    pub fn lock_file(&self, name: &str) -> io::Result<File> {
+        check(open(&self.0, name, OFlags::WRONLY | OFlags::CREATE)?, false)
+    }
+
+    /// Replace a file in one step. It is durable when this returns.
+    pub fn replace(&self, name: &str, content: &[u8]) -> io::Result<()> {
+        if content.len() as u64 > MAX_FILE {
+            // Nobody could read it again.
+            return Err(ErrorKind::StorageFull.into());
+        }
+        let temporary = format!("{name}.{}{TEMPORARY}", new_uuid());
+        let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+        let mut file = open(&self.0, &temporary, new)?;
+        let mut write = || {
+            file.write_all(content)?;
+            file.sync_all()?;
+            io::Result::Ok(renameat(&self.0, &temporary, &self.0, name)?)
+        };
+        if let Err(error) = write() {
+            // On a full disk it would take the space that a revert needs.
+            let _ = unlinkat(&self.0, &temporary, AtFlags::empty());
+            return Err(error);
+        }
+        self.sync()
+    }
+
+    /// Append to a file and sync it. It is created if it is missing.
+    pub fn append(&self, name: &str, text: &[u8]) -> io::Result<()> {
+        let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE;
+        let mut file = check(open(&self.0, name, flags)?, false)?;
+        if file.metadata()?.len() + text.len() as u64 > MAX_FILE {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        file.write_all(text)?;
+        file.sync_all()?;
+        self.sync()
+    }
+
+    /// Remove a file durably. It may be missing.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        match unlinkat(&self.0, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => self.sync(),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Content of a file, `None` if there is none. What it returns is durable.
+    pub fn read(&self, name: &str) -> io::Result<Option<String>> {
+        let file = match open(&self.0, name, OFlags::RDONLY) {
+            Ok(file) => check(file, false)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.sync()?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        file.sync_all()?;
+        self.sync()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(unexpected("it is too long"));
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| unexpected("it is not UTF-8"))
+    }
+
+    /// Names of the entries that are UTF-8. The others are not from here.
+    pub fn names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&self.0)? {
+            match entry?.file_name().to_str() {
+                Ok("." | "..") | Err(_) => {}
+                Ok(name) => names.push(name.to_owned()),
+            }
+        }
+        Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn a_link_is_refused_and_its_target_stays() {
+        let place = tempfile::tempdir().unwrap();
+        let path = |name: &str| place.path().join(name);
+        fs::create_dir(path("state")).unwrap();
+        fs::write(path("precious"), "precious").unwrap();
+        for name in ["state/file", "state/file.tmp"] {
+            symlink(path("precious"), path(name)).unwrap();
+        }
+        let directory = Directory::open(&path("state")).unwrap();
+        for refused in [
+            directory.read("file").map(drop),
+            directory.append("file", b"x"),
+            directory.lock_file("file").map(drop),
+            directory.subdirectory("file").map(drop),
+        ] {
+            assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        // This replaces the link and not what it points to.
+        directory.replace("file", b"new").unwrap();
+        assert_eq!(directory.read("file").unwrap().as_deref(), Some("new"));
+        assert_eq!(fs::read_to_string(path("precious")).unwrap(), "precious");
+        assert!(path("state/file.tmp").is_symlink());
+
+        symlink(path("state"), path("link")).unwrap();
+        assert!(Directory::open(&path("link")).is_err());
+        assert!(Directory::open(&path("precious")).is_err());
+    }
+
+    #[test]
+    fn other_types_and_open_modes_are_refused() {
+        let place = tempfile::tempdir().unwrap();
+        let path = |name: &str| place.path().join(name);
+        let directory = Directory::open(place.path()).unwrap();
+        fs::create_dir(path("directory")).unwrap();
+        let made = Command::new("mkfifo").arg(path("fifo")).status().unwrap();
+        assert!(made.success());
+        fs::write(path("shared"), "x").unwrap();
+        fs::set_permissions(path("shared"), Permissions::from_mode(0o666)).unwrap();
+        for name in ["directory", "fifo", "shared"] {
+            assert!(directory.read(name).is_err(), "{name}");
+            assert!(directory.append(name, b"x").is_err(), "{name}");
+            assert!(directory.lock_file(name).is_err(), "{name}");
+        }
+        assert_eq!(fs::read_to_string(path("shared")).unwrap(), "x");
+        fs::set_permissions(path("directory"), Permissions::from_mode(0o777)).unwrap();
+        assert!(directory.subdirectory("directory").is_err());
+        assert!(directory.create_subdirectory("directory").is_err());
+    }
+
+    #[test]
+    fn a_file_that_is_too_long_is_not_read_or_written() {
+        let place = tempfile::tempdir().unwrap();
+        let directory = Directory::open(place.path()).unwrap();
+        directory.replace("long", b"x").unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .open(place.path().join("long"))
+            .unwrap();
+        // Sparse, so it needs no space.
+        file.set_len(MAX_FILE).unwrap();
+        let full = directory.append("long", b"x").unwrap_err();
+        assert_eq!(full.kind(), ErrorKind::StorageFull);
+        file.set_len(MAX_FILE + 1).unwrap();
+        let long = directory.read("long").unwrap_err();
+        assert_eq!(long.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn temporary_files_are_told_from_others() {
+        let own = format!("gen-1.document.{}.tmp", new_uuid());
+        assert_eq!(target_of(&own), Some("gen-1.document"));
+        assert_eq!(target_of("head.tmp"), None);
+        assert_eq!(target_of("notes.old.tmp"), None);
+
+        let place = tempfile::tempdir().unwrap();
+        let directory = Directory::open(place.path()).unwrap();
+        // A directory cannot be replaced, and nothing is left behind.
+        directory.create_subdirectory("directory").unwrap();
+        assert!(directory.replace("directory", b"x").is_err());
+        assert_eq!(directory.names().unwrap(), ["directory"]);
+    }
+}

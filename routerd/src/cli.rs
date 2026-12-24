@@ -72,7 +72,8 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
-    /// ID of this device [default: a random one, kept in the state directory]
+    /// ID of this device, which it keeps in the state directory [default: the one in the
+    /// device certificate, or else a random one]
     #[arg(long, value_name = "UUID", value_parser = uuid)]
     pub device_id: Option<Uuid>,
 
@@ -144,12 +145,14 @@ pub struct RemoteConfig {
 pub enum DeviceConfig {
     Simulator {
         state_dir: PathBuf,
+        /// From the command line or the device certificate.
         device_id: Option<Uuid>,
         approver: Option<String>,
     },
     LinuxReadOnly {
         /// Only for the device ID.
         state_dir: Option<PathBuf>,
+        /// From the command line or the device certificate.
         device_id: Option<Uuid>,
     },
 }
@@ -226,6 +229,23 @@ impl MtlsArgs {
     }
 }
 
+/// The ID that the command line and the device certificate agree on. Core lets a device in
+/// under the ID of its certificate only.
+fn given_id(argument: Option<Uuid>, remote: Option<&RemoteConfig>) -> Result<Option<Uuid>> {
+    let Some(remote) = remote else {
+        return Ok(argument);
+    };
+    let certified = remote
+        .credentials
+        .device_id()
+        .context("the device certificate does not name one routerd")?;
+    ensure!(
+        argument.is_none_or(|id| id == certified),
+        "--device-id is not the ID in the device certificate"
+    );
+    Ok(Some(certified))
+}
+
 impl Cli {
     /// Check what clap cannot, and read the files.
     pub fn check(self) -> Result<Config> {
@@ -250,12 +270,13 @@ impl Cli {
         if local.is_none() && remote.is_none() {
             bail!("Core has no way to connect: use --unix-socket or --mtls-connect");
         }
+        let device_id = given_id(self.device_id, remote.as_ref())?;
         let device = match self.mode {
             Mode::Simulator => DeviceConfig::Simulator {
                 state_dir: self
                     .state_dir
                     .context("the simulator needs --state-dir for its store")?,
-                device_id: self.device_id,
+                device_id,
                 approver: self
                     .simulator_approver_file
                     .map(|path| -> Result<String> {
@@ -274,12 +295,12 @@ impl Cli {
                     "--simulator-approver-file is only for the simulator"
                 );
                 ensure!(
-                    self.device_id.is_some() || self.state_dir.is_some(),
+                    device_id.is_some() || self.state_dir.is_some(),
                     "the device needs an ID: use --device-id or --state-dir"
                 );
                 DeviceConfig::LinuxReadOnly {
                     state_dir: self.state_dir,
-                    device_id: self.device_id,
+                    device_id,
                 }
             }
         };

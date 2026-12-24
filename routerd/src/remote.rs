@@ -8,7 +8,7 @@ use routerd_protocol::handshake::{ClockState, CloseCode};
 use routerd_protocol::session::CloseReason;
 use routerd_protocol::ErrorCode;
 use routerd_transport::mtls::HandshakeError;
-use routerd_transport::{Admission, LinkEnd, RouterdDialer};
+use routerd_transport::{Admission, LinkEnd, RemoteCorePolicy, RouterdDialer};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 
@@ -83,24 +83,31 @@ fn describe(error: &HandshakeError) -> &'static str {
 /// counts as a lost session.
 pub type Arrival = (Admission, oneshot::Sender<End>);
 
-/// Dial Core until the receiver is gone. There is one connection at a time.
-pub fn dialer(
-    config: RemoteConfig,
-    arrivals: mpsc::Sender<Arrival>,
-) -> Result<impl std::future::Future<Output = ()> + Send> {
-    let RemoteConfig {
-        address,
-        name,
-        credentials,
-        policy,
-    } = config;
-    let dialer = RouterdDialer::new(address, name, &credentials)
-        .context("the certificate, key or CA cannot be used")?;
-    Ok(async move {
+/// The way to Core, set up as far as it can fail without a connection.
+pub struct Dialer {
+    dialer: RouterdDialer,
+    policy: RemoteCorePolicy,
+}
+
+impl Dialer {
+    pub fn new(config: RemoteConfig) -> Result<Self> {
+        let RemoteConfig {
+            address,
+            name,
+            credentials,
+            policy,
+        } = config;
+        let dialer = RouterdDialer::new(address, name, &credentials)
+            .context("the certificate, key or CA cannot be used")?;
+        Ok(Self { dialer, policy })
+    }
+
+    /// Dial Core until the receiver is gone. There is one connection at a time.
+    pub async fn run(self, arrivals: mpsc::Sender<Arrival>) {
         let mut backoff = Backoff::default();
         loop {
             // Never `Unsynced`, which would skip a check of the certificate.
-            let end = match dialer.dial(ClockState::Synced, &policy).await {
+            let end = match self.dialer.dial(ClockState::Synced, &self.policy).await {
                 Ok(admission) => {
                     let is_refused = matches!(admission, Admission::Refused(_));
                     let (sender, ended) = oneshot::channel();
@@ -120,7 +127,7 @@ pub fn dialer(
             };
             sleep(wait(&mut backoff, end, jitter())).await;
         }
-    })
+    }
 }
 
 #[cfg(test)]

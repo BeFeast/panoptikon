@@ -1,13 +1,20 @@
 //! The process: its command line, its socket, its signals and its log.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::net::UnixListener;
+use std::time::Duration;
 
-use routerd_protocol::handshake::CloseCode;
+use routerd_engine::telemetry::SavedEvents;
+use routerd_protocol::common::Text;
+use routerd_protocol::handshake::{Close, CloseCode};
 use routerd_protocol::session::CloseReason;
+use routerd_transport::unix::ConnectError;
 use routerd_transport::{connect, CoreLink, LinkEnd};
 use serde_json::json;
+use tokio::time::sleep;
 
+use crate::base::uuid;
 use crate::core::RawCore;
 use crate::daemon::{is_ordinary_user, refused, Place};
 use crate::setup::{assert_refusal, core_config, own};
@@ -96,7 +103,7 @@ async fn without_the_grant_nothing_can_be_staged() {
             .arg(place.path("state")),
     );
     let mut core = RawCore::connect(&place.socket()).await;
-    let params = json!({"transaction_id": crate::base::uuid(1), "generation": 1, "actor": "x"});
+    let params = json!({"transaction_id": uuid(1), "generation": 1, "actor": "x"});
     let error = core.ask("tx.revert", params).await.error.unwrap();
     assert_eq!(error.code, routerd_protocol::ErrorCode::GrantMissing);
     drop(core);
@@ -146,6 +153,9 @@ async fn only_the_own_socket_is_removed() {
 
 #[tokio::test]
 async fn a_state_directory_has_one_daemon_and_a_damaged_store_is_kept() {
+    if !is_ordinary_user("process::a_state_directory_has_one_daemon_and_a_damaged_store_is_kept") {
+        return;
+    }
     let place = Place::new();
     let daemon = place.start(&mut place.simulator());
     let text = refused(&mut place.simulator());
@@ -163,6 +173,9 @@ async fn a_state_directory_has_one_daemon_and_a_damaged_store_is_kept() {
 
 #[tokio::test]
 async fn the_log_says_what_it_can_do_and_not_where_it_runs() {
+    if !is_ordinary_user("process::the_log_says_what_it_can_do_and_not_where_it_runs") {
+        return;
+    }
     let place = Place::new();
     for (mode, read_only) in [("simulator", "false"), ("linux-readonly", "true")] {
         let mut command = place.local();
@@ -178,4 +191,97 @@ async fn the_log_says_what_it_can_do_and_not_where_it_runs() {
         assert!(!log.contains(place.directory.path().to_str().unwrap()));
         daemon.stop();
     }
+}
+
+#[tokio::test]
+async fn what_core_says_at_the_end_is_not_in_the_log() {
+    if !is_ordinary_user("process::what_core_says_at_the_end_is_not_in_the_log") {
+        return;
+    }
+    const SENTINEL: &str = "text-that-only-the-peer-knows";
+    let place = Place::new();
+    let daemon = place.start(&mut place.simulator());
+    let mut core = RawCore::connect(&place.socket()).await;
+    let reason = Close {
+        code: CloseCode::Shutdown,
+        message: Some(Text::new(SENTINEL).unwrap()),
+        protocols: Vec::new(),
+    };
+    core.link.close(reason).unwrap();
+    end(core.link).await;
+    daemon.wait_for_log("the session has ended by=\"core\" code=Shutdown");
+    assert!(!daemon.log().contains(SENTINEL), "{}", daemon.log());
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn a_start_that_fails_keeps_the_stored_events() {
+    if !is_ordinary_user("process::a_start_that_fails_keeps_the_stored_events") {
+        return;
+    }
+    let place = Place::new();
+    let events = place.path("state/events.json");
+    let saved =
+        || -> SavedEvents { serde_json::from_str(&fs::read_to_string(&events).unwrap()).unwrap() };
+    let daemon = place.start(&mut place.simulator());
+    let mut core = RawCore::connect(&place.socket()).await;
+    core.stage(uuid(100)).await;
+    // It never says that it has the event about this.
+    drop(core);
+    daemon.stop();
+    let before = saved();
+    assert!(!before.events.is_empty());
+    let kept = fs::read(&events).unwrap();
+
+    fs::write(place.socket(), "not a socket").unwrap();
+    for _ in 0..2 {
+        let text = refused(&mut place.simulator());
+        assert!(text.contains("cannot listen"), "{text}");
+        assert_eq!(fs::read(&events).unwrap(), kept);
+    }
+
+    fs::remove_file(place.socket()).unwrap();
+    let daemon = place.start(&mut place.simulator());
+    assert!(!events.exists(), "the numbers would be used twice");
+    daemon.stop();
+    let after = saved();
+    assert_eq!(after.stream_id, before.stream_id);
+    assert!(after.events.starts_with(&before.events));
+    assert!(after.last_seq >= before.last_seq);
+}
+
+#[tokio::test]
+async fn sessions_that_replace_each_other_do_not_pile_up() {
+    if !is_ordinary_user("process::sessions_that_replace_each_other_do_not_pile_up") {
+        return;
+    }
+    let place = Place::new();
+    let daemon = place.start(&mut place.simulator());
+    let before = daemon.open_files();
+    // Nobody reads on these, and they stay open on this side.
+    let mut connections = Vec::new();
+    for _ in 0..200 {
+        let connection = loop {
+            match connect(&place.socket(), own().uid).await {
+                Ok(connection) => break connection,
+                // This is faster than the daemon accepts.
+                Err(ConnectError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        };
+        connections.push(connection);
+    }
+    let mut core = RawCore::connect(&place.socket()).await;
+    core.ask("status.get", json!({}))
+        .await
+        .into_result::<routerd_protocol::telemetry::Status>()
+        .unwrap();
+    // One session, and those that may be closing at the same time.
+    let open = daemon.open_files();
+    assert!(open <= before + 1 + 8, "{before} files, and then {open}");
+    drop(connections);
+    drop(core);
+    daemon.stop();
 }

@@ -14,8 +14,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             _ = interrupt.recv() => {}
         }
     };
-    let mode = cli.mode;
-    routerd::server::run(mode, cli.check()?, stop).await
+    routerd::server::run(cli.check()?, stop).await
 }
 
 fn main() -> ExitCode {

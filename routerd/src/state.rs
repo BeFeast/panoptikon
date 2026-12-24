@@ -12,12 +12,12 @@
 //! engine lock and the files that belong on tmpfs are in memory and end with the process.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::fs::{self, DirBuilder, TryLockError};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, ensure, Context, Result};
 use routerd_engine::host::{File, Host, Slot, StoreFault, Target};
@@ -26,62 +26,17 @@ use routerd_engine::{History, Store};
 use routerd_protocol::common::{Generation, Uuid};
 use routerd_protocol::Wire;
 
+use crate::clock;
+use crate::files::{target_of, Directory};
 use crate::random::new_uuid;
 
-const TEMPORARY: &str = ".tmp";
-
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    fs::File::open(directory)?.sync_all()
-}
-
-/// Replace a file in one step. It is durable when this returns.
-fn replace(directory: &Path, name: &str, content: &[u8]) -> io::Result<()> {
-    let temporary = directory.join(format!("{name}{TEMPORARY}"));
-    let write = || {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        fs::rename(&temporary, directory.join(name))
-    };
-    if let Err(error) = write() {
-        // On a full disk it would take the space that a revert needs.
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    sync_directory(directory)
-}
-
-/// Remove a file durably. It may be missing.
-fn remove(directory: &Path, name: &str) -> io::Result<()> {
-    match fs::remove_file(directory.join(name)) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-        _ => sync_directory(directory),
-    }
-}
-
-/// Content of a file, `None` if there is none. What it returns is durable.
-fn read(directory: &Path, name: &str) -> io::Result<Option<String>> {
-    let file = match fs::File::open(directory.join(name)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            sync_directory(directory)?;
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    file.sync_all()?;
-    sync_directory(directory)?;
-    io::read_to_string(file).map(Some)
-}
+const DEVICE_ID: &str = "device-id";
+const EVENTS: &str = "events.json";
+const STORE: &str = "store";
 
 /// The state directory. Only one process can have it open.
 pub struct StateDir {
-    path: PathBuf,
+    directory: Directory,
     /// The kernel releases it when the process ends.
     _lock: fs::File,
 }
@@ -95,17 +50,9 @@ impl StateDir {
             }
             _ => {}
         }
-        let found = fs::metadata(path).context("cannot read the state directory")?;
-        ensure!(
-            found.is_dir() && found.permissions().mode() & 0o022 == 0,
-            "the state directory has to be a directory that only its owner can write"
-        );
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path.join("lock"))
+        let directory = Directory::open(path).context("cannot use the state directory")?;
+        let lock = directory
+            .lock_file("lock")
             .context("cannot open the lock of the state directory")?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -115,65 +62,108 @@ impl StateDir {
             }
         }
         Ok(Self {
-            path: path.to_owned(),
+            directory,
             _lock: lock,
         })
     }
 
-    /// The ID of this device, made at the first start.
-    pub fn device_id(&self) -> Result<Uuid> {
-        const NAME: &str = "device-id";
-        if let Some(text) = read(&self.path, NAME).context("cannot read the device ID")? {
-            return Uuid::new(text.trim()).context("the stored device ID is damaged");
+    fn stored_device_id(&self) -> Result<Option<Uuid>> {
+        let text = self
+            .directory
+            .read(DEVICE_ID)
+            .context("cannot read the device ID")?;
+        text.map(|text| Uuid::new(text.trim()).context("the stored device ID is damaged"))
+            .transpose()
+    }
+
+    /// The ID of this device: the stored one, or else the `given` one, or else a random
+    /// one. A device never changes its ID, so another given one is an error. This stores
+    /// nothing.
+    pub fn device_id(&self, given: Option<&Uuid>) -> Result<Uuid> {
+        let stored = self.stored_device_id()?;
+        ensure!(
+            stored.is_none() || given.is_none() || stored.as_ref() == given,
+            "the state directory belongs to another device ID than the command line or \
+             the device certificate"
+        );
+        Ok(stored.or_else(|| given.cloned()).unwrap_or_else(new_uuid))
+    }
+
+    /// Store the result of [`device_id`](Self::device_id).
+    pub fn keep_device_id(&self, id: &Uuid) -> Result<()> {
+        if self.stored_device_id()?.is_none() {
+            self.directory
+                .replace(DEVICE_ID, format!("{id}\n").as_bytes())
+                .context("cannot store the device ID")?;
         }
-        let id = new_uuid();
-        replace(&self.path, NAME, format!("{id}\n").as_bytes())
-            .context("cannot store the device ID")?;
-        Ok(id)
+        Ok(())
     }
 
     /// The device with its store. A missing store is created, and a damaged one is left
     /// as it is.
     pub fn host(&self) -> Result<FileHost> {
-        let store = self.path.join("store");
-        if !store.try_exists().context("cannot look for the store")? {
-            // It gets its name when it is complete, so there is never a part of a store.
-            let new = self.path.join("store.new");
-            match fs::remove_dir_all(&new) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err(error).context("cannot remove an incomplete store");
-                }
-                _ => {}
+        let open = || {
+            self.directory
+                .subdirectory(STORE)
+                .context("cannot open the store")
+        };
+        let mut store = open()?;
+        if store.is_none() {
+            self.create_store().context("cannot create the store")?;
+            store = open()?;
+        }
+        let store = store.context("the store has disappeared")?;
+        // A crash can leave a temporary file. The names are exact, so nothing else goes.
+        for name in store.names().context("cannot read the store")? {
+            if target_of(&name).and_then(file_named).is_some() {
+                store
+                    .remove(&name)
+                    .context("cannot remove a temporary file")?;
             }
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&new)
-                .context("cannot create the store")?;
-            Store::new(Box::new(FileHost::new(new.clone())))
-                .create(&new_uuid(), &History::adopted())
-                .context("cannot create the store")?;
-            fs::rename(&new, &store)
-                .and_then(|()| sync_directory(&self.path))
-                .context("cannot create the store")?;
         }
         Ok(FileHost::new(store))
     }
 
-    /// Events of the last clean stop. The file is gone when this returns, because the
-    /// events after it would get the same numbers again.
-    pub fn take_events(&self) -> Result<Option<SavedEvents>> {
-        const NAME: &str = "events.json";
-        let text = read(&self.path, NAME).context("cannot read the stored events")?;
-        remove(&self.path, NAME).context("cannot remove the stored events")?;
+    /// The store gets its name when it is complete, so there is never a part of one.
+    /// Until then it has a name of its own, and only that directory is ever removed.
+    fn create_store(&self) -> Result<()> {
+        let name = format!("{STORE}.new-{}", new_uuid());
+        let new = self.directory.create_subdirectory(&name)?;
+        let result = Store::new(Box::new(FileHost::new(new)))
+            .create(&new_uuid(), &History::adopted())
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Ok(self.directory.rename(&name, STORE)?));
+        if result.is_err() {
+            // Nothing is there any more if only the last sync has failed.
+            let _ = self.directory.remove_subdirectory(&name);
+        }
+        result
+    }
+
+    /// Events of the last clean stop. Call [`forget_events`](Self::forget_events) before
+    /// the first session: the events after them would get the same numbers again.
+    pub fn events(&self) -> Result<Option<SavedEvents>> {
+        let text = self
+            .directory
+            .read(EVENTS)
+            .context("cannot read the stored events")?;
         // They are only events. A damaged file is reported as a new stream.
         Ok(text
             .and_then(|text| serde_json::from_str::<SavedEvents>(&text).ok())
             .filter(|saved| saved.validate().is_ok()))
     }
 
+    pub fn forget_events(&self) -> Result<()> {
+        self.directory
+            .remove(EVENTS)
+            .context("cannot remove the stored events")
+    }
+
     pub fn save_events(&self, events: &SavedEvents) -> Result<()> {
         let text = serde_json::to_vec(events).context("cannot encode the events")?;
-        replace(&self.path, "events.json", &text).context("cannot store the events")
+        self.directory
+            .replace(EVENTS, &text)
+            .context("cannot store the events")
     }
 }
 
@@ -185,9 +175,12 @@ enum Process {
 }
 
 struct Boot {
-    directory: PathBuf,
+    directory: Directory,
     id: Uuid,
-    start: Instant,
+    /// Time of the host at which the device booted.
+    start: Duration,
+    #[cfg(test)]
+    suspended: Duration,
     /// What would be on tmpfs.
     runtime: BTreeMap<File, String>,
     lock: Option<Process>,
@@ -261,12 +254,14 @@ fn fault(error: io::Error) -> StoreFault {
 
 impl FileHost {
     /// Boot the device. The result is the view of the guard.
-    fn new(directory: PathBuf) -> Self {
+    fn new(directory: Directory) -> Self {
         Self {
             boot: Arc::new(Mutex::new(Boot {
                 directory,
                 id: new_uuid(),
-                start: Instant::now(),
+                start: clock::boottime(),
+                #[cfg(test)]
+                suspended: Duration::ZERO,
                 runtime: BTreeMap::new(),
                 lock: None,
                 routerd_ended: false,
@@ -281,6 +276,12 @@ impl FileHost {
             boot: Arc::clone(&self.boot),
             process: Process::Routerd,
         }
+    }
+
+    /// Let time pass as in a suspend: for the boot-scoped clock and for no other.
+    #[cfg(test)]
+    pub fn suspend(&self, time: Duration) {
+        self.boot().suspended += time;
     }
 
     fn boot(&self) -> MutexGuard<'_, Boot> {
@@ -306,7 +307,7 @@ impl Host for FileHost {
         if file.is_runtime() {
             return Ok(boot.runtime.get(&file).cloned());
         }
-        read(&boot.directory, &file_name(file)).map_err(fault)
+        boot.directory.read(&file_name(file)).map_err(fault)
     }
 
     fn replace(&mut self, file: File, content: &str) -> Result<(), StoreFault> {
@@ -315,22 +316,16 @@ impl Host for FileHost {
             boot.runtime.insert(file, content.to_owned());
             return Ok(());
         }
-        replace(&boot.directory, &file_name(file), content.as_bytes()).map_err(fault)
+        boot.directory
+            .replace(&file_name(file), content.as_bytes())
+            .map_err(fault)
     }
 
     fn append(&mut self, file: File, text: &str) -> Result<(), StoreFault> {
         let boot = self.running()?;
-        let append = || {
-            let mut opened = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .open(boot.directory.join(file_name(file)))?;
-            opened.write_all(text.as_bytes())?;
-            opened.sync_all()?;
-            sync_directory(&boot.directory)
-        };
-        append().map_err(fault)
+        boot.directory
+            .append(&file_name(file), text.as_bytes())
+            .map_err(fault)
     }
 
     fn remove(&mut self, file: File) -> Result<(), StoreFault> {
@@ -339,17 +334,13 @@ impl Host for FileHost {
             boot.runtime.remove(&file);
             return Ok(());
         }
-        remove(&boot.directory, &file_name(file)).map_err(fault)
+        boot.directory.remove(&file_name(file)).map_err(fault)
     }
 
     fn list(&self) -> Result<Vec<File>, StoreFault> {
         let boot = self.running()?;
-        let mut files = Vec::new();
-        for entry in fs::read_dir(&boot.directory).map_err(fault)? {
-            let name = entry.map_err(fault)?.file_name();
-            files.extend(name.to_str().and_then(file_named));
-        }
-        Ok(files)
+        let names = boot.directory.names().map_err(fault)?;
+        Ok(names.iter().filter_map(|name| file_named(name)).collect())
     }
 
     fn try_lock(&mut self) -> bool {
@@ -388,7 +379,11 @@ impl Host for FileHost {
     }
 
     fn boottime(&self) -> Option<Duration> {
-        Some(self.boot().start.elapsed())
+        let boot = self.boot();
+        let time = clock::boottime().saturating_sub(boot.start);
+        #[cfg(test)]
+        let time = time + boot.suspended;
+        Some(time)
     }
 
     fn wall_clock(&self) -> Option<i64> {
@@ -400,6 +395,7 @@ impl Host for FileHost {
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     use super::*;
 
@@ -407,41 +403,121 @@ mod tests {
         Generation::new(n).unwrap()
     }
 
+    fn host(path: &Path) -> FileHost {
+        FileHost::new(Directory::open(path).unwrap())
+    }
+
     #[test]
-    fn a_state_directory_has_one_user_and_keeps_its_id() {
+    fn a_state_directory_has_one_user() {
         let place = tempfile::tempdir().unwrap();
         let path = place.path().join("state");
         let state = StateDir::open(&path).unwrap();
         assert!(StateDir::open(&path).is_err());
-        let id = state.device_id().unwrap();
         drop(state);
-        assert_eq!(StateDir::open(&path).unwrap().device_id().unwrap(), id);
+        drop(StateDir::open(&path).unwrap());
 
         fs::set_permissions(&path, Permissions::from_mode(0o777)).unwrap();
         assert!(StateDir::open(&path).is_err());
+        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+
+        fs::remove_file(path.join("lock")).unwrap();
+        symlink(place.path().join("elsewhere"), path.join("lock")).unwrap();
+        assert!(StateDir::open(&path).is_err());
+        assert!(!place.path().join("elsewhere").exists());
+    }
+
+    #[test]
+    fn a_device_keeps_its_id() {
+        let place = tempfile::tempdir().unwrap();
+        let open = |name: &str| StateDir::open(&place.path().join(name)).unwrap();
+        let (given, other) = (new_uuid(), new_uuid());
+
+        let state = open("random");
+        assert_ne!(
+            state.device_id(None).unwrap(),
+            state.device_id(None).unwrap(),
+            "nothing is stored yet"
+        );
+        let id = state.device_id(None).unwrap();
+        state.keep_device_id(&id).unwrap();
+        assert_eq!(state.device_id(None).unwrap(), id);
+        assert!(state.device_id(Some(&other)).is_err());
+
+        let state = open("given");
+        assert_eq!(state.device_id(Some(&given)).unwrap(), given);
+        state.keep_device_id(&given).unwrap();
+        for same in [None, Some(&given)] {
+            assert_eq!(state.device_id(same).unwrap(), given);
+        }
+        assert!(state.device_id(Some(&other)).is_err());
     }
 
     #[test]
     fn a_store_is_created_once_and_never_in_parts() {
         let place = tempfile::tempdir().unwrap();
-        let state = StateDir::open(&place.path().join("state")).unwrap();
-        // Left behind by a crash.
-        fs::create_dir(state.path.join("store.new")).unwrap();
-        fs::write(state.path.join("store.new/journal"), "half").unwrap();
+        let path = place.path().join("state");
+        let state = StateDir::open(&path).unwrap();
         let epoch = |host: FileHost| Store::new(Box::new(host)).epoch();
         let first = epoch(state.host().unwrap()).unwrap();
         assert_eq!(epoch(state.host().unwrap()).unwrap(), first);
-        assert!(!state.path.join("store.new").exists());
+        let mut names = state.directory.names().unwrap();
+        names.sort();
+        assert_eq!(names, ["lock", "store"]);
 
         // A damaged store is not replaced by an empty one.
-        fs::write(state.path.join("store/head"), "damaged").unwrap();
+        fs::write(path.join("store/head"), "damaged").unwrap();
         assert_eq!(epoch(state.host().unwrap()), Err(StoreFault::Corrupt));
+    }
+
+    #[test]
+    fn only_what_is_from_here_is_removed() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = StateDir::open(&path).unwrap();
+        // Nobody knows whose these are.
+        fs::create_dir(path.join("store.new")).unwrap();
+        fs::write(path.join("store.new/journal"), "precious").unwrap();
+        state.host().unwrap();
+        let kept = fs::read_to_string(path.join("store.new/journal")).unwrap();
+        assert_eq!(kept, "precious");
+
+        let left = format!("store/head.{}.tmp", new_uuid());
+        let foreign = format!("store/notes.{}.tmp", new_uuid());
+        for name in [&left, &foreign, "store/head.tmp"] {
+            fs::write(path.join(name), "x").unwrap();
+        }
+        state.host().unwrap();
+        assert!(!path.join(&left).exists());
+        assert!(path.join(&foreign).exists() && path.join("store/head.tmp").exists());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_completed_leaves_nothing() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = StateDir::open(&path).unwrap();
+        // The new store cannot get this name.
+        fs::write(path.join("store"), "precious").unwrap();
+        assert!(state.host().is_err());
+        assert!(state.create_store().is_err());
+        assert_eq!(fs::read_to_string(path.join("store")).unwrap(), "precious");
+        let mut names = state.directory.names().unwrap();
+        names.sort();
+        assert_eq!(names, ["lock", "store"]);
+
+        // A link is not a store, wherever it points.
+        fs::remove_file(path.join("store")).unwrap();
+        fs::create_dir(place.path().join("elsewhere")).unwrap();
+        symlink(place.path().join("elsewhere"), path.join("store")).unwrap();
+        assert!(state.host().is_err());
+        let elsewhere = fs::read_dir(place.path().join("elsewhere")).unwrap();
+        assert_eq!(elsewhere.count(), 0);
     }
 
     #[test]
     fn files_are_replaced_appended_listed_and_removed() {
         let place = tempfile::tempdir().unwrap();
-        let mut host = FileHost::new(place.path().to_owned());
+        let mut host = host(place.path());
         let files = [
             File::Head,
             File::Document(generation(12)),
@@ -477,7 +553,7 @@ mod tests {
     #[test]
     fn the_guard_can_take_the_lock_from_the_engine() {
         let place = tempfile::tempdir().unwrap();
-        let mut guard = FileHost::new(place.path().to_owned());
+        let mut guard = host(place.path());
         let mut engine = guard.routerd();
         assert!(engine.try_lock() && engine.holds_lock());
         assert!(!guard.try_lock());

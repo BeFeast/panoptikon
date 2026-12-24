@@ -1,28 +1,37 @@
 //! The loop of the daemon: connections, one session, and the clock of the device.
 //!
-//! Everything that uses the engine happens in this one task, one thing after another. A
-//! device that is slow to read therefore delays the session and nothing else.
+//! Everything that uses the engine happens in this one task, one thing after another. The
+//! host is read in another thread, see [`reader`](crate::reader). What needs a reading
+//! waits for it, and signals, new connections and the clock do not.
 
 use std::future::{pending, Future};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use routerd_engine::engine::commit::Progress;
-use routerd_engine::{Session, WriteAdapter};
+use routerd_engine::Session;
+use routerd_linux::Reading;
 use routerd_protocol::capabilities::Access;
-use routerd_protocol::common::Text;
+use routerd_protocol::common::{Text, Uuid};
 use routerd_protocol::frame::Response;
 use routerd_protocol::handshake::{AuthContext, Close, CloseCode, ProtocolVersion};
+use routerd_protocol::session::CloseReason;
 use routerd_protocol::{CoreFrame, ProtocolError, RouterdFrame};
-use routerd_transport::{Accepted, Admission, LinkEnd, PeerAudit, RouterdLink, RouterdListener};
+use routerd_transport::{
+    Accepted, Admission, LinkEnd, LocalSocketPolicy, PeerAudit, RouterdLink, RouterdListener,
+    SocketConfig,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
-use crate::cli::{Config, DeviceConfig, Mode};
-use crate::device::Device;
+use crate::cli::{Config, DeviceConfig, Mode, RemoteConfig};
+use crate::device::{reads_host, Device, Platform};
 use crate::random::new_uuid;
-use crate::remote::{dialer, Arrival, End};
+use crate::reader::{HostReader, Worker};
+use crate::remote::{Arrival, Dialer, End};
 use crate::state::StateDir;
 
 /// Lowest protocol version that this device accepts.
@@ -33,6 +42,8 @@ const BUSY: Duration = Duration::from_millis(20);
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// Time for the last frames at a stop. A link itself takes no longer to close.
 const STOP_TIMEOUT: Duration = Duration::from_secs(6);
+/// Links that say why they end at the same time. Beyond that a connection just ends.
+const MAX_CLOSING: usize = 8;
 
 fn close(code: CloseCode, message: &str) -> Close {
     Close {
@@ -82,14 +93,49 @@ fn audit(audit: &PeerAudit) {
     }
 }
 
+/// Links that only have to say why they end. Each one takes some seconds at most.
+#[derive(Default)]
+struct Closing(JoinSet<()>);
+
+impl Closing {
+    /// Finish this next to the others, or drop it if there are too many.
+    fn add(&mut self, last_words: impl Future<Output = ()> + Send + 'static) {
+        while self.0.try_join_next().is_some() {}
+        if self.0.len() < MAX_CLOSING {
+            self.0.spawn(last_words);
+        } else {
+            tracing::warn!("too many sessions are closing, so this one ends without a reason");
+        }
+    }
+
+    /// Wait until one is done. `None` if there is none.
+    async fn next(&mut self) -> Option<()> {
+        self.0.join_next().await.map(drop)
+    }
+}
+
+/// Waits for ever if nothing is read.
+async fn next_reading(worker: &mut Option<Worker>) -> Option<Reading> {
+    match worker {
+        Some(worker) => worker.next().await,
+        None => pending().await,
+    }
+}
+
 struct Server<A> {
     device: Device<A>,
     active: Option<Active>,
-    /// Links that only have to say why they end.
-    closing: JoinSet<()>,
+    closing: Closing,
+    /// `None` if the device has no host.
+    worker: Option<Worker>,
+    /// A frame of the session whose answer needs a reading. The next frame is not read
+    /// before it is answered.
+    waiting: Option<CoreFrame>,
+    /// The check of the platform needs a reading.
+    check: bool,
 }
 
-impl<A: WriteAdapter> Server<A> {
+impl<A: Platform> Server<A> {
     /// End the session and let the peer know why, without waiting for it.
     fn end_session(&mut self, reason: Close, end: End) {
         let Some(mut active) = self.active.take() else {
@@ -99,12 +145,16 @@ impl<A: WriteAdapter> Server<A> {
         // An error means that the link is closed already, and then `next` says so.
         let _ = active.link.close(reason);
         self.closing
-            .spawn(async move { while active.link.next().await.is_ok() {} });
+            .add(async move { while active.link.next().await.is_ok() {} });
     }
 
     fn forget_session(&mut self, ended: Option<oneshot::Sender<End>>, end: End) {
         if let Some(streams) = self.device.streams() {
             streams.end_session();
+        }
+        self.waiting = None;
+        if let Some(worker) = self.worker.as_mut().filter(|_| !self.check) {
+            worker.forget();
         }
         if let Some(ended) = ended {
             let _ = ended.send(end);
@@ -150,7 +200,16 @@ impl<A: WriteAdapter> Server<A> {
             .ready
             .map_or(Duration::ZERO, |at| self.device.now().saturating_sub(at));
         match reason {
-            LinkEnd::Closed(reason) => tracing::info!("the session has ended: {reason:?}"),
+            // Without the message, which is up to the peer.
+            LinkEnd::Closed(CloseReason::Local(close)) => {
+                tracing::info!(by = "routerd", code = ?close.code, "the session has ended");
+            }
+            LinkEnd::Closed(CloseReason::Peer(close)) => {
+                tracing::info!(by = "core", code = ?close.code, "the session has ended");
+            }
+            LinkEnd::Closed(CloseReason::Disconnected) => {
+                tracing::info!("the session has ended without a reason");
+            }
             LinkEnd::Failed(error) => {
                 tracing::warn!(code = error.code.as_str(), "the session has failed");
             }
@@ -159,7 +218,45 @@ impl<A: WriteAdapter> Server<A> {
         self.forget_session(active.ended.take(), End::of(reason, ready_for));
     }
 
+    /// Answer a frame, or first ask for the reading that the answer needs.
     fn receive(&mut self, frame: CoreFrame) {
+        match &mut self.worker {
+            Some(worker) if reads_host(&frame) => {
+                worker.want();
+                self.waiting = Some(frame);
+            }
+            _ => self.process(frame),
+        }
+    }
+
+    /// There is a new reading, or the host did not answer.
+    fn refreshed(&mut self, reading: Option<Reading>) {
+        if reading.is_none() {
+            tracing::warn!("the host did not answer in time");
+        }
+        self.device.refresh(reading);
+        if std::mem::take(&mut self.check) {
+            self.device.check_platform();
+        }
+        if let Some(frame) = self.waiting.take() {
+            self.process(frame);
+        }
+    }
+
+    fn check_platform(&mut self) {
+        match &mut self.worker {
+            Some(worker) => {
+                self.check = true;
+                // Otherwise there is one on the way, which will do.
+                if self.waiting.is_none() {
+                    worker.want();
+                }
+            }
+            None => self.device.check_platform(),
+        }
+    }
+
+    fn process(&mut self, frame: CoreFrame) {
         if let Err(error) = self.handle(frame) {
             tracing::warn!(code = error.code.as_str(), "closing the session");
             let reason = close(CloseCode::BadFrame, &error.message);
@@ -216,6 +313,10 @@ impl<A: WriteAdapter> Server<A> {
     /// Send a telemetry frame if there is room. Returns whether to look again soon.
     fn send_telemetry(&mut self) -> bool {
         let now = self.device.now();
+        if self.waiting.is_some() {
+            // The link does not work until there is an answer.
+            return false;
+        }
         let Some(active) = self.active.as_mut().filter(|a| a.ready.is_some()) else {
             return false;
         };
@@ -236,15 +337,16 @@ impl<A: WriteAdapter> Server<A> {
         &mut self,
         listener: Option<RouterdListener>,
         mut arrivals: mpsc::Receiver<Arrival>,
-        stop: impl Future<Output = ()>,
+        mut stop: Pin<&mut impl Future<Output = ()>>,
     ) -> Result<()> {
-        tokio::pin!(stop);
         let mut due = Instant::now();
         loop {
             tokio::select! {
                 biased;
                 () = &mut stop => return Ok(()),
                 () = sleep_until(due) => {}
+                // Before new connections, so that those cannot pile up.
+                Some(()) = self.closing.next() => continue,
                 admission = next_local(&listener) => {
                     self.arrive(admission, None);
                     continue;
@@ -253,14 +355,17 @@ impl<A: WriteAdapter> Server<A> {
                     self.arrive(admission, Some(ended));
                     continue;
                 }
-                frame = next_frame(&mut self.active) => match frame {
+                reading = next_reading(&mut self.worker) => self.refreshed(reading),
+                frame = next_frame(&mut self.active), if self.waiting.is_none() => match frame {
                     Ok(frame) => self.receive(frame),
                     Err(end) => self.lost(&end),
                 },
-                Some(_) = self.closing.join_next() => continue,
             }
             // A request can have started or ended a change.
             let tick = self.device.tick()?;
+            if tick.check {
+                self.check_platform();
+            }
             if tick.progress == Progress::CloseSessions {
                 self.end_session(
                     close(CloseCode::PostApply, "the change waits for a confirm"),
@@ -284,13 +389,38 @@ impl<A: WriteAdapter> Server<A> {
             close(CloseCode::Shutdown, "routerd stops"),
             End::Lost(Duration::ZERO),
         );
-        let closing = async { while self.closing.join_next().await.is_some() {} };
+        let closing = async { while self.closing.next().await.is_some() {} };
         let _ = timeout(STOP_TIMEOUT, closing).await;
     }
 }
 
+/// Every way to Core, set up as far as it can fail.
+pub struct Links {
+    listener: Option<RouterdListener>,
+    dialer: Option<Dialer>,
+}
+
+impl Links {
+    /// Nobody is answered before [`run`] or [`run_linux`] goes on with the links.
+    pub async fn open(
+        local: Option<(SocketConfig, LocalSocketPolicy)>,
+        remote: Option<RemoteConfig>,
+    ) -> Result<Self> {
+        let dialer = remote.map(Dialer::new).transpose()?;
+        let listener = match local {
+            Some((socket, policy)) => Some(
+                RouterdListener::bind(&socket, policy)
+                    .await
+                    .context("cannot listen on the socket")?,
+            ),
+            None => None,
+        };
+        Ok(Self { listener, dialer })
+    }
+}
+
 /// What the device can do, without a name or an address of the host.
-fn log_start<A: WriteAdapter>(mode: Mode, device: &Device<A>, config: &Transports) -> Result<()> {
+fn log_start<A: Platform>(mode: Mode, device: &Device<A>, links: &Links) -> Result<()> {
     let report = device.capabilities()?;
     let count = |access| {
         let resources = report.resources.iter();
@@ -301,8 +431,8 @@ fn log_start<A: WriteAdapter>(mode: Mode, device: &Device<A>, config: &Transport
         mode = mode.as_str(),
         changes_host = false,
         read_only = !device.can_change(),
-        unix_socket = config.local.is_some(),
-        mtls = config.remote.is_some(),
+        unix_socket = links.listener.is_some(),
+        mtls = links.dialer.is_some(),
         operations = report.operations.join(","),
         resources_write = count(Access::Write),
         resources_read = count(Access::Read),
@@ -312,65 +442,83 @@ fn log_start<A: WriteAdapter>(mode: Mode, device: &Device<A>, config: &Transport
     Ok(())
 }
 
-struct Transports {
-    local: Option<(
-        routerd_transport::SocketConfig,
-        routerd_transport::LocalSocketPolicy,
-    )>,
-    remote: Option<crate::cli::RemoteConfig>,
-}
-
-async fn run_device<A: WriteAdapter>(
-    mode: Mode,
+/// Serve Core until `stop`. The start cannot fail any more.
+async fn serve<A: Platform>(
     device: Device<A>,
-    transports: Transports,
-    stop: impl Future<Output = ()>,
+    worker: Option<Worker>,
+    links: Links,
+    stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<Device<A>> {
-    log_start(mode, &device, &transports)?;
     let (sender, arrivals) = mpsc::channel(1);
     let mut dialing = JoinSet::new();
-    if let Some(remote) = transports.remote {
-        dialing.spawn(dialer(remote, sender)?);
+    if let Some(dialer) = links.dialer {
+        dialing.spawn(dialer.run(sender));
     }
-    let listener = match transports.local {
-        Some((socket, policy)) => Some(
-            RouterdListener::bind(&socket, policy)
-                .await
-                .context("cannot listen on the socket")?,
-        ),
-        None => None,
-    };
     let mut server = Server {
         device,
         active: None,
-        closing: JoinSet::new(),
+        closing: Closing::default(),
+        worker,
+        waiting: None,
+        check: false,
     };
     tracing::info!("ready for Core");
     // This drops the listener, which removes the socket if it is still the own one.
-    let result = server.serve(listener, arrivals, stop).await;
+    let result = server.serve(links.listener, arrivals, stop).await;
     dialing.abort_all();
     server.stop().await;
     result.map(|()| server.device)
 }
 
-/// Run until `stop`. The caller has checked the command line.
-pub async fn run(mode: Mode, config: Config, stop: impl Future<Output = ()>) -> Result<()> {
-    let transports = Transports {
-        local: config.local,
-        remote: config.remote,
+/// Serve the host as `read` shows it, until `stop`.
+pub async fn run_linux(
+    id: Uuid,
+    read: HostReader,
+    links: Links,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<()> {
+    let mut worker = Worker::new(read);
+    worker.want();
+    let reading = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(()),
+        reading = worker.next() => reading.context("the host does not answer")?,
     };
-    match config.device {
+    let device = Device::linux_read_only(id, reading)?;
+    log_start(Mode::LinuxReadonly, &device, &links)?;
+    serve(device, Some(worker), links, stop).await?;
+    Ok(())
+}
+
+/// Run until `stop`. The caller has checked the command line.
+///
+/// What can fail comes first: the state directory, the ID and the links. A start that
+/// fails leaves the stored events for the next one.
+pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
+    tokio::pin!(stop);
+    let Config {
+        device,
+        local,
+        remote,
+    } = config;
+    match device {
         DeviceConfig::Simulator {
             state_dir,
             device_id,
             approver,
         } => {
             let state = StateDir::open(&state_dir)?;
+            let id = state.device_id(device_id.as_ref())?;
+            let links = Links::open(local, remote).await?;
+            state.keep_device_id(&id)?;
             if approver.is_none() {
                 tracing::warn!("no approver is enrolled, so no change can be confirmed");
             }
-            let device = Device::simulator(&state, device_id, approver.as_deref())?;
-            let mut device = run_device(mode, device, transports, stop).await?;
+            let device = Device::simulator(&state, id, approver.as_deref())?;
+            log_start(Mode::Simulator, &device, &links)?;
+            // From here on new events get numbers.
+            state.forget_events()?;
+            let mut device = serve(device, None, links, stop).await?;
             // Every other record was durable before anybody heard of it.
             if let Some(streams) = device.streams() {
                 state.save_events(&streams.save())?;
@@ -381,14 +529,46 @@ pub async fn run(mode: Mode, config: Config, stop: impl Future<Output = ()>) -> 
             device_id,
         } => {
             let state = state_dir.as_deref().map(StateDir::open).transpose()?;
-            let id = match (device_id, &state) {
-                (Some(id), _) => id,
-                (None, Some(state)) => state.device_id()?,
+            let id = match (&state, device_id) {
+                (Some(state), given) => state.device_id(given.as_ref())?,
+                (None, Some(given)) => given,
                 (None, None) => anyhow::bail!("the device has no ID"),
             };
-            run_device(mode, Device::linux_read_only(id)?, transports, stop).await?;
+            let links = Links::open(local, remote).await?;
+            if let Some(state) = &state {
+                state.keep_device_id(&id)?;
+            }
+            run_linux(id, Arc::new(Reading::host), links, stop).await?;
         }
     }
     tracing::info!("panoptikon-routerd has stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closing_sessions_are_bounded_and_make_room_when_they_are_done() {
+        let mut closing = Closing::default();
+        let (done, wait) = tokio::sync::watch::channel(false);
+        for _ in 0..100 {
+            let mut wait = wait.clone();
+            closing.add(async move {
+                let _ = wait.wait_for(|done| *done).await;
+            });
+        }
+        assert_eq!(closing.0.len(), MAX_CLOSING);
+        // Those that did not fit are gone, with everything they had.
+        drop(wait);
+        assert_eq!(done.receiver_count(), MAX_CLOSING);
+        done.send(true).unwrap();
+        assert_eq!(closing.next().await, Some(()));
+        while done.receiver_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+        closing.add(pending());
+        assert_eq!(closing.0.len(), 1);
+    }
 }
