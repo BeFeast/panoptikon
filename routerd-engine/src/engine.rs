@@ -1,4 +1,8 @@
 //! The engine: revisions, replay protection, plans and request dispatch.
+//!
+//! The write path is in [`commit`].
+
+pub mod commit;
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -8,9 +12,9 @@ use routerd_protocol::common::{Generation, ResourceKind, Revision, Sha256, Uuid}
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::frame::{GenerationListParams, ObserveParams, Response};
 use routerd_protocol::handshake::{AuthContext, Grant};
-use routerd_protocol::telemetry::{Drift, DriftItem, DriftState, Status, WriteBlock};
+use routerd_protocol::telemetry::{Drift, DriftItem, DriftState, Status};
 use routerd_protocol::transaction::{
-    ConfigPlan, ConfigRevert, ConfigStage, DesiredSource, DeviceSignature, EndReason, EvidenceType,
+    ConfigPlan, ConfigRevert, ConfigStage, DesiredSource, DeviceSignature, EndReason, Phase,
     PlanReport, RiskClass, StageResult, TransactionState, TransactionStatus,
 };
 use routerd_protocol::{ErrorCode, Operation, ProtocolError, Request, Wire};
@@ -19,11 +23,13 @@ use serde_json::{json, Map, Value};
 use crate::adapter::{Adapter, Context};
 use crate::canonical::{digest, to_canonical};
 use crate::check;
+use crate::confirm::Session;
 use crate::diff::ResourcePlan;
 use crate::history::{Entry, History, Ledger};
 use crate::policy::LocalPolicy;
 use crate::results::{GenerationList, GenerationRecord, GenerationSummary, ObservedState};
 use crate::sections::{capability, copy, hand_back, is_managed, to_map};
+use crate::store::Decision;
 
 /// Operations in the capability report. `tx.get` is answered and not listed, because
 /// the contract reserves the `tx.` names for a device that can write.
@@ -35,6 +41,9 @@ const OPERATIONS: [&str; 6] = [
     "generation.list",
     "config.plan",
 ];
+
+/// Added when the engine has commit-confirm and the device can write.
+const WRITE_OPERATIONS: [&str; 5] = ["tx.stage", "tx.apply", "tx.get", "tx.confirm", "tx.revert"];
 
 /// A candidate that is not applied in this time is given up.
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -87,18 +96,11 @@ struct Record {
     fingerprint: Sha256,
     /// `None` if the document changed nothing, so that there is no transaction.
     transaction: Option<TransactionStatus>,
+    /// The drift that was accepted with the stage.
+    drift: Option<Sha256>,
     /// Uptime when it was staged, and when it was decided.
     staged: Duration,
     finished: Option<Duration>,
-}
-
-impl Record {
-    fn result(&self) -> StageResult {
-        StageResult {
-            no_change: self.transaction.is_none(),
-            transaction: self.transaction.clone(),
-        }
-    }
 }
 
 /// What the device runs compared with what it should run.
@@ -135,6 +137,8 @@ pub struct RouterdEngine<A> {
     /// Oldest first. Only the last one can be open.
     records: VecDeque<Record>,
     now: Duration,
+    /// `None` in an engine without commit-confirm, which refuses every change.
+    writes: Option<commit::Writes<A>>,
 }
 
 fn refuse<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
@@ -163,6 +167,7 @@ impl<A: Adapter> RouterdEngine<A> {
             signer: config.signer,
             records: VecDeque::new(),
             now: Duration::ZERO,
+            writes: None,
         };
         engine.capabilities()?;
         Ok(engine)
@@ -204,6 +209,11 @@ impl<A: Adapter> RouterdEngine<A> {
             recovery: probe.recovery,
             limits: probe.limits,
         };
+        if self.writes.is_some() && can_write(&report) {
+            report
+                .operations
+                .extend(WRITE_OPERATIONS.map(str::to_owned));
+        }
         report.validate()?;
         report.digest = digest_without(&report, "digest")?;
         Ok(report)
@@ -211,28 +221,61 @@ impl<A: Adapter> RouterdEngine<A> {
 
     pub fn status(&mut self, now: Duration) -> Result<Status, ProtocolError> {
         self.advance(now);
-        Ok(Status {
-            revision: self.revision(),
-            applied_generation: self.ledger.confirmed(),
-            open_transaction: self.open().cloned(),
-            write_block: (!self.ledger.is_adopted()).then_some(WriteBlock::NotAdopted),
-            drift: match self.observe() {
-                Ok(observation) => observation.drift,
-                Err(_) => Drift {
+        Ok(self.status_at(Duration::ZERO))
+    }
+
+    /// Status for a session that was opened at this time.
+    fn status_at(&self, opened: Duration) -> Status {
+        let open = self.open().map(|t| self.present(t, opened));
+        let pending = open
+            .as_ref()
+            .filter(|t| t.state == TransactionState::AppliedPending);
+        let applied_generation = pending.map_or(self.ledger.confirmed(), |t| t.generation);
+        // In the middle of a change there is nothing to compare with.
+        let settled = pending.is_none_or(|t| t.phase == Some(Phase::Applied));
+        let drift = settled
+            .then(|| self.observe(self.ledger.get(applied_generation)).ok())
+            .flatten()
+            .map_or(
+                Drift {
                     state: DriftState::Unknown,
                     digest: None,
                     items: Vec::new(),
                 },
-            },
+                |observation| observation.drift,
+            );
+        Status {
+            revision: self.revision(),
+            applied_generation,
+            open_transaction: open,
+            write_block: self.write_block(),
+            drift,
             boot_id: self.boot_id.clone(),
             uptime_ms: u64::try_from(self.now.as_millis()).unwrap_or(u64::MAX),
-        })
+        }
     }
 
-    /// Answer a request from a session. Nothing here changes the device, the
-    /// generations or a transaction.
+    /// Answer a request from a session of which nobody knows the age. It counts as
+    /// opened before every apply, so it never sees a confirm challenge.
+    ///
+    /// Without commit-confirm nothing here changes the device, the generations or a
+    /// transaction.
     pub fn handle(&mut self, auth: &AuthContext, request: &Request, now: Duration) -> Response {
-        self.dispatch(auth, &request.operation, now)
+        let session = Session {
+            auth,
+            opened: Duration::ZERO,
+        };
+        self.handle_session(session, request, now)
+    }
+
+    /// Answer a request from a session.
+    pub fn handle_session(
+        &mut self,
+        session: Session<'_>,
+        request: &Request,
+        now: Duration,
+    ) -> Response {
+        self.dispatch(session, &request.operation, now)
             .map(|result| Response {
                 id: request.id,
                 result: Some(result),
@@ -243,26 +286,43 @@ impl<A: Adapter> RouterdEngine<A> {
 
     fn dispatch(
         &mut self,
-        auth: &AuthContext,
+        session: Session<'_>,
         operation: &Operation,
         now: Duration,
     ) -> Result<Map<String, Value>, ProtocolError> {
+        let auth = session.auth;
         auth.authorize(operation.required_grant())?;
         self.advance(now);
+        self.check_running()?;
         match operation {
             Operation::CapabilitiesGet(_) => object(&self.capabilities()?),
-            Operation::StatusGet(_) => object(&self.status(now)?),
+            Operation::StatusGet(_) => object(&self.status_at(session.opened)),
             Operation::StateObserve(params) => object(&self.observed_state(params)?),
             Operation::GenerationGet(params) => object(&self.generation(params.generation)?),
             Operation::GenerationList(params) => object(&self.generations(params)),
             Operation::ConfigPlan(params) => object(&self.plan(auth, params, now)?),
-            Operation::TxGet(params) => object(self.transaction(&params.transaction_id)?),
+            Operation::TxGet(params) => {
+                let transaction = self.find(&params.transaction_id)?;
+                object(&self.present(transaction, session.opened))
+            }
+            Operation::TxStage(params) if self.writes.is_some() => {
+                object(&self.stage(auth, params, now)?)
+            }
+            Operation::TxApply(params) if self.writes.is_some() => {
+                object(&self.apply(auth, params, now)?)
+            }
+            Operation::TxConfirm(params) if self.writes.is_some() => {
+                object(&self.confirm(session, params, now)?)
+            }
+            Operation::TxRevert(params) if self.writes.is_some() => {
+                object(&self.revert(auth, params, now)?)
+            }
             Operation::TxStage(_)
             | Operation::TxApply(_)
             | Operation::TxConfirm(_)
             | Operation::TxRevert(_) => refuse(
                 ErrorCode::WriteBlocked,
-                "changes need commit-confirm, which this build does not have",
+                "changes need commit-confirm, which is not armed on this device",
             ),
             Operation::LogsRead(_)
             | Operation::ActionRun(_)
@@ -291,7 +351,7 @@ impl<A: Adapter> RouterdEngine<A> {
         let base = self.revision();
         base.check_expected(&params.expected)?;
         let (document, document_digest) = self.resolve(&params.desired)?;
-        let mut evaluation = self.evaluate(&document, &document_digest)?;
+        let mut evaluation = self.evaluate(&document, &document_digest, &base)?;
 
         let mut diagnostics = evaluation.contract;
         diagnostics.append(&mut evaluation.findings);
@@ -326,7 +386,8 @@ impl<A: Adapter> RouterdEngine<A> {
     ///
     /// The `transaction_id` is the idempotency key. The same request returns the
     /// transaction as it is now, and another request under the same ID is refused.
-    /// This is **not** reachable through [`handle`](Self::handle).
+    /// Without commit-confirm this is **not** reachable through [`handle`](Self::handle),
+    /// and the candidate exists in memory only.
     pub fn stage(
         &mut self,
         auth: &AuthContext,
@@ -335,6 +396,7 @@ impl<A: Adapter> RouterdEngine<A> {
     ) -> Result<StageResult, ProtocolError> {
         auth.authorize(Grant::Change)?;
         self.advance(now);
+        self.check_running()?;
         params.validate()?;
         let fingerprint = digest(&json!({
             "principal": auth.principal.to_string(),
@@ -348,7 +410,7 @@ impl<A: Adapter> RouterdEngine<A> {
                     "the transaction ID was used for another request",
                 );
             }
-            return Ok(record.result());
+            return Ok(self.stage_result(record));
         }
         if !self.ledger.is_adopted() {
             return refuse(
@@ -363,8 +425,9 @@ impl<A: Adapter> RouterdEngine<A> {
                 format!("transaction {} is open", open.transaction_id),
             );
         }
+        self.check_writable()?;
         let (document, document_digest) = self.resolve(&params.desired)?;
-        let evaluation = self.evaluate(&document, &document_digest)?;
+        let evaluation = self.evaluate(&document, &document_digest, &self.revision())?;
         if !can_write(&evaluation.capabilities) {
             return refuse(ErrorCode::WriteBlocked, "the device is read-only");
         }
@@ -385,9 +448,7 @@ impl<A: Adapter> RouterdEngine<A> {
             let base_generation = self.ledger.confirmed();
             let kept = usize::try_from(evaluation.capabilities.limits.generations_kept)
                 .unwrap_or(usize::MAX);
-            let generation = self
-                .ledger
-                .allocate(document, document_digest.clone(), kept)?;
+            let generation = self.allocate(document, document_digest.clone(), kept)?;
             let valid = evaluation.findings.is_empty();
             let state = if valid {
                 TransactionState::Validated
@@ -424,7 +485,8 @@ impl<A: Adapter> RouterdEngine<A> {
                 // Issued together with the apply that it approves.
                 apply_challenge: None,
                 confirm_challenge: None,
-                required_evidence: vec![EvidenceType::Local, EvidenceType::OperatorSigned],
+                required_evidence: self
+                    .accepted_evidence(valid && evaluation.plan.risk == RiskClass::Low),
                 reason: (!valid).then_some(EndReason::Validation),
                 error: evaluation.findings.into_iter().next().map(in_request),
             });
@@ -436,17 +498,29 @@ impl<A: Adapter> RouterdEngine<A> {
             id: params.transaction_id.clone(),
             fingerprint,
             transaction,
+            drift: evaluation.drift.digest,
             staged: self.now,
             finished: (!is_open).then_some(self.now),
         };
-        let result = record.result();
+        self.store_staged(&record)?;
+        let result = self.stage_result(&record);
         self.records.push_back(record);
         self.prune();
         Ok(result)
     }
 
+    fn stage_result(&self, record: &Record) -> StageResult {
+        StageResult {
+            no_change: record.transaction.is_none(),
+            transaction: record
+                .transaction
+                .as_ref()
+                .map(|t| self.present(t, Duration::ZERO)),
+        }
+    }
+
     /// Give up a candidate that was never applied. Repeating it returns the reverted
-    /// transaction. This is **not** reachable through [`handle`](Self::handle).
+    /// transaction. Use [`revert`](Self::revert) if the engine has commit-confirm.
     pub fn abandon(
         &mut self,
         auth: &AuthContext,
@@ -455,7 +529,7 @@ impl<A: Adapter> RouterdEngine<A> {
     ) -> Result<TransactionStatus, ProtocolError> {
         auth.authorize(Grant::Decide)?;
         self.advance(now);
-        let transaction = self.transaction(&params.transaction_id)?;
+        let transaction = self.find(&params.transaction_id)?;
         if transaction.generation != params.generation {
             return refuse(
                 ErrorCode::StaleGeneration,
@@ -468,12 +542,20 @@ impl<A: Adapter> RouterdEngine<A> {
         transaction
             .state
             .transition_to(TransactionState::Reverted)?;
+        if transaction.state == TransactionState::AppliedPending {
+            return refuse(ErrorCode::Internal, "an applied change needs a revert");
+        }
         self.end_open(EndReason::Requested)?;
-        self.transaction(&params.transaction_id).cloned()
+        self.find(&params.transaction_id).cloned()
     }
 
-    /// Transaction by its ID, as in `tx.get`.
-    pub fn transaction(&self, id: &Uuid) -> Result<&TransactionStatus, ProtocolError> {
+    /// Transaction by its ID, as `tx.get` shows it to a session from before the apply.
+    pub fn transaction(&self, id: &Uuid) -> Result<TransactionStatus, ProtocolError> {
+        self.find(id)
+            .map(|transaction| self.present(transaction, Duration::ZERO))
+    }
+
+    fn find(&self, id: &Uuid) -> Result<&TransactionStatus, ProtocolError> {
         self.record(id)
             .and_then(|record| record.transaction.as_ref())
             .ok_or_else(|| {
@@ -496,8 +578,15 @@ impl<A: Adapter> RouterdEngine<A> {
     /// Move the clock and give up a candidate that waited too long.
     fn advance(&mut self, now: Duration) {
         self.now = self.now.max(now);
+        self.refresh();
         let expired = self.records.back().is_some_and(|record| {
-            record.finished.is_none() && self.now.saturating_sub(record.staged) >= STAGE_TIMEOUT
+            let waits = record
+                .transaction
+                .as_ref()
+                .is_some_and(|t| t.state == TransactionState::Validated);
+            waits
+                && record.finished.is_none()
+                && self.now.saturating_sub(record.staged) >= STAGE_TIMEOUT
         });
         if expired {
             // Cannot fail: an open record always has a validated candidate.
@@ -519,6 +608,15 @@ impl<A: Adapter> RouterdEngine<A> {
             transaction.reason = Some(reason);
             self.ledger
                 .advance(transaction.generation, TransactionState::Reverted)?;
+            let decision = Decision {
+                transaction_id: transaction.transaction_id.clone(),
+                generation: transaction.generation,
+                state: TransactionState::Reverted,
+                reason: Some(reason),
+                evidence: None,
+                exposure_ms: None,
+            };
+            self.store_abandoned(decision);
         }
         Ok(())
     }
@@ -558,12 +656,11 @@ impl<A: Adapter> RouterdEngine<A> {
         }
     }
 
-    fn observe(&self) -> Result<Observation, ProtocolError> {
+    /// Read the device and compare it with a generation. Without one, everything
+    /// belongs to the platform.
+    fn observe(&self, expected: Option<&Entry>) -> Result<Observation, ProtocolError> {
         let running = self.adapter.observe()?;
-        let expected = self
-            .ledger
-            .lkg()
-            .map(|entry| &entry.stored.document.resources);
+        let expected = expected.map(|entry| &entry.stored.document.resources);
         let mut current = Resources::default();
         let mut items = Vec::new();
         let mut differences = Map::new();
@@ -603,6 +700,7 @@ impl<A: Adapter> RouterdEngine<A> {
         &self,
         document: &DesiredState,
         document_digest: &Sha256,
+        base: &Revision,
     ) -> Result<Evaluation, ProtocolError> {
         let capabilities = self.capabilities()?;
         let context = Context {
@@ -610,7 +708,7 @@ impl<A: Adapter> RouterdEngine<A> {
             policy: &self.policy,
         };
         let resources = &document.resources;
-        let Observation { current, drift } = self.observe()?;
+        let Observation { current, drift } = self.observe(self.ledger.lkg())?;
 
         let contract: Vec<ProtocolError> = capabilities
             .check_desired_state(document)
@@ -636,7 +734,7 @@ impl<A: Adapter> RouterdEngine<A> {
             .plan(context, &current, resources)?
             .at_least(floor);
         let plan_digest = digest(&json!({
-            "base": self.revision(),
+            "base": base,
             "document_digest": document_digest,
             "capability_digest": capabilities.digest,
         }))?;
@@ -685,7 +783,7 @@ impl<A: Adapter> RouterdEngine<A> {
         }
         Ok(ObservedState {
             resources,
-            drift: self.observe()?.drift,
+            drift: self.observe(self.ledger.lkg())?.drift,
         })
     }
 

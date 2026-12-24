@@ -1,6 +1,7 @@
 //! A device in memory: the reference for adapters and the platform for tests.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use routerd_protocol::capabilities::{
     Access, Backend, BackendKind, ConfirmWindow, Disruption, Limits, OutOfBand, Recovery,
@@ -11,10 +12,11 @@ use routerd_protocol::desired_state::{DesiredState, Resources, SchemaVersion};
 use routerd_protocol::transaction::{DeviceSignature, EvidenceType, Signature};
 use routerd_protocol::{ErrorCode, ProtocolError};
 
-use crate::adapter::{Adapter, Context, Probe};
+use crate::adapter::{Adapter, Context, Probe, WriteAdapter};
 use crate::diff::{ResourcePlan, APPLY_ORDER};
 use crate::engine::DeviceSigner;
 use crate::sections::{capability, copy, is_managed, managed};
+use crate::store::Image;
 
 /// Which kind of device to imitate. The capabilities are examples from the design and
 /// say nothing about a real adapter. None exists.
@@ -199,8 +201,12 @@ pub struct Faults {
     pub observe: bool,
     /// The platform checker refuses every document that manages this resource.
     pub validate: Option<ResourceKind>,
-    /// [`SimulatorAdapter::apply`] fails at this resource.
+    /// [`SimulatorAdapter::apply`] and [`WriteAdapter::apply_step`] fail at this resource.
     pub apply: Option<ResourceKind>,
+    /// `apply` clears itself after so many failures. `None` keeps it.
+    pub apply_failures: Option<u32>,
+    /// A step for this resource reports success and changes nothing.
+    pub ignore: Option<ResourceKind>,
 }
 
 /// A device that exists only in memory. It is deterministic.
@@ -211,6 +217,7 @@ pub struct SimulatorAdapter {
     ports: BTreeSet<IfName>,
     secrets: BTreeSet<SlotName>,
     faults: Faults,
+    recovery: bool,
 }
 
 impl SimulatorAdapter {
@@ -222,7 +229,20 @@ impl SimulatorAdapter {
             ports: ports.into_iter().collect(),
             secrets: BTreeSet::new(),
             faults: Faults::default(),
+            recovery: false,
         }
+    }
+
+    /// What a reboot leaves: nothing but the ports. `platform` is what the platform
+    /// configures by itself.
+    pub fn reboot(&mut self, platform: Resources) {
+        self.running = platform;
+        self.recovery = false;
+    }
+
+    /// Whether the recovery profile is active, in which nothing is forwarded.
+    pub fn in_recovery(&self) -> bool {
+        self.recovery
     }
 
     /// Fill a secret slot. The simulator needs no value.
@@ -251,8 +271,8 @@ impl SimulatorAdapter {
     /// Take over the managed sections one by one, in [`APPLY_ORDER`]. An injected fault
     /// stops in the middle and leaves the earlier sections changed, as on a real device.
     ///
-    /// This is not part of [`Adapter`], so the engine cannot reach it. It is here for
-    /// the tests of the commit-confirm engine and to set up a device.
+    /// This is not part of [`Adapter`], so the engine cannot reach it. It is here to set
+    /// up a device. A transaction uses [`WriteAdapter::apply_step`].
     pub fn apply(&mut self, desired: &Resources) -> Result<(), ProtocolError> {
         for kind in APPLY_ORDER {
             if !is_managed(desired, kind) {
@@ -378,6 +398,39 @@ impl Adapter for SimulatorAdapter {
         desired: &Resources,
     ) -> Result<ResourcePlan, ProtocolError> {
         ResourcePlan::between(context, current, desired)
+    }
+}
+
+impl WriteAdapter for SimulatorAdapter {
+    fn apply_step(
+        &mut self,
+        image: &Image,
+        kind: ResourceKind,
+        _limit: Duration,
+    ) -> Result<(), ProtocolError> {
+        if self.faults.apply == Some(kind) {
+            if let Some(left) = &mut self.faults.apply_failures {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    self.faults.apply = None;
+                    self.faults.apply_failures = None;
+                }
+            }
+            return Err(ProtocolError::at(
+                ErrorCode::ApplyFailed,
+                format!("/resources/{}", kind.as_str()),
+                "injected fault",
+            ));
+        }
+        if self.faults.ignore != Some(kind) {
+            copy(&image.resources, &mut self.running, kind);
+        }
+        Ok(())
+    }
+
+    fn enter_recovery(&mut self) {
+        self.running = Resources::default();
+        self.recovery = true;
     }
 }
 

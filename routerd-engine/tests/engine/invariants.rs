@@ -240,7 +240,7 @@ impl Model {
         };
         // Time may have passed. Let the engine forget and expire first.
         self.engine.status(self.now).unwrap();
-        let known = self.engine.transaction(&uuid(id)).cloned();
+        let known = self.engine.transaction(&uuid(id));
         let first = self.engine.stage(&self.auth(), &request, self.now);
         let again = self.engine.stage(&self.auth(), &request, self.now);
         assert_eq!(first, again, "a replay must be answered the same way");
@@ -249,7 +249,7 @@ impl Model {
                 assert_eq!(transaction.generation.get(), number);
                 // The window may have ended since the last call.
                 let now = self.engine.transaction(&uuid(id)).unwrap();
-                assert_eq!(first.unwrap().transaction.as_ref(), Some(now));
+                assert_eq!(first.unwrap().transaction.as_ref(), Some(&now));
                 self.count("replay");
             }
             Err(_) => {
@@ -309,11 +309,11 @@ impl Model {
                 json!({"transaction_id": uuid(id), "generation": number, "actor": actor}),
             ),
         };
-        let before = self.engine.transaction(&uuid(id)).cloned();
+        let before = self.engine.transaction(&uuid(id));
         let auth = self.auth();
         let response = call(&mut self.engine, &auth, params.0, params.1);
         assert_eq!(response.error.unwrap().code, ErrorCode::WriteBlocked);
-        assert_eq!(self.engine.transaction(&uuid(id)).cloned(), before);
+        assert_eq!(self.engine.transaction(&uuid(id)), before);
         self.count("blocked write");
     }
 
