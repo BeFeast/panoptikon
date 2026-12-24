@@ -10,8 +10,8 @@ use std::time::Duration;
 use routerd_engine::host::Target;
 use routerd_engine::Profile;
 use routerd_protocol::capabilities::CapabilityReport;
-use routerd_protocol::common::{FrameLimit, RequestId};
-use routerd_protocol::frame::{NoParams, Response};
+use routerd_protocol::common::{FrameLimit, RequestId, SpkiPin};
+use routerd_protocol::frame::{Action, ActionParams, CorePinParams, NoParams, Response};
 use routerd_protocol::framing::encode_frame;
 use routerd_protocol::handshake::{Close, CloseCode, Grant, ProtocolRange};
 use routerd_protocol::session::{
@@ -402,30 +402,69 @@ pub async fn a_core_with_another_id_in_the_handshake_is_refused(kind: Kind) {
 }
 
 pub async fn core_can_do_what_the_policy_grants_and_nothing_else(kind: Kind) {
-    let grants = [Grant::Observe, Grant::Plan];
-    let wire = kind.with_grants(BTreeSet::from(grants)).await;
-    let mut world = World::new(Target::Linux);
-    let before = world.engine().revision();
-    let plan = ConfigPlan {
-        expected: before.clone(),
-        desired: source(&document(&variant(1))),
-    };
-    let stage = stage_request(100, before.clone(), &variant(1));
-    let operations = vec![
-        Operation::StatusGet(NoParams {}),
-        Operation::ConfigPlan(plan),
-        Operation::TxStage(stage),
-        Operation::TxRevert(revert_request(100, 2)),
-    ];
-    let (told, responses) = ask(&wire, &mut world, operations).await;
-    assert_eq!(told, grants);
-    let codes: Vec<_> = responses
-        .into_iter()
-        .map(|response| response.error.map(|error| error.code))
-        .collect();
-    let missing = Some(ErrorCode::GrantMissing);
-    assert_eq!(codes, [None, None, missing.clone(), missing]);
-    assert_eq!(world.engine().revision(), before);
+    for grants in [
+        [Grant::Observe, Grant::Plan],
+        [Grant::Observe, Grant::Action],
+        [Grant::Observe, Grant::Identity],
+        [Grant::Action, Grant::Identity],
+    ] {
+        let wire = kind.with_grants(BTreeSet::from(grants)).await;
+        let mut world = World::new(Target::Linux);
+        let before = world.engine().revision();
+        let plan = ConfigPlan {
+            expected: before.clone(),
+            desired: source(&document(&variant(1))),
+        };
+        let stage = stage_request(100, before.clone(), &variant(1));
+        let action = ActionParams {
+            action_id: uuid(101),
+            actor: stage.actor.clone(),
+            action: Action::DdnsUpdate {},
+        };
+        let core_pin = CorePinParams {
+            next_pin: SpkiPin::new(format!("sha256/{}=", "A".repeat(43))).unwrap(),
+        };
+        // With the grant, the engine gets the last two and does not have them yet.
+        let unsupported = Some(ErrorCode::OperationUnsupported);
+        let cases = [
+            (Grant::Observe, Operation::StatusGet(NoParams {}), None),
+            (Grant::Plan, Operation::ConfigPlan(plan), None),
+            (Grant::Change, Operation::TxStage(stage), None),
+            (
+                Grant::Decide,
+                Operation::TxRevert(revert_request(100, 2)),
+                None,
+            ),
+            (
+                Grant::Action,
+                Operation::ActionRun(action),
+                unsupported.clone(),
+            ),
+            (
+                Grant::Identity,
+                Operation::IdentityCorePin(core_pin),
+                unsupported,
+            ),
+        ];
+        let mut operations = Vec::new();
+        let mut expected = Vec::new();
+        for (grant, operation, granted) in cases {
+            operations.push(operation);
+            expected.push(if grants.contains(&grant) {
+                granted
+            } else {
+                Some(ErrorCode::GrantMissing)
+            });
+        }
+        let (told, responses) = ask(&wire, &mut world, operations).await;
+        assert_eq!(told, grants);
+        let codes: Vec<_> = responses
+            .into_iter()
+            .map(|response| response.error.map(|error| error.code))
+            .collect();
+        assert_eq!(codes, expected, "{grants:?}");
+        assert_eq!(world.engine().revision(), before);
+    }
 }
 
 /// A Core that was restored from a backup does not know the newest generation.

@@ -8,6 +8,9 @@
 //! 3. The device stores its new identity and connects with it. When that session is ready,
 //!    Core calls [`DeviceRegistry::key_in_use`], and the old key is gone.
 //!
+//! A device that asks for another key before step 3 gives up the pending one. A session of
+//! that key may be open already, so [`Renewed::removed`] names it and Core closes it.
+//!
 //! # A certificate that has expired
 //!
 //! For [`RENEWAL_GRACE`] Core lets such a device in, if its key is still trusted, but only
@@ -15,7 +18,7 @@
 //! `identity.renew` and nothing else: Core can send no request, and a device that sends
 //! anything else is closed. [`authorize_peer`](crate::authorize_peer) with the
 //! [`DevicePolicy`] and [`CoreLink::new`](crate::CoreLink) both refuse the device. After
-//! that time it has to enroll again.
+//! that time it has to enroll again, also if its session was opened before.
 //!
 //! What is revoked wins over all this. A revoked key gets neither kind of session.
 //!
@@ -41,6 +44,11 @@ use crate::registry::{DeviceRegistry, Issued, KeyConflict, RemovedKeys, Renewal}
 
 /// How long after its end a certificate is still good for a renewal.
 pub const RENEWAL_GRACE: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+
+/// Whether a certificate that is valid until `not_after` is still good for a renewal.
+pub(crate) fn is_renewable(not_after: u64, now: UnixTime) -> bool {
+    now.as_secs() <= not_after.saturating_add(RENEWAL_GRACE.as_secs())
+}
 
 /// The devices that may renew: those of the [`DevicePolicy`], also with a certificate that
 /// has expired.
@@ -143,7 +151,8 @@ impl RenewalLink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum RenewRefusal {
-    /// Its key may have been revoked since it connected. Close the session.
+    /// Since it connected, its key may have been removed, or [`RENEWAL_GRACE`] may have
+    /// ended. Close the session.
     #[error("the device is not trusted: {0}")]
     NotTrusted(AuthError),
     #[error("the signing request cannot be used")]
@@ -191,6 +200,20 @@ pub struct RenewAudit {
 pub struct Renewed {
     pub answer: Result<RenewResult, ProtocolError>,
     pub audit: RenewAudit,
+    /// Keys that this renewal has replaced and that do not work any more. Their sessions
+    /// have to be closed, also those that are not ready yet.
+    pub removed: Option<RemovedKeys>,
+}
+
+/// Why [`DeviceRegistry::key_in_use`] has not accepted a session.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyInUseError {
+    /// The key was removed after the session was admitted. Close the session.
+    #[error("the device is not trusted: {0}")]
+    NotTrusted(#[from] AuthError),
+    /// Both keys still work, and the next session tries again.
+    #[error("the change was not stored: {0}")]
+    Store(#[from] io::Error),
 }
 
 impl Renewed {
@@ -230,12 +253,17 @@ impl DeviceRegistry {
     /// the device of its certificate can be renewed. When this returns, the decision is
     /// stored.
     ///
-    /// If the device asks for yet another key, the one that was never used is forgotten.
+    /// If the device asks for yet another key, the one that was never used is forgotten. It
+    /// is in [`Renewed::removed`], and its sessions have to be closed.
     pub fn renew(&mut self, peer: &PeerIdentity, request: &RenewRequest, now: UnixTime) -> Renewed {
         let result = self.try_renew(peer, request.params.csr_pem.as_str(), now);
-        let (answer, outcome) = match result {
-            Ok((answer, outcome)) => (Ok(answer), outcome),
-            Err(reason) => (Err(error_for(reason)), RenewOutcome::Refused { reason }),
+        let (answer, outcome, removed) = match result {
+            Ok((answer, outcome, removed)) => (Ok(answer), outcome, removed),
+            Err(reason) => (
+                Err(error_for(reason)),
+                RenewOutcome::Refused { reason },
+                None,
+            ),
         };
         Renewed {
             answer,
@@ -243,6 +271,7 @@ impl DeviceRegistry {
                 peer: peer.clone(),
                 outcome,
             },
+            removed,
         }
     }
 
@@ -251,12 +280,16 @@ impl DeviceRegistry {
         peer: &PeerIdentity,
         csr_pem: &str,
         now: UnixTime,
-    ) -> Result<(RenewResult, RenewOutcome), RenewRefusal> {
+    ) -> Result<(RenewResult, RenewOutcome, Option<RemovedKeys>), RenewRefusal> {
         // Again, because the policy may have changed since the peer connected.
         let (device_id, tls) = self
             .policy()
             .trusted(peer)
             .map_err(RenewRefusal::NotTrusted)?;
+        // The same for the time. This is before both ways to get a certificate.
+        if !is_renewable(tls.not_after, now) {
+            return Err(RenewRefusal::NotTrusted(AuthError::RenewalTooLate));
+        }
         let csr = DeviceCsr::from_pem(csr_pem).map_err(|_| RenewRefusal::BadCsr)?;
         if csr.pin == tls.pin {
             return Err(RenewRefusal::SameKey);
@@ -282,7 +315,7 @@ impl DeviceRegistry {
                     new_pin: csr.pin,
                     serial: issued.serial.clone(),
                 };
-                return Ok((result(&issued.certificate_chain_pem)?, outcome));
+                return Ok((result(&issued.certificate_chain_pem)?, outcome, None));
             }
         }
 
@@ -302,7 +335,13 @@ impl DeviceRegistry {
         };
         let mut state = self.state.clone();
         let trust = state.policy.devices.entry(device_id.clone()).or_default();
-        trust.pins = [tls.pin.clone(), csr.pin.clone()].into();
+        let active = BTreeSet::from([tls.pin.clone(), csr.pin.clone()]);
+        let replaced = std::mem::replace(&mut trust.pins, active);
+        let pins: BTreeSet<_> = replaced.difference(&trust.pins).cloned().collect();
+        let removed = (!pins.is_empty()).then(|| RemovedKeys {
+            device_id: device_id.clone(),
+            pins,
+        });
         state.renewals.insert(
             device_id.clone(),
             Renewal {
@@ -316,18 +355,21 @@ impl DeviceRegistry {
             },
         );
         self.commit(state).map_err(|_| RenewRefusal::NotStored)?;
-        Ok((answer, outcome))
+        Ok((answer, outcome, removed))
     }
 
-    /// Call this for each control session that has become ready. If it is the first one with
+    /// Call this for each control session that has become ready, before it is used for
+    /// anything. Only `Ok` lets it go on: `None` means that nothing has changed. If it is the first one with
     /// a new key, the old key is retired: it is not trusted any more, but it is not on the
     /// list of revoked keys either. Returns the old key, whose sessions have to be closed.
     ///
-    /// After an error both keys still work, and the next session tries again.
-    pub fn key_in_use(&mut self, peer: &PeerIdentity) -> io::Result<Option<RemovedKeys>> {
-        let Ok((device_id, tls)) = self.policy().trusted(peer) else {
-            return Ok(None);
-        };
+    /// The key may have been removed since the session was admitted, by a revocation or by a
+    /// renewal in another session. That is [`KeyInUseError::NotTrusted`].
+    pub fn key_in_use(
+        &mut self,
+        peer: &PeerIdentity,
+    ) -> Result<Option<RemovedKeys>, KeyInUseError> {
+        let (device_id, tls) = self.policy().trusted(peer)?;
         let is_new = |renewal: &Renewal| renewal.new_pin == tls.pin;
         if !self.state.renewals.get(device_id).is_some_and(is_new) {
             return Ok(None);

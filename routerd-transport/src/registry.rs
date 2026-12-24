@@ -9,10 +9,16 @@
 //! [`DeviceRegistry::policy`] is what [`AuthenticatedDevice::admit`] needs for the next
 //! connection. Connections that are open do not notice a change. After
 //! [`revoke_pin`](DeviceRegistry::revoke_pin), [`revoke_device`](DeviceRegistry::revoke_device),
-//! [`enroll`](DeviceRegistry::enroll) and [`key_in_use`](DeviceRegistry::key_in_use) the
-//! daemon calls [`authorize_peer`](crate::authorize_peer) for each of them again, with the
-//! policy or with a [`RenewOnlyPolicy`](crate::renew::RenewOnlyPolicy), and closes those that
-//! are refused. A renewal checks its peer again in any case.
+//! [`enroll`](DeviceRegistry::enroll), [`renew`](DeviceRegistry::renew) and
+//! [`key_in_use`](DeviceRegistry::key_in_use) the daemon calls
+//! [`authorize_peer`](crate::authorize_peer) for each of them again, with the policy or with
+//! a [`RenewOnlyPolicy`](crate::renew::RenewOnlyPolicy), and closes those that are refused.
+//! That includes connections that were admitted and are not ready yet.
+//!
+//! A session that becomes ready is active only after `key_in_use` has returned `Ok`. With
+//! [`KeyInUseError::NotTrusted`](crate::renew::KeyInUseError::NotTrusted) its key was
+//! removed in the meantime, and the daemon closes it. A renewal checks its peer again in
+//! any case.
 //!
 //! [`AuthenticatedDevice::admit`]: crate::mtls::AuthenticatedDevice::admit
 

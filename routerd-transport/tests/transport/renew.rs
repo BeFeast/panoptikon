@@ -2,10 +2,11 @@
 //! expired.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
-use routerd_protocol::common::RequestId;
+use routerd_protocol::common::{RequestId, Text};
 use routerd_protocol::frame::{RenewRequest, Response};
-use routerd_protocol::handshake::CloseCode;
+use routerd_protocol::handshake::{Close, CloseCode};
 use routerd_protocol::session::CloseReason;
 use routerd_protocol::{
     CoreFrame, ErrorCode, Operation, ProtocolError, RequestEnvelope, RouterdFrame,
@@ -14,10 +15,11 @@ use routerd_transport::mtls::HandshakeError;
 use routerd_transport::policy::AuthError;
 use routerd_transport::registry::Approval;
 use routerd_transport::renew::{
-    RenewOnlyPolicy, RenewOutcome, RenewRefusal, Renewed, RENEWAL_GRACE,
+    KeyInUseError, RenewOnlyPolicy, RenewOutcome, RenewRefusal, Renewed, RENEWAL_GRACE,
 };
 use routerd_transport::{
-    authorize_peer, CoreLink, DeviceIdentity, DeviceKey, LinkEnd, RenewalLink, RouterdLink,
+    authorize_peer, CoreLink, DeviceIdentity, DeviceKey, LinkEnd, PeerIdentity, RenewalLink,
+    RouterdLink,
 };
 use rustls::pki_types::UnixTime;
 
@@ -143,14 +145,81 @@ async fn a_lost_renewal_answer_is_repeated() {
     assert!(matches!(outcome(&other), RenewOutcome::Issued { .. }));
     let pins = &site.registry.policy().devices[&device_id()].pins;
     assert_eq!(*pins, BTreeSet::from([device.pin(), second.pin().clone()]));
+    assert_eq!(again.removed, None);
+    let removed = other.removed.as_ref().unwrap();
+    assert_eq!(removed.device_id, device_id());
+    assert_eq!(removed.pins, BTreeSet::from([first.pin().clone()]));
 
     // An answer that has expired itself is of no use, so there is a new one.
-    let much_later = later(now, std::time::Duration::from_secs(100 * DAY));
+    let much_later = later(now, Duration::from_secs(100 * DAY));
     let fresh = site
         .registry
         .renew(peer, &renew_request(&second), much_later);
     assert!(matches!(outcome(&fresh), RenewOutcome::Issued { .. }));
     assert_ne!(fresh.answer, other.answer);
+    assert_eq!(fresh.removed, None);
+}
+
+#[tokio::test]
+async fn a_replaced_pending_key_cannot_go_on_with_its_session() {
+    let mut site = Site::new().await;
+    let old = site.enrolled(UnixTime::now()).await;
+    let (_old_routerd, old_core) = site.session(&old).await;
+    let pending = renew(&mut site, &old).await;
+
+    // Admitted, but not ready.
+    let (routerd, core) = site.dial(&pending).await;
+    let admitted = accepted(core.admit(site.registry.policy()).await);
+    let mut core = CoreLink::new(admitted.connection, core_config()).unwrap();
+    let mut routerd = routerd_link(routerd);
+
+    let next = DeviceKey::generate().unwrap();
+    let old_peer = old_core.connection().peer();
+    let renewed = site
+        .registry
+        .renew(old_peer, &renew_request(&next), UnixTime::now());
+    assert!(matches!(outcome(&renewed), RenewOutcome::Issued { .. }));
+    let removed = renewed.removed.unwrap();
+    assert_eq!(removed.device_id, device_id());
+    assert_eq!(removed.pins, BTreeSet::from([pending.pin()]));
+
+    // Checking the open connections again finds it.
+    let peer = core.connection().peer().clone();
+    let refused = authorize_peer(&peer, site.registry.policy());
+    assert_eq!(refused, Err(AuthError::WrongPin));
+    assert!(authorize_peer(old_peer, site.registry.policy()).is_ok());
+
+    // If it becomes ready all the same, that is not taken for a key that has not changed.
+    let wait = async {
+        assert!(matches!(core.next().await, Ok(RouterdFrame::Hello(_))));
+        assert!(matches!(core.next().await, Ok(RouterdFrame::Ready(_))));
+    };
+    tokio::select! {
+        end = answer_welcome(&mut routerd) => panic!("{end:?}"),
+        () = wait => {}
+    }
+    let before = site.registry.state().clone();
+    let error = site.registry.key_in_use(&peer).unwrap_err();
+    assert!(
+        matches!(error, KeyInUseError::NotTrusted(AuthError::WrongPin)),
+        "{error:?}"
+    );
+    assert_eq!(*site.registry.state(), before);
+    let pins = &before.policy.devices[&device_id()].pins;
+    assert_eq!(*pins, BTreeSet::from([old.pin(), next.pin().clone()]));
+
+    core.close(Close {
+        code: CloseCode::PeerNotAuthorized,
+        message: Text::new("the peer is not authorized").ok(),
+        protocols: Vec::new(),
+    })
+    .unwrap();
+    let (end, _) = tokio::join!(routerd.next(), core.next());
+    match end {
+        Err(LinkEnd::Closed(CloseReason::Peer(close))) => assert_refusal(&close),
+        other => panic!("{other:?}"),
+    }
+    site.assert_locked_out(&pending, AuthError::WrongPin).await;
 }
 
 #[tokio::test]
@@ -350,6 +419,55 @@ async fn after_the_grace_only_a_new_token_helps() {
     let identity = issued(site.enroll(&token, &device.key, now).await.0);
     let key = device.key;
     site.session(&Device { identity, key }).await;
+}
+
+#[tokio::test]
+async fn an_open_session_cannot_renew_after_the_grace() {
+    let mut site = Site::new().await;
+    let grace = RENEWAL_GRACE.as_secs() / DAY;
+    let device = site.enrolled(days_ago(90 + grace - 1)).await;
+    let (_routerd, core) = renewal(&site, &device).await;
+    let PeerIdentity::MutualTls(tls) = core.peer() else {
+        panic!("{:?}", core.peer());
+    };
+    let end = UnixTime::since_unix_epoch(Duration::from_secs(tls.not_after));
+    let cutoff = later(end, RENEWAL_GRACE);
+    let too_late = later(cutoff, Duration::from_secs(1));
+
+    let (pending, other) = (
+        DeviceKey::generate().unwrap(),
+        DeviceKey::generate().unwrap(),
+    );
+    let untouched = site.registry.state().clone();
+    let refused = RenewOutcome::Refused {
+        reason: RenewRefusal::NotTrusted(AuthError::RenewalTooLate),
+    };
+    let renewed = site
+        .registry
+        .renew(core.peer(), &renew_request(&pending), too_late);
+    assert_eq!(outcome(&renewed), refused);
+    assert_eq!(*site.registry.state(), untouched);
+
+    // The last second still counts.
+    let renewed = site
+        .registry
+        .renew(core.peer(), &renew_request(&pending), cutoff);
+    assert!(matches!(outcome(&renewed), RenewOutcome::Issued { .. }));
+
+    // After it there is neither the same certificate again nor another one.
+    let before = site.registry.state().clone();
+    for key in [&pending, &other] {
+        let renewed = site
+            .registry
+            .renew(core.peer(), &renew_request(key), too_late);
+        assert_eq!(outcome(&renewed), refused);
+        assert_eq!(
+            renewed.answer.unwrap_err().code,
+            ErrorCode::PeerNotAuthorized
+        );
+        assert_eq!(renewed.removed, None);
+        assert_eq!(*site.registry.state(), before);
+    }
 }
 
 #[tokio::test]

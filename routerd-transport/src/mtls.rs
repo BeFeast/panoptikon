@@ -7,8 +7,8 @@
 //!
 //! 1. The TLS handshake. Both sides need a certificate of the installation CA that is
 //!    valid now, and the key of it. The one of Core also has to be for the address or name
-//!    that routerd dialled. The one of a device may have expired up to [`RENEWAL_GRACE`]
-//!    ago, and then the second check lets it do nothing but renew. A peer that fails gets a
+//!    that routerd dialled. The one of a device may have expired up to
+//!    [`RENEWAL_GRACE`](crate::renew::RENEWAL_GRACE) ago, and then the second check lets it do nothing but renew. A peer that fails gets a
 //!    TLS alert.
 //! 2. [`authorize_peer`](crate::authorize_peer) with the role, the ID, the pin of the key
 //!    and the serial number from the certificate. A peer that fails gets
@@ -54,7 +54,7 @@ use crate::connection::Connection;
 use crate::policy::{
     AuthorizedDevice, CertSerial, DevicePolicy, PeerIdentity, RemoteCorePolicy, TlsName, TlsPeer,
 };
-use crate::renew::{RenewOnlyPolicy, RenewingDevice, RENEWAL_GRACE};
+use crate::renew::{is_renewable, RenewOnlyPolicy, RenewingDevice};
 
 /// Both sides insist on it.
 pub const ALPN: &[u8] = b"panoptikon-routerd/1";
@@ -168,6 +168,12 @@ pub(crate) fn identify(certificate: &[u8]) -> Option<TlsPeer> {
         name,
         pin: spki_pin(certificate.public_key().raw)?,
         serial: CertSerial::from_bytes(certificate.raw_serial()),
+        not_after: certificate
+            .validity()
+            .not_after
+            .timestamp()
+            .try_into()
+            .ok()?,
         is_expired: false,
     })
 }
@@ -189,7 +195,7 @@ fn authenticated(
             let leaf = chain.first()?;
             let mut peer = identify(leaf)?;
             if let Some(now) = now {
-                peer.is_expired = now.as_secs() > validity(leaf)?.1;
+                peer.is_expired = now.as_secs() > peer.not_after;
             }
             Some(peer)
         })
@@ -399,9 +405,7 @@ impl ClientCertVerifier for DeviceVerifier {
         };
         // It can also be another certificate of the chain that has expired.
         match validity(end_entity) {
-            Some((_, end))
-                if now.as_secs() > end && now.as_secs() - end <= RENEWAL_GRACE.as_secs() =>
-            {
+            Some((_, end)) if now.as_secs() > end && is_renewable(end, now) => {
                 // Everything else has to be right.
                 verify(UnixTime::since_unix_epoch(Duration::from_secs(end)))
             }

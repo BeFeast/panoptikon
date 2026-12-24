@@ -177,6 +177,7 @@ pub struct Issued {
     pub credentials: TlsCredentials,
     pub pin: SpkiPin,
     pub serial: CertSerial,
+    pub not_after: u64,
 }
 
 impl Authority {
@@ -210,6 +211,7 @@ impl Authority {
         params.extended_key_usages = vec![leaf.usage];
         params.not_before = rcgen::date_time_ymd(leaf.valid.0, 1, 1);
         params.not_after = rcgen::date_time_ymd(leaf.valid.1, 1, 1);
+        let not_after = params.not_after.unix_timestamp().try_into().unwrap();
         params.serial_number = Some(SerialNumber::from(vec![0x0a, leaf.serial]));
         let certificate = params
             .signed_by(&key, &self.certificate, &self.key)
@@ -223,6 +225,7 @@ impl Authority {
             },
             pin: SpkiPin::new(format!("sha256/{digest}")).unwrap(),
             serial: format!("0A:{:02X}", leaf.serial).parse().unwrap(),
+            not_after,
         }
     }
 }
@@ -268,6 +271,7 @@ impl Remote {
                 name: TlsName::Core(uuid(1)),
                 pin: core.pin.clone(),
                 serial: core.serial.clone(),
+                not_after: core.not_after,
                 is_expired: false,
             },
         }
