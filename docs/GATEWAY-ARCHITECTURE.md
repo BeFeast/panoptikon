@@ -79,6 +79,12 @@ validates transactions against the local platform, applies supported operations,
 reports observed state, and performs rollback/recovery actions. Its API must be
 allow-listed and versioned; it is not a general-purpose root command channel.
 
+The **planned** privilege boundary, transports, schemas and failure behavior are
+specified in [`ADR-core-routerd-protocol.md`](./ADR-core-routerd-protocol.md)
+(proposed, [#884](https://git.oklabs.uk/BeFeast/panoptikon/issues/884)). Every
+write path in it stays **blocked** on commit-confirm
+([#836](https://git.oklabs.uk/BeFeast/panoptikon/issues/836)).
+
 ## Transport and identity
 
 - **Local:** a permission-restricted Unix domain socket is the default transport
@@ -124,6 +130,9 @@ unsafe requests before changing the packet path.
 - **OpenWrt Edge:** an OpenWrt adapter integrates with `ubus` and UCI, respecting
   OpenWrt's configuration and service lifecycle. It is separately packaged and
   tested from the x86 build.
+  The **planned** package, firmware profiles, flash recovery and hardware gates are
+  in [`ADR-openwrt-edge.md`](./ADR-openwrt-edge.md) (proposed,
+  [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886)).
 - **Managed routers:** current MikroTik and pfSense integrations continue to use
   their router-native APIs in Controller mode. Removed VyOS code and settings are
   not a supported adapter or Gateway commitment.
@@ -148,6 +157,9 @@ invariants are implemented and verified:
 
 - **Commit-confirm:** risky packet-path changes automatically roll back unless the
   operator or an independent reachability check confirms them before a deadline.
+  The **planned** transaction, revert guard, confirmation and recovery design is in
+  [`ADR-gateway-commit-confirm.md`](./ADR-gateway-commit-confirm.md) (proposed,
+  [#836](https://git.oklabs.uk/BeFeast/panoptikon/issues/836)).
 - **Out-of-band recovery:** each supported production target has a documented,
   tested recovery path that does not depend on the configuration being changed.
 - **Atomicity and reconciliation:** partial or ambiguous applies are detected,
