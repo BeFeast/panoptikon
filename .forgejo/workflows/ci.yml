@@ -545,15 +545,32 @@ jobs:
           set -euo pipefail
           chmod +x dist/panoptikon-server
           (cd dist && sha256sum -c panoptikon-server.sha256)
+          # Invariant I8 (docs/ADR-core-routerd-protocol.md): the whole suite runs
+          # against a non-root server with an empty capability set. It gets its own
+          # directory because it cannot write to the root-owned workspace.
+          RUN_DIR=$(mktemp -d)
+          cp dist/panoptikon-server "$RUN_DIR/"
+          printf '[scanner]\nsubnets = ["127.0.0.1/32"]\n' > "$RUN_DIR/panoptikon.toml"
+          chown -R 65534:65534 "$RUN_DIR"
           # Backgrounded with every fd redirected for the same docker-exec
-          # reason as Caddy in the rust job (plain nohup, so $! is the server).
-          nohup ./dist/panoptikon-server > /tmp/panoptikon-e2e.log 2>&1 < /dev/null &
+          # reason as Caddy in the rust job (nohup and setpriv both exec, so $!
+          # is the server).
+          nohup setpriv --reuid=65534 --regid=65534 --clear-groups \
+            --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+            "$RUN_DIR/panoptikon-server" --db "$RUN_DIR/panoptikon.db" \
+            --config "$RUN_DIR/panoptikon.toml" \
+            > /tmp/panoptikon-e2e.log 2>&1 < /dev/null &
           SERVER_PID=$!
           echo "Server PID: $SERVER_PID"
           echo "Waiting for server to be ready..."
           for i in $(seq 1 30); do
             if curl -sf http://localhost:8080/login > /dev/null 2>&1; then
               echo "Server is up after ${i}s!"
+              grep -E '^(Uid|Cap[A-Z][a-z]+|NoNewPrivs):' "/proc/$SERVER_PID/status"
+              for set in CapInh CapPrm CapEff CapBnd CapAmb; do
+                grep -Eq "^$set:[[:space:]]+0+\$" "/proc/$SERVER_PID/status" \
+                  || { echo "server has a non-empty $set" >&2; exit 1; }
+              done
               exit 0
             fi
             if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -608,6 +625,15 @@ jobs:
         # write the same MikroTik/router settings and interfere at higher parallelism
         # (observed: settings-router save/reload failed + 4 flaky at 7 workers). Keep 2.
         run: bunx playwright test --workers=2
+
+      # I8: the background scanner completed its cycles without a capability.
+      - name: Check scans completed without capabilities
+        run: |
+          set -euo pipefail
+          grep -q "empty capability set" /tmp/panoptikon-e2e.log
+          grep -q "Ping sweep complete" /tmp/panoptikon-e2e.log
+          grep -q "ARP scan completed" /tmp/panoptikon-e2e.log
+          ! grep "ARP scan failed" /tmp/panoptikon-e2e.log
 
       - name: Download isolated Gateway test fixture
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4

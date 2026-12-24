@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use panoptikon_server::{
-    api, config, db, dhcp, mdns, mikrotik_traffic, netflow, retention, scanner,
+    api, capabilities, config, db, dhcp, mdns, mikrotik_traffic, netflow, retention, scanner,
     speedtest_scheduler, ssdp, ssh,
 };
 use std::net::SocketAddr;
@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         "Starting Panoptikon server"
     );
+    capabilities::log_startup_diagnostic();
 
     // Load optional config file.
     let app_config = if let Some(ref path) = cli.config {

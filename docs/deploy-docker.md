@@ -61,7 +61,7 @@ Within a few minutes, all services will be running:
 
 The main application. Serves the web UI and REST/WebSocket API on port 8080.
 
-The container requires `NET_RAW` and `NET_ADMIN` capabilities for ARP scanning and network discovery. These are set in the Compose file.
+The server works without any Linux capability. The Compose file still sets `NET_RAW` (optional, nmap SYN scans) and `NET_ADMIN` (not used); see [DEPLOY.md](../DEPLOY.md#linux-capabilities).
 
 Data is persisted in a Docker volume mounted at `/data` (SQLite database).
 
