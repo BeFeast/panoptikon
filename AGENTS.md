@@ -12,6 +12,7 @@ Network controller (discovery, asset intelligence, telemetry, MikroTik and pfSen
 - `routerd-core-client/` — Rust Core side of the planned Core↔routerd protocol: session manager, reconciliation table, event and telemetry consumer and UI snapshot; pure library, no I/O, tested in memory against `routerd-engine`, nothing uses it at run time yet
 - `routerd-transport/` — Rust transports of the planned Core↔routerd protocol: Unix socket (`SO_PEERCRED`, UID 0 is always refused) and mutual TLS 1.3 with SPKI pins (routerd dials, Core listens), one peer policy, enrollment with one-time tokens, certificate renewal and revocation, framed connection and session link; one conformance suite runs over both; the only `routerd-*` crate with sockets, no privileges, nothing uses it at run time yet
 - `routerd-linux/` — Rust read-only Linux adapter for `routerd-engine`: capability probe and observed state from a closed set of commands (`ip`, `nft list`, `systemctl is-active`) and files, no shell, no privileges, refuses every change; nothing uses it at run time yet
+- `routerd-openwrt/` — Rust read-only OpenWrt adapter for `routerd-engine`, for the planned Panoptikon Edge: capability report per target and observed state from a closed set of commands (`ubus call` of read methods, `uci show`, `df`) and files, no shell, keeps no UCI secrets, refuses every change; tested with recorded output only, nothing uses it at run time yet
 - `scripts/` — build and deploy scripts
 - `.forgejo/workflows/` — Forgejo Actions CI (`ci.yml`, `release.yml`, `version-bump.yml`)
 

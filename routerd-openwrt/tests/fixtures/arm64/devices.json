@@ -1,0 +1,87 @@
+{
+	"br-lan": {
+		"external": false,
+		"present": true,
+		"type": "bridge",
+		"up": true,
+		"carrier": true,
+		"bridge-members": [
+			"lan1",
+			"lan2"
+		],
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:01"
+	},
+	"br-lan.99": {
+		"external": false,
+		"present": true,
+		"type": "VLAN",
+		"up": true,
+		"carrier": true,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:02"
+	},
+	"eth0": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:03"
+	},
+	"guest20": {
+		"external": false,
+		"present": true,
+		"type": "8021q",
+		"up": true,
+		"carrier": true,
+		"parent": "br-lan",
+		"vid": 20,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:04"
+	},
+	"lan1": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:05"
+	},
+	"lan2": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:06"
+	},
+	"lo": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 65536,
+		"mtu6": 65536,
+		"macaddr": "00:00:00:00:00:00"
+	},
+	"pppoe-wan": {
+		"external": true,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 1492,
+		"mtu6": 1492
+	}
+}
