@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "code": "unknown_field",
+    "path": "/params/force"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "status.get",
+    "params": {
+      "force": true
+    }
+  }
+}

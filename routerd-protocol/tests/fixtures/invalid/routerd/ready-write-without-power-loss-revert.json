@@ -1,0 +1,153 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/capabilities/recovery/revert_survives"
+  },
+  "frame": {
+    "kind": "ready",
+    "session_id": "00000000-0000-4000-8000-000000000030",
+    "grants": [
+      "observe"
+    ],
+    "capabilities": {
+      "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "backend": {
+        "family": "linux_netlink",
+        "adapter_version": "0.1.0",
+        "arch": "x86_64",
+        "os": "Debian",
+        "kernel": "6.12"
+      },
+      "desired_state_schemas": [
+        "panoptikon.routerd/v1"
+      ],
+      "operations": [
+        "capabilities.get",
+        "status.get",
+        "state.observe",
+        "generation.get",
+        "generation.list",
+        "logs.read",
+        "config.plan",
+        "tx.stage",
+        "tx.apply",
+        "tx.get",
+        "tx.confirm",
+        "tx.revert",
+        "action.run",
+        "telemetry.subscribe",
+        "identity.core_pin"
+      ],
+      "resources": [
+        {
+          "id": "interfaces",
+          "access": "write",
+          "features": [
+            "vlan"
+          ],
+          "constraints": {
+            "max_vlans": 16
+          },
+          "disruption": "link"
+        },
+        {
+          "id": "routes",
+          "access": "write",
+          "features": [],
+          "constraints": {},
+          "disruption": "sessions"
+        },
+        {
+          "id": "wan.pppoe",
+          "access": "write",
+          "features": [],
+          "constraints": {},
+          "disruption": "link"
+        },
+        {
+          "id": "firewall.filter",
+          "access": "write",
+          "features": [
+            "zones"
+          ],
+          "constraints": {
+            "max_rules": 200
+          },
+          "disruption": "none"
+        },
+        {
+          "id": "firewall.nat",
+          "access": "write",
+          "features": [],
+          "constraints": {},
+          "disruption": "none"
+        },
+        {
+          "id": "dhcp.v4",
+          "access": "write",
+          "features": [],
+          "constraints": {},
+          "disruption": "none"
+        },
+        {
+          "id": "dns.resolver",
+          "access": "write",
+          "features": [
+            "host_overrides",
+            "domain_overrides",
+            "dnssec",
+            "dns_over_tls"
+          ],
+          "constraints": {},
+          "disruption": "none"
+        }
+      ],
+      "recovery": {
+        "revert_survives": [
+          "core_crash",
+          "routerd_crash",
+          "reboot"
+        ],
+        "out_of_band": [
+          "serial",
+          "hypervisor_console"
+        ],
+        "confirm_evidence": [
+          "local",
+          "operator_signed"
+        ],
+        "watchdog": true
+      },
+      "limits": {
+        "max_frame_bytes": 8388608,
+        "confirm_window_seconds": {
+          "min": 10,
+          "default": 300,
+          "max": 1800
+        },
+        "event_buffer_bytes": 67108864,
+        "sample_buffer_bytes": 16777216,
+        "generations_kept": 10,
+        "max_open_transactions": 1
+      }
+    },
+    "status": {
+      "revision": {
+        "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+        "confirmed_generation": 41,
+        "confirmed_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "head_generation": 41
+      },
+      "applied_generation": 41,
+      "open_transaction": null,
+      "write_block": null,
+      "drift": {
+        "state": "none",
+        "digest": null,
+        "items": []
+      },
+      "boot_id": "00000000-0000-4000-8000-000000000170",
+      "uptime_ms": 123456
+    }
+  }
+}

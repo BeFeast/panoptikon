@@ -1,0 +1,21 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/data/dropped"
+  },
+  "frame": {
+    "kind": "event",
+    "stream_id": "c1b2a3d4-0000-4000-8000-000000000001",
+    "seq": 9120,
+    "type": "gap",
+    "at": {
+      "boot_id": "00000000-0000-4000-8000-000000000170",
+      "boot_ms": 86400000
+    },
+    "data": {
+      "first_seq": 1200,
+      "last_seq": 8044,
+      "dropped": 1
+    }
+  }
+}

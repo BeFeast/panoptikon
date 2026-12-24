@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "code": "operation_unsupported",
+    "path": null
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "tx.stage",
+    "params": {}
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/params/desired"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "tx.stage",
+    "params": {
+      "transaction_id": "5f0f6f0e-6b1b-4f7e-9a39-0c6f0f1f2a3b",
+      "expected": {
+        "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+        "confirmed_generation": 41,
+        "confirmed_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "head_generation": 41
+      },
+      "desired": {
+        "restore_generation": 0
+      },
+      "actor": "operator@example.test"
+    }
+  }
+}

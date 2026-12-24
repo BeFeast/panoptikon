@@ -1,0 +1,28 @@
+{
+  "expect": {
+    "code": "unknown_field",
+    "path": "/params/evidence/0/approval/statement"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "tx.confirm",
+    "params": {
+      "transaction_id": "5f0f6f0e-6b1b-4f7e-9a39-0c6f0f1f2a3b",
+      "generation": 42,
+      "confirm_challenge": "0123456789abcdef0123456789abcdef",
+      "evidence": [
+        {
+          "type": "operator_signed",
+          "approval": {
+            "key_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "scheme": "ed25519",
+            "signature": "c2lnbmF0dXJl",
+            "statement": {}
+          }
+        }
+      ],
+      "actor": "operator@example.test"
+    }
+  }
+}

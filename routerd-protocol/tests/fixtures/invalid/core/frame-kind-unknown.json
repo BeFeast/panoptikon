@@ -1,0 +1,10 @@
+{
+  "expect": {
+    "code": "bad_frame",
+    "path": null
+  },
+  "frame": {
+    "kind": "exec",
+    "command": "id"
+  }
+}

@@ -391,6 +391,19 @@ jobs:
           # subprocesses with tight timeouts that flake under full-core load.
           cargo test -p panoptikon-gw -- --test-threads=2
 
+      # Adds the wire fixtures in routerd-protocol/tests to the unit tests above.
+      - name: Test Core-routerd contract (routerd-protocol)
+        env:
+          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
+        run: |
+          set -euo pipefail
+          if [[ "$LOW_MEMORY" == "true" ]]; then
+            export CARGO_BUILD_JOBS=1
+            export CARGO_PROFILE_DEV_DEBUG=0
+            export CARGO_PROFILE_TEST_DEBUG=0
+          fi
+          cargo test -p routerd-protocol
+
       - name: Package isolated fixtures for Gateway Playwright tests
         env:
           LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}

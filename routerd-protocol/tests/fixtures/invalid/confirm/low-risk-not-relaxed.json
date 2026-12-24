@@ -1,0 +1,52 @@
+{
+  "expect": {
+    "code": "evidence_insufficient",
+    "path": null
+  },
+  "principal": "core",
+  "challenge": "0123456789abcdef0123456789abcdef",
+  "transaction": {
+    "transaction_id": "5f0f6f0e-6b1b-4f7e-9a39-0c6f0f1f2a3b",
+    "generation": 42,
+    "base_generation": 41,
+    "state": "applied_pending",
+    "phase": "applied",
+    "applied": true,
+    "principal": "core:3b0a5b9e-0d5c-4a54-9d38-5a9f3c1b7e21",
+    "actor": "operator@example.test",
+    "document_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "plan_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "affected": [
+      "dns.resolver"
+    ],
+    "risk": "low",
+    "management_touched": false,
+    "external_effects": [],
+    "checks": [
+      {
+        "name": "resolver",
+        "passed": true,
+        "passed_before": true
+      }
+    ],
+    "remaining_ms": 240000,
+    "apply_challenge": null,
+    "confirm_challenge": "0123456789abcdef0123456789abcdef",
+    "required_evidence": [
+      "operator_signed",
+      "local"
+    ],
+    "reason": null
+  },
+  "confirm": {
+    "transaction_id": "5f0f6f0e-6b1b-4f7e-9a39-0c6f0f1f2a3b",
+    "generation": 42,
+    "confirm_challenge": "0123456789abcdef0123456789abcdef",
+    "evidence": [
+      {
+        "type": "operator"
+      }
+    ],
+    "actor": "operator@example.test"
+  }
+}

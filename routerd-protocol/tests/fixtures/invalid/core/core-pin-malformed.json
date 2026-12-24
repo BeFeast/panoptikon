@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/params/next_pin"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "identity.core_pin",
+    "params": {
+      "next_pin": "sha256/short="
+    }
+  }
+}

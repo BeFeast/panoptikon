@@ -1,0 +1,9 @@
+{
+  "kind": "request",
+  "id": 7,
+  "op": "generation.list",
+  "params": {
+    "before": 41,
+    "limit": 20
+  }
+}

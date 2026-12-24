@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/params/topics"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "telemetry.subscribe",
+    "params": {
+      "topics": []
+    }
+  }
+}

@@ -1,0 +1,273 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/resources/firewall.filter"
+  },
+  "capabilities": {
+    "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "backend": {
+      "family": "linux_netlink",
+      "adapter_version": "0.1.0",
+      "arch": "x86_64",
+      "os": "Debian",
+      "kernel": "6.12"
+    },
+    "desired_state_schemas": [
+      "panoptikon.routerd/v1"
+    ],
+    "operations": [
+      "capabilities.get",
+      "status.get",
+      "state.observe",
+      "generation.get",
+      "generation.list",
+      "logs.read",
+      "config.plan",
+      "tx.stage",
+      "tx.apply",
+      "tx.get",
+      "tx.confirm",
+      "tx.revert",
+      "action.run",
+      "telemetry.subscribe",
+      "identity.core_pin"
+    ],
+    "resources": [
+      {
+        "id": "interfaces",
+        "access": "write",
+        "features": [
+          "vlan"
+        ],
+        "constraints": {
+          "max_vlans": 16
+        },
+        "disruption": "link"
+      },
+      {
+        "id": "routes",
+        "access": "write",
+        "features": [],
+        "constraints": {},
+        "disruption": "sessions"
+      },
+      {
+        "id": "wan.pppoe",
+        "access": "write",
+        "features": [],
+        "constraints": {},
+        "disruption": "link"
+      },
+      {
+        "id": "firewall.filter",
+        "access": "write",
+        "features": [
+          "zones"
+        ],
+        "constraints": {
+          "max_rules": 200
+        },
+        "disruption": "none"
+      },
+      {
+        "id": "firewall.nat",
+        "access": "write",
+        "features": [],
+        "constraints": {},
+        "disruption": "none"
+      },
+      {
+        "id": "dhcp.v4",
+        "access": "write",
+        "features": [],
+        "constraints": {},
+        "disruption": "none"
+      },
+      {
+        "id": "dns.resolver",
+        "access": "write",
+        "features": [
+          "host_overrides",
+          "domain_overrides",
+          "dnssec",
+          "dns_over_tls"
+        ],
+        "constraints": {},
+        "disruption": "none"
+      }
+    ],
+    "recovery": {
+      "revert_survives": [
+        "core_crash",
+        "routerd_crash",
+        "reboot",
+        "power_loss"
+      ],
+      "out_of_band": [
+        "serial",
+        "hypervisor_console"
+      ],
+      "confirm_evidence": [
+        "local",
+        "operator_signed"
+      ],
+      "watchdog": true
+    },
+    "limits": {
+      "max_frame_bytes": 8388608,
+      "confirm_window_seconds": {
+        "min": 10,
+        "default": 300,
+        "max": 1800
+      },
+      "event_buffer_bytes": 67108864,
+      "sample_buffer_bytes": 16777216,
+      "generations_kept": 10,
+      "max_open_transactions": 1
+    }
+  },
+  "state": {
+    "schema": "panoptikon.routerd/v1",
+    "requires": [
+      "interfaces.vlan",
+      "firewall.nat",
+      "dns.resolver.dns_over_tls"
+    ],
+    "resources": {
+      "interfaces": {
+        "managed": true,
+        "items": [
+          {
+            "name": "eth0",
+            "zone": "wan",
+            "addresses": [],
+            "enabled": true
+          },
+          {
+            "name": "eth1",
+            "zone": "lan",
+            "addresses": [
+              "192.0.2.1/24",
+              "2001:db8::1/64"
+            ],
+            "mtu": 1500,
+            "enabled": true
+          },
+          {
+            "name": "eth1.20",
+            "parent": "eth1",
+            "vlan": 20,
+            "zone": "guest",
+            "addresses": [
+              "198.51.100.1/24"
+            ],
+            "enabled": true
+          }
+        ]
+      },
+      "routes": {
+        "managed": true,
+        "items": [
+          {
+            "destination": "203.0.113.0/24",
+            "via": "192.0.2.254",
+            "metric": 100
+          },
+          {
+            "destination": "0.0.0.0/0",
+            "interface": "ppp0"
+          }
+        ]
+      },
+      "wan.pppoe": {
+        "managed": true,
+        "parent": "eth0",
+        "interface": "ppp0",
+        "username": {
+          "secret_ref": "pppoe-user"
+        },
+        "password": {
+          "secret_ref": "pppoe-password"
+        },
+        "service_name": "isp_1",
+        "mtu": 1492
+      },
+      "firewall.nat": {
+        "managed": true,
+        "masquerade_zones": [
+          "wan"
+        ],
+        "port_forwards": [
+          {
+            "id": "8d6a3f0c-1c1d-4c55-8a5b-7e0f1a2b3c4d",
+            "from_zone": "wan",
+            "protocol": "tcp",
+            "port": 443,
+            "target": "192.0.2.20",
+            "target_port": 8443,
+            "description": "HTTPS; not a $(command)"
+          }
+        ]
+      },
+      "dhcp.v4": {
+        "managed": true,
+        "scopes": [
+          {
+            "interface": "eth1",
+            "range_start": "192.0.2.100",
+            "range_end": "192.0.2.199",
+            "lease_seconds": 3600,
+            "gateway": "192.0.2.1",
+            "dns_servers": [
+              "192.0.2.1"
+            ],
+            "domain": "home.example.test",
+            "reservations": [
+              {
+                "mac": "02:00:00:00:00:01",
+                "ip": "192.0.2.20",
+                "hostname": "web"
+              },
+              {
+                "mac": "02:00:00:00:00:02",
+                "ip": "192.0.2.21"
+              }
+            ]
+          }
+        ]
+      },
+      "dns.resolver": {
+        "managed": true,
+        "listen": [
+          "eth1"
+        ],
+        "dnssec": true,
+        "upstreams": [
+          {
+            "address": "2001:db8::53",
+            "port": 853,
+            "tls_name": "dns.example.test"
+          },
+          {
+            "address": "203.0.113.53"
+          }
+        ],
+        "host_overrides": [
+          {
+            "name": "web.home.example.test",
+            "addresses": [
+              "192.0.2.20"
+            ]
+          }
+        ],
+        "domain_overrides": [
+          {
+            "domain": "corp.example.test",
+            "server": "192.0.2.53",
+            "port": 5353
+          }
+        ]
+      }
+    }
+  }
+}

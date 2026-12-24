@@ -1,0 +1,15 @@
+{
+  "kind": "event",
+  "stream_id": "c1b2a3d4-0000-4000-8000-000000000001",
+  "seq": 9120,
+  "type": "link.state",
+  "at": {
+    "boot_id": "00000000-0000-4000-8000-000000000170",
+    "boot_ms": 86400000,
+    "unix_ms": 1767225600000
+  },
+  "data": {
+    "interface": "eth0",
+    "up": false
+  }
+}
