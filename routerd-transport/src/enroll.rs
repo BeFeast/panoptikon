@@ -285,6 +285,7 @@ impl DeviceRegistry {
                 name: TlsName::Routerd(device_id.clone()),
                 pin: csr.pin,
                 serial: issued.serial.clone(),
+                not_after: issued.not_after,
                 is_expired: false,
             });
             authorize_peer(&peer, self.policy()).map_err(|_| EnrollRefusal::SpentToken)?;
