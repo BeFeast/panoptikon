@@ -44,6 +44,10 @@ pub struct TlsPeer {
     pub name: TlsName,
     pub pin: SpkiPin,
     pub serial: CertSerial,
+    /// The last second at which the certificate is valid, since 1970. A session can outlive
+    /// it, so a [renewal](crate::renew) looks at it again.
+    #[serde(skip)]
+    pub not_after: u64,
     /// The certificate of this device has expired. It proves who the device is, and is good
     /// for nothing but [renewal](crate::renew).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -123,11 +127,26 @@ pub struct LocalSocketPolicy {
     pub grants: BTreeSet<Grant>,
 }
 
+/// How many keys of one peer can be active: the one in use, and the next one while the key
+/// changes. A policy or a stored record with more is broken, and lets none of them in.
+pub const MAX_ACTIVE_PINS: usize = 2;
+
+fn check_active_pins(pins: &BTreeSet<SpkiPin>, pin: &SpkiPin) -> Result<(), AuthError> {
+    if pins.len() > MAX_ACTIVE_PINS {
+        return Err(AuthError::TooManyPins);
+    }
+    if !pins.contains(pin) {
+        return Err(AuthError::WrongPin);
+    }
+    Ok(())
+}
+
 /// The one Core that this device obeys over TLS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteCorePolicy {
     pub core_id: Uuid,
-    /// Active pins of Core: one, or two while its key changes.
+    /// Active pins of Core: one, or two while its key changes. With more than
+    /// [`MAX_ACTIVE_PINS`] nobody is let in.
     pub pins: BTreeSet<SpkiPin>,
     /// What Core may do. No grant implies another one.
     pub grants: BTreeSet<Grant>,
@@ -144,7 +163,8 @@ pub struct DevicePolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceTrust {
-    /// Active pins: one, two while the key changes, or none if the device is revoked.
+    /// Active pins: one, two while the key changes, or none if the device is revoked. With
+    /// more than [`MAX_ACTIVE_PINS`] the device is not let in.
     pub pins: BTreeSet<SpkiPin>,
     pub revoked_pins: BTreeSet<SpkiPin>,
     /// Single certificates of a key that is still good.
@@ -173,6 +193,8 @@ pub enum AuthError {
     WrongName,
     #[error("the key of the peer is not pinned")]
     WrongPin,
+    #[error("the policy has more active keys for the peer than a change of keys needs")]
+    TooManyPins,
     #[error("Core has no record of the device")]
     UnknownDevice,
     #[error("the key of the device is revoked")]
@@ -181,6 +203,8 @@ pub enum AuthError {
     RevokedSerial,
     #[error("the certificate of the device has expired, so it can only be renewed")]
     ExpiredCertificate,
+    #[error("the certificate of the device expired too long ago to be renewed")]
+    RenewalTooLate,
 }
 
 impl From<AuthError> for ProtocolError {
@@ -268,9 +292,7 @@ impl PeerPolicy for RemoteCorePolicy {
         if peer.name != TlsName::Core(self.core_id.clone()) {
             return Err(AuthError::WrongName);
         }
-        if !self.pins.contains(&peer.pin) {
-            return Err(AuthError::WrongPin);
-        }
+        check_active_pins(&self.pins, &peer.pin)?;
         Ok(AuthContext {
             principal: Principal::Core(self.core_id.clone()),
             grants: self.grants.clone(),
@@ -302,9 +324,7 @@ impl DevicePolicy {
         if trust.revoked_serials.contains(&peer.serial) {
             return Err(AuthError::RevokedSerial);
         }
-        if !trust.pins.contains(&peer.pin) {
-            return Err(AuthError::WrongPin);
-        }
+        check_active_pins(&trust.pins, &peer.pin)?;
         Ok((device_id, peer))
     }
 }
