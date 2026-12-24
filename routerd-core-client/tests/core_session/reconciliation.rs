@@ -200,7 +200,8 @@ fn row_4_an_unknown_open_transaction_is_shown_and_not_decided() {
         link.settle();
         link.run(secs(31));
 
-        assert_eq!(link.rows(), [4]);
+        // An event tells it at once, and the session after the apply finds it again.
+        assert_eq!(link.rows(), [4, 4]);
         link.assert_blocked(BlockReason::TransactionOpen);
         let pending = link.pending();
         assert_eq!(pending.other_owner, Some(owner));
@@ -212,7 +213,7 @@ fn row_4_an_unknown_open_transaction_is_shown_and_not_decided() {
 
         link.run(secs(WINDOW.into()));
         link.assert_only_read();
-        assert_eq!(link.rows(), [4, 5]);
+        assert_eq!(link.rows(), [4, 4, 5]);
         assert_eq!(link.decided(200).state, TransactionState::Reverted);
         link.assert_in_sync();
     }

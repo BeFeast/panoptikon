@@ -10,6 +10,13 @@
 //! * [`record`] is what Core has to keep in its database for a device.
 //! * [`snapshot`] is what the UI shows.
 //!
+//! # Events and samples
+//!
+//! The manager subscribes, grants credit and finds out what is missing. The device keeps
+//! an event until Core has stored it: save the polled events and
+//! [`record`](CoreSessionManager::record) in one database transaction, then call
+//! [`events_saved`](CoreSessionManager::events_saved).
+//!
 //! # What it never does by itself
 //!
 //! It sends `tx.stage`, `tx.apply`, `tx.confirm` and `tx.revert` only when the matching
@@ -24,8 +31,10 @@ pub mod manager;
 pub mod reconcile;
 pub mod record;
 pub mod snapshot;
+pub mod telemetry;
 
 pub use manager::{CoreEvent, CoreSessionManager, ManagerConfig, Refused};
 pub use reconcile::{reconcile, Finding};
 pub use record::DeviceRecord;
 pub use snapshot::GatewaySessionSnapshot;
+pub use telemetry::TelemetryConfig;

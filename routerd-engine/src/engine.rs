@@ -3,6 +3,7 @@
 //! The write path is in [`commit`].
 
 pub mod commit;
+pub mod report;
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use crate::policy::LocalPolicy;
 use crate::results::{GenerationList, GenerationRecord, GenerationSummary, ObservedState};
 use crate::sections::{capability, copy, hand_back, is_managed, to_map};
 use crate::store::Decision;
+use report::Reporting;
 
 /// Operations in the capability report. `tx.get` is answered and not listed, because
 /// the contract reserves the `tx.` names for a device that can write.
@@ -44,6 +46,9 @@ const OPERATIONS: [&str; 6] = [
 
 /// Added when the engine has commit-confirm and the device can write.
 const WRITE_OPERATIONS: [&str; 5] = ["tx.stage", "tx.apply", "tx.get", "tx.confirm", "tx.revert"];
+
+/// Added when the engine has telemetry.
+const SUBSCRIBE: &str = "telemetry.subscribe";
 
 /// A candidate that is not applied in this time is given up.
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -101,6 +106,8 @@ struct Record {
     /// Uptime when it was staged, and when it was decided.
     staged: Duration,
     finished: Option<Duration>,
+    /// What the last `tx.state` event said.
+    reported: Option<(TransactionState, Option<Phase>)>,
 }
 
 /// What the device runs compared with what it should run.
@@ -139,6 +146,8 @@ pub struct RouterdEngine<A> {
     now: Duration,
     /// `None` in an engine without commit-confirm, which refuses every change.
     writes: Option<commit::Writes<A>>,
+    /// `None` in an engine without telemetry, which refuses `telemetry.subscribe`.
+    telemetry: Option<Reporting>,
 }
 
 fn refuse<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
@@ -168,6 +177,7 @@ impl<A: Adapter> RouterdEngine<A> {
             records: VecDeque::new(),
             now: Duration::ZERO,
             writes: None,
+            telemetry: None,
         };
         engine.capabilities()?;
         Ok(engine)
@@ -214,6 +224,9 @@ impl<A: Adapter> RouterdEngine<A> {
                 .operations
                 .extend(WRITE_OPERATIONS.map(str::to_owned));
         }
+        if self.telemetry.is_some() {
+            report.operations.push(SUBSCRIBE.to_owned());
+        }
         report.validate()?;
         report.digest = digest_without(&report, "digest")?;
         Ok(report)
@@ -221,6 +234,7 @@ impl<A: Adapter> RouterdEngine<A> {
 
     pub fn status(&mut self, now: Duration) -> Result<Status, ProtocolError> {
         self.advance(now);
+        self.report_transactions();
         Ok(self.status_at(Duration::ZERO))
     }
 
@@ -275,7 +289,9 @@ impl<A: Adapter> RouterdEngine<A> {
         request: &Request,
         now: Duration,
     ) -> Response {
-        self.dispatch(session, &request.operation, now)
+        let result = self.dispatch(session, &request.operation, now);
+        self.report_transactions();
+        result
             .map(|result| Response {
                 id: request.id,
                 result: Some(result),
@@ -324,6 +340,9 @@ impl<A: Adapter> RouterdEngine<A> {
                 ErrorCode::WriteBlocked,
                 "changes need commit-confirm, which is not armed on this device",
             ),
+            Operation::TelemetrySubscribe(params) if self.telemetry.is_some() => {
+                object(&self.subscribe(auth, params)?)
+            }
             Operation::LogsRead(_)
             | Operation::ActionRun(_)
             | Operation::TelemetrySubscribe(_)
@@ -501,6 +520,7 @@ impl<A: Adapter> RouterdEngine<A> {
             drift: evaluation.drift.digest,
             staged: self.now,
             finished: (!is_open).then_some(self.now),
+            reported: None,
         };
         self.store_staged(&record)?;
         let result = self.stage_result(&record);

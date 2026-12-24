@@ -87,7 +87,7 @@ impl Wire for Status {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Topic {
     Events,
@@ -98,6 +98,22 @@ pub enum Topic {
     DhcpLeases,
     ServiceState,
     SystemLoad,
+}
+
+impl Topic {
+    /// The name in [`Samples::topic`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::InterfaceCounters => "interface_counters",
+            Self::ConntrackSummary => "conntrack_summary",
+            Self::WanQuality => "wan_quality",
+            Self::Neighbours => "neighbours",
+            Self::DhcpLeases => "dhcp_leases",
+            Self::ServiceState => "service_state",
+            Self::SystemLoad => "system_load",
+        }
+    }
 }
 
 bounded_int!(
@@ -257,6 +273,8 @@ impl Wire for Credit {}
 
 /// Remaining credit of one session. A new session starts at zero.
 ///
+/// A frame costs the length of its JSON, without the length prefix.
+///
 /// Only events and samples use credit. Responses, pings and transaction frames are
 /// sent without it, so telemetry can never hold up a decision.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -300,6 +318,22 @@ mod tests {
         assert_eq!(balance.remaining(), 40);
         assert!(balance.try_spend(40));
         assert_eq!(balance.remaining(), 0);
+    }
+
+    #[test]
+    fn topics_have_one_name() {
+        for topic in [
+            Topic::Events,
+            Topic::InterfaceCounters,
+            Topic::ConntrackSummary,
+            Topic::WanQuality,
+            Topic::Neighbours,
+            Topic::DhcpLeases,
+            Topic::ServiceState,
+            Topic::SystemLoad,
+        ] {
+            assert_eq!(serde_json::to_value(topic).unwrap(), topic.as_str());
+        }
     }
 
     #[test]

@@ -11,7 +11,9 @@
 //! * call [`disconnected`](CoreSessionManager::disconnected) at the end of the stream and
 //!   [`handle_timeout`](CoreSessionManager::handle_timeout) at
 //!   [`next_deadline`](CoreSessionManager::next_deadline), and
-//! * drain [`poll_event`](CoreSessionManager::poll_event) after each of these.
+//! * drain [`poll_event`](CoreSessionManager::poll_event) after each of these, save the
+//!   events of the device together with the record, call
+//!   [`events_saved`](CoreSessionManager::events_saved), and write again.
 //!
 //! `now` is the time since any fixed point, read from a monotonic clock.
 
@@ -21,15 +23,17 @@ use std::time::Duration;
 
 use routerd_protocol::capabilities::CapabilityReport;
 use routerd_protocol::common::{
-    Actor, FrameLimit, Generation, Label, RequestId, Sha256, Text, Uuid,
+    Actor, FrameLimit, Generation, Label, NonEmpty, RequestId, Sha256, Text, Uuid,
 };
 use routerd_protocol::frame::{
     GenerationListParams, GenerationRef, NoParams, PageSize, RenewResponse, Response,
 };
 use routerd_protocol::handshake::{Close, CloseCode, Grant, Principal, ProtocolRange, Ready};
-use routerd_protocol::results::{GenerationList, GenerationRecord};
+use routerd_protocol::results::{GenerationList, GenerationRecord, Subscribed};
 use routerd_protocol::session::{CloseReason, CoreConfig, Phase as SessionPhase};
-use routerd_protocol::telemetry::{DriftState, Status, WriteBlock};
+use routerd_protocol::telemetry::{
+    Ack, DriftState, Event, Resume, Samples, Sequence, Status, SubscribeParams, WriteBlock,
+};
 use routerd_protocol::transaction::{
     Approval, ConfigApply, ConfigConfirm, ConfigPlan, ConfigRevert, ConfigStage, ConfirmEvidence,
     ConfirmWindowSeconds, DesiredSource, Phase, PlanReport, StageResult, TransactionRef,
@@ -41,11 +45,12 @@ use routerd_protocol::{
 
 use crate::backoff::{Backoff, REFUSED_RETRY, STABLE_SESSION};
 use crate::reconcile::{reconcile, Finding};
-use crate::record::{DeviceRecord, KnownConfig, Unfinished};
+use crate::record::{DeviceRecord, KnownConfig, LostEvents, Unfinished};
 use crate::snapshot::{
     recovery_step, BlockReason, ConfirmState, Connection, Disconnect, GatewaySessionSnapshot,
-    PendingTransaction, WriteAccess,
+    PendingTransaction, Subscription, TelemetryState, WriteAccess,
 };
+use crate::telemetry::{Inbox, TelemetryConfig, Window};
 
 /// A request without an answer for this long ends the session. The outcome is then read
 /// in the next one.
@@ -62,6 +67,7 @@ pub struct ManagerConfig {
     pub core_instance_id: Uuid,
     pub protocols: Vec<ProtocolRange>,
     pub max_frame_bytes: FrameLimit,
+    pub telemetry: TelemetryConfig,
     /// Uniform random numbers, used to spread reconnects.
     pub random: Box<dyn FnMut() -> u32 + Send>,
 }
@@ -189,6 +195,19 @@ pub enum CoreEvent {
         request: RequestId,
         answer: Answer,
     },
+    /// Store it under the device, `stream_id` and `seq`. It comes again if Core stops
+    /// before the record is saved.
+    DeviceEvent(Box<Event>),
+    /// Store it, and show it as missing.
+    EventsLost(LostEvents),
+    /// The device lost its buffer, for example at a reboot. What Core had not received of
+    /// the old stream is gone.
+    StreamReset {
+        old: Uuid,
+        new: Uuid,
+    },
+    /// Best effort. It is not sent again.
+    Samples(Box<Samples>),
 }
 
 enum Call {
@@ -202,6 +221,7 @@ enum Call {
     Apply(Uuid),
     Confirm(Uuid),
     Revert(Uuid),
+    Subscribe,
 }
 
 impl Call {
@@ -257,6 +277,8 @@ struct Active {
     fetch: Option<Fetch>,
     next_status: Duration,
     next_poll: Duration,
+    subscription: Subscription,
+    window: Window,
 }
 
 impl Active {
@@ -305,6 +327,9 @@ pub struct CoreSessionManager {
     active: Option<Active>,
     view: View,
     events: VecDeque<CoreEvent>,
+    inbox: Inbox,
+    /// Number of sessions that were active so far.
+    sessions: u64,
     last_request: u64,
     now: Duration,
 }
@@ -347,6 +372,8 @@ impl CoreSessionManager {
     /// Continue with what the database has about the device.
     pub fn new(config: ManagerConfig, record: DeviceRecord, now: Duration) -> Self {
         Self {
+            inbox: Inbox::new(&record),
+            sessions: 0,
             config,
             record,
             backoff: Backoff::default(),
@@ -368,8 +395,42 @@ impl CoreSessionManager {
         &self.record
     }
 
+    /// What happened next. Events and samples of the device come after everything else,
+    /// and taking one makes room for more.
     pub fn poll_event(&mut self) -> Option<CoreEvent> {
-        self.events.pop_front()
+        if let Some(event) = self.events.pop_front() {
+            return Some(event);
+        }
+        let (event, session, bytes) = self.inbox.pop(&mut self.record)?;
+        if let Some(active) = self.active.as_mut().filter(|_| session == self.sessions) {
+            active.window.handed_out(bytes);
+            self.grant_credit();
+        }
+        Some(event)
+    }
+
+    /// `saved` is in the database, with every event that was polled before it was copied
+    /// from [`record`](Self::record). The device can forget them now.
+    ///
+    /// Without a session the next one tells the device.
+    pub fn events_saved(&mut self, saved: &DeviceRecord, now: Duration) {
+        self.tick(now);
+        if !self.inbox.save(&self.record, saved) {
+            return;
+        }
+        let (Some(session), Some(_), Some(position)) =
+            (&mut self.session, &self.active, self.inbox.saved())
+        else {
+            return;
+        };
+        if let Ok(seq) = Sequence::new(position.seq) {
+            let ack = Ack {
+                stream_id: position.stream_id.clone(),
+                seq,
+            };
+            // If the session is over, the next one resumes from here.
+            let _ = session.send(&CoreFrame::Ack(ack));
+        }
     }
 
     // ── Transport ──────────────────────────────────────────────────────────────────
@@ -438,7 +499,8 @@ impl CoreSessionManager {
         while let Some(session) = &mut self.session {
             match session.receive(&mut bytes, self.now) {
                 Ok(Some(frame)) => {
-                    if let Err(error) = self.on_frame(frame) {
+                    let bytes = u64::try_from(session.received_bytes()).unwrap_or(u64::MAX);
+                    if let Err(error) = self.on_frame(frame, bytes) {
                         self.close_session(CloseCode::BadFrame, &error.message);
                         self.end(Disconnect::Failed { error: error.code });
                     }
@@ -625,6 +687,43 @@ impl CoreSessionManager {
                 }),
                 Call::Transaction(transaction_id),
             );
+        }
+    }
+
+    /// Start the streams, once per session and only if the device has them.
+    fn subscribe(&mut self) {
+        let listed = |c: &CapabilityReport| c.supports_operation("telemetry.subscribe");
+        let offered = self.view.capabilities.as_ref().is_some_and(listed);
+        let idle = self.active.as_ref().is_some_and(|active| {
+            active.subscription == Subscription::Off && active.grants.contains(&Grant::Observe)
+        });
+        let Ok(topics) = NonEmpty::new(self.config.telemetry.topics.clone()) else {
+            return;
+        };
+        if !offered || !idle {
+            return;
+        }
+        let resume = self.inbox.saved().map(|position| Resume {
+            stream_id: position.stream_id.clone(),
+            after_seq: position.seq,
+        });
+        let params = SubscribeParams { topics, resume };
+        let sent = self.send(Operation::TelemetrySubscribe(params), Call::Subscribe);
+        if let (Ok(_), Some(active)) = (sent, &mut self.active) {
+            active.subscription = Subscription::Requested;
+        }
+    }
+
+    fn grant_credit(&mut self) {
+        let (Some(session), Some(active)) = (&mut self.session, &mut self.active) else {
+            return;
+        };
+        if active.subscription != Subscription::Active {
+            return;
+        }
+        if let Some(credit) = active.window.grant() {
+            // It fails only when the session is over, and the credit with it.
+            let _ = session.send(&CoreFrame::Credit(credit));
         }
     }
 
@@ -869,7 +968,8 @@ impl CoreSessionManager {
     // ── Answers ────────────────────────────────────────────────────────────────────
 
     /// An error means that the device broke the contract.
-    fn on_frame(&mut self, frame: RouterdFrame) -> Result<(), ProtocolError> {
+    /// `bytes` is its length.
+    fn on_frame(&mut self, frame: RouterdFrame, bytes: u64) -> Result<(), ProtocolError> {
         match frame {
             RouterdFrame::Ready(ready) => self.on_ready(*ready),
             RouterdFrame::Response(response) => return self.on_response(response),
@@ -886,22 +986,45 @@ impl CoreSessionManager {
                     session.send(&CoreFrame::Response(answer))?;
                 }
             }
-            // Core stores no events yet, so it acknowledges none. They only tell that
-            // something is worth reading.
-            RouterdFrame::Event(event) => match event.kind.as_str() {
-                "state.drift" | "tx.state" => self.read_status(),
-                "capabilities.changed" => {
-                    self.read_capabilities();
-                    self.read_status();
+            RouterdFrame::Event(event) => self.on_event(event, bytes)?,
+            RouterdFrame::Samples(samples) => {
+                if let Some(active) = &mut self.active {
+                    active.window.received(bytes)?;
+                    self.inbox.samples(self.sessions, bytes, samples);
                 }
-                _ => {}
-            },
+            }
             // The session has handled the rest.
             RouterdFrame::Hello(_)
-            | RouterdFrame::Samples(_)
             | RouterdFrame::Ping(_)
             | RouterdFrame::Pong(_)
             | RouterdFrame::Close(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Keep an event for the caller. For Core itself it only tells that something is
+    /// worth reading.
+    fn on_event(&mut self, event: Event, bytes: u64) -> Result<(), ProtocolError> {
+        let Some(active) = &mut self.active else {
+            return Ok(());
+        };
+        active.window.received(bytes)?;
+        let (status, capabilities) = match event.kind.as_str() {
+            "state.drift" | "tx.state" => (true, false),
+            // One of the lost events may have been any of them.
+            "capabilities.changed" | Event::GAP => (true, true),
+            _ => (false, false),
+        };
+        if !self.inbox.event(self.sessions, bytes, event)? {
+            active.window.handed_out(bytes);
+            self.grant_credit();
+            return Ok(());
+        }
+        if capabilities {
+            self.read_capabilities();
+        }
+        if status {
+            self.read_status();
         }
         Ok(())
     }
@@ -917,6 +1040,7 @@ impl CoreSessionManager {
             self.record.device_id = device;
             self.events.push_back(CoreEvent::RecordChanged);
         }
+        self.sessions += 1;
         self.active = Some(Active {
             session_id: ready.session_id,
             grants: ready.grants,
@@ -929,6 +1053,8 @@ impl CoreSessionManager {
             fetch: None,
             next_status: self.now + STATUS_INTERVAL,
             next_poll: self.now + TRANSACTION_INTERVAL,
+            subscription: Subscription::Off,
+            window: Window::new(&self.config.telemetry),
         });
         self.view = View {
             capabilities: Some(ready.capabilities),
@@ -955,12 +1081,26 @@ impl CoreSessionManager {
                     if let Some(active) = &mut self.active {
                         active.has_capabilities = true;
                     }
+                    self.subscribe();
                     self.evaluate();
                 }
                 return Ok(());
             }
             Call::Status => {
                 if let Ok(status) = decode::<Status>(response)? {
+                    // A transaction that was open and is not any more has an outcome,
+                    // also if it belongs to someone else.
+                    let is_open = status.open_transaction.as_ref().map(|t| &t.transaction_id);
+                    let same_store =
+                        self.view.status.as_ref().is_some_and(|old| {
+                            old.revision.store_epoch == status.revision.store_epoch
+                        });
+                    let ended = self
+                        .view
+                        .open()
+                        .map(|open| &open.transaction_id)
+                        .filter(|id| same_store && is_open != Some(*id))
+                        .cloned();
                     self.view.status = Some(status);
                     self.view.status_at = at;
                     self.view.open_at = at;
@@ -968,7 +1108,21 @@ impl CoreSessionManager {
                         active.has_status = true;
                     }
                     self.evaluate();
+                    if let Some(id) = ended {
+                        self.read_transaction(id);
+                    }
                 }
+                return Ok(());
+            }
+            Call::Subscribe => {
+                let subscription = match decode::<Subscribed>(response)? {
+                    Ok(_) => Subscription::Active,
+                    Err(error) => Subscription::Refused { error: error.code },
+                };
+                if let Some(active) = &mut self.active {
+                    active.subscription = subscription;
+                }
+                self.grant_credit();
                 return Ok(());
             }
             Call::Generations { before } => {
@@ -1452,6 +1606,14 @@ impl CoreSessionManager {
             recovery_step: status.and_then(|s| s.write_block).map(recovery_step),
             drift: status.map(|s| s.drift.clone()),
             pending,
+            telemetry: TelemetryState {
+                subscription: self
+                    .active
+                    .as_ref()
+                    .map_or(Subscription::Off, |a| a.subscription.clone()),
+                events: self.record.events.clone(),
+                samples_dropped: self.inbox.samples_dropped,
+            },
         }
     }
 }

@@ -182,6 +182,7 @@ pub struct Session<E: Endpoint> {
     /// Nonces count up from 1, so these two describe every open `ping`.
     ping_sent: u64,
     ping_answered: u64,
+    received_bytes: usize,
 }
 
 /// Leaves out the buffers, which must not end up in a log.
@@ -242,6 +243,7 @@ impl<E: Endpoint> Session<E> {
             last_ping: now,
             ping_sent: 0,
             ping_answered: 0,
+            received_bytes: 0,
         }
     }
 
@@ -290,7 +292,10 @@ impl<E: Endpoint> Session<E> {
                 _ => {}
             }
             let result = match self.decoder.decode(input) {
-                Ok(Some(payload)) => self.accept(&payload),
+                Ok(Some(payload)) => {
+                    self.received_bytes = payload.len();
+                    self.accept(&payload)
+                }
                 Ok(None) => return Ok(None),
                 Err(error) => Err(error),
             };
@@ -300,6 +305,12 @@ impl<E: Endpoint> Session<E> {
                 Err(error) => self.fail(error),
             }
         }
+    }
+
+    /// Length of the frame that [`receive`](Self::receive) returned last, without its
+    /// length prefix. This is what an event or a sample costs in credit.
+    pub fn received_bytes(&self) -> usize {
+        self.received_bytes
     }
 
     fn accept(&mut self, payload: &[u8]) -> Result<Option<E::Received>, ProtocolError> {

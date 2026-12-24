@@ -8,7 +8,7 @@ use routerd_protocol::Revision;
 use serde::Serialize;
 
 use crate::reconcile::{Finding, Owner};
-use crate::record::KnownConfig;
+use crate::record::{EventPosition, KnownConfig};
 
 /// Why there is no session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -166,6 +166,28 @@ pub struct PendingTransaction {
     pub can_revert: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Subscription {
+    /// There is no session, the device has no telemetry, or Core does not want any.
+    Off,
+    Requested,
+    Active,
+    Refused {
+        error: ErrorCode,
+    },
+}
+
+/// Events and samples of a device. Show what is lost as missing, never interpolate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelemetryState {
+    pub subscription: Subscription,
+    /// How far Core has read, with what is lost. `None` before the first event.
+    pub events: Option<EventPosition>,
+    /// Samples that the device had to drop, since the start of Core.
+    pub samples_dropped: u64,
+}
+
 /// State of a device at one moment.
 ///
 /// Without a session the rest is the last known state. The device forwards on without
@@ -193,4 +215,5 @@ pub struct GatewaySessionSnapshot {
     pub recovery_step: Option<&'static str>,
     pub drift: Option<Drift>,
     pub pending: Option<PendingTransaction>,
+    pub telemetry: TelemetryState,
 }
