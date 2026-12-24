@@ -3,7 +3,7 @@ resolver = "2"
 members = ["server", "agent", "gateway", "routerd-protocol", "routerd-engine", "routerd-core-client", "routerd-transport", "routerd-linux", "routerd-openwrt"]
 
 [workspace.package]
-version = "0.6.182"
+version = "0.6.196"
 edition = "2021"
 license = "MIT"
 repository = "https://git.oklabs.uk/BeFeast/panoptikon"
