@@ -7,11 +7,12 @@ Network controller (discovery, asset intelligence, telemetry, MikroTik and pfSen
 - `server/` — Rust backend (axum, SQLite)
 - `web/` — Next.js frontend (TypeScript, shadcn/ui); `web/tests/e2e/` Playwright tests, `web/e2e/fixtures.ts` shared fixtures (login, setup)
 - `agent/` — Rust metrics-collector agent (`panoptikon-agent`); `android/` — Android app (Gradle)
-- `routerd-protocol/` — Rust contract types, framing and session state machines for the planned Core↔routerd protocol; pure library, no I/O, nothing uses it at run time yet
+- `routerd-protocol/` — Rust contract types, framing and session state machines for the planned Core↔routerd protocol; pure library, no I/O, used by `routerd/`
 - `routerd-engine/` — Rust decision engine (generations, idempotency, `config.plan`), commit-confirm (store, guard, boot settle, transactions), event and telemetry streams and simulator for the planned `panoptikon-routerd`; pure library, no I/O, no privileges, refuses every write unless commit-confirm is armed
 - `routerd-core-client/` — Rust Core side of the planned Core↔routerd protocol: session manager, reconciliation table, event and telemetry consumer and UI snapshot; pure library, no I/O, tested in memory against `routerd-engine`, nothing uses it at run time yet
-- `routerd-transport/` — Rust transports of the planned Core↔routerd protocol: Unix socket (`SO_PEERCRED`, UID 0 is always refused) and mutual TLS 1.3 with SPKI pins (routerd dials, Core listens), one peer policy, enrollment with one-time tokens, certificate renewal and revocation, framed connection and session link; one conformance suite runs over both; the only `routerd-*` crate with sockets, no privileges, nothing uses it at run time yet
-- `routerd-linux/` — Rust read-only Linux adapter for `routerd-engine`: capability probe and observed state from a closed set of commands (`ip`, `nft list`, `systemctl is-active`) and files, no shell, no privileges, refuses every change; nothing uses it at run time yet
+- `routerd-transport/` — Rust transports of the planned Core↔routerd protocol: Unix socket (`SO_PEERCRED`, UID 0 is always refused) and mutual TLS 1.3 with SPKI pins (routerd dials, Core listens), one peer policy, enrollment with one-time tokens, certificate renewal and revocation, framed connection and session link; one conformance suite runs over both; the only `routerd-*` crate with sockets, no privileges, used by `routerd/`
+- `routerd-linux/` — Rust read-only Linux adapter for `routerd-engine`: capability probe and observed state from a closed set of commands (`ip`, `nft list`, `systemctl is-active`) and files, no shell, no privileges, refuses every change; used by `routerd/`
+- `routerd/` — Rust `panoptikon-routerd` daemon binary of the planned Gateway: `--mode simulator` (device in memory, commit-confirm store in `--state-dir`) or `--mode linux-readonly` (reads the host, answers every change with `operation_unsupported`); changes no host network in any mode, not packaged or deployed
 - `scripts/` — build and deploy scripts
 - `.forgejo/workflows/` — Forgejo Actions CI (`ci.yml`, `release.yml`, `version-bump.yml`)
 

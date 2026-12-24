@@ -1,7 +1,7 @@
 //! Read-only Linux adapter of the **planned** `panoptikon-routerd`.
 //!
 //! [`LinuxReadOnlyAdapter`] tells the engine what a Linux host can do and what it runs.
-//! It cannot change the host, needs no privilege, and no daemon uses it yet.
+//! It cannot change the host and needs no privilege.
 //!
 //! # What it can start and read
 //!

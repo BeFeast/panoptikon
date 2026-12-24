@@ -31,6 +31,7 @@ COPY routerd-engine ./routerd-engine
 COPY routerd-core-client ./routerd-core-client
 COPY routerd-transport ./routerd-transport
 COPY routerd-linux ./routerd-linux
+COPY routerd ./routerd
 # Provide the built frontend so rust-embed can embed it into the binary.
 COPY --from=frontend-builder /app/web/out ./web/out
 RUN cargo build --release --locked --bin panoptikon-server

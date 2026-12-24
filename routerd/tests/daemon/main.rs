@@ -1,0 +1,18 @@
+//! The binary as a child process, with Core on a real socket.
+
+#[path = "../../../routerd-engine/tests/engine/support.rs"]
+#[allow(dead_code, unused_imports)]
+mod base;
+#[path = "../../../routerd-transport/tests/transport/setup.rs"]
+#[allow(dead_code, unused_imports)]
+mod setup;
+#[path = "../../../routerd-engine/tests/commit_confirm/support.rs"]
+#[allow(dead_code, unused_imports)]
+mod support;
+
+mod core;
+mod daemon;
+mod linux;
+mod process;
+mod remote;
+mod simulator;

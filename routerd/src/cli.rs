@@ -1,0 +1,342 @@
+//! The command line, and the checks that come before anything is opened.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Parser, ValueEnum};
+use routerd_protocol::common::{SpkiPin, Uuid};
+use routerd_protocol::handshake::Grant;
+use routerd_transport::{
+    LocalSocketPolicy, RemoteCorePolicy, SocketConfig, SocketMode, TlsCredentials,
+};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+/// Longest file with a certificate, a key or a secret.
+const MAX_FILE: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Mode {
+    /// A device in memory with commit-confirm. It forwards nothing.
+    Simulator,
+    /// Reads this host and refuses every change.
+    LinuxReadonly,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Simulator => "simulator",
+            Self::LinuxReadonly => "linux-readonly",
+        }
+    }
+}
+
+/// Executor of the Core-routerd protocol. It does not change the network of this host in
+/// any mode.
+#[derive(Debug, Parser)]
+#[command(name = "panoptikon-routerd", version)]
+pub struct Cli {
+    #[arg(long, value_enum, default_value = "simulator")]
+    pub mode: Mode,
+
+    /// ID of the one Core that may connect
+    #[arg(long, value_name = "UUID", value_parser = uuid)]
+    pub core_id: Uuid,
+
+    /// What Core may do, separated by commas
+    #[arg(long, value_name = "GRANTS", value_delimiter = ',', default_value = "observe,plan", value_parser = grant)]
+    pub grants: Vec<Grant>,
+
+    /// Listen for Core on this socket. Absolute path
+    #[arg(long, value_name = "PATH", requires = "allowed_peer_uid")]
+    pub unix_socket: Option<PathBuf>,
+
+    /// User that Core runs as. Never 0
+    #[arg(long, value_name = "UID", requires = "unix_socket", value_parser = peer_uid)]
+    pub allowed_peer_uid: Option<u32>,
+
+    /// Primary group that Core runs as [default: the number of the UID]
+    #[arg(long, value_name = "GID", requires = "unix_socket")]
+    pub allowed_peer_gid: Option<u32>,
+
+    #[command(flatten)]
+    pub mtls: MtlsArgs,
+
+    /// Directory for the device ID and the store. The simulator needs it
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+
+    /// ID of this device [default: a random one, kept in the state directory]
+    #[arg(long, value_name = "UUID", value_parser = uuid)]
+    pub device_id: Option<Uuid>,
+
+    /// File with the secret of a simulated approver. Without it no change can be
+    /// confirmed. Only for the simulator
+    #[arg(long, value_name = "FILE")]
+    pub simulator_approver_file: Option<PathBuf>,
+}
+
+/// The remote transport. routerd dials and Core listens, so there is no address to listen
+/// on.
+#[derive(Debug, Args)]
+pub struct MtlsArgs {
+    /// Dial Core at this address over mutual TLS
+    #[arg(long, value_name = "ADDR", requires_all = ["mtls_cert", "mtls_key", "mtls_ca", "mtls_core_pin"])]
+    pub mtls_connect: Option<SocketAddr>,
+
+    /// Certificate chain of this device, PEM
+    #[arg(long, value_name = "FILE", requires = "mtls_connect")]
+    pub mtls_cert: Option<PathBuf>,
+
+    /// Private key of this device, PEM. Nobody but the owner may have access to it
+    #[arg(long, value_name = "FILE", requires = "mtls_connect")]
+    pub mtls_key: Option<PathBuf>,
+
+    /// CA of the installation, PEM
+    #[arg(long, value_name = "FILE", requires = "mtls_connect")]
+    pub mtls_ca: Option<PathBuf>,
+
+    /// Pin of the key of Core, `sha256/<base64>`. Two while the key changes
+    #[arg(long, value_name = "PIN", requires = "mtls_connect", value_parser = pin)]
+    pub mtls_core_pin: Vec<SpkiPin>,
+
+    /// Name in the certificate of Core [default: the address]
+    #[arg(long, value_name = "NAME", requires = "mtls_connect")]
+    pub mtls_server_name: Option<String>,
+}
+
+fn uuid(text: &str) -> Result<Uuid, String> {
+    Uuid::new(text).map_err(|_| "expected a UUID in lowercase".to_owned())
+}
+
+fn pin(text: &str) -> Result<SpkiPin, String> {
+    SpkiPin::new(text).map_err(|_| "expected sha256/<base64>".to_owned())
+}
+
+fn grant(text: &str) -> Result<Grant, String> {
+    serde_json::from_value(text.into())
+        .map_err(|_| "expected observe, plan, change, decide, action or identity".to_owned())
+}
+
+fn peer_uid(text: &str) -> Result<u32, String> {
+    match text.parse() {
+        Ok(0) => Err("UID 0 has no access to the Core socket".to_owned()),
+        Ok(uid) => Ok(uid),
+        Err(_) => Err("expected a number".to_owned()),
+    }
+}
+
+/// How to reach Core over mutual TLS.
+pub struct RemoteConfig {
+    pub address: SocketAddr,
+    pub name: ServerName<'static>,
+    pub credentials: TlsCredentials,
+    pub policy: RemoteCorePolicy,
+}
+
+/// The device behind the engine.
+pub enum DeviceConfig {
+    Simulator {
+        state_dir: PathBuf,
+        device_id: Option<Uuid>,
+        approver: Option<String>,
+    },
+    LinuxReadOnly {
+        /// Only for the device ID.
+        state_dir: Option<PathBuf>,
+        device_id: Option<Uuid>,
+    },
+}
+
+/// A command line that makes sense. There is at least one transport.
+pub struct Config {
+    pub device: DeviceConfig,
+    pub local: Option<(SocketConfig, LocalSocketPolicy)>,
+    pub remote: Option<RemoteConfig>,
+}
+
+fn read(path: &Path, what: &str, secret: bool) -> Result<Vec<u8>> {
+    // The path stays out of the message, because messages end up in the log.
+    let file = File::open(path).with_context(|| format!("cannot open the {what}"))?;
+    let found = file
+        .metadata()
+        .with_context(|| format!("cannot read the {what}"))?;
+    ensure!(found.is_file(), "the {what} is not a file");
+    ensure!(
+        !secret || found.permissions().mode() & 0o077 == 0,
+        "others have access to the {what}, set its mode to 0600"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read the {what}"))?;
+    ensure!(bytes.len() as u64 <= MAX_FILE, "the {what} is too long");
+    Ok(bytes)
+}
+
+fn certificates(path: Option<PathBuf>, what: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let path = path.with_context(|| format!("the {what} is missing"))?;
+    let found: Vec<_> = CertificateDer::pem_slice_iter(&read(&path, what, false)?)
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("the {what} is not valid PEM"))?;
+    ensure!(!found.is_empty(), "the {what} has no certificate");
+    Ok(found)
+}
+
+impl MtlsArgs {
+    fn check(self, core_id: &Uuid, grants: &BTreeSet<Grant>) -> Result<Option<RemoteConfig>> {
+        let Some(address) = self.mtls_connect else {
+            return Ok(None);
+        };
+        let name = match self.mtls_server_name {
+            Some(name) => {
+                ServerName::try_from(name).context("the name of Core is not a DNS name")?
+            }
+            None => ServerName::from(address.ip()),
+        };
+        let pins: BTreeSet<SpkiPin> = self.mtls_core_pin.into_iter().collect();
+        ensure!(
+            (1..=2).contains(&pins.len()),
+            "Core has one pin, or two while its key changes"
+        );
+        let key = self.mtls_key.context("the device key is missing")?;
+        let key = PrivateKeyDer::from_pem_slice(&read(&key, "device key", true)?)
+            // The reason could quote the file.
+            .map_err(|_| anyhow::anyhow!("the device key is not valid PEM"))?;
+        Ok(Some(RemoteConfig {
+            address,
+            name,
+            credentials: TlsCredentials {
+                chain: certificates(self.mtls_cert, "device certificate")?,
+                key,
+                ca: certificates(self.mtls_ca, "CA certificate")?,
+            },
+            policy: RemoteCorePolicy {
+                core_id: core_id.clone(),
+                pins,
+                grants: grants.clone(),
+            },
+        }))
+    }
+}
+
+impl Cli {
+    /// Check what clap cannot, and read the files.
+    pub fn check(self) -> Result<Config> {
+        let grants: BTreeSet<Grant> = self.grants.into_iter().collect();
+        let local = self
+            .unix_socket
+            .zip(self.allowed_peer_uid)
+            .map(|(path, uid)| {
+                let socket = SocketConfig {
+                    path,
+                    mode: SocketMode::Group,
+                };
+                let policy = LocalSocketPolicy {
+                    core_id: self.core_id.clone(),
+                    allowed_uid: uid,
+                    allowed_gid: self.allowed_peer_gid.unwrap_or(uid),
+                    grants: grants.clone(),
+                };
+                (socket, policy)
+            });
+        let remote = self.mtls.check(&self.core_id, &grants)?;
+        if local.is_none() && remote.is_none() {
+            bail!("Core has no way to connect: use --unix-socket or --mtls-connect");
+        }
+        let device = match self.mode {
+            Mode::Simulator => DeviceConfig::Simulator {
+                state_dir: self
+                    .state_dir
+                    .context("the simulator needs --state-dir for its store")?,
+                device_id: self.device_id,
+                approver: self
+                    .simulator_approver_file
+                    .map(|path| -> Result<String> {
+                        let secret = read(&path, "approver secret", true)?;
+                        let secret = String::from_utf8(secret)
+                            .map_err(|_| anyhow::anyhow!("the approver secret is not text"))?;
+                        let secret = secret.trim();
+                        ensure!(!secret.is_empty(), "the approver secret is empty");
+                        Ok(secret.to_owned())
+                    })
+                    .transpose()?,
+            },
+            Mode::LinuxReadonly => {
+                ensure!(
+                    self.simulator_approver_file.is_none(),
+                    "--simulator-approver-file is only for the simulator"
+                );
+                ensure!(
+                    self.device_id.is_some() || self.state_dir.is_some(),
+                    "the device needs an ID: use --device-id or --state-dir"
+                );
+                DeviceConfig::LinuxReadOnly {
+                    state_dir: self.state_dir,
+                    device_id: self.device_id,
+                }
+            }
+        };
+        Ok(Config {
+            device,
+            local,
+            remote,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn parse(args: &[&str]) -> Result<Config> {
+        let base = ["panoptikon-routerd", "--core-id", ID];
+        Cli::try_parse_from(base.iter().chain(args))?.check()
+    }
+
+    fn refused(args: &[&str]) -> String {
+        match parse(args) {
+            Ok(_) => panic!("{args:?} was accepted"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_simulator_and_reading() {
+        let args = [
+            "--unix-socket",
+            "/run/x/s",
+            "--allowed-peer-uid",
+            "7",
+            "--state-dir",
+            "/x",
+        ];
+        let config = parse(&args).unwrap();
+        assert!(matches!(config.device, DeviceConfig::Simulator { .. }));
+        let (_, policy) = config.local.unwrap();
+        assert_eq!((policy.allowed_uid, policy.allowed_gid), (7, 7));
+        assert_eq!(policy.grants, BTreeSet::from([Grant::Observe, Grant::Plan]));
+        assert!(config.remote.is_none());
+    }
+
+    #[test]
+    fn root_and_incomplete_command_lines_are_refused() {
+        let root = refused(&["--unix-socket", "/run/x/s", "--allowed-peer-uid", "0"]);
+        assert!(root.contains("UID 0"), "{root}");
+        refused(&["--unix-socket", "/run/x/s"]);
+        refused(&["--mtls-connect", "127.0.0.1:1"]);
+        assert!(refused(&["--state-dir", "/x"]).contains("no way to connect"));
+        let socket = ["--unix-socket", "/run/x/s", "--allowed-peer-uid", "7"];
+        assert!(refused(&socket).contains("--state-dir"));
+        let linux = [&socket[..], &["--mode", "linux-readonly"]].concat();
+        assert!(refused(&linux).contains("--device-id"));
+    }
+}
