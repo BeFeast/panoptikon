@@ -1,15 +1,15 @@
-//! Results of read operations whose shape the contract does not define yet.
+//! Results of read operations whose shape the ADR does not define.
 //!
-//! `state.observe`, `generation.get` and `generation.list` have parameters in
-//! `routerd-protocol` and no result type. These are the proposed ones. They move
-//! there when Core starts to read them.
+//! `state.observe`, `generation.get` and `generation.list` have parameters in the
+//! accepted schema and no result type. These are the proposed ones.
 
-use routerd_protocol::common::{Generation, Sha256};
-use routerd_protocol::desired_state::{DesiredState, Resources};
-use routerd_protocol::telemetry::Drift;
-use routerd_protocol::transaction::TransactionState;
-use routerd_protocol::Wire;
 use serde::{Deserialize, Serialize};
+
+use crate::common::{Generation, Sha256};
+use crate::decode::Wire;
+use crate::desired_state::{DesiredState, Resources};
+use crate::telemetry::Drift;
+use crate::transaction::TransactionState;
 
 /// Result of `state.observe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
