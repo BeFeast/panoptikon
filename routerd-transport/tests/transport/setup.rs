@@ -30,7 +30,7 @@ use routerd_transport::{
     LocalSocketPolicy, PeerIdentity, Progress, RemoteCorePolicy, RouterdDialer, RouterdLink,
     RouterdListener, SocketConfig, SocketMode, TlsCredentials,
 };
-use rustls::pki_types::{PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -180,6 +180,14 @@ pub struct Issued {
 }
 
 impl Authority {
+    /// Certificate and key in PKCS#8, for Core to issue with.
+    pub fn issuer(&self) -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
+        (
+            self.certificate.der().clone(),
+            self.key.serialize_der().into(),
+        )
+    }
+
     pub fn new() -> Self {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
@@ -260,6 +268,7 @@ impl Remote {
                 name: TlsName::Core(uuid(1)),
                 pin: core.pin.clone(),
                 serial: core.serial.clone(),
+                is_expired: false,
             },
         }
     }

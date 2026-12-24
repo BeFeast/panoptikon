@@ -15,7 +15,7 @@ use std::str::FromStr;
 use routerd_protocol::common::{SpkiPin, Uuid};
 use routerd_protocol::handshake::{AuthContext, Grant, Principal, Transport};
 use routerd_protocol::{ErrorCode, ProtocolError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A peer as the transport authenticated it. Nothing in here comes from a frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -44,6 +44,10 @@ pub struct TlsPeer {
     pub name: TlsName,
     pub pin: SpkiPin,
     pub serial: CertSerial,
+    /// The certificate of this device has expired. It proves who the device is, and is good
+    /// for nothing but [renewal](crate::renew).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_expired: bool,
 }
 
 /// Role and ID from the URI name of a certificate.
@@ -57,7 +61,8 @@ pub enum TlsName {
 }
 
 /// Serial number of a certificate in lowercase hexadecimal, without leading zeros.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct CertSerial(String);
 
 impl CertSerial {
@@ -94,6 +99,14 @@ impl FromStr for CertSerial {
     }
 }
 
+impl TryFrom<String> for CertSerial {
+    type Error = InvalidSerial;
+
+    fn try_from(text: String) -> Result<Self, InvalidSerial> {
+        text.parse()
+    }
+}
+
 /// The one Core that may use the local control socket.
 ///
 /// There is no switch to let UID 0 in, and a policy that names it accepts nobody. Root has
@@ -121,13 +134,15 @@ pub struct RemoteCorePolicy {
 }
 
 /// The devices that Core knows.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DevicePolicy {
     pub devices: BTreeMap<Uuid, DeviceTrust>,
 }
 
 /// What Core trusts of one device. What is revoked wins over what is active.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceTrust {
     /// Active pins: one, two while the key changes, or none if the device is revoked.
     pub pins: BTreeSet<SpkiPin>,
@@ -164,6 +179,8 @@ pub enum AuthError {
     RevokedPin,
     #[error("the certificate of the device is revoked")]
     RevokedSerial,
+    #[error("the certificate of the device has expired, so it can only be renewed")]
+    ExpiredCertificate,
 }
 
 impl From<AuthError> for ProtocolError {
@@ -262,10 +279,13 @@ impl PeerPolicy for RemoteCorePolicy {
     }
 }
 
-impl PeerPolicy for DevicePolicy {
-    type Granted = AuthorizedDevice;
-
-    fn decide(&self, peer: &PeerIdentity) -> Result<AuthorizedDevice, AuthError> {
+impl DevicePolicy {
+    /// The device that the certificate names, if its key and the certificate are trusted.
+    /// Whether the certificate has expired is up to the caller.
+    pub(crate) fn trusted<'a>(
+        &self,
+        peer: &'a PeerIdentity,
+    ) -> Result<(&'a Uuid, &'a TlsPeer), AuthError> {
         let PeerIdentity::MutualTls(peer) = peer else {
             return Err(AuthError::WrongTransport);
         };
@@ -284,6 +304,19 @@ impl PeerPolicy for DevicePolicy {
         }
         if !trust.pins.contains(&peer.pin) {
             return Err(AuthError::WrongPin);
+        }
+        Ok((device_id, peer))
+    }
+}
+
+/// For everything that a device does except [renewal](crate::renew).
+impl PeerPolicy for DevicePolicy {
+    type Granted = AuthorizedDevice;
+
+    fn decide(&self, peer: &PeerIdentity) -> Result<AuthorizedDevice, AuthError> {
+        let (device_id, peer) = self.trusted(peer)?;
+        if peer.is_expired {
+            return Err(AuthError::ExpiredCertificate);
         }
         Ok(AuthorizedDevice {
             device_id: device_id.clone(),

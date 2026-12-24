@@ -10,8 +10,11 @@ mod support;
 
 mod change;
 mod conformance;
+mod enroll;
 mod policy;
 mod remote;
+mod renew;
 mod session;
 mod setup;
+mod site;
 mod socket;

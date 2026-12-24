@@ -47,6 +47,7 @@ fn remote(name: TlsName, letter: char) -> PeerIdentity {
         name,
         pin: pin(letter),
         serial: CertSerial::from_bytes(&[0, 0x0a, 0xff]),
+        is_expired: false,
     })
 }
 

@@ -7,7 +7,9 @@
 //!
 //! 1. The TLS handshake. Both sides need a certificate of the installation CA that is
 //!    valid now, and the key of it. The one of Core also has to be for the address or name
-//!    that routerd dialled. A peer that fails gets a TLS alert.
+//!    that routerd dialled. The one of a device may have expired up to [`RENEWAL_GRACE`]
+//!    ago, and then the second check lets it do nothing but renew. A peer that fails gets a
+//!    TLS alert.
 //! 2. [`authorize_peer`](crate::authorize_peer) with the role, the ID, the pin of the key
 //!    and the serial number from the certificate. A peer that fails gets
 //!    `close: peer_not_authorized`, as on the local socket, and there is an audit record.
@@ -32,11 +34,12 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::crypto::{ring, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{NoServerSessionStorage, VerifierBuilderError, WebPkiClientVerifier};
 use rustls::version::TLS13;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
-    SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore,
+    ServerConfig, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
@@ -51,6 +54,7 @@ use crate::connection::Connection;
 use crate::policy::{
     AuthorizedDevice, CertSerial, DevicePolicy, PeerIdentity, RemoteCorePolicy, TlsName, TlsPeer,
 };
+use crate::renew::{RenewOnlyPolicy, RenewingDevice, RENEWAL_GRACE};
 
 /// Both sides insist on it.
 pub const ALPN: &[u8] = b"panoptikon-routerd/1";
@@ -70,12 +74,16 @@ pub struct TlsCredentials {
 
 impl TlsCredentials {
     fn roots(&self) -> Result<Arc<RootCertStore>, rustls::Error> {
-        let mut roots = RootCertStore::empty();
-        for certificate in &self.ca {
-            roots.add(certificate.clone())?;
-        }
-        Ok(Arc::new(roots))
+        roots(&self.ca)
     }
+}
+
+pub(crate) fn roots(ca: &[CertificateDer<'_>]) -> Result<Arc<RootCertStore>, rustls::Error> {
+    let mut roots = RootCertStore::empty();
+    for certificate in ca {
+        roots.add(certificate.clone().into_owned())?;
+    }
+    Ok(Arc::new(roots))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -113,14 +121,30 @@ impl From<io::Error> for HandshakeError {
     }
 }
 
-fn parse(certificate: &[u8]) -> Option<X509Certificate<'_>> {
+pub(crate) fn parse(certificate: &[u8]) -> Option<X509Certificate<'_>> {
     match parse_x509_certificate(certificate) {
         Ok(([], parsed)) => Some(parsed),
         _ => None,
     }
 }
 
-fn identify(certificate: &[u8]) -> Option<TlsPeer> {
+pub(crate) fn spki_pin(public_key_der: &[u8]) -> Option<SpkiPin> {
+    let digest = STANDARD.encode(Sha256::digest(public_key_der));
+    SpkiPin::new(format!("sha256/{digest}")).ok()
+}
+
+/// Seconds since 1970 of the first and the last moment at which a certificate is valid.
+pub(crate) fn validity(certificate: &[u8]) -> Option<(u64, u64)> {
+    let certificate = parse(certificate)?;
+    let validity = certificate.validity();
+    Some((
+        validity.not_before.timestamp().try_into().ok()?,
+        validity.not_after.timestamp().try_into().ok()?,
+    ))
+}
+
+/// Who the certificate names. It does not look at the time.
+pub(crate) fn identify(certificate: &[u8]) -> Option<TlsPeer> {
     let certificate = parse(certificate)?;
     let names = certificate.subject_alternative_name().ok()??;
     let mut uris = names.value.general_names.iter().filter_map(|name| {
@@ -140,16 +164,20 @@ fn identify(certificate: &[u8]) -> Option<TlsPeer> {
         "routerd" => TlsName::Routerd(id),
         _ => return None,
     };
-    let digest = Sha256::digest(certificate.public_key().raw);
     Some(TlsPeer {
         name,
-        pin: SpkiPin::new(format!("sha256/{}", STANDARD.encode(digest))).ok()?,
+        pin: spki_pin(certificate.public_key().raw)?,
         serial: CertSerial::from_bytes(certificate.raw_serial()),
+        is_expired: false,
     })
 }
 
-/// The peer of a finished handshake.
-fn authenticated(stream: TlsStream<TcpStream>) -> Result<Connection, HandshakeError> {
+/// The peer of a finished handshake. `now` is the time to compare a certificate of a device
+/// with. The one of Core was checked during the handshake.
+fn authenticated(
+    stream: TlsStream<TcpStream>,
+    now: Option<UnixTime>,
+) -> Result<Connection, HandshakeError> {
     let (_, session) = stream.get_ref();
     // rustls goes on if the peer names no protocol at all.
     if session.alpn_protocol() != Some(ALPN) {
@@ -157,12 +185,19 @@ fn authenticated(stream: TlsStream<TcpStream>) -> Result<Connection, HandshakeEr
     }
     let peer = session
         .peer_certificates()
-        .and_then(|chain| identify(chain.first()?))
+        .and_then(|chain| {
+            let leaf = chain.first()?;
+            let mut peer = identify(leaf)?;
+            if let Some(now) = now {
+                peer.is_expired = now.as_secs() > validity(leaf)?.1;
+            }
+            Some(peer)
+        })
         .ok_or(HandshakeError::NoName)?;
     Ok(Connection::new(stream, PeerIdentity::MutualTls(peer)))
 }
 
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())
 }
 
@@ -182,7 +217,7 @@ impl CoreListener {
                 .build()?;
         let mut config = ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&TLS13])?
-            .with_client_cert_verifier(verifier)
+            .with_client_cert_verifier(Arc::new(DeviceVerifier { webpki: verifier }))
             .with_single_cert(credentials.chain.clone(), credentials.key.clone_key())?;
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.session_storage = Arc::new(NoServerSessionStorage {});
@@ -232,12 +267,12 @@ impl IncomingDevice {
             .await
             .map_err(|_| HandshakeError::Timeout)??;
         Ok(AuthenticatedDevice {
-            connection: authenticated(stream.into())?,
+            connection: authenticated(stream.into(), Some(UnixTime::now()))?,
         })
     }
 }
 
-/// A peer with a valid certificate. It is not allowed to do anything yet.
+/// A peer with a certificate of the CA. It is not allowed to do anything yet.
 #[derive(Debug)]
 pub struct AuthenticatedDevice {
     connection: Connection,
@@ -248,11 +283,25 @@ impl AuthenticatedDevice {
         self.connection.peer()
     }
 
+    /// Whether the certificate has expired. Then only
+    /// [`admit_to_renew`](Self::admit_to_renew) can let the device in.
+    pub fn is_expired(&self) -> bool {
+        matches!(self.peer(), PeerIdentity::MutualTls(peer) if peer.is_expired)
+    }
+
     /// The second check, with the policy as it is now. The result for a refused device
     /// comes after the device was told, which takes
     /// [`CLOSE_TIMEOUT`](crate::link::CLOSE_TIMEOUT) at most.
+    ///
+    /// A device whose certificate has expired is refused.
     pub async fn admit(self, policy: &DevicePolicy) -> Admission<AuthorizedDevice> {
         admit(self.connection, policy).await
+    }
+
+    /// The second check for a session that can only renew the certificate. Go on with a
+    /// [`RenewalLink`](crate::RenewalLink).
+    pub async fn admit_to_renew(self, policy: &DevicePolicy) -> Admission<RenewingDevice> {
+        admit(self.connection, &RenewOnlyPolicy(policy)).await
     }
 }
 
@@ -314,7 +363,72 @@ impl RouterdDialer {
         let stream = timeout(HANDSHAKE_TIMEOUT, connect)
             .await
             .map_err(|_| HandshakeError::Timeout)??;
-        Ok(admit(authenticated(stream.into())?, policy).await)
+        Ok(admit(authenticated(stream.into(), None)?, policy).await)
+    }
+}
+
+/// The normal check of a client certificate, except that it may have expired not too long
+/// ago. [`authenticated`] marks such a peer.
+#[derive(Debug)]
+struct DeviceVerifier {
+    webpki: Arc<dyn ClientCertVerifier>,
+}
+
+impl ClientCertVerifier for DeviceVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.webpki.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verify = |at| {
+            self.webpki
+                .verify_client_cert(end_entity, intermediates, at)
+        };
+        let error = match verify(now) {
+            Err(
+                error @ rustls::Error::InvalidCertificate(
+                    CertificateError::Expired | CertificateError::ExpiredContext { .. },
+                ),
+            ) => error,
+            result => return result,
+        };
+        // It can also be another certificate of the chain that has expired.
+        match validity(end_entity) {
+            Some((_, end))
+                if now.as_secs() > end && now.as_secs() - end <= RENEWAL_GRACE.as_secs() =>
+            {
+                // Everything else has to be right.
+                verify(UnixTime::since_unix_epoch(Duration::from_secs(end)))
+            }
+            _ => Err(error),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.webpki.supported_verify_schemes()
     }
 }
 
@@ -338,9 +452,7 @@ impl ServerCertVerifier for CoreVerifier {
             ClockState::Synced => now,
             // A time at which the certificate is valid.
             ClockState::Unsynced => {
-                let start = parse(end_entity)
-                    .and_then(|leaf| leaf.validity().not_before.timestamp().try_into().ok())
-                    .ok_or(CertificateError::BadEncoding)?;
+                let (start, _) = validity(end_entity).ok_or(CertificateError::BadEncoding)?;
                 UnixTime::since_unix_epoch(Duration::from_secs(start))
             }
         };

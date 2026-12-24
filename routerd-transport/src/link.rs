@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::admission::Accepted;
 use crate::connection::{Connection, Progress};
-use crate::policy::{PeerIdentity, TlsName, TlsPeer};
+use crate::policy::{AuthError, PeerIdentity, TlsName, TlsPeer};
 
 /// Time to tell the peer why the session ended.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -291,7 +291,23 @@ impl SessionLink<CoreSession> {
     /// one that [`AuthenticatedDevice::admit`](crate::mtls::AuthenticatedDevice::admit)
     /// let in. The latter has to say `hello` with the ID of its certificate, also if
     /// `config` expects no particular device.
-    pub fn new(connection: Connection, mut config: CoreConfig) -> Result<Self, ProtocolError> {
+    ///
+    /// A device with an expired certificate is refused here too. It gets a
+    /// [`RenewalLink`](crate::RenewalLink).
+    pub fn new(connection: Connection, config: CoreConfig) -> Result<Self, ProtocolError> {
+        if let PeerIdentity::MutualTls(TlsPeer {
+            is_expired: true, ..
+        }) = connection.peer()
+        {
+            return Err(AuthError::ExpiredCertificate.into());
+        }
+        Self::with_any_certificate(connection, config)
+    }
+
+    pub(crate) fn with_any_certificate(
+        connection: Connection,
+        mut config: CoreConfig,
+    ) -> Result<Self, ProtocolError> {
         if let PeerIdentity::MutualTls(TlsPeer {
             name: TlsName::Routerd(device),
             ..
