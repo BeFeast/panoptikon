@@ -1,0 +1,396 @@
+//! A device in memory: the reference for adapters and the platform for tests.
+
+use std::collections::BTreeSet;
+
+use routerd_protocol::capabilities::{
+    Access, Backend, BackendKind, ConfirmWindow, Disruption, Limits, OutOfBand, Recovery,
+    ResourceCapability, RevertSurvives,
+};
+use routerd_protocol::common::{CapabilityId, IfName, ResourceKind, Sha256, SlotName};
+use routerd_protocol::desired_state::{DesiredState, Resources, SchemaVersion};
+use routerd_protocol::transaction::{DeviceSignature, EvidenceType, Signature};
+use routerd_protocol::{ErrorCode, ProtocolError};
+
+use crate::adapter::{Adapter, Context, Probe};
+use crate::diff::{ResourcePlan, APPLY_ORDER};
+use crate::engine::DeviceSigner;
+use crate::sections::{capability, copy, is_managed, managed};
+
+/// Which kind of device to imitate. The capabilities are examples from the design and
+/// say nothing about a real adapter. None exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Every v1 resource with every feature.
+    Linux,
+    /// Zone firewall and dnsmasq, small limits, no PPPoE package.
+    OpenWrt,
+    /// The same device without revert guarantees, which makes it read-only.
+    OpenWrtReadOnly,
+}
+
+struct Offer {
+    kind: ResourceKind,
+    features: &'static [&'static str],
+    constraints: &'static [(&'static str, i64)],
+    disruption: Disruption,
+}
+
+const fn offer(
+    kind: ResourceKind,
+    features: &'static [&'static str],
+    constraints: &'static [(&'static str, i64)],
+    disruption: Disruption,
+) -> Offer {
+    Offer {
+        kind,
+        features,
+        constraints,
+        disruption,
+    }
+}
+
+const LINUX: [Offer; 7] = [
+    offer(
+        ResourceKind::Interfaces,
+        &["vlan"],
+        &[("max_vlans", 64)],
+        Disruption::Link,
+    ),
+    offer(ResourceKind::Routes, &[], &[], Disruption::Sessions),
+    offer(ResourceKind::WanPppoe, &[], &[], Disruption::Link),
+    offer(
+        ResourceKind::FirewallFilter,
+        &["zones"],
+        &[("max_rules", 1000)],
+        Disruption::None,
+    ),
+    offer(ResourceKind::FirewallNat, &[], &[], Disruption::None),
+    offer(ResourceKind::DhcpV4, &[], &[], Disruption::None),
+    offer(
+        ResourceKind::DnsResolver,
+        &[
+            "host_overrides",
+            "domain_overrides",
+            "dnssec",
+            "dns_over_tls",
+        ],
+        &[],
+        Disruption::None,
+    ),
+];
+
+const OPENWRT: [Offer; 6] = [
+    offer(
+        ResourceKind::Interfaces,
+        &["vlan"],
+        &[("max_vlans", 16)],
+        Disruption::Link,
+    ),
+    offer(ResourceKind::Routes, &[], &[], Disruption::Sessions),
+    offer(
+        ResourceKind::FirewallFilter,
+        &["zones"],
+        &[("max_rules", 200)],
+        Disruption::None,
+    ),
+    offer(ResourceKind::FirewallNat, &[], &[], Disruption::None),
+    offer(ResourceKind::DhcpV4, &[], &[], Disruption::None),
+    offer(
+        ResourceKind::DnsResolver,
+        &["host_overrides", "domain_overrides"],
+        &[],
+        Disruption::None,
+    ),
+];
+
+fn id(name: &str) -> CapabilityId {
+    CapabilityId::new(name).expect("feature names are capability IDs")
+}
+
+impl Profile {
+    fn probe(self) -> Probe {
+        let (offers, os, arch) = match self {
+            Self::Linux => (&LINUX[..], "simulated Linux", "x86_64"),
+            Self::OpenWrt | Self::OpenWrtReadOnly => {
+                (&OPENWRT[..], "simulated OpenWrt", "mipsel_24kc")
+            }
+        };
+        let writable = self != Self::OpenWrtReadOnly;
+        let small = self != Self::Linux;
+        let mut resources: Vec<ResourceCapability> = offers
+            .iter()
+            .map(|offer| ResourceCapability {
+                id: capability(offer.kind),
+                access: if writable {
+                    Access::Write
+                } else {
+                    Access::Read
+                },
+                features: offer.features.iter().map(|f| id(f)).collect(),
+                constraints: offer
+                    .constraints
+                    .iter()
+                    .map(|(name, max)| ((*name).to_owned(), *max))
+                    .collect(),
+                disruption: offer.disruption,
+                reason: (!writable).then(|| "no revert guarantee on this device".to_owned()),
+            })
+            .collect();
+        if small {
+            resources.push(ResourceCapability {
+                id: capability(ResourceKind::WanPppoe),
+                access: Access::None,
+                features: Vec::new(),
+                constraints: Default::default(),
+                disruption: Disruption::Link,
+                reason: Some("the PPPoE package is not installed".to_owned()),
+            });
+        }
+        Probe {
+            backend: Backend {
+                family: BackendKind::Simulator,
+                adapter_version: env!("CARGO_PKG_VERSION").to_owned(),
+                arch: arch.to_owned(),
+                os: os.to_owned(),
+                kernel: "none".to_owned(),
+            },
+            desired_state_schemas: vec![SchemaVersion::V1.as_str().to_owned()],
+            resources,
+            recovery: Recovery {
+                // The guarantee of the device this imitates, so that plans can be made.
+                // The engine still serves no write operation.
+                revert_survives: if writable {
+                    RevertSurvives::ALL.to_vec()
+                } else {
+                    Vec::new()
+                },
+                out_of_band: vec![if small {
+                    OutOfBand::Failsafe
+                } else {
+                    OutOfBand::LocalConsole
+                }],
+                confirm_evidence: if writable {
+                    vec![EvidenceType::Local, EvidenceType::OperatorSigned]
+                } else {
+                    Vec::new()
+                },
+                watchdog: false,
+            },
+            limits: Limits {
+                max_frame_bytes: if small { 256 * 1024 } else { 8 * 1024 * 1024 },
+                confirm_window_seconds: ConfirmWindow {
+                    min: 10,
+                    default: 300,
+                    max: 1800,
+                },
+                event_buffer_bytes: if small { 1 << 20 } else { 64 << 20 },
+                sample_buffer_bytes: if small { 256 << 10 } else { 16 << 20 },
+                generations_kept: if small { 5 } else { 10 },
+                max_open_transactions: 1,
+            },
+        }
+    }
+}
+
+/// Failures to inject. Each one stays until it is cleared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Faults {
+    /// Reading the platform fails.
+    pub observe: bool,
+    /// The platform checker refuses every document that manages this resource.
+    pub validate: Option<ResourceKind>,
+    /// [`SimulatorAdapter::apply`] fails at this resource.
+    pub apply: Option<ResourceKind>,
+}
+
+/// A device that exists only in memory. It is deterministic.
+#[derive(Debug, Clone)]
+pub struct SimulatorAdapter {
+    probe: Probe,
+    running: Resources,
+    ports: BTreeSet<IfName>,
+    secrets: BTreeSet<SlotName>,
+    faults: Faults,
+}
+
+impl SimulatorAdapter {
+    /// A device with these network ports and nothing configured.
+    pub fn new(profile: Profile, ports: impl IntoIterator<Item = IfName>) -> Self {
+        Self {
+            probe: profile.probe(),
+            running: Resources::default(),
+            ports: ports.into_iter().collect(),
+            secrets: BTreeSet::new(),
+            faults: Faults::default(),
+        }
+    }
+
+    /// Fill a secret slot. The simulator needs no value.
+    pub fn provision_secret(&mut self, slot: SlotName) {
+        self.secrets.insert(slot);
+    }
+
+    /// Change the advertised capabilities, as a removed package would.
+    pub fn probe_mut(&mut self) -> &mut Probe {
+        &mut self.probe
+    }
+
+    pub fn faults_mut(&mut self) -> &mut Faults {
+        &mut self.faults
+    }
+
+    pub fn running(&self) -> &Resources {
+        &self.running
+    }
+
+    /// Edit the platform behind the back of routerd.
+    pub fn running_mut(&mut self) -> &mut Resources {
+        &mut self.running
+    }
+
+    /// Take over the managed sections one by one, in [`APPLY_ORDER`]. An injected fault
+    /// stops in the middle and leaves the earlier sections changed, as on a real device.
+    ///
+    /// This is not part of [`Adapter`], so the engine cannot reach it. It is here for
+    /// the tests of the commit-confirm engine and to set up a device.
+    pub fn apply(&mut self, desired: &Resources) -> Result<(), ProtocolError> {
+        for kind in APPLY_ORDER {
+            if !is_managed(desired, kind) {
+                continue;
+            }
+            if self.faults.apply == Some(kind) {
+                return Err(ProtocolError::at(
+                    ErrorCode::ApplyFailed,
+                    format!("/resources/{}", kind.as_str()),
+                    "injected fault",
+                ));
+            }
+            copy(desired, &mut self.running, kind);
+        }
+        Ok(())
+    }
+
+    /// Whether the device has this interface once the document is applied.
+    fn exists(&self, desired: &Resources, name: &IfName) -> bool {
+        let named = |resources: &Resources| {
+            managed(&resources.interfaces)
+                .is_some_and(|s| s.items.iter().any(|item| item.name == *name))
+        };
+        let session = |resources: &Resources| {
+            managed(&resources.wan_pppoe).is_some_and(|pppoe| pppoe.interface == *name)
+        };
+        self.ports.contains(name)
+            || named(desired)
+            || session(desired)
+            || (!is_managed(desired, ResourceKind::Interfaces) && named(&self.running))
+            || (!is_managed(desired, ResourceKind::WanPppoe) && session(&self.running))
+    }
+
+    fn check_names(&self, desired: &Resources) -> Vec<ProtocolError> {
+        let refuse =
+            |path: String, message| ProtocolError::at(ErrorCode::AdapterCheckFailed, path, message);
+        let mut findings = Vec::new();
+        let mut used: Vec<(&IfName, String)> = Vec::new();
+
+        if let Some(section) = managed(&desired.interfaces) {
+            for (i, item) in section.items.iter().enumerate() {
+                // A document creates VLANs. Everything else has to be there already.
+                if item.parent.is_none() && !self.ports.contains(&item.name) {
+                    let path = format!("/resources/interfaces/items/{i}/name");
+                    findings.push(refuse(path, "the device has no such port"));
+                }
+            }
+        }
+        if let Some(section) = managed(&desired.routes) {
+            for (i, route) in section.items.iter().enumerate() {
+                let path = format!("/resources/routes/items/{i}/interface");
+                used.extend(route.interface.as_ref().map(|name| (name, path)));
+            }
+        }
+        if let Some(pppoe) = managed(&desired.wan_pppoe) {
+            used.push((&pppoe.parent, "/resources/wan.pppoe/parent".to_owned()));
+        }
+        if let Some(section) = managed(&desired.dhcp_v4) {
+            for (i, scope) in section.scopes.iter().enumerate() {
+                let path = format!("/resources/dhcp.v4/scopes/{i}/interface");
+                used.push((&scope.interface, path));
+            }
+        }
+        if let Some(section) = managed(&desired.dns_resolver) {
+            for (i, name) in section.listen.iter().enumerate() {
+                used.push((name, format!("/resources/dns.resolver/listen/{i}")));
+            }
+        }
+        findings.extend(
+            used.into_iter()
+                .filter(|(name, _)| !self.exists(desired, name))
+                .map(|(_, path)| refuse(path, "the device has no such interface")),
+        );
+        findings
+    }
+}
+
+impl Adapter for SimulatorAdapter {
+    fn probe(&self) -> Probe {
+        self.probe.clone()
+    }
+
+    fn observe(&self) -> Result<Resources, ProtocolError> {
+        if self.faults.observe {
+            return Err(ProtocolError::new(
+                ErrorCode::AdapterCheckFailed,
+                "the platform state cannot be read",
+            ));
+        }
+        Ok(self.running.clone())
+    }
+
+    fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {
+        let resources = &desired.resources;
+        // There is no compiled form here, so the document stands in for it.
+        let mut findings = context.policy.check(resources);
+        findings.extend(self.check_names(resources));
+        if let Some(pppoe) = managed(&resources.wan_pppoe) {
+            for (field, secret) in [("username", &pppoe.username), ("password", &pppoe.password)] {
+                if !self.secrets.contains(&secret.secret_ref) {
+                    findings.push(ProtocolError::at(
+                        ErrorCode::SecretMissing,
+                        format!("/resources/wan.pppoe/{field}/secret_ref"),
+                        "the secret slot is empty",
+                    ));
+                }
+            }
+        }
+        if let Some(kind) = self.faults.validate.filter(|k| is_managed(resources, *k)) {
+            findings.push(ProtocolError::at(
+                ErrorCode::AdapterCheckFailed,
+                format!("/resources/{}", kind.as_str()),
+                "injected fault",
+            ));
+        }
+        findings
+    }
+
+    fn plan(
+        &self,
+        context: Context<'_>,
+        current: &Resources,
+        desired: &Resources,
+    ) -> Result<ResourcePlan, ProtocolError> {
+        ResourcePlan::between(context, current, desired)
+    }
+}
+
+/// Stands in for the device key. Its output is a readable label and proves nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimulatorSigner;
+
+impl DeviceSigner for SimulatorSigner {
+    fn sign(&self, message: &str) -> Result<DeviceSignature, ProtocolError> {
+        let digest = crate::canonical::digest(&message)?;
+        Ok(DeviceSignature {
+            key_id: Sha256::new("0".repeat(64))?,
+            signature: Signature::new(format!("simulated-not-a-signature:{digest}"))?,
+        })
+    }
+}

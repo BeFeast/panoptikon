@@ -2557,6 +2557,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "routerd-engine"
+version = "0.6.188"
+dependencies = [
+ "routerd-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "routerd-protocol"
 version = "0.6.189"
 dependencies = [

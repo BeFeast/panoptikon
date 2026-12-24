@@ -8,6 +8,7 @@ Network controller (discovery, asset intelligence, telemetry, MikroTik and pfSen
 - `web/` — Next.js frontend (TypeScript, shadcn/ui); `web/tests/e2e/` Playwright tests, `web/e2e/fixtures.ts` shared fixtures (login, setup)
 - `agent/` — Rust metrics-collector agent (`panoptikon-agent`); `android/` — Android app (Gradle)
 - `routerd-protocol/` — Rust contract types, framing and session state machines for the planned Core↔routerd protocol; pure library, no I/O, nothing uses it at run time yet
+- `routerd-engine/` — Rust decision engine (generations, idempotency, `config.plan`) and simulator adapter for the planned `panoptikon-routerd`; pure library, no I/O, no privileges, refuses every write until commit-confirm exists
 - `scripts/` — build and deploy scripts
 - `.forgejo/workflows/` — Forgejo Actions CI (`ci.yml`, `release.yml`, `version-bump.yml`)
 

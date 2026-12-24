@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["server", "agent", "gateway", "routerd-protocol"]
+members = ["server", "agent", "gateway", "routerd-protocol", "routerd-engine"]
 
 [workspace.package]
 version = "0.6.189"
