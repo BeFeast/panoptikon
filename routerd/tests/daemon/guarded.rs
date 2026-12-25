@@ -55,13 +55,17 @@ async fn a_separate_guard_reverts_and_a_restart_is_no_reboot() {
     assert_eq!(ended.reason, Some(EndReason::Deadline));
 
     // The window goes on without the daemon, and the next one can confirm.
-    core.change(101, &variant(1), 300).await;
+    let before = core.change(101, &variant(1), 300).await;
     daemon.signal("KILL");
     assert!(!daemon.wait().success());
-    drop(core);
     let daemon = place.start(&mut command());
-    let mut core = Core::new(place.socket());
-    let pending = core.wait_for_confirm().await;
+    let pending = loop {
+        let pending = core.wait_for_confirm().await;
+        // Core may not have noticed yet that the first daemon is gone.
+        if pending.session_id != before.session_id {
+            break pending;
+        }
+    };
     match core.confirm(&pending, APPROVER).await {
         Answer::Transaction(t) => assert_eq!(t.state, TransactionState::Confirmed),
         other => panic!("{other:?}"),

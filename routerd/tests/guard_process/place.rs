@@ -50,10 +50,6 @@ pub fn kill(pid: &str) {
 pub struct Process(Child);
 
 impl Process {
-    pub fn pid(&self) -> String {
-        self.0.id().to_string()
-    }
-
     pub fn wait(&mut self) -> ExitStatus {
         wait("end of the process", || self.0.try_wait().unwrap())
     }
