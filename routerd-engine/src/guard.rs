@@ -28,7 +28,7 @@ use routerd_protocol::common::{Generation, Uuid};
 use routerd_protocol::transaction::{EndReason, Phase};
 
 use crate::adapter::WriteAdapter;
-use crate::host::{CrashPoint, File, Host, StoreFault};
+use crate::host::{CrashPoint, File, Host, StoreFault, Target};
 use crate::store::{
     Active, BootOk, Decision, GuardAck, Image, Lkg, ResetRequest, RevertRequest, Store, Taint,
     TxRecord,
@@ -49,7 +49,8 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// comes back at once, and the next read can work. It fits between a deadline and the end of
 /// [`FENCE_GRACE`], also after routerd had to be killed.
 pub const READ_PATIENCE: Duration = Duration::from_secs(1);
-/// Least number of looks at the store that fail before that.
+/// Least number of looks at the store that fail before that. Errors can be slow too, so the
+/// end of [`FENCE_GRACE`] counts without this number.
 pub const READ_ATTEMPTS: u32 = 3;
 /// The same without a clock.
 const READ_ATTEMPTS_UNTIMED: u32 = 20;
@@ -103,11 +104,22 @@ struct Armed {
 }
 
 struct Fence {
+    reason: EndReason,
     since: Option<Duration>,
     killed: Option<Duration>,
     attempts: u32,
     /// The store does not answer. It is not asked again before the lock is free.
     hung: bool,
+}
+
+/// The store answers reads with errors.
+struct Failing {
+    /// `None` without a clock.
+    since: Option<Duration>,
+    /// Looks at the store that have failed.
+    attempts: u32,
+    /// No read starts after this. Known once the revert is due.
+    limit: Option<Duration>,
 }
 
 pub struct Guard<A> {
@@ -123,11 +135,14 @@ pub struct Guard<A> {
     stuck: Option<(Duration, u32)>,
     /// The request for a reset is written.
     asked: bool,
-    /// Since when the store answers reads with errors, if there is a clock, and in how many
-    /// looks.
-    failing: Option<(Option<Duration>, u32)>,
+    failing: Option<Failing>,
     /// A read has failed with an error in this look.
     unread: bool,
+}
+
+/// The end of [`LOCK_PATIENCE`] and [`FENCE_GRACE`] for a revert.
+fn end_of(due: Option<Duration>) -> Option<Duration> {
+    due.map(|due| due + LOCK_PATIENCE + FENCE_GRACE)
 }
 
 fn report(state: GuardState, next: Duration) -> Report {
@@ -171,6 +186,14 @@ impl<A: WriteAdapter> Guard<A> {
         }
         if self.fence.as_ref().is_some_and(|fence| fence.hung) {
             return self.poll_hung();
+        }
+        if let Some((reason, due)) = self.fencing() {
+            // What the store says counts only with the lock, and to ask it can take a second.
+            return self.revert(reason, due);
+        }
+        if self.is_over() && self.stuck.is_none() && self.has_copy() {
+            self.unread = true;
+            return self.revert(EndReason::Deadline, None);
         }
         let tx = match self.store.tx() {
             Ok(None) => return self.idle(),
@@ -218,25 +241,59 @@ impl<A: WriteAdapter> Guard<A> {
     fn read_error(&mut self, fault: StoreFault) -> StoreFault {
         if !fault.is_fatal() && !self.unread {
             self.unread = true;
-            let now = self.store.host().boottime();
-            let (since, before) = self.failing.unwrap_or((now, 0));
-            self.failing = Some((since, before.saturating_add(1)));
+            let since = self.store.host().boottime();
+            let failing = self.failing.get_or_insert(Failing {
+                since,
+                attempts: 0,
+                limit: None,
+            });
+            failing.attempts = failing.attempts.saturating_add(1);
         }
         fault
     }
 
+    /// Whether the store answers with errors and the time for the revert is over.
+    fn is_over(&self) -> bool {
+        let limit = self.failing.as_ref().and_then(|failing| failing.limit);
+        let now = self.store.host().boottime();
+        now.zip(limit).is_some_and(|(now, limit)| now >= limit)
+    }
+
+    /// Whether the copy in memory is for the acknowledged transaction. routerd removes the
+    /// acknowledgement when it closes that one and before it starts another.
+    fn has_copy(&self) -> bool {
+        let ack = self.store.read::<GuardAck>(File::GuardAck).ok().flatten();
+        let armed = self.armed.as_ref().map(|armed| &armed.transaction_id);
+        armed.is_some() && armed == ack.as_ref().map(|ack| &ack.transaction_id)
+    }
+
+    /// The revert that waits for the lock, if nothing has to be read for it now. Without a copy
+    /// in memory that is so until routerd is killed.
+    fn fencing(&self) -> Option<(EndReason, Option<Duration>)> {
+        let fence = self.fence.as_ref()?;
+        let waits = if self.armed.is_some() {
+            self.has_copy()
+        } else {
+            fence.attempts == 0 && self.store.exists(File::GuardAck)
+        };
+        waits.then_some((fence.reason, fence.since))
+    }
+
     /// Whether the store has answered with errors for so long that it counts as one that
-    /// hangs. The first limit is the time, and the last one is the end of a fencing.
-    fn has_failed(&self, due: Option<Duration>) -> bool {
-        let Some((since, attempts)) = self.failing else {
+    /// hangs. At the end of a fencing one error is enough, because there is no more time.
+    fn has_failed(&mut self, due: Option<Duration>) -> bool {
+        let now = self.store.host().boottime();
+        let Some(failing) = &mut self.failing else {
             return false;
         };
-        let (Some(now), Some(since)) = (self.store.host().boottime(), since) else {
-            return attempts >= READ_ATTEMPTS_UNTIMED;
+        let (Some(now), Some(since)) = (now, failing.since) else {
+            return failing.attempts >= READ_ATTEMPTS_UNTIMED;
         };
-        let is_late = |due| now >= due + LOCK_PATIENCE + FENCE_GRACE;
-        attempts >= READ_ATTEMPTS
-            && (now.saturating_sub(since) >= READ_PATIENCE || due.is_some_and(is_late))
+        let limit = *failing
+            .limit
+            .get_or_insert(end_of(due).unwrap_or(since + FENCE_GRACE));
+        let is_enough = failing.attempts >= READ_ATTEMPTS;
+        now >= limit || is_enough && now.saturating_sub(since) >= READ_PATIENCE
     }
 
     /// The next regular look, and at the deadline at the latest.
@@ -447,6 +504,11 @@ impl<A: WriteAdapter> Guard<A> {
         };
         if !boot.verify {
             self.backoff = None;
+            // On OpenWrt this can be before the network step, because nothing had to be
+            // verified there.
+            if self.store.host().target() == Target::Linux {
+                self.mark_running();
+            }
             return report(GuardState::Idle, IDLE_POLL);
         }
         if let Some(wait) = self.wait() {
@@ -490,6 +552,9 @@ impl<A: WriteAdapter> Guard<A> {
             verify: false,
             ..boot
         };
+        if done {
+            self.mark_running();
+        }
         let done = done && self.store.replace(File::BootOk, &verified).is_ok();
         self.store.host_mut().unlock();
         if done {
@@ -497,6 +562,13 @@ impl<A: WriteAdapter> Guard<A> {
             report(GuardState::Idle, IDLE_POLL)
         } else {
             report(GuardState::Restoring, self.back_off())
+        }
+    }
+
+    /// The LKG runs. The network step can have failed to say so, or an older version did not.
+    fn mark_running(&mut self) {
+        if !self.store.exists(File::Running) {
+            let _ = self.store.replace(File::Running, &true);
         }
     }
 
@@ -553,14 +625,15 @@ impl<A: WriteAdapter> Guard<A> {
         if self.restored_live.is_some() {
             return report(GuardState::RestoredLive, IDLE_POLL);
         }
-        self.fence(due)
+        self.fence(reason, due)
     }
 
     /// routerd has the lock although a revert is due: wait, kill it, wait again, and
     /// then go on without the lock and without the disk.
-    fn fence(&mut self, due: Option<Duration>) -> Report {
+    fn fence(&mut self, reason: EndReason, due: Option<Duration>) -> Report {
         let now = self.store.host().boottime();
         let fence = self.fence.get_or_insert(Fence {
+            reason,
             since: due.or(now),
             killed: None,
             attempts: 0,
@@ -661,7 +734,7 @@ impl<A: WriteAdapter> Guard<A> {
             // This look has asked the store already.
             Err(StoreFault::ReadOnly)
         } else {
-            self.decide(reason)
+            self.decide(reason, due)
         };
         self.store.host_mut().unlock();
         match result {
@@ -685,7 +758,7 @@ impl<A: WriteAdapter> Guard<A> {
         }
     }
 
-    fn decide(&mut self, reason: EndReason) -> Result<Report, StoreFault> {
+    fn decide(&mut self, reason: EndReason, due: Option<Duration>) -> Result<Report, StoreFault> {
         let tx = match self.store.tx() {
             // routerd finished it in the meantime.
             Ok(None) => {
@@ -696,7 +769,14 @@ impl<A: WriteAdapter> Guard<A> {
             Err(StoreFault::Corrupt) => None,
             Err(fault) => return Err(self.read_error(fault)),
         };
-        let lkg = self.store.lkg().map_err(|fault| self.read_error(fault))?;
+        if self.is_over() {
+            // This read has worked. There is no time for the others.
+            return Err(self.read_error(StoreFault::ReadOnly));
+        }
+        // Without a copy in memory nothing can be restored sooner.
+        let limit = end_of(due).filter(|_| self.armed.is_some());
+        let lkg = self.store.lkg_until(limit);
+        let lkg = lkg.map_err(|fault| self.read_error(fault))?;
         let candidate = match &tx {
             Some(tx) => Some(tx.generation),
             None => {

@@ -7,6 +7,7 @@ use routerd_engine::guard::{
 };
 use routerd_engine::host::{CrashPoint, File, Slot, Target};
 use routerd_engine::simulated_host::{Crash, DiskFault};
+use routerd_engine::Host;
 use routerd_protocol::common::ResourceKind;
 use routerd_protocol::transaction::TransactionState;
 
@@ -35,10 +36,11 @@ fn a_few_read_errors_do_not_undo_a_confirmed_change() {
     for target in TARGETS {
         for restarted in [false, true] {
             for unreadable in [false, true] {
-                for count in [1, 2, 3, 10] {
+                for (count, time) in [(1, 0), (2, 0), (3, 0), (10, 0), (1, 950), (2, 950)] {
                     let mut reads = 0;
                     for number in 1.. {
-                        let what = format!("{target:?} {restarted} {unreadable} {count} {number}");
+                        let what =
+                            format!("{target:?} {restarted} {unreadable} {count} {time} {number}");
                         let mut world = World::new(target);
                         let transaction = world.pending(100, &candidate(target, 1));
                         world.poll_guard();
@@ -53,6 +55,7 @@ fn a_few_read_errors_do_not_undo_a_confirmed_change() {
                             world.start_guard();
                         }
                         world.host.advance(end - world.now());
+                        world.host.slow_errors(ms(time));
                         world.host.fail_reads(number, count);
                         close(&mut world, &what, |world| {
                             assert!(world.runs(&candidate(target, 1)), "{what}");
@@ -138,7 +141,7 @@ fn a_store_that_keeps_failing_does_not_delay_the_live_restore() {
                     world.host.advance(end - early - world.now());
                     match file {
                         None => world.host.set_fault(Some(DiskFault::Unreadable)),
-                        file => world.host.break_file(file),
+                        Some(file) => world.host.break_files(&[file]),
                     }
                     let limit = end + LOCK_PATIENCE + FENCE_GRACE;
                     let mut looks = 0;
@@ -159,7 +162,7 @@ fn a_store_that_keeps_failing_does_not_delay_the_live_restore() {
                     }
 
                     world.host.set_fault(None);
-                    world.host.break_file(None);
+                    world.host.break_files(&[]);
                     world.converge();
                     world.assert_at_rest();
                     assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
@@ -228,7 +231,7 @@ fn a_long_wait_between_attempts_does_not_delay_the_request() {
         let mut limit = RESET_PATIENCE + secs(5);
         match fault {
             None => {
-                world.host.break_file(Some(File::Lkg(Slot::A)));
+                world.host.break_files(&[File::Lkg(Slot::A)]);
                 limit += MAX_BACKOFF;
             }
             fault => world.host.set_fault(fault),
@@ -245,5 +248,123 @@ fn a_long_wait_between_attempts_does_not_delay_the_request() {
         }
         assert!(world.now() - begin >= RESET_PATIENCE, "{fault:?}");
         assert!(attempts < 40, "{fault:?}: {attempts}");
+    }
+}
+
+/// Longest read that still counts as an error and not as a hang.
+const SLOW: Duration = ms(950);
+
+/// Who has the lock when the deadline passes, and until when after it.
+#[derive(Debug, Clone, Copy)]
+enum Holder {
+    Nobody,
+    /// Until it is killed.
+    Routerd,
+    /// A child that `SIGKILL` does not end, or a write that lands late.
+    Until(u64),
+}
+
+/// Every read that fails takes almost a second, from some time on. The live restore comes at
+/// the limit or with the end of the one read that is running then, and routerd is killed as
+/// soon as its patience is over.
+#[test]
+fn slow_read_errors_do_not_delay_the_kill_or_the_restore() {
+    let slots = [File::Lkg(Slot::A), File::Lkg(Slot::B)];
+    let head = [File::Head, slots[0], slots[1]];
+    let all = [File::Tx, File::Head, slots[0], slots[1]];
+    let holders = [
+        Holder::Nobody,
+        Holder::Routerd,
+        Holder::Until(2500),
+        Holder::Until(3050),
+        Holder::Until(3900),
+        Holder::Until(3950),
+        Holder::Until(60_000),
+    ];
+    for target in TARGETS {
+        for files in [&all[..], &all[..1], &slots[..], &slots[1..], &head[..]] {
+            for holder in holders {
+                for begin in [-5000, -100, 0, 500, 1900, 1950, 2000, 3000] {
+                    let what = format!("{target:?} {files:?} {holder:?} {begin}");
+                    if matches!(holder, Holder::Nobody) && begin > 0 {
+                        continue; // The revert is over by then.
+                    }
+                    let mut world = World::new(target);
+                    world.pending(100, &candidate(target, 1));
+                    world.engine = None;
+                    world.poll_guard();
+                    let end = deadline(&world);
+                    world.host.advance(end - secs(5) - world.now());
+                    let mut other = world.host.start_process();
+                    match holder {
+                        Holder::Nobody => {}
+                        Holder::Routerd => assert!(world.routerd.try_lock()),
+                        Holder::Until(_) => assert!(other.try_lock()),
+                    }
+                    world.host.slow_errors(SLOW);
+                    let begin = end + secs(5) - ms(u64::try_from(5000 - begin).unwrap());
+                    let limit = end + LOCK_PATIENCE + FENCE_GRACE;
+                    let mut killed = None;
+                    loop {
+                        if world.now() >= begin {
+                            world.host.break_files(files);
+                        }
+                        if matches!(holder, Holder::Until(time) if world.now() >= end + ms(time)) {
+                            other.kill();
+                        }
+                        let report = world.poll_guard().unwrap();
+                        if !world.routerd.is_running() {
+                            killed.get_or_insert(world.now());
+                        }
+                        if report.state == GuardState::RestoredLive {
+                            break;
+                        }
+                        // The errors have begun too late for this one.
+                        if world.host.peek(File::Tx).is_none() {
+                            break;
+                        }
+                        assert!(world.now() < limit + SLOW, "{what}: too late");
+                        world.host.advance(report.next.max(ms(1)));
+                    }
+                    assert!(
+                        world.now() <= limit + SLOW,
+                        "{what}: {:?}",
+                        world.now() - end
+                    );
+                    assert!(
+                        world.now() >= end && world.runs(&base_doc(target)),
+                        "{what}"
+                    );
+                    if !matches!(holder, Holder::Nobody) {
+                        assert_eq!(killed, Some(end + LOCK_PATIENCE), "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A guard without a copy in memory has nothing to restore, and it kills routerd in time too.
+#[test]
+fn a_slow_error_on_the_transaction_does_not_delay_the_kill_by_a_restarted_guard() {
+    for target in TARGETS {
+        for early in [0, 50, 900] {
+            let mut world = World::new(target);
+            world.pending(100, &candidate(target, 1));
+            world.engine = None;
+            world.poll_guard();
+            let end = deadline(&world);
+            assert!(world.routerd.try_lock());
+            world.host.slow_errors(SLOW);
+            world.host.break_files(&[File::Tx]);
+            world.kill_guard();
+            world.start_guard();
+            world.host.advance(end - ms(early) - world.now());
+            while world.routerd.is_running() {
+                let report = world.poll_guard().unwrap();
+                assert!(world.now() <= end + LOCK_PATIENCE, "{target:?} {early}");
+                world.host.advance(report.next);
+            }
+        }
     }
 }

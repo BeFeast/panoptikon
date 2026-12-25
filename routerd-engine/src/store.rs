@@ -712,9 +712,17 @@ impl Store {
 
     /// The valid slot of this epoch with the highest `seq`.
     pub fn lkg(&self) -> Result<Option<Lkg>, StoreFault> {
+        self.lkg_until(None)
+    }
+
+    /// The same. After a read that failed, no other one starts at `limit` or later.
+    pub(crate) fn lkg_until(&self, limit: Option<Duration>) -> Result<Option<Lkg>, StoreFault> {
+        let is_over =
+            || limit.is_some_and(|end| self.host.boottime().is_some_and(|now| now >= end));
         // Without a readable epoch the checksums still decide. The device has to boot.
         let epoch = match self.epoch() {
             Err(fault) if fault.is_fatal() => return Err(fault),
+            Err(fault) if fault != StoreFault::Corrupt && is_over() => return Err(fault),
             epoch => epoch.ok(),
         };
         let mut best: Option<(Slot, LkgRecord)> = None;

@@ -73,8 +73,10 @@ struct Device {
     hang_read: Option<usize>,
     /// Reads that still work, and then reads that fail with an error.
     failing_reads: Option<(usize, usize)>,
-    /// A file that cannot be read.
-    broken: Option<File>,
+    /// Files that cannot be read.
+    broken: Vec<File>,
+    /// How long a read takes that fails with an error.
+    error_time: Duration,
     crash: Option<(CrashPoint, Crash)>,
     reached: BTreeSet<CrashPoint>,
 }
@@ -135,7 +137,8 @@ impl SimulatedHost {
             hang: None,
             hang_read: None,
             failing_reads: None,
-            broken: None,
+            broken: Vec::new(),
+            error_time: Duration::ZERO,
             crash: None,
             reached: BTreeSet::new(),
         };
@@ -318,9 +321,14 @@ impl SimulatedHost {
         self.device().failing_reads.is_some()
     }
 
-    /// Let every read of one file fail with an error, until it is another one or none.
-    pub fn break_file(&self, file: Option<File>) {
-        self.device().broken = file;
+    /// Let every read of these files fail with an error, until there are others or none.
+    pub fn break_files(&self, files: &[File]) {
+        self.device().broken = files.to_vec();
+    }
+
+    /// Let this time pass in each read that fails with an error.
+    pub fn slow_errors(&self, time: Duration) {
+        self.device().error_time = time;
     }
 
     /// Persistent writes so far.
@@ -412,7 +420,10 @@ impl SimulatedHost {
                 }
                 None => false,
             };
-            if fails || device.broken == Some(file) || device.fault == Some(DiskFault::Unreadable) {
+            if fails || device.broken.contains(&file) || device.fault == Some(DiskFault::Unreadable)
+            {
+                let time = device.error_time;
+                device.boottime += time;
                 return Err(StoreFault::ReadOnly);
             }
             return Ok(());

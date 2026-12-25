@@ -40,7 +40,7 @@ impl Doubt {
             Self::Hung => world.host.set_fault(Some(DiskFault::Hung)),
             Self::Unreadable => world.host.set_fault(Some(DiskFault::Unreadable)),
             Self::DamagedTx => world.host.edit(File::Tx, Some("damaged".to_owned())),
-            Self::BrokenTx => world.host.break_file(Some(File::Tx)),
+            Self::BrokenTx => world.host.break_files(&[File::Tx]),
             Self::DamagedSlots => {
                 for slot in Slot::ALL {
                     world.host.corrupt(File::Lkg(slot));
@@ -197,6 +197,8 @@ fn an_acknowledgement_is_never_there_without_the_running_file() {
             let params = world.apply_request(&transaction);
             world.try_apply(&core(1), &params).unwrap();
             let host = world.host.start_process();
+            // The guard has written it for the verified boot.
+            host.clone().remove(File::Running).unwrap();
             let mut guard = Guard::new(
                 world.live.clone(),
                 Box::new(Dying::before(left, host.clone())),
@@ -205,6 +207,102 @@ fn an_acknowledgement_is_never_there_without_the_running_file() {
             assert!(!host.is_running());
             assert_eq!(world.host.peek(File::GuardAck), None);
             assert_eq!(world.host.peek(File::Running).is_some(), running);
+        }
+    }
+}
+
+/// The device runs since a version that did not write `running`, or that write failed.
+fn unmarked(target: Target, confirmed: bool) -> World {
+    let mut world = World::new(target);
+    if confirmed {
+        let transaction = world.pending(100, &candidate(target, 1));
+        world.confirm(&transaction).unwrap();
+        world.converge();
+    }
+    world.host.start_process().remove(File::Running).unwrap();
+    world
+}
+
+/// A confirm has brought a newer LKG than the boot selected. That alone says that it runs.
+#[test]
+fn a_newer_lkg_is_refused_on_a_device_without_the_running_file() {
+    for target in TARGETS {
+        let mut world = unmarked(target, true);
+        let state = step(&mut world);
+        assert_eq!(state, SafeState::Recovery(RecoveryReason::StaleSelection));
+        assert!(world.runs(&candidate(target, 1)), "{target:?}");
+        assert!(!world.live.lock().in_recovery());
+    }
+}
+
+/// At a boot a newer slot can only be one that the settle step could not read. The guard has
+/// verified nothing yet, so the answer is the recovery profile.
+#[test]
+fn a_newer_slot_before_the_first_verification_is_no_running_device() {
+    let target = Target::Linux;
+    let mut world = unmarked(target, true);
+    let slot = world.store().lkg().unwrap().unwrap().slot;
+    let content = world.host.peek(File::Lkg(slot));
+    world.host.corrupt(File::Lkg(slot));
+    world.host.power_on();
+    world.engine = None;
+    world.guard = None;
+    world.live.lock().reboot(Resources::default());
+    settle(Box::new(world.host.start_process()), true);
+    world.host.edit(File::Lkg(slot), content);
+    assert_eq!(
+        step(&mut world),
+        SafeState::Recovery(RecoveryReason::NotSettled)
+    );
+    assert!(world.live.lock().in_recovery());
+}
+
+/// The guard makes up for the missing file: when it verifies a boot, and on Linux also when
+/// that was done before it started. On OpenWrt that could be before the network step.
+#[test]
+fn the_guard_writes_the_running_file_for_a_verified_boot() {
+    for target in TARGETS {
+        let mut world = unmarked(target, false);
+        world.kill_guard();
+        world.start_guard();
+        world.poll_guard();
+        let running = world.host.peek(File::Running).is_some();
+        assert_eq!(running, target == Target::Linux);
+        if running {
+            world.host.set_fault(Some(DiskFault::Hung));
+            assert!(step(&mut world).is_refusal());
+            assert!(world.runs(&base_doc(target)));
+        }
+
+        // The settle step has closed a change, so there is something to verify.
+        let mut world = settled(target, true);
+        let state = network_step(
+            Box::new(Dying::before(1, world.host.start_process())),
+            &mut world.live,
+        );
+        assert!(matches!(state, SafeState::Lkg(_)));
+        assert_eq!(world.host.peek(File::Running), None);
+        world.start_guard();
+        world.poll_guard();
+        assert!(world.host.peek(File::Running).is_some(), "{target:?}");
+    }
+}
+
+/// A guard that starts too early leaves the boot alone.
+#[test]
+fn an_early_guard_does_not_stop_the_boot() {
+    for target in TARGETS {
+        for hung in [false, true] {
+            let mut world = settled(target, false);
+            if hung {
+                world.host.set_fault(Some(DiskFault::Hung));
+            }
+            world.start_guard();
+            world.poll_guard();
+            let state = step(&mut world);
+            assert!(!state.is_refusal(), "{target:?} {hung}: {state:?}");
+            assert_eq!(world.live.lock().in_recovery(), hung);
+            assert!(hung || world.runs(&base_doc(target)));
         }
     }
 }
