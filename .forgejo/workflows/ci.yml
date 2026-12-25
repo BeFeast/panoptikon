@@ -620,6 +620,17 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: dist
 
+      # The servers under test write to disk with every login. On a slow disk these
+      # writes stalled until the 30 s timeout of a test (#1058), so the servers run
+      # without fsync, as the server unit tests do. The binary is not changed.
+      - name: Install eatmydata
+        run: |
+          set -euo pipefail
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+          export DEBIAN_FRONTEND=noninteractive
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq --no-install-recommends eatmydata
+
       - name: Start server
         run: |
           set -euo pipefail
@@ -633,11 +644,11 @@ jobs:
           printf '[scanner]\nsubnets = ["127.0.0.1/32"]\n' > "$RUN_DIR/panoptikon.toml"
           chown -R 65534:65534 "$RUN_DIR"
           # Backgrounded with every fd redirected for the same docker-exec
-          # reason as Caddy in rust-server-tests (nohup and setpriv both exec, so $!
-          # is the server).
+          # reason as Caddy in rust-server-tests (nohup, setpriv and eatmydata all
+          # exec, so $! is the server).
           nohup setpriv --reuid=65534 --regid=65534 --clear-groups \
             --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
-            "$RUN_DIR/panoptikon-server" --db "$RUN_DIR/panoptikon.db" \
+            eatmydata "$RUN_DIR/panoptikon-server" --db "$RUN_DIR/panoptikon.db" \
             --config "$RUN_DIR/panoptikon.toml" \
             > /tmp/panoptikon-e2e.log 2>&1 < /dev/null &
           SERVER_PID=$!
@@ -651,6 +662,10 @@ jobs:
                 grep -Eq "^$set:[[:space:]]+0+\$" "/proc/$SERVER_PID/status" \
                   || { echo "server has a non-empty $set" >&2; exit 1; }
               done
+              # Only the user of the server may read its memory map.
+              setpriv --reuid=65534 --regid=65534 --clear-groups \
+                grep -m 1 libeatmydata "/proc/$SERVER_PID/maps" \
+                || { echo "server runs without eatmydata" >&2; exit 1; }
               exit 0
             fi
             if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -731,6 +746,8 @@ jobs:
           path: gateway-e2e
 
       - name: Test Gateway slice against Controller and Gateway
+        env:
+          GATEWAY_E2E_WRAPPER: eatmydata
         run: |
           chmod +x gateway-e2e/controller-test gateway-e2e/gateway-api-test
           scripts/test-gateway-ui.sh gateway-e2e/controller-test gateway-e2e/gateway-api-test web/test-results/gateway-slice
