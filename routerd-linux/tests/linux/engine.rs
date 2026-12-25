@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use routerd_engine::store::Image;
 use routerd_engine::{Adapter, WriteAdapter};
-use routerd_linux::{ProbeError, ReadCommand, Tool};
+use routerd_linux::{LinuxReadOnlyAdapter, ProbeError, ReadCommand, Reading, Tool};
 use routerd_protocol::capabilities::{Access, BackendKind, CapabilityReport};
 use routerd_protocol::common::ResourceKind;
 use routerd_protocol::desired_state::DesiredState;
@@ -188,4 +188,29 @@ fn no_managed_section_is_valid() {
     let nothing = nothing.get("state").unwrap_or(&nothing).clone();
     let nothing = DesiredState::from_value(nothing).unwrap();
     assert_eq!(adapter.validate(context, &nothing), []);
+}
+
+#[test]
+fn a_reading_answers_like_the_host() {
+    let host = Recorded::router();
+    let reading = Reading::of(&host);
+    let on_reading = LinuxReadOnlyAdapter::new(reading.clone());
+    let adapter = host.adapter();
+    assert_eq!(on_reading.probe(), adapter.probe());
+    assert_eq!(on_reading.observe(), adapter.observe());
+
+    // The host has stopped to answer. What is installed does not change with that.
+    let silent = LinuxReadOnlyAdapter::new(reading.unanswered());
+    let probe = silent.probe();
+    assert_eq!(probe.backend, adapter.probe().backend);
+    for resource in &probe.resources {
+        let expected = if resource.id.as_str().starts_with("firewall.") {
+            assert!(resource.reason.as_ref().unwrap().contains("in time"));
+            Access::None
+        } else {
+            Access::Read
+        };
+        assert_eq!(resource.access, expected, "{}", resource.id.as_str());
+    }
+    assert_eq!(silent.observe().unwrap_err().code, ErrorCode::Timeout);
 }

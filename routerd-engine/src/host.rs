@@ -2,7 +2,7 @@
 //! boot-scoped clock and the means to kill a stuck process.
 //!
 //! The engine, the guard and the settle step only call [`Host`]. An implementation does
-//! the I/O. The only one so far is [`SimulatedHost`](crate::simulated_host::SimulatedHost).
+//! the I/O. [`SimulatedHost`](crate::simulated_host::SimulatedHost) is the one for tests.
 
 use std::fmt;
 use std::time::Duration;

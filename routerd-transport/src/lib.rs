@@ -1,8 +1,7 @@
 //! Transports of the **planned** Core↔routerd protocol.
 //!
 //! A transport does two things: it authenticates the peer, and it moves bytes. Everything
-//! else is in `routerd-protocol` and is the same for both transports. No daemon uses this
-//! crate.
+//! else is in `routerd-protocol` and is the same for both transports.
 //!
 //! * [`policy`] decides who a peer is and what it may do, as a pure function.
 //! * [`unix`] is the local transport: the socket file, the listener of routerd and the

@@ -73,6 +73,15 @@ pub struct TlsCredentials {
 }
 
 impl TlsCredentials {
+    /// The device that the own certificate names, which is the ID that `hello` has to
+    /// have. `None` if it names a Core, or not exactly one peer.
+    pub fn device_id(&self) -> Option<Uuid> {
+        match identify(self.chain.first()?)?.name {
+            TlsName::Routerd(id) => Some(id),
+            TlsName::Core(_) => None,
+        }
+    }
+
     fn roots(&self) -> Result<Arc<RootCertStore>, rustls::Error> {
         roots(&self.ca)
     }

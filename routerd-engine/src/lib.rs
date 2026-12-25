@@ -2,8 +2,7 @@
 //!
 //! [`RouterdEngine`] owns generation numbers, replay protection and `config.plan`. It
 //! performs no I/O: the caller passes requests and the device uptime, and an
-//! [`Adapter`] describes the platform. Nothing here needs a privilege, and no daemon
-//! uses the crate yet.
+//! [`Adapter`] describes the platform. Nothing here needs a privilege.
 //!
 //! # Commit-confirm
 //!
@@ -23,8 +22,8 @@
 //!   deadline, on request, and when routerd dies or hangs.
 //! * [`settle`] selects the configuration at every boot and closes an open transaction.
 //!
-//! All of it runs on the [simulated host](simulated_host) so far. No daemon uses it, and
-//! it says nothing about a real disk or kernel.
+//! All of it runs on simulated devices so far: the [simulated host](simulated_host) of the
+//! tests, and the simulator mode of the daemon. Neither says anything about a real kernel.
 //!
 //! # Telemetry
 //!

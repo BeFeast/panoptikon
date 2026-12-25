@@ -137,6 +137,14 @@ pub enum SystemFile {
 }
 
 impl SystemFile {
+    pub const ALL: [Self; 5] = [
+        Self::ConntrackCount,
+        Self::ConntrackMax,
+        Self::Ipv6Addresses,
+        Self::KernelRelease,
+        Self::OsRelease,
+    ];
+
     pub fn path(self) -> &'static str {
         match self {
             Self::ConntrackCount => "/proc/sys/net/netfilter/nf_conntrack_count",

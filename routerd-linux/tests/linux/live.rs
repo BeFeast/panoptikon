@@ -16,7 +16,7 @@ use crate::support::{ask, engine};
 
 /// `ip` is on every host that can be a router, but not in every CI image.
 fn has_ip() -> bool {
-    if HostProbe.installed(Tool::Ip) {
+    if HostProbe::default().installed(Tool::Ip) {
         return true;
     }
     let adapter = LinuxReadOnlyAdapter::host();

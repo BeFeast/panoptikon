@@ -1,0 +1,40 @@
+[package]
+name = "routerd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The planned panoptikon-routerd daemon, with a simulated or a read-only device"
+
+[lib]
+name = "routerd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "panoptikon-routerd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.3"
+routerd-core-client = { path = "../routerd-core-client" }
+routerd-engine = { path = "../routerd-engine" }
+routerd-linux = { path = "../routerd-linux" }
+routerd-protocol = { path = "../routerd-protocol" }
+routerd-transport = { path = "../routerd-transport" }
+rustix = { version = "1", features = ["fs", "process", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4"] }
+
+# The tests start the binary and connect Core to it. They share the devices,
+# documents and certificates of the transport tests.
+[dev-dependencies]
+base64 = "0.22"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "x509-parser"] }
+sha2 = "=0.10.9"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
