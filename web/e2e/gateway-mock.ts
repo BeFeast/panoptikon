@@ -119,6 +119,10 @@ export interface GatewayMock {
   confirmed(): number;
   /** Force the pending change past its deadline (the Gateway rolls back). */
   expirePending(): void;
+  /** Merge fields into the pending change (the optional ones of ADR #836 §9.5). */
+  patchPending(fields: Record<string, unknown>): void;
+  /** While true, every Gateway call answers 502 like a Controller without contact. */
+  setUnreachable(down: boolean): void;
 }
 
 export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacyPlan?: boolean } = {}): Promise<GatewayMock> {
@@ -144,6 +148,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
   let confirmed = 5;
   const changes = new Map<string, Json>();
   let pendingId: string | null = null;
+  let unreachable = false;
   let rx = 412_000_000_000;
   let tx = 61_000_000_000;
   const ddnsRuns = [
@@ -296,6 +301,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
     if (cm) {
       const c = changes.get(decodeURIComponent(cm[1]));
       if (!c) return errorBody(404, "not_found", "No such change");
+      if (cm[2] && c.decision_scope === "local") return errorBody(409, "local_transaction", "Decide this change locally on the gateway.");
       if (cm[2] === "/confirm") {
         if (c.status !== "pending") return errorBody(409, "change_decided", "The change was already decided");
         settle(c.id as string, "confirmed");
@@ -397,6 +403,10 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
         body = null;
       }
       requests.push({ method: req.method(), path, headers, body });
+      if (unreachable) {
+        await route.fulfill({ status: 502, json: { code: "gateway_unreachable", error: "gateway_unreachable", message: "no contact" } });
+        return;
+      }
       if (req.method() === "POST" && opts.canWrite === false) {
         await route.fulfill({ status: 403, json: { code: "forbidden", error: "forbidden", message: "role read-only may only read gateway data" } });
         return;
@@ -410,6 +420,13 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
     confirmed: () => confirmed,
     expirePending: () => {
       if (pendingId) (changes.get(pendingId)!.deadline as number) = now() - 1;
+    },
+    patchPending: (fields) => {
+      if (!pendingId) throw new Error("mock: no pending change");
+      Object.assign(changes.get(pendingId)!, fields);
+    },
+    setUnreachable: (down) => {
+      unreachable = down;
     },
   };
 }

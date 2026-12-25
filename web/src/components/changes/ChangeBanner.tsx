@@ -6,9 +6,10 @@ import { Check, CircleDashed, Minus, RotateCcw, TriangleAlert, X } from "lucide-
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { MODULE_LABELS, restoreFailed, statusLabel, stillApplying, type Change, type ChangeStep } from "@/lib/changes";
-import { formatCountdown, useChange, useChangeCountdown } from "./ChangeProvider";
+import { MODULE_LABELS, pendingDoubt, restoreFailed, statusLabel, type Change, type ChangeStep, type PendingView } from "@/lib/changes";
+import { formatCountdown, useChange, useChangeCountdown, useConfirmGate } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
+import { AffectedBadges, GatewayChangeDetails, HealthRegressions, ReachStatus, RolledBackSummary } from "./GatewayChangeDetails";
 
 function StepIcon({ state }: { state: ChangeStep["state"] }) {
   const cls = "h-3.5 w-3.5 shrink-0";
@@ -58,23 +59,26 @@ const PILL: Record<Change["status"], string> = {
 
 export function ChangeStatusPill({
   change,
+  view,
   className,
 }: {
   change: Pick<Change, "status" | "resolved_by"> & { restore_state?: Change["restore_state"] };
+  /** For the tracked pending change: lost contact and a closed window change the label. */
+  view?: PendingView;
   className?: string;
 }) {
   const failedRestore = restoreFailed(change);
   return (
     <span
       data-testid="change-status"
-      data-status={failedRestore ? "restore_failed" : change.status}
+      data-status={failedRestore ? "restore_failed" : pendingDoubt(change, view) ?? change.status}
       className={cn(
         "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold",
         failedRestore ? PILL.failed : PILL[change.status],
         className,
       )}
     >
-      {statusLabel(change)}
+      {statusLabel(change, view)}
     </span>
   );
 }
@@ -127,16 +131,72 @@ export function ChangeDiffDialog({
   );
 }
 
+const URGENT_MS = 60_000;
+
+/** The live countdown. Silent for screen readers: it changes every second. */
+function Countdown({ remaining, className, testId }: { remaining: number | null; className?: string; testId: string }) {
+  const urgency = remaining === null ? "none" : remaining === 0 ? "expired" : remaining < URGENT_MS ? "urgent" : "normal";
+  return (
+    <span
+      role="timer"
+      aria-live="off"
+      data-testid={testId}
+      data-urgency={urgency}
+      className={cn(
+        "font-mono font-semibold tabular-nums",
+        urgency === "urgent" || urgency === "expired" ? "text-status-offline" : "text-mesh-text",
+        className,
+      )}
+    >
+      {remaining === null ? "—" : formatCountdown(remaining)}
+    </span>
+  );
+}
+
+/** Roll back / Confirm of the pending change, in the banner and the details panel. */
+function DecisionButtons() {
+  const { pending, busy, rollingBack, confirm, rollback } = useChange();
+  const gate = useConfirmGate();
+  if (!pending || !gate) return null;
+  return (
+    <>
+      <HealthRegressions info={pending.gateway} className="w-full" />
+      <Button
+        size="sm"
+        variant="outline"
+        // Going back must never wait for a slow Confirm.
+        disabled={rollingBack}
+        onClick={rollback}
+        className="border-status-offline/60 text-status-offline hover:border-status-offline hover:bg-status-offline/10"
+      >
+        Roll back
+      </Button>
+      <Button
+        size="sm"
+        disabled={busy || !gate.canConfirm}
+        title={restoreFailed(pending) ? "Keep the current settings and stop the restore retries" : gate.missing.join(". ") || undefined}
+        onClick={confirm}
+        className="bg-status-online text-[#04210f] shadow-none hover:bg-status-online/90"
+      >
+        Confirm
+      </Button>
+    </>
+  );
+}
+
 /**
  * Full-width bar under the top bar: the pending change with steps,
  * countdown, Diff / Roll back / Confirm; then its outcome until dismissed.
  * One component for every module (Ingress now, DNS / Gateway next).
  */
 export function ChangeBanner() {
-  const { pending, outcome, clockOffsetMs, busy, confirm, rollback, dismissOutcome } = useChange();
+  const { pending, outcome, contactLost, dismissOutcome } = useChange();
   const [diffOpen, setDiffOpen] = useState(false);
+  // By id: the panel must not open by itself for the next change.
+  const [detailsFor, setDetailsFor] = useState<string | null>(null);
   const change = pending ?? outcome;
-  const remaining = useChangeCountdown(pending, clockOffsetMs);
+  const remaining = useChangeCountdown();
+  const gate = useConfirmGate();
 
   // A confirmed outcome fades; a rollback or failure stays until dismissed.
   useEffect(() => {
@@ -148,7 +208,8 @@ export function ChangeBanner() {
   if (!change) return null;
   const isPending = change.status === "pending";
   const failedRestore = restoreFailed(change);
-  const applying = isPending && stillApplying(change);
+  const info = change.gateway;
+  const urgent = remaining !== null && remaining < URGENT_MS;
   const total = change.confirm_timeout_secs * 1000;
   const fraction = remaining === null || total <= 0 ? 0 : Math.min(1, remaining / total);
   const moduleLabel = MODULE_LABELS[change.module] ?? change.module;
@@ -175,9 +236,7 @@ export function ChangeBanner() {
           {failedRestore ? (
             <TriangleAlert aria-hidden data-testid="change-restore-icon" className="h-6 w-6 text-status-offline" />
           ) : isPending ? (
-            <span data-testid="change-countdown" className="font-mono text-2xl font-semibold tabular-nums text-mesh-text">
-              {remaining === null ? "—" : formatCountdown(remaining)}
-            </span>
+            <Countdown testId="change-countdown" remaining={remaining} className="text-2xl" />
           ) : change.status === "confirmed" ? (
             <Check aria-hidden className="h-6 w-6 text-status-online" />
           ) : change.status === "failed" ? (
@@ -192,12 +251,14 @@ export function ChangeBanner() {
             <span data-testid="change-title" className="font-semibold text-mesh-text">
               {change.title}
             </span>
-            <ChangeStatusPill change={change} />
+            <ChangeStatusPill change={change} view={{ contactLost, remainingMs: remaining }} />
             <span className="text-sm text-mesh-text-mute">
               · {moduleLabel} · {change.target}
             </span>
           </div>
           <ChangeSteps steps={change.steps} className="mt-1" />
+          {/* A revert names the same resources in its summary below. */}
+          {info && change.status !== "rolled_back" && <AffectedBadges info={info} className="mt-1.5" />}
           {failedRestore ? (
             <p data-testid="change-restore-failed" role="alert" className="mt-1 text-xs text-status-offline">
               Automatic restore failed{change.restore_error ? `: ${change.restore_error}` : ""}. Retrying
@@ -209,7 +270,7 @@ export function ChangeBanner() {
             <>
               <div className="mt-1.5 h-0.5 w-full max-w-xl overflow-hidden rounded bg-mesh-border">
                 <div
-                  className="h-full bg-status-warning transition-[width] duration-300 ease-linear"
+                  className={cn("h-full transition-[width] duration-300 ease-linear", urgent ? "bg-status-offline" : "bg-status-warning")}
                   style={{ width: `${fraction * 100}%` }}
                 />
               </div>
@@ -218,54 +279,46 @@ export function ChangeBanner() {
                   ? `${change.summary} Confirm or Roll back only closes the simulation.`
                   : change.module === "gateway" && !change.deadline
                     ? "The Gateway is working on it; steps update live."
-                    : change.module === "gateway"
-                      ? "Check the change from a LAN client. Unless confirmed, the Gateway restores the previous generation by itself."
-                      : change.module === "mesh"
-                        ? "Check a 5 GHz client on this node (e.g. a speed test). Unless confirmed, the node's previous radio settings are written back automatically."
-                        : "Rolls back automatically unless confirmed. Check the service in another tab."}
+                    : change.module === "gateway" && remaining === 0
+                      ? "The window closed. Waiting for the device to report the outcome."
+                      : change.module === "gateway"
+                        ? "Check the change from a LAN client. Unless confirmed, the Gateway restores the previous generation by itself."
+                        : change.module === "mesh"
+                          ? "Check a 5 GHz client on this node (e.g. a speed test). Unless confirmed, the node's previous radio settings are written back automatically."
+                          : "Rolls back automatically unless confirmed. Check the service in another tab."}
               </p>
+              {/* "Not reported" belongs in the details; the note above already asks to check. */}
+              {gate?.reach && gate.reach.state !== "unreported" && <ReachStatus reach={gate.reach} className="mt-1" />}
+              {info && change.deadline && gate && !gate.canConfirm && (
+                <p data-testid="change-missing" className="mt-1 text-xs text-status-warning">
+                  Confirm needs: {gate.missing.join("; ")}
+                </p>
+              )}
             </>
           ) : (
-            change.result && (
-              <p data-testid="change-result" className="mt-1 text-xs text-mesh-text-mute">
-                {change.result}
-              </p>
-            )
+            <>
+              {change.result && (
+                <p data-testid="change-result" className="mt-1 text-xs text-mesh-text-mute">
+                  {change.result}
+                </p>
+              )}
+              {info && change.status === "rolled_back" && <RolledBackSummary info={info} />}
+            </>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 md:max-w-sm md:justify-end">
+          {info && (
+            <Button size="sm" variant={isPending ? "outline" : "ghost"} onClick={() => setDetailsFor(change.id)}>
+              Details
+            </Button>
+          )}
           {isPending ? (
             <>
               <Button size="sm" variant="outline" onClick={() => setDiffOpen(true)}>
                 Diff
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={rollback}
-                className="border-status-offline/60 text-status-offline hover:border-status-offline hover:bg-status-offline/10"
-              >
-                Roll back
-              </Button>
-              <Button
-                size="sm"
-                // A failed restore can always be confirmed (keeps the current
-                // settings), even when its apply never finished.
-                disabled={busy || (!failedRestore && (applying || remaining === 0 || !change.deadline))}
-                title={
-                  failedRestore
-                    ? "Keep the current settings and stop the restore retries"
-                    : applying || !change.deadline
-                      ? "Confirm opens once the apply finishes"
-                      : undefined
-                }
-                onClick={confirm}
-                className="bg-status-online text-[#04210f] shadow-none hover:bg-status-online/90"
-              >
-                Confirm
-              </Button>
+              <DecisionButtons />
             </>
           ) : (
             <>
@@ -283,14 +336,31 @@ export function ChangeBanner() {
         </div>
       </div>
       <ChangeDiffDialog change={change} open={diffOpen} onOpenChange={setDiffOpen} />
+      {info && (
+        <GatewayChangeDetails
+          change={change}
+          info={info}
+          gate={gate}
+          open={detailsFor === change.id}
+          onOpenChange={(open) => setDetailsFor(open ? change.id : null)}
+          actions={
+            isPending ? (
+              <>
+                <Countdown testId="details-countdown" remaining={remaining} className="mr-auto text-lg" />
+                <DecisionButtons />
+              </>
+            ) : undefined
+          }
+        />
+      )}
     </div>
   );
 }
 
 /** Top-bar pill "1 change" while a change is pending. */
 export function PendingChangePill() {
-  const { pending, clockOffsetMs } = useChange();
-  const remaining = useChangeCountdown(pending, clockOffsetMs);
+  const { pending } = useChange();
+  const remaining = useChangeCountdown();
   if (!pending) return null;
   return (
     <span
