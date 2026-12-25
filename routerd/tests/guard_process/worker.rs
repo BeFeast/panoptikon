@@ -11,6 +11,7 @@
 //! | `status` | the status as JSON |
 //! | `at <point> stop\|kill\|hang\|wait` | `ok`. Do that when the point is reached |
 //! | `child` | the PID of a child in a process group of its own |
+//! | `wait-before-k8` | `ok`. Do `wait` before the next write of a last-known-good slot |
 //! | `keep-lock` | `ok`. The next time, a foreign process gets a handle of the lock |
 
 use std::fs::File as OsFile;
@@ -120,6 +121,14 @@ impl Failing {
     fn is_asked(&self, name: &str) -> bool {
         std::fs::remove_file(self.place.join(name)).is_ok()
     }
+
+    /// Say so in the file `reached`, and go on when there is a file `go`.
+    fn wait_for_go(&self) {
+        std::fs::write(self.place.join("reached"), "").unwrap();
+        while !self.place.join("go").exists() {
+            sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// Give `lock` to a process that is no relative of this one.
@@ -141,6 +150,10 @@ impl Host for Failing {
         self.host.read(file)
     }
     fn replace(&mut self, file: File, content: &str) -> Result<(), StoreFault> {
+        // The reads of a confirm sync too, and the first of them is without the lock.
+        if matches!(file, File::Lkg(_)) && self.is_asked("wait-before-k8") {
+            self.wait_for_go();
+        }
         self.host.replace(file, content)
     }
     fn append(&mut self, file: File, text: &str) -> Result<(), StoreFault> {
@@ -197,12 +210,7 @@ impl Host for Failing {
                 make_gate(&gate);
                 wait_at(&gate);
             }
-            Act::Wait => {
-                std::fs::write(self.place.join("reached"), "").unwrap();
-                while !self.place.join("go").exists() {
-                    sleep(Duration::from_millis(5));
-                }
-            }
+            Act::Wait => self.wait_for_go(),
         }
         Ok(())
     }
@@ -352,8 +360,8 @@ fn routerd() {
                 Ok("ok".to_owned())
             }
             ["child"] => Ok(child()),
-            ["keep-lock"] => {
-                std::fs::write(place.join("keep-lock"), "").unwrap();
+            [file @ ("keep-lock" | "wait-before-k8")] => {
+                std::fs::write(place.join(file), "").unwrap();
                 Ok("ok".to_owned())
             }
             _ => panic!("unknown command {line:?}"),

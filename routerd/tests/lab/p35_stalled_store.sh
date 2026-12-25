@@ -182,18 +182,19 @@ scenario() {
 
 	# The guard needs a look at the open change, and routerd has to start before the end.
 	sleep_until $((deadline - 3000))
+	# A confirm syncs what it reads before it takes the lock, so without a stop the stall
+	# would be there and the guard would not have to fence anybody.
 	if [[ $kind == landed ]]; then
 		ask "at K8 wait"
-		echo confirm >&3
-		wait_for 10 "commit point" test -e "$work/reached"
+	else
+		ask wait-before-k8
 	fi
+	echo confirm >&3
+	wait_for 10 "commit point" test -e "$work/reached"
+	! flock --nonblock "$run/engine.lock" true || fail "routerd confirms without the lock"
 	# Without a freeze, so that the wait is in the block layer and not at the door of ext4.
 	dmsetup suspend --noflush --nolockfs "$name"
-	if [[ $kind == landed ]]; then
-		touch "$work/go"
-	else
-		echo confirm >&3
-	fi
+	touch "$work/go"
 	wait_for 2 "routerd in D state" in_d_state "$worker"
 	pass "routerd is in D state before the deadline"
 
