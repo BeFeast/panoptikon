@@ -1,7 +1,8 @@
 //! On-demand port scanner with nmap acceleration and async TCP connect fallback.
 //!
 //! Strategy:
-//! 1. If nmap is installed → use `nmap -sV` for service+version detection.
+//! 1. If nmap is installed → use `nmap -sV` for service+version detection
+//!    (a connect scan when the process has no `CAP_NET_RAW`).
 //! 2. Otherwise → async TCP connect scan of the top-1000 ports with a
 //!    well-known-service table for labelling.
 
@@ -372,6 +373,9 @@ async fn nmap_scan(ip: IpAddr) -> Result<Vec<PortEntry>, String> {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
         tokio::process::Command::new("nmap")
+            .args(super::nmap::privilege_args(
+                crate::capabilities::Capabilities::current(),
+            ))
             .args(["-sV", "--open", "-T4", "--host-timeout", "30s"])
             .arg(&ip_str)
             .stdout(std::process::Stdio::piped())

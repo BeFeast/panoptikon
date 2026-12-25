@@ -12,19 +12,23 @@ pub async fn trigger(State(state): State<AppState>) -> Result<Json<ScanSummary>,
     let arp_settle = state.config.scanner.arp_settle_millis;
     let grace = state.config.scanner.offline_grace_seconds;
 
-    let discovered = crate::scanner::scan_subnets(subnets, arp_settle)
+    let scan = crate::scanner::scan_subnets(subnets, arp_settle)
         .await
         .map_err(|e| {
             tracing::error!("Manual scan failed: {e}");
             AppError::Internal(format!("Scan failed: {e}"))
         })?;
 
-    tracing::info!(count = discovered.len(), "Manual network scan completed");
+    tracing::info!(
+        count = scan.devices.len(),
+        complete = scan.complete,
+        "Manual network scan completed"
+    );
 
     let summary = crate::scanner::process_scan_results(
         &state.db,
-        &discovered,
-        grace,
+        &scan.devices,
+        scan.offline_grace(grace),
         &state.ws_hub,
         &state.scan_ctx,
     )
