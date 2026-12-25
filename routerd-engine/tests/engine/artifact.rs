@@ -361,7 +361,8 @@ fn p12_a_shadowed_rule_is_refused() {
                 objects(r).swap(at[0], at[MANAGEMENT_RULES + 1]);
             },
             FILTER,
-            "comes after the verdict of rule 1",
+            // Rule 1 is a good rule for the replies from Core, so the next one is named.
+            "management on eth1 comes after the verdict of rule 5",
         ),
         (
             "a rule of the document first",
@@ -693,6 +694,11 @@ impl Foreign {
 #[test]
 fn p12_moved_and_inserted_rules() {
     let mut random = Random::new(1064);
+    let golden_input = golden();
+    let original: Vec<Value> = rules(&golden_input, "input")
+        .into_iter()
+        .map(|i| golden_input["nftables"][i]["rule"]["handle"].clone())
+        .collect();
     let (mut refused, mut accepted) = (0, 0);
     for round in 0..4000 {
         let mut ruleset = golden();
@@ -704,9 +710,19 @@ fn p12_moved_and_inserted_rules() {
                 let (from, to) = (random.below(at.len()), random.below(at.len()));
                 let moved = objects(&mut ruleset).remove(at[from]);
                 objects(&mut ruleset).insert(at[to], moved);
-                let is_management =
-                    |i: &usize| ruleset["nftables"][*i]["rule"]["comment"] == "management";
-                at.iter().take(MANAGEMENT_RULES).any(|i| !is_management(i))
+                let order: Vec<usize> = at
+                    .iter()
+                    .map(|i| {
+                        let handle = &ruleset["nftables"][*i]["rule"]["handle"];
+                        original.iter().position(|h| h == handle).unwrap()
+                    })
+                    .collect();
+                // Rule 3 is for the replies from Core, and so is rule 5, which accepts every
+                // established connection. The other management rules have no substitute.
+                let place = |rule| order.iter().position(|r| *r == rule).unwrap();
+                let needed = [place(0), place(1), place(2), place(3).min(place(5))];
+                let last = *needed.iter().max().unwrap();
+                order[..last].iter().any(|r| ![0, 1, 2, 3, 5].contains(r))
             }
             // Insert a verdict into the input chain.
             1 => {

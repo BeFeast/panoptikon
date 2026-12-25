@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 use crate::support::*;
 
+type Edit = fn(&mut Value);
+
 /// Stage the document and try to apply it. Returns the error of the transaction.
 fn refused(world: &mut World, id: u64, doc: &Value) -> (ErrorCode, String) {
     let before = world.live.lock().running().clone();
@@ -33,7 +35,7 @@ fn refused(world: &mut World, id: u64, doc: &Value) -> (ErrorCode, String) {
     (error.code.clone(), path.to_owned())
 }
 
-fn assert_refused(cases: &[(fn(&mut Value), ErrorCode, &str)]) {
+fn assert_refused(cases: &[(Edit, ErrorCode, &str)]) {
     let mut world = World::new(Target::Linux);
     for ((edit, code, path), id) in cases.iter().zip(100..) {
         let mut doc = base_doc(Target::Linux);
@@ -50,6 +52,8 @@ fn p15_an_unknown_interface_is_refused_before_arming() {
     // Without a complete list in the document only the device can tell.
     fn elsewhere(r: &mut Value) {
         r["interfaces"] = json!({"managed": false});
+        // Without a zone for the LAN, its port forward could be for management.
+        r["firewall.nat"] = json!({"managed": false});
     }
     assert_refused(&[
         (
@@ -210,7 +214,7 @@ fn p18_invalid_input_of_every_resource_is_refused() {
 /// A checker that says no and a checker that is not there are the same: no.
 #[test]
 fn p18_a_missing_checker_is_refused() {
-    let changes: [(ResourceKind, fn(&mut Value)); 7] = [
+    let changes: [(ResourceKind, Edit); 7] = [
         (ResourceKind::Interfaces, |r| {
             r["interfaces"]["items"][2]["mtu"] = json!(1400)
         }),

@@ -9,7 +9,8 @@
 //!
 //! * There is one filter base chain on the `input` hook, and it accepts the traffic of the
 //!   path before any other verdict. The same holds for a filter chain on `output`, if there
-//!   is one. There an accept policy without a verdict before it is enough.
+//!   is one. There an accept policy without a verdict before it is enough. Only an accept
+//!   that covers other management traffic may come earlier.
 //! * No other base chain on the way can drop, redirect or change this traffic.
 //!
 //! The traffic of a path is TCP from its peers to its ports and the replies. For a path
