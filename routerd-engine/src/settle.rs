@@ -28,6 +28,8 @@ pub enum RecoveryReason {
     NotSettled,
     /// A newer generation is the LKG by now, so this is no boot.
     StaleSelection,
+    /// A change was started since the boot and is not decided, or nobody can tell.
+    ChangeOpen,
 }
 
 /// The two states a device can boot into.
@@ -82,6 +84,7 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
         File::GuardAck,
         File::RevertRequest,
         File::Taint,
+        File::ResetRequest,
     ] {
         store.remove(file).map_err(failed)?;
     }
@@ -168,8 +171,10 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
 /// What the last [`settle`] selected, for a network step in another process. It changes
 /// nothing. The reason for a recovery profile is not stored, so that one is `NotSettled`.
 ///
-/// Do not load anything for [`RecoveryReason::StaleSelection`]: a confirm or an operator has
-/// changed the LKG since the boot, and the device is running.
+/// Do not load anything for [`RecoveryReason::StaleSelection`] and
+/// [`RecoveryReason::ChangeOpen`]: the device is running, and since the boot a confirm or an
+/// operator has changed the LKG, or a change was started. The caller has the engine lock, so
+/// that this stays true until it has loaded the image.
 pub fn selected(host: Box<dyn Host + Send>) -> SafeState {
     let store = Store::for_recovery(host);
     match read_selection(&store) {
@@ -178,11 +183,26 @@ pub fn selected(host: Box<dyn Host + Send>) -> SafeState {
     }
 }
 
+/// Whether a change may have been started since the last settle step. That step removes the
+/// acknowledgement, and routerd changes nothing without a new one, so at a boot there is none.
+///
+/// `tx.json` alone does not tell: on a disk that takes no writes it can outlast the settle
+/// step. But no change starts before the guard has compared the device with the LKG. So
+/// before that it is an old one, which the LKG replaces, and after that it is a new one, also
+/// if it cannot be read.
+fn is_change_open(store: &Store, boot: Option<&BootOk>) -> bool {
+    store.exists(File::GuardAck)
+        || (boot.is_some_and(|boot| !boot.verify) && store.tx() != Ok(None))
+}
+
 fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
-    let (Ok(Some(boot)), Ok(Some(Active::Generation(active)))) = (
-        store.read::<BootOk>(File::BootOk),
-        store.read::<Active>(File::Active),
-    ) else {
+    let boot = store.read::<BootOk>(File::BootOk).ok().flatten();
+    let active = store.read::<Active>(File::Active).ok().flatten();
+    // Nothing starts in the recovery profile, and to load it again changes nothing.
+    if active != Some(Active::Recovery) && is_change_open(store, boot.as_ref()) {
+        return Err(RecoveryReason::ChangeOpen);
+    }
+    let (Some(boot), Some(Active::Generation(active))) = (boot, active) else {
         return Err(RecoveryReason::NotSettled);
     };
     let failed = |fault| match fault {

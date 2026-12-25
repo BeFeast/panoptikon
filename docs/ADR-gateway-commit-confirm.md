@@ -235,6 +235,7 @@ directory ([section 5.5](#55-openwrt-edge)).
 | `/run/panoptikon-routerd/active` | Link to the artifact in use. Daemon configuration paths lead through it. | **No** |
 | `/run/panoptikon-routerd/boot-ok` | Settle step finished in this boot | No |
 | `/run/panoptikon-routerd/guard.ack` | Transaction and deadline the guard has loaded | No |
+| `/run/panoptikon-routerd/reset-request` | Proposed. The guard asks for a reset of the machine ([section 5.3.1](#531-proposal-asking-for-a-reset)) | No |
 | `/run/panoptikon-routerd/engine.lock` | `flock` for every decision and every packet-path write | No |
 
 `active` on tmpfs is what makes item 2 of the decision work. If the settle step
@@ -382,6 +383,65 @@ process can run. A hardware or hypervisor watchdog that resets the machine turns
 that case into a reboot, and the reboot selects the LKG. A target without a
 watchdog MUST say so in its support statement.
 
+#### 5.3.1 Proposal: asking for a reset
+
+> **Proposal**, added with
+> [#1056](https://git.oklabs.uk/BeFeast/panoptikon/issues/1056). Section 5.3 asks for a
+> reset if live verification cannot complete. It does not say when that is certain, who does
+> the reset, or what stops the next one.
+
+**Current**, on the simulated device only: the guard writes the request. **Planned:**
+something that follows it, and the hardware watchdog. Nothing in the repository resets,
+reboots or opens a watchdog device.
+
+**Two mechanisms.** They see different failures, and neither can replace the other.
+
+| | Explicit request | Liveness |
+|---|---|---|
+| Failure | The guard runs and knows that only a boot leads to S1 or S2 | User space as a whole has stopped, so nobody can ask for anything |
+| Mechanism | `reset-request` on tmpfs | A hardware or hypervisor watchdog that PID 1 feeds (planned, `RuntimeWatchdogSec=`) |
+| Why not the other one | To stop feeding a watchdog says the same later and without a reason | A guard that feeds the watchdog would turn its own restart, crash or upgrade into an outage |
+
+The guard needs no new privilege. The planned backend is a root unit outside the sandbox of
+the guard. It follows the record with an immediate reset that neither syncs nor unmounts,
+because both would wait for the storage that hangs. If that unit cannot run, liveness is
+what is left. `recovery.watchdog` stays false until a target has shown both.
+
+**When the guard asks.** A revert is due, and for 60 s and at least five attempts (proposed)
+the store has not given the way back, or the live state has not verified with the copy from
+memory while the store does not answer. A disk command that times out after 30 s and the
+recovery after it fit into that time. Less would turn a stall into an outage.
+
+| Case | Request |
+|---|---|
+| Revert due, store hangs or returns only errors, no copy in memory because the guard was restarted | **Yes** |
+| Revert due, store hangs, the restore from memory does not verify | **Yes**. The guard goes on trying. |
+| The live state was restored from memory, also by a guard that has ended since | No. The LKG runs and the marker says so. |
+| The taint marker waits for an operator | No |
+| The store is slow and each operation stays below 1 s | No. Without a copy in memory a revert has 8 s for its reads, as the comparison after a boot. |
+| A stall that ends within the 60 s | No. The revert follows. |
+| Guard starts while the store hangs, and no change is open or its window is | No |
+| The device refuses the restore and the store works | No. The guard retries. The reboot of [section 7.2](#72-partial-failure) is a separate opt-in and not implemented. |
+| The store hangs after a boot, before the live state was compared | No. The LKG was loaded, and writes stay blocked. |
+| The open change is from an earlier boot, or its acknowledgement is missing or unreadable | No. A boot has been tried already, or nothing proves the opposite. |
+| Recovery profile | No. This is S2. |
+| The boot-scoped clock cannot be read | No. Nobody knows how long it lasts. |
+| `panoptikon-guard check` | No. One pass cannot tell for how long. It ends with an error. |
+
+**Once.** Writing the record is the request. One record names one transaction. A restarted
+guard leaves it as it is. A guard that ends before the write starts the 60 s again in its
+successor. If the revert works after all, or a settle step runs, the record is removed.
+
+**No loop.** The guard asks only for a change that was acknowledged in this boot. The reset
+ends the change and the settle step removes the acknowledgement, so the next request needs
+another change that somebody applies. This needs no counter on the storage that failed.
+
+| Storage after the reset | State |
+|---|---|
+| Works | S1, the change is `reverted` with reason `reboot`, or `confirmed` if K8 was reached |
+| Hangs or cannot be read | S2, the recovery profile, until a later boot finds the store |
+| Works for the boot and then fails | S1, writes blocked, no request |
+
 ### 5.4 Boot sequence
 
 ```mermaid
@@ -416,6 +476,14 @@ working towards S1.
 
 The verify step at the end covers a user-space restart that kept the candidate's
 kernel state. After a normal boot it finds nothing to do.
+
+The network step is for a boot. Started by hand on a running device, it could load the LKG
+over an open candidate. It therefore looks for an open change under the engine lock, and
+refuses with exit code 4 and changes nothing if there is one. The acknowledgement of the
+guard shows it, and so does a `tx.json` after the guard has verified this boot. An
+unreadable `tx.json` counts as open there. Before that verification no change can start, so
+a `tx.json` that the settle step could not remove does not stop a boot.
+**Current** on the simulated device only.
 
 ### 5.5 OpenWrt Edge
 

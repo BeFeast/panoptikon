@@ -373,6 +373,16 @@ pub struct RevertRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Taint {
     pub transaction_id: Uuid,
+    /// The live LKG was verified after the restore. The marker is written before it.
+    #[serde(default)]
+    pub restored: bool,
+}
+
+/// `reset-request` on tmpfs: the live state cannot go back to the LKG without a boot.
+/// Writing it is the request. It is there once, whoever looks at it and how often.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetRequest {
+    pub transaction_id: Uuid,
 }
 
 #[derive(Serialize, Deserialize)]

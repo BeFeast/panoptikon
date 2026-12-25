@@ -1,6 +1,6 @@
 //! Disks that hang, fill up, refuse writes or lose records.
 
-use routerd_engine::guard::{GuardState, FENCE_GRACE, LOCK_PATIENCE};
+use routerd_engine::guard::{GuardState, FENCE_GRACE, LOCK_PATIENCE, RESET_PATIENCE};
 use routerd_engine::host::{CrashPoint, File, Slot, Target};
 use routerd_engine::settle::{settle, RecoveryReason, SafeState};
 use routerd_engine::simulated_host::{Crash, DiskFault};
@@ -199,8 +199,10 @@ fn p35_a_guard_restarted_during_the_hang_fences_and_asks_for_a_reset() {
                 }
                 let expected = if world.now() < deadline {
                     GuardState::Unready
-                } else {
+                } else if world.now() < limit {
                     GuardState::Fencing
+                } else {
+                    GuardState::Restoring
                 };
                 assert_eq!(report.state, expected, "{target:?} {late}");
                 if report.state == GuardState::Fencing && !fenced {
@@ -208,11 +210,12 @@ fn p35_a_guard_restarted_during_the_hang_fences_and_asks_for_a_reset() {
                     // From here on only the lock and tmpfs are looked at.
                     world.host.watch_reads();
                 }
-                assert!(world.now() < limit, "the guard waits too long");
+                let last = limit + RESET_PATIENCE;
+                assert!(world.now() < last, "the guard waits too long");
                 world.host.advance(report.next);
             }
             assert!(fenced);
-            assert_eq!(world.now(), limit, "{target:?} {late}");
+            assert_eq!(world.now(), limit + RESET_PATIENCE, "{target:?} {late}");
             assert_eq!(world.host.reads(), 0, "the hung store is left alone");
             // The request stays until somebody follows it.
             assert!(world.tick(secs(1)).0.unwrap().reset);
@@ -241,13 +244,15 @@ fn p35_a_guard_restarted_during_the_hang_goes_on_when_the_disk_works_again() {
             world.start_guard();
             world.host.advance(secs(WINDOW.into()) + secs(10));
             let asked = (0..100).any(|_| {
-                world.host.advance(ms(50));
+                world.host.advance(secs(1));
                 world.poll_guard().unwrap().reset
             });
             assert!(asked, "{target:?} {landed}");
+            assert!(world.host.peek(File::ResetRequest).is_some());
             world.host.recover(landed);
             world.engine = None;
             world.converge();
+            assert_eq!(world.host.peek(File::ResetRequest), None, "not needed now");
             world.assert_at_rest();
             assert_eq!(world.lkg(), if landed { 2 } else { 1 });
         }
@@ -262,8 +267,20 @@ fn p35_a_failed_live_restore_asks_for_a_reset() {
     world.host.set_fault(Some(DiskFault::Hung));
     world.live.lock().faults_mut().ignore = Some(ResourceKind::FirewallNat);
     world.host.advance(secs(WINDOW.into()));
-    let report = world.poll_guard().unwrap();
-    assert!(report.reset);
+    let begin = world.now();
+    while !world.poll_guard().unwrap().reset {
+        assert!(world.now() < begin + RESET_PATIENCE + secs(30));
+        world.host.advance(secs(1));
+    }
+    assert!(world.now() >= begin + RESET_PATIENCE);
+    // It still tries, and this time it works.
+    world.live.lock().faults_mut().ignore = None;
+    for _ in 0..70 {
+        world.host.advance(secs(1));
+        world.poll_guard();
+    }
+    assert!(world.runs(&base_doc(Target::Linux)));
+    assert_eq!(world.host.peek(File::ResetRequest), None);
 
     // A guard that starts while the disk hangs has nothing in memory.
     let mut world = World::new(Target::Linux);

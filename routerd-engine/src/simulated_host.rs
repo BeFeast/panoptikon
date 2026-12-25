@@ -18,6 +18,8 @@ pub enum DiskFault {
     /// Only the reserve is left.
     Full,
     ReadOnly,
+    /// Every operation returns an error.
+    Unreadable,
     /// No operation returns.
     Hung,
 }
@@ -67,6 +69,8 @@ struct Device {
     reads: usize,
     cut: Option<(usize, Landed)>,
     hang: Option<usize>,
+    /// Reads of persistent files until the disk hangs.
+    hang_read: Option<usize>,
     crash: Option<(CrashPoint, Crash)>,
     reached: BTreeSet<CrashPoint>,
 }
@@ -125,6 +129,7 @@ impl SimulatedHost {
             reads: 0,
             cut: None,
             hang: None,
+            hang_read: None,
             crash: None,
             reached: BTreeSet::new(),
         };
@@ -213,6 +218,7 @@ impl SimulatedHost {
         device.clock_readable = true;
         device.cut = None;
         device.hang = None;
+        device.hang_read = None;
         device.crash = None;
         drop(device);
         self.pid = 0;
@@ -290,6 +296,11 @@ impl SimulatedHost {
         device.hang = Some(device.writes + number);
     }
 
+    /// Let the disk hang in the read of a persistent file with this number, counted from now.
+    pub fn hang_at_read(&self, number: usize) {
+        self.device().hang_read = Some(number);
+    }
+
     /// Persistent writes so far.
     pub fn writes(&self) -> usize {
         self.device().writes
@@ -356,9 +367,17 @@ impl SimulatedHost {
         }
         let Some(content) = write else {
             device.reads += 1;
+            device.hang_read = device.hang_read.map(|left| left.saturating_sub(1));
+            if device.hang_read == Some(0) {
+                device.hang_read = None;
+                device.fault = Some(DiskFault::Hung);
+            }
             if device.fault == Some(DiskFault::Hung) {
                 self.block(&mut device, None);
                 return Err(StoreFault::Hung);
+            }
+            if device.fault == Some(DiskFault::Unreadable) {
+                return Err(StoreFault::ReadOnly);
             }
             return Ok(());
         };
@@ -367,7 +386,7 @@ impl SimulatedHost {
                 self.block(&mut device, content.map(|c| (file, c.to_owned())));
                 return Err(StoreFault::Hung);
             }
-            Some(DiskFault::ReadOnly) => return Err(StoreFault::ReadOnly),
+            Some(DiskFault::ReadOnly | DiskFault::Unreadable) => return Err(StoreFault::ReadOnly),
             Some(DiskFault::Full)
                 if content.is_some()
                     && (file == File::Reserve || device.disk.contains_key(&File::Reserve)) =>

@@ -7,7 +7,7 @@
 //! ```text
 //! <state>/store/       persistent, see `state`
 //! <runtime>/           tmpfs in production, gone after a reboot
-//!   active, boot-ok, guard.ack, revert-request, taint
+//!   active, boot-ok, guard.ack, revert-request, taint, reset-request
 //!   engine.lock        whoever decides or changes the packet path
 //!   guard.lock         the one guard
 //!   routerd.pid        boot ID, PID and start time of routerd
@@ -40,16 +40,17 @@ pub fn open_runtime(path: &Path) -> Result<Directory> {
     Directory::open(path).context("cannot use the runtime directory")
 }
 
-/// Time for the store I/O of one comparison after a boot. One operation still has the limit
-/// of the caller. Shorter than a starting routerd waits for the engine lock.
-const VERIFY_TOTAL: Duration = Duration::from_secs(8);
+/// Time for the store I/O of one comparison after a boot, and of a revert without a copy in
+/// memory. One operation still has the limit of the caller. Shorter than a starting routerd
+/// waits for the engine lock.
+const LONG_TOTAL: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Routerd,
     Guard,
     /// One pass of the guard. It ends before the change does, so it must not promise
-    /// routerd to be there at the deadline.
+    /// routerd to be there at the deadline, and it cannot tell for how long a store hangs.
     Check,
 }
 
@@ -193,7 +194,7 @@ impl Host for ProcessHost {
 
     fn replace(&mut self, file: File, content: &str) -> Result<(), StoreFault> {
         let name = file_name(file);
-        if file == File::GuardAck && self.role == Role::Check {
+        if matches!(file, File::GuardAck | File::ResetRequest) && self.role == Role::Check {
             return Err(StoreFault::ReadOnly);
         }
         if file.is_runtime() {
@@ -277,9 +278,9 @@ impl Host for ProcessHost {
         Some(clock::boottime())
     }
 
-    fn verifying(&mut self) {
+    fn needs_time(&mut self) {
         if let Access::Patient(io) = &self.store {
-            io.budget().extend(VERIFY_TOTAL);
+            io.budget().extend(LONG_TOTAL);
         }
     }
 
@@ -413,14 +414,16 @@ mod tests {
     }
 
     #[test]
-    fn a_check_acknowledges_nothing() {
+    fn a_check_acknowledges_nothing_and_asks_for_no_reset() {
         let place = place();
         let host = guard(&place, Arc::default(), LONG);
         let mut host = ProcessHost {
             role: Role::Check,
             ..host
         };
-        assert!(host.replace(File::GuardAck, "a").is_err());
+        for file in [File::GuardAck, File::ResetRequest] {
+            assert!(host.replace(file, "a").is_err());
+        }
         host.replace(File::Taint, "t").unwrap();
     }
 

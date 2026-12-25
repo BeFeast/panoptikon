@@ -4,6 +4,7 @@
 //! stays, and `check` is the backstop of a timer. None of them needs routerd, Core or a
 //! network. All of them work on the [simulated device](crate::shared_device) only.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -105,8 +106,8 @@ impl Log {
         }
         if report.reset && !self.reset {
             tracing::error!(
-                "the live state cannot be restored without the store: the machine needs a \
-                 reset, and this build has no watchdog to ask for one"
+                "the live state cannot be restored without the store: asked for a reset of the \
+                 machine in the runtime directory. In this build nothing follows it"
             );
         }
         self.reset = report.reset;
@@ -162,7 +163,6 @@ pub fn check(open: OpenStore, runtime: &Path) -> Result<()> {
         budget.renew();
         let report = guard.poll();
         log.write(&report);
-        ensure!(!report.reset, "the live state cannot be restored");
         match report.state {
             GuardState::Fencing | GuardState::Restoring => {}
             _ if report.next.is_zero() => {}
@@ -209,7 +209,35 @@ pub fn settle(open: OpenStore, runtime: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Load what [`settle`] has selected. The guard compares it afterwards.
+/// The network step has found a running device and has changed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Somebody has to decide a change first, or nobody can tell whether there is one.
+    ChangeOpen,
+    /// The last-known-good configuration is not the one that the boot selected.
+    StaleSelection,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ChangeOpen => {
+                "refused: a change is open, or it cannot be told whether one is, so the device \
+                 is left as it is. Confirm or revert the change first. This step belongs to a \
+                 boot, after `settle`"
+            }
+            Self::StaleSelection => {
+                "refused: the last-known-good configuration has changed since the boot, so the \
+                 device is left as it is"
+            }
+        })
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Load what [`settle`] has selected. The guard compares it afterwards. The error is
+/// [`Refused`] if this is no boot.
 pub fn net(open: OpenStore, runtime: &Path) -> Result<()> {
     let mut device = SharedDevice::open(simulated_adapter()?, runtime)?;
     let host = boot_host(open, runtime)?;
@@ -217,13 +245,13 @@ pub fn net(open: OpenStore, runtime: &Path) -> Result<()> {
     // end of this.
     let _lock = host.lock_handle()?;
     let state = selected(Box::new(host));
-    ensure!(
-        state != SafeState::Recovery(RecoveryReason::StaleSelection),
-        "the last-known-good configuration has changed since the boot, so the device is left \
-         as it is"
-    );
-    if let SafeState::Recovery(reason) = &state {
-        tracing::error!(?reason, "starting the recovery profile");
+    match &state {
+        SafeState::Lkg(_) => {}
+        SafeState::Recovery(RecoveryReason::ChangeOpen) => bail!(Refused::ChangeOpen),
+        SafeState::Recovery(RecoveryReason::StaleSelection) => bail!(Refused::StaleSelection),
+        SafeState::Recovery(reason) => {
+            tracing::error!(?reason, "starting the recovery profile");
+        }
     }
     let settled = Settled {
         state,

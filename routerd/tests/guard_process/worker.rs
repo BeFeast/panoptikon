@@ -65,7 +65,15 @@ struct Gated {
     gate: PathBuf,
     /// Whether reading blocks too.
     reads: bool,
+    /// Every read takes some time while there is this file.
+    slow: PathBuf,
 }
+
+/// The file that makes the store of the guard slow. See [`SLOW_READ`].
+pub const SLOW: &str = "slow";
+/// Far below the limit for one operation. A revert needs more reads than fit into the time
+/// that a guard with a copy in memory allows.
+const SLOW_READ: Duration = Duration::from_millis(350);
 
 /// The gate of a decision that stops at its first write.
 pub const CTL_GATE: &str = "ctl-gate";
@@ -82,6 +90,9 @@ impl StoreFiles for Gated {
     fn read(&self, name: &str) -> io::Result<Option<String>> {
         if self.reads {
             wait_at(&self.gate);
+        }
+        if self.slow.exists() {
+            sleep(SLOW_READ);
         }
         self.files.read(name)
     }
@@ -340,6 +351,8 @@ fn routerd() {
         files: Box::new(state.existing_store().unwrap()),
         gate: place.join("gate"),
         reads: false,
+        // Only the guard has to be slow.
+        slow: place.join("never"),
     };
     let mut host = ProcessHost::routerd(Box::new(files), &runtime).unwrap();
     assert!(host.wait_for_lock(Duration::from_secs(10)));
@@ -389,13 +402,24 @@ fn guard() {
     guard_process::run(gated(&place), &place.join("run")).unwrap();
 }
 
+/// The settle step and the network step over a store with a gate.
+#[test]
+#[ignore = "a process of the other tests"]
+fn boot() {
+    let Some(place) = place() else { return };
+    guard_process::settle(gated(&place), &place.join("run")).unwrap();
+    guard_process::net(gated(&place), &place.join("run")).unwrap();
+}
+
 fn gated(place: &Path) -> OpenStore {
     let (store, gate) = (place.join("state/store"), place.join("gate"));
+    let slow = place.join(SLOW);
     Box::new(move || {
         Ok(Box::new(Gated {
             files: Box::new(Directory::open(&store)?),
             gate: gate.clone(),
             reads: true,
+            slow: slow.clone(),
         }) as Box<dyn StoreFiles>)
     })
 }
@@ -417,11 +441,13 @@ fn ctl() {
         "running-alone" => {
             let state = place.join("state");
             let gate = place.join(CTL_GATE);
+            let slow = place.join(SLOW);
             let open: OpenStore = Box::new(move || {
                 Ok(Box::new(Gated {
                     files: ctl::open_alone(&state).map_err(io::Error::other)?,
                     gate: gate.clone(),
                     reads: false,
+                    slow: slow.clone(),
                 }) as Box<dyn StoreFiles>)
             });
             // It must not give up while the test looks at it.

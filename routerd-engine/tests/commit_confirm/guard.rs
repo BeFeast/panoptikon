@@ -407,6 +407,81 @@ fn the_network_step_loads_what_the_settle_step_selected() {
     }
 }
 
+/// A network step that somebody starts by hand while a change is open. The device has booted
+/// the LKG, so only the open change tells that this is no boot.
+#[test]
+fn the_network_step_leaves_an_open_change_alone() {
+    let open = SafeState::Recovery(RecoveryReason::ChangeOpen);
+    let network_step = |world: &World| {
+        let host = world.host.start_process();
+        let state = selected(Box::new(host.clone()));
+        host.kill();
+        state
+    };
+    for target in TARGETS {
+        let mut world = World::new(target);
+        world.pending(100, &candidate(target, 1));
+        assert_eq!(network_step(&world), open, "{target:?}");
+        // The acknowledgement is enough.
+        world.host.set_fault(Some(DiskFault::Hung));
+        world.host.watch_reads();
+        assert_eq!(network_step(&world), open);
+        assert_eq!(world.host.reads(), 0);
+        world.host.set_fault(None);
+        world.host.start_process().remove(File::BootOk).unwrap();
+        assert_eq!(network_step(&world), open);
+
+        // After a decision there is nothing to protect any more.
+        let mut world = World::new(target);
+        world.pending(100, &candidate(target, 1));
+        world.tick(secs(WINDOW.into()));
+        world.converge();
+        assert!(matches!(network_step(&world), SafeState::Lkg(_)));
+        let next = world.pending(101, &candidate(target, 2));
+        world.confirm(&next).unwrap();
+        let stale = SafeState::Recovery(RecoveryReason::StaleSelection);
+        assert_eq!(network_step(&world), stale);
+
+        // `tx.json` is enough as well: without the acknowledgement, damaged, or unreadable.
+        let mut world = World::new(target);
+        world.pending(100, &candidate(target, 1));
+        world.host.start_process().remove(File::GuardAck).unwrap();
+        assert_eq!(network_step(&world), open);
+        world.host.corrupt(File::Tx);
+        assert_eq!(network_step(&world), open);
+        for fault in [DiskFault::Unreadable, DiskFault::Hung] {
+            world.host.set_fault(Some(fault));
+            assert_eq!(network_step(&world), open, "{fault:?}");
+        }
+    }
+}
+
+/// At a boot `tx.json` can be left, if the settle step could not write. The LKG is loaded.
+#[test]
+fn the_network_step_of_a_boot_ignores_a_change_that_could_not_be_closed() {
+    let target = Target::Linux;
+    for unreadable in [false, true] {
+        for soft in [false, true] {
+            let mut world = World::new(target);
+            world.pending(100, &candidate(target, 1));
+            if unreadable {
+                world.host.corrupt(File::Tx);
+            }
+            if soft {
+                world.host.soft_reboot();
+            } else {
+                world.host.power_on();
+            }
+            world.host.set_fault(Some(DiskFault::ReadOnly));
+            let settled = settle(Box::new(world.host.start_process()), true);
+            assert!(matches!(settled.state, SafeState::Lkg(_)), "{settled:?}");
+            assert!(world.host.peek(File::Tx).is_some());
+            let selected = selected(Box::new(world.host.start_process()));
+            assert_eq!(selected, settled.state, "{unreadable} {soft}");
+        }
+    }
+}
+
 /// A machine that was paused resumes in the window or after it.
 #[test]
 fn a_long_pause_ends_in_one_outcome() {

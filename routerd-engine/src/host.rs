@@ -50,6 +50,8 @@ pub enum File {
     RevertRequest,
     /// The live state was restored without the store. Blocks every write.
     Taint,
+    /// The guard asks for a reset of the machine. See [`guard`](crate::guard).
+    ResetRequest,
 }
 
 impl File {
@@ -57,7 +59,12 @@ impl File {
     pub fn is_runtime(self) -> bool {
         matches!(
             self,
-            Self::Active | Self::BootOk | Self::GuardAck | Self::RevertRequest | Self::Taint
+            Self::Active
+                | Self::BootOk
+                | Self::GuardAck
+                | Self::RevertRequest
+                | Self::Taint
+                | Self::ResetRequest
         )
     }
 }
@@ -179,10 +186,10 @@ pub trait Host {
     /// there and nothing else asks for it.
     fn wall_clock(&self) -> Option<i64>;
 
-    /// The guard compares the live state with the LKG and may take longer than for a revert.
-    /// It has the engine lock and has seen that no transaction is open, so none can start
-    /// and no deadline can pass meanwhile.
-    fn verifying(&mut self) {}
+    /// The guard needs the store and may take longer for it than otherwise. It has the engine
+    /// lock, and either no transaction is open, so no deadline can pass meanwhile, or a revert
+    /// is due and nothing in memory could be restored sooner.
+    fn needs_time(&mut self) {}
 
     /// Failpoint for tests. An error means that the process ended here.
     fn reached(&mut self, _point: CrashPoint) -> Result<(), StoreFault> {

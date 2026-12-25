@@ -9,6 +9,7 @@ mod crash;
 mod guard;
 mod lifecycle;
 mod model;
+mod reset;
 mod storage;
 mod support;
 mod taint;

@@ -266,7 +266,7 @@ impl Host for Dying {
     fn wall_clock(&self) -> Option<i64> {
         self.host.wall_clock()
     }
-    fn verifying(&mut self) {
+    fn needs_time(&mut self) {
         assert!(self.host.holds_lock(), "a change could start meanwhile");
         assert_eq!(self.host.peek(File::Tx), None, "a deadline could pass");
         self.more_time.fetch_add(1, Ordering::Relaxed);

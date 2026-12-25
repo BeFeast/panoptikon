@@ -6,12 +6,12 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use routerd::clock::boottime;
-use routerd_engine::guard::{FENCE_GRACE, LOCK_PATIENCE};
+use routerd_engine::guard::{FENCE_GRACE, LOCK_PATIENCE, RESET_PATIENCE};
 
 use serde_json::Value;
 
 use crate::place::{is_alive, kill, wait, Place, Process, Routerd};
-use crate::worker::{make_gate, CTL_GATE};
+use crate::worker::{make_gate, CTL_GATE, SLOW};
 
 /// Time that this machine may need on top of a limit of the design, also when it is busy.
 const SLACK: Duration = Duration::from_millis(1500);
@@ -151,6 +151,7 @@ fn hang_in_confirm(at: Option<&str>) -> (Place, Process) {
     // Nothing moves as long as the store hangs.
     sleep(Duration::from_secs(2));
     assert!(place.runs(1) && place.is_open() && place.is_locked());
+    assert!(place.reset_request().is_none());
     (place, guard)
 }
 
@@ -366,9 +367,7 @@ fn a_network_step_without_the_selected_slot_loads_the_recovery_profile() {
     let mut routerd = place.routerd_with_lkg();
     routerd.process.kill();
     guard.kill();
-    for entry in fs::read_dir(place.path("run")).unwrap() {
-        fs::remove_file(entry.unwrap().path()).unwrap();
-    }
+    place.forget_runtime();
     assert!(place.step("settle").success());
     // The first confirm went to the second slot.
     fs::write(place.path("state/store/lkg.b"), "damaged").unwrap();
@@ -485,10 +484,7 @@ fn a_boot_closes_an_open_change() {
     assert_eq!(routerd.ask("change 2 300"), "pending");
     routerd.process.kill();
     guard.kill();
-    // What a reboot does to tmpfs.
-    for entry in fs::read_dir(place.path("run")).unwrap() {
-        fs::remove_file(entry.unwrap().path()).unwrap();
-    }
+    place.forget_runtime();
     assert!(place.step("settle").success());
     assert!(!place.is_open());
     assert_eq!(
@@ -497,6 +493,132 @@ fn a_boot_closes_an_open_change() {
     );
     assert!(place.step("net").success());
     assert!(place.runs(1));
+    let _guard = place.guard();
+    assert_at_rest(&mut place.routerd());
+}
+
+/// The way back is only in a store that hangs. The guard asks for a reset once. The test does
+/// the reset, first with the store still hanging and then with one that works.
+#[test]
+fn a_revert_that_is_impossible_asks_for_one_reset_and_the_boot_ends_safely() {
+    let place = Place::new();
+    let mut guard = place.guard();
+    let mut routerd = place.routerd_with_lkg();
+    assert_eq!(routerd.ask("change 2 10"), "pending");
+    let deadline = place.deadline();
+    let id = place.record("state/store/tx.json").unwrap()["transaction_id"].clone();
+    guard.kill();
+    make_gate(&place.path("gate"));
+    let mut blind = place.start_gated_guard();
+    assert!(holds_until(deadline + RESET_PATIENCE, || {
+        place.reset_request().is_none()
+    }));
+    let asked = wait("request for a reset", || place.reset_request());
+    assert!(boottime() >= deadline + RESET_PATIENCE);
+    assert_eq!(asked.1["transaction_id"], id);
+    sleep(Duration::from_secs(5));
+    assert_eq!(place.reset_request(), Some(asked), "it is written once");
+    // It has changed nothing else and goes on.
+    assert!(blind.is_running() && place.runs(2) && place.is_open());
+
+    routerd.process.kill();
+    blind.kill();
+    place.forget_runtime();
+    place.gated_boot();
+    let live = || fs::read_to_string(place.path("run/simulated-device")).unwrap();
+    assert_eq!(json(&live())["recovery"], true);
+    let mut guard = place.start_gated_guard();
+    wait("guard", || place.has_guard().then_some(()));
+    sleep(Duration::from_secs(5));
+    assert!(guard.is_running() && place.reset_request().is_none());
+    assert_eq!(json(&live())["recovery"], true);
+    assert!(place.path("gate").exists() && place.is_open());
+
+    let _gate = place.open_gate();
+    guard.kill();
+    place.forget_runtime();
+    assert!(place.step("settle").success());
+    assert!(place.step("net").success());
+    assert!(place.runs(1) && !place.is_open());
+    let ended = decided("reverted", Some("reboot"));
+    assert_eq!(place.decisions().last(), Some(&ended));
+    let _guard = place.guard();
+    assert_at_rest(&mut place.routerd());
+    assert!(place.reset_request().is_none());
+}
+
+/// A guard without a copy in memory has to read everything from a slow store. It must not
+/// take that for one that hangs.
+#[test]
+fn a_slow_store_is_enough_for_a_revert() {
+    let place = Place::new();
+    let mut guard = place.guard();
+    let mut routerd = place.routerd_with_lkg();
+    assert_eq!(routerd.ask("change 2 10"), "pending");
+    let deadline = place.deadline();
+    guard.kill();
+    fs::write(place.path(SLOW), "").unwrap();
+    let _slow = place.gated_guard();
+    let restored = place.wait_for(1);
+    assert!(restored >= deadline);
+    place.wait_until_closed();
+    assert!(place.reset_request().is_none());
+    let ended = decided("reverted", Some("deadline"));
+    assert_eq!(place.decisions().last(), Some(&ended));
+}
+
+/// Somebody runs the network step by hand in the window of a change. The device has booted
+/// the last-known-good configuration, so that would be loaded over the candidate.
+#[test]
+fn a_network_step_leaves_an_open_change_alone() {
+    let place = Place::new();
+    let mut guard = place.guard();
+    let mut routerd = place.routerd_with_lkg();
+    routerd.process.kill();
+    guard.kill();
+    place.forget_runtime();
+    assert!(place.step("settle").success());
+    assert!(place.step("net").success());
+    let mut guard = place.guard();
+    let mut routerd = place.routerd();
+    assert!(place.runs(1));
+
+    assert_eq!(routerd.ask("change 2 300"), "pending");
+    let files = place.files();
+    let (code, text) = place.net();
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("a change is open"), "{text}");
+    assert_eq!(place.files(), files);
+    assert!(place.runs(2));
+    assert_eq!(routerd.ask("confirm"), "confirmed");
+    assert!(place.runs(2) && place.lkg() == 2);
+    let (code, text) = place.net();
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("has changed since the boot"), "{text}");
+
+    // Nobody can read which change it is. A guard would revert it, so there is none.
+    assert_eq!(routerd.ask("change 3 300"), "pending");
+    guard.kill();
+    fs::write(place.path("state/store/tx.json"), "damaged").unwrap();
+    for acknowledged in [true, false] {
+        if !acknowledged {
+            fs::remove_file(place.path("run/guard.ack")).unwrap();
+        }
+        let files = place.files();
+        let (code, text) = place.net();
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("a change is open"), "{text}");
+        assert_eq!(place.files(), files);
+        assert!(place.runs(3));
+    }
+
+    // At a boot the same file is no obstacle.
+    routerd.process.kill();
+    place.forget_runtime();
+    assert!(place.step("settle").success());
+    let (code, text) = place.net();
+    assert_eq!(code, 0, "{text}");
+    assert!(place.runs(2) && !place.is_open());
     let _guard = place.guard();
     assert_at_rest(&mut place.routerd());
 }
