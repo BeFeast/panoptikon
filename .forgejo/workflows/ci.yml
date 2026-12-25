@@ -397,7 +397,8 @@ jobs:
       # ordinary user, because the socket refuses UID 0. The Linux adapter is tested with
       # recorded output, and it reads the interfaces and routes of the runner. The OpenWrt
       # adapter is tested with recorded output of two targets. The daemon runs as a child
-      # process with files in a temporary directory.
+      # process with files in a temporary directory, and so does the revert guard, which
+      # kills a routerd that is stuck. The lab script in routerd/tests/lab does not run here.
       - name: Test Core-routerd contract, engine, Core session, transport, adapters and daemon (routerd*)
         env:
           LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}

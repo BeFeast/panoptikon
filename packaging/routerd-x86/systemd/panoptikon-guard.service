@@ -13,6 +13,8 @@ Type=simple
 ExecStart=/usr/libexec/panoptikon/panoptikon-guard run
 Restart=always
 RestartSec=1s
+# The guard keeps its program in memory, in case that is on the storage that hangs.
+LimitMEMLOCK=128M
 User=panoptikon-routerd
 Group=panoptikon-routerd
 # The whole privilege of this unit (#884 section 5.2). An operation that needs

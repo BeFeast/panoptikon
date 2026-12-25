@@ -1,0 +1,281 @@
+//! One device with its processes, and how the tests look at it from outside.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use routerd::clock::boottime;
+use routerd::device::simulated_adapter;
+use routerd::shared_device::SharedDevice;
+use routerd_engine::Adapter;
+use routerd_protocol::desired_state::Resources;
+use serde_json::Value;
+use tempfile::TempDir;
+
+use crate::base::{document, variant};
+use crate::worker::PLACE;
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub fn wait<T>(what: &str, mut find: impl FnMut() -> Option<T>) -> T {
+    let begin = Instant::now();
+    loop {
+        if let Some(found) = find() {
+            return found;
+        }
+        assert!(begin.elapsed() < PATIENCE, "no {what}");
+        sleep(Duration::from_millis(2));
+    }
+}
+
+/// Whether a process exists and is no zombie.
+pub fn is_alive(pid: &str) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+    stat.is_ok_and(|stat| !stat.rsplit_once(')').unwrap().1.starts_with(" Z"))
+}
+
+pub fn kill(pid: &str) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", "kill -s KILL \"$1\"", "sh", pid.trim()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Ends with the test.
+pub struct Process(Child);
+
+impl Process {
+    pub fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    pub fn wait(&mut self) -> ExitStatus {
+        wait("end of the process", || self.0.try_wait().unwrap())
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    pub fn kill(&mut self) {
+        self.0.kill().unwrap();
+        self.wait();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub struct Routerd {
+    pub process: Process,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Routerd {
+    /// Send a command that may never be answered.
+    pub fn send(&mut self, command: &str) {
+        writeln!(self.input, "{command}").unwrap();
+    }
+
+    fn answer(&mut self) -> String {
+        loop {
+            let mut line = String::new();
+            let read = self.output.read_line(&mut line).unwrap();
+            assert!(read > 0, "routerd has ended");
+            if let Some(answer) = line.strip_prefix("@ ") {
+                return answer.trim_end().to_owned();
+            }
+        }
+    }
+
+    pub fn ask(&mut self, command: &str) -> String {
+        self.send(command);
+        self.answer()
+    }
+
+    pub fn status(&mut self) -> Value {
+        serde_json::from_str(&self.ask("status")).unwrap()
+    }
+}
+
+pub struct Place {
+    directory: TempDir,
+    device: SharedDevice,
+}
+
+impl Place {
+    /// A device after its boot, without a process.
+    pub fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("run");
+        DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        let device = SharedDevice::open(simulated_adapter().unwrap(), &runtime).unwrap();
+        let place = Self { directory, device };
+        for step in ["settle", "net"] {
+            assert!(place.step(step).success(), "{step}");
+        }
+        place
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+
+    fn command(&self, step: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_panoptikon-guard"));
+        command
+            .arg(step)
+            .arg("--state-dir")
+            .arg(self.path("state"))
+            .arg("--runtime-dir")
+            .arg(self.path("run"))
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Run a step of the guard binary that ends.
+    pub fn step(&self, step: &str) -> ExitStatus {
+        Process(self.command(step).spawn().unwrap()).wait()
+    }
+
+    /// `panoptikon-guard run`. Returns when it has compared the device with the store.
+    pub fn guard(&self) -> Process {
+        self.verified(Process(self.command("run").spawn().unwrap()))
+    }
+
+    fn worker(&self, test: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(PLACE, self.directory.path());
+        command
+    }
+
+    /// The same guard with a store that can hang.
+    pub fn gated_guard(&self) -> Process {
+        let mut command = self.worker("worker::guard");
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        self.verified(Process(command.spawn().unwrap()))
+    }
+
+    fn verified(&self, guard: Process) -> Process {
+        wait("verified boot", || {
+            let boot = fs::read_to_string(self.path("run/boot-ok")).ok()?;
+            boot.contains("\"verify\":false").then_some(())
+        });
+        guard
+    }
+
+    pub fn routerd(&self) -> Routerd {
+        let mut child = self
+            .worker("worker::routerd")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut routerd = Routerd {
+            process: Process(child),
+            input,
+            output,
+        };
+        assert_eq!(routerd.answer(), "ready");
+        routerd
+    }
+
+    /// A routerd that has confirmed [`variant`] 1 as generation 1.
+    pub fn routerd_with_lkg(&self) -> Routerd {
+        let mut routerd = self.routerd();
+        assert_eq!(routerd.ask("change 1 300"), "pending");
+        assert_eq!(routerd.ask("confirm"), "confirmed");
+        assert!(self.runs(1));
+        routerd
+    }
+
+    fn live(&self) -> Resources {
+        self.device.observe().unwrap()
+    }
+
+    /// Whether the device runs [`variant`] `n`.
+    pub fn runs(&self, n: u64) -> bool {
+        self.live() == document(&variant(n)).resources
+    }
+
+    /// Wait until the device runs the variant. Returns the time on the clock of the deadline.
+    pub fn wait_for(&self, n: u64) -> Duration {
+        wait("restored device", || self.runs(n).then(boottime))
+    }
+
+    fn record(&self, name: &str) -> Option<Value> {
+        let text = fs::read_to_string(self.path(name)).ok()?;
+        let sealed: Value = serde_json::from_str(&text).unwrap();
+        Some(sealed["record"].clone())
+    }
+
+    /// Deadline of the open change.
+    pub fn deadline(&self) -> Duration {
+        let tx = wait("open change", || self.record("state/store/tx.json"));
+        Duration::from_millis(tx["deadline_ms"].as_u64().unwrap())
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.path("state/store/tx.json").exists()
+    }
+
+    pub fn is_tainted(&self) -> bool {
+        self.path("run/taint").exists()
+    }
+
+    /// Generation that the newer slot names.
+    pub fn lkg(&self) -> u64 {
+        let slots = ["state/store/lkg.a", "state/store/lkg.b"];
+        let slots = slots.into_iter().filter_map(|name| self.record(name));
+        let newest = slots.max_by_key(|slot| slot["seq"].as_u64()).unwrap();
+        newest["generation"].as_u64().unwrap()
+    }
+
+    /// State and reason of every decided change, oldest first.
+    pub fn decisions(&self) -> Vec<(String, Option<String>)> {
+        let journal = fs::read_to_string(self.path("state/store/journal")).unwrap();
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        journal
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["record"]["event"].clone())
+            .filter(|event| event["type"] == "decided")
+            .map(|event| (text(&event["state"]).unwrap(), text(&event["reason"])))
+            .collect()
+    }
+
+    pub fn wait_until_closed(&self) {
+        wait("closed change", || (!self.is_open()).then_some(()));
+    }
+
+    /// Whether some process has the engine lock.
+    pub fn is_locked(&self) -> bool {
+        let lock = File::open(self.path("run/engine.lock")).unwrap();
+        lock.try_lock().is_err()
+    }
+
+    /// Let the store work again. Keep the result: it is the writer that a FIFO needs.
+    pub fn open_gate(&self) -> File {
+        let opened = self.path("opened-gate");
+        fs::rename(self.path("gate"), &opened).unwrap();
+        // This does not block, because it is a reader too.
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(opened)
+            .unwrap()
+    }
+}

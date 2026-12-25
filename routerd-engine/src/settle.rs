@@ -24,6 +24,8 @@ pub enum RecoveryReason {
     Store(StoreFault),
     /// The management interface is not the one local policy names.
     ManagementMissing,
+    /// No settle step of this boot has selected a configuration.
+    NotSettled,
 }
 
 /// The two states a device can boot into.
@@ -149,6 +151,37 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
         decided,
         slot_damaged: lkg.other_damaged,
     })
+}
+
+/// What the last [`settle`] selected, for a network step in another process. It changes
+/// nothing. The reason for a recovery profile is not stored, so that one is `NotSettled`.
+pub fn selected(host: Box<dyn Host + Send>) -> SafeState {
+    let store = Store::for_recovery(host);
+    match read_selection(&store) {
+        Ok(image) => SafeState::Lkg(Box::new(image)),
+        Err(reason) => SafeState::Recovery(reason),
+    }
+}
+
+fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
+    let (Ok(Some(boot)), Ok(Some(Active::Generation(active)))) = (
+        store.read::<BootOk>(File::BootOk),
+        store.read::<Active>(File::Active),
+    ) else {
+        return Err(RecoveryReason::NotSettled);
+    };
+    let failed = |fault| match fault {
+        StoreFault::Corrupt => RecoveryReason::ArtifactDamaged,
+        fault => RecoveryReason::Store(fault),
+    };
+    let lkg = store.lkg().map_err(failed)?.ok_or(RecoveryReason::NoLkg)?;
+    if lkg.record.generation != active {
+        return Err(RecoveryReason::NotSettled);
+    }
+    if store.host().target() == Target::OpenWrt {
+        return store.boot_config().map_err(failed);
+    }
+    store.restore_image(&lkg, &boot.taken).map_err(failed)
 }
 
 /// The network step after [`settle`]: load what it selected. If this does not work, the

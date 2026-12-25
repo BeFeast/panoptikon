@@ -15,11 +15,19 @@ use crate::base::uuid;
 use crate::setup::own;
 
 const BINARY: &str = "ROUTERD_TEST_BINARY";
+const GUARD: &str = "ROUTERD_TEST_GUARD";
 const PATIENCE: Duration = Duration::from_secs(30);
 
 fn binary() -> PathBuf {
     std::env::var_os(BINARY).map_or_else(
         || env!("CARGO_BIN_EXE_panoptikon-routerd").into(),
+        PathBuf::from,
+    )
+}
+
+fn guard_binary() -> PathBuf {
+    std::env::var_os(GUARD).map_or_else(
+        || env!("CARGO_BIN_EXE_panoptikon-guard").into(),
         PathBuf::from,
     )
 }
@@ -41,11 +49,13 @@ pub fn is_ordinary_user(test: &str) -> bool {
     };
     let tests = copy(std::env::current_exe().unwrap(), "tests");
     let daemon = copy(binary(), "daemon");
+    let guard = copy(guard_binary(), "guard");
     chown(home.path(), Some(USER), Some(USER)).unwrap();
     let output = Command::new(tests)
         .args(["--exact", test])
         .env("TMPDIR", home.path())
         .env(BINARY, daemon)
+        .env(GUARD, guard)
         .current_dir(home.path())
         .uid(USER)
         .gid(USER)
@@ -117,6 +127,26 @@ impl Place {
         command
             .args(["--mode", "simulator", "--state-dir"])
             .arg(self.path("state"));
+        command
+    }
+
+    /// The simulator with a guard of its own, on a runtime directory that has to exist.
+    pub fn guarded(&self) -> Command {
+        let mut command = self.simulator();
+        command.arg("--runtime-dir").arg(self.path("runtime"));
+        command
+    }
+
+    /// A step of `panoptikon-guard` on the same directories.
+    pub fn guard(&self, step: &str) -> Command {
+        let mut command = Command::new(guard_binary());
+        command
+            .arg(step)
+            .arg("--state-dir")
+            .arg(self.path("state"))
+            .arg("--runtime-dir")
+            .arg(self.path("runtime"))
+            .stdin(Stdio::null());
         command
     }
 

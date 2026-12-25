@@ -3,7 +3,7 @@ name = "routerd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The planned panoptikon-routerd daemon, with a simulated or a read-only device"
+description = "The planned panoptikon-routerd daemon and its guard, with a simulated or a read-only device"
 
 [lib]
 name = "routerd"
@@ -12,6 +12,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "panoptikon-routerd"
 path = "src/main.rs"
+
+[[bin]]
+name = "panoptikon-guard"
+path = "src/guard_main.rs"
 
 [dependencies]
 anyhow = "1"
@@ -22,7 +26,7 @@ routerd-engine = { path = "../routerd-engine" }
 routerd-linux = { path = "../routerd-linux" }
 routerd-protocol = { path = "../routerd-protocol" }
 routerd-transport = { path = "../routerd-transport" }
-rustix = { version = "1", features = ["fs", "process", "time"] }
+rustix = { version = "1", features = ["fs", "mm", "process", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }

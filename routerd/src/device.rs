@@ -1,9 +1,9 @@
 //! The engine with its device, and in the simulator the guard and the boot.
 
-use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use routerd_engine::confirm::{CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedSockets};
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::engine::report::TelemetryConfig;
@@ -23,7 +23,9 @@ use routerd_protocol::telemetry::Status;
 use routerd_protocol::{CoreFrame, ErrorCode, Operation, ProtocolError};
 
 use crate::clock;
+use crate::process_host::ProcessHost;
 use crate::random::{new_uuid, Challenges};
+use crate::shared_device::SharedDevice;
 use crate::state::{FileHost, StateDir};
 
 /// Ports and filled secret slots of the simulated device.
@@ -34,6 +36,8 @@ const SECRETS: [&str; 2] = ["pppoe-user", "pppoe-password"];
 const PLATFORM_CHECK: Duration = Duration::from_secs(5 * 60);
 /// Time between two steps of an apply.
 const APPLY_POLL: Duration = Duration::from_millis(10);
+/// How long a start waits for a guard that has the engine lock.
+const START_PATIENCE: Duration = Duration::from_secs(10);
 
 /// The boot-scoped clock of the device.
 enum Clock {
@@ -47,6 +51,11 @@ enum Clock {
 pub trait Platform: WriteAdapter {
     /// Take a new reading of the host. `None` means that the host did not answer.
     fn refresh(&mut self, reading: Option<Reading>);
+}
+
+/// Every look at this device reads its file.
+impl Platform for SharedDevice {
+    fn refresh(&mut self, _reading: Option<Reading>) {}
 }
 
 /// The simulated device is in memory and there is nothing to read.
@@ -74,8 +83,10 @@ pub struct Tick {
 
 pub struct Device<A> {
     engine: RouterdEngine<A>,
-    /// Only the simulator has one, and only it can change something.
+    /// The guard, if it is not a process of its own.
     guard: Option<Guard<A>>,
+    /// Whether there is a write path. There is none without a guard somewhere.
+    can_change: bool,
     clock: Clock,
     id: Uuid,
     boot_id: Uuid,
@@ -91,7 +102,8 @@ fn telemetry(saved: Option<SavedEvents>) -> TelemetryConfig {
     }
 }
 
-fn simulated_adapter() -> Result<SimulatorAdapter> {
+/// The simulated device with nothing configured.
+pub fn simulated_adapter() -> Result<SimulatorAdapter> {
     let ports = PORTS
         .into_iter()
         .map(IfName::new)
@@ -101,6 +113,47 @@ fn simulated_adapter() -> Result<SimulatorAdapter> {
         adapter.provision_secret(SlotName::new(slot)?);
     }
     Ok(adapter)
+}
+
+/// The engine of a simulated device, with everything that a change needs but a guard.
+pub fn simulated_engine<A: WriteAdapter>(
+    adapter: A,
+    host: Box<dyn Host + Send>,
+    id: &Uuid,
+    approver: Option<&str>,
+    saved: Option<SavedEvents>,
+) -> Result<RouterdEngine<A>> {
+    let boot_id = host.boot_id();
+    let store = Store::new(host);
+    let mut approvals = SimulatedApprovers::default();
+    if let Some(secret) = approver {
+        approvals.enroll(secret)?;
+    }
+    let config = EngineConfig {
+        store_epoch: store.epoch()?,
+        boot_id,
+        policy: LocalPolicy::default(),
+        history: store.history()?,
+        replay: ReplayLimits::default(),
+        signer: Box::new(SimulatorSigner),
+    };
+    let commit = CommitConfirm {
+        store,
+        device_id: id.clone(),
+        rules: ConfirmRules {
+            // Nobody can open a connection to a simulated device, so there is none to
+            // ask for. The signed approval is still required.
+            co_located: false,
+            ..ConfirmRules::default()
+        },
+        approvals: Box::new(approvals),
+        sockets: Box::new(SimulatedSockets::default()),
+        challenges: Box::new(Challenges),
+    };
+    let mut engine = RouterdEngine::with_commit_confirm(adapter, config, commit)
+        .context("the engine does not start with this store")?;
+    engine.enable_telemetry(telemetry(saved))?;
+    Ok(engine)
 }
 
 impl Device<Shared<SimulatorAdapter>> {
@@ -132,38 +185,11 @@ impl Device<Shared<SimulatorAdapter>> {
         // It compares the device with the store. Changes are blocked until then.
         guard.poll();
 
-        let store = Store::new(Box::new(host.routerd()));
-        let mut approvals = SimulatedApprovers::default();
-        if let Some(secret) = approver {
-            approvals.enroll(secret)?;
-        }
-        let config = EngineConfig {
-            store_epoch: store.epoch()?,
-            boot_id: host.boot_id(),
-            policy: LocalPolicy::default(),
-            history: store.history()?,
-            replay: ReplayLimits::default(),
-            signer: Box::new(SimulatorSigner),
-        };
-        let commit = CommitConfirm {
-            store,
-            device_id: id.clone(),
-            rules: ConfirmRules {
-                // Nobody can open a connection to a simulated device, so there is none to
-                // ask for. The signed approval is still required.
-                co_located: false,
-                ..ConfirmRules::default()
-            },
-            approvals: Box::new(approvals),
-            sockets: Box::new(SimulatedSockets::default()),
-            challenges: Box::new(Challenges),
-        };
-        let mut engine = RouterdEngine::with_commit_confirm(adapter, config, commit)
-            .context("the engine does not start with this store")?;
-        engine.enable_telemetry(telemetry(saved))?;
+        let engine = simulated_engine(adapter, Box::new(host.routerd()), &id, approver, saved)?;
         Ok(Self {
             engine,
             guard: Some(guard),
+            can_change: true,
             boot_id: host.boot_id(),
             clock: Clock::Simulated(host),
             id,
@@ -172,12 +198,41 @@ impl Device<Shared<SimulatorAdapter>> {
     }
 }
 
+impl Device<SharedDevice> {
+    /// The simulated device whose guard is another process. `panoptikon-guard settle` has
+    /// booted it. An open change goes on, because a restart of routerd is no reboot.
+    pub fn guarded(
+        state: &StateDir,
+        runtime: &Path,
+        id: Uuid,
+        approver: Option<&str>,
+        saved: Option<SavedEvents>,
+    ) -> Result<Self> {
+        let store = state.existing_store()?;
+        let mut host = ProcessHost::routerd(Box::new(store), runtime)?;
+        // The engine gives the lock back when it has read the store.
+        ensure!(
+            host.wait_for_lock(START_PATIENCE),
+            "the guard is working on the device"
+        );
+        let boot_id = host.boot_id();
+        let adapter = SharedDevice::open(simulated_adapter()?, runtime)?;
+        Ok(Self {
+            engine: simulated_engine(adapter, Box::new(host), &id, approver, saved)?,
+            guard: None,
+            can_change: true,
+            clock: Clock::Host,
+            id,
+            boot_id,
+            checked: None,
+        })
+    }
+}
+
 impl Device<LinuxReadOnlyAdapter<Reading>> {
     /// The host this process runs on. There is no store, no guard and no write path.
     pub fn linux_read_only(id: Uuid, reading: Reading) -> Result<Self> {
-        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .context("cannot read the boot ID")?;
-        let boot_id = Uuid::new(boot_id.trim()).context("the boot ID is malformed")?;
+        let boot_id = clock::boot_id()?;
         let config = EngineConfig {
             // Without a store there is nothing that could be lost. A constant keeps Core
             // from taking every restart for a replaced device.
@@ -193,6 +248,7 @@ impl Device<LinuxReadOnlyAdapter<Reading>> {
         Ok(Self {
             engine,
             guard: None,
+            can_change: false,
             clock: Clock::Host,
             id,
             boot_id,
@@ -270,7 +326,7 @@ impl<A: Platform> Device<A> {
         self.engine.status(now)
     }
 
-    /// Answer a request. A device without a guard refuses everything that changes
+    /// Answer a request. A device without a write path refuses everything that changes
     /// something before the engine sees it, whatever the grants are.
     pub fn answer(&mut self, session: Session<'_>, envelope: RequestEnvelope) -> Response {
         let id = envelope.id;
@@ -278,7 +334,7 @@ impl<A: Platform> Device<A> {
             Ok(request) => request,
             Err(error) => return Response::failed(id, error),
         };
-        if self.guard.is_none() && changes_something(&request.operation) {
+        if !self.can_change && changes_something(&request.operation) {
             let error = ProtocolError::new(
                 ErrorCode::OperationUnsupported,
                 "this device is read-only, see its capabilities",
@@ -344,7 +400,7 @@ impl<A: Platform> Device<A> {
 
     /// Whether the device has a write path at all.
     pub fn can_change(&self) -> bool {
-        self.guard.is_some()
+        self.can_change
     }
 }
 

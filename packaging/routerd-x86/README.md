@@ -1,8 +1,9 @@
 # routerd packaging for the x86-64 Gateway
 
 **Status: planned.** Nothing in this directory is installed, built or shipped.
-`panoptikon-routerd` and `panoptikon-guard` do not exist in this repository yet, so
-the units cannot start. Do not install these files on a Controller-mode host
+The `routerd` crate builds `panoptikon-routerd` and `panoptikon-guard`, but both work on
+a simulated device only. The units name no directories, and `panoptikon-guard` does not
+start without them, so the units do not run as they are. Do not install these files on a Controller-mode host
 (LXC 115 included) or on a production router. The current gateway packaging is
 Gateway v0 in [`gateway/`](../../gateway/README.md).
 
@@ -80,6 +81,16 @@ B2 is not accepted by these files. Its machine-checkable result still needs:
 - F-03 of the [test plan](../../docs/test-plan.md): kill and restart routerd in the
   lab and show that forwarding does not change.
 - The binaries. The `ExecStart=` paths and subcommands are placeholders until then.
+
+`panoptikon-guard` has the four steps that the units name (`settle`, `net`, `run` and
+`check`). What is still missing there:
+
+- P-35 of #836 with storage that really hangs.
+  [`p35_stalled_store.sh`](../../routerd/tests/lab/p35_stalled_store.sh) is written for a
+  disposable VM and **has not been run**.
+- A watchdog. A guard that cannot restore the live state without the store only logs that
+  the machine needs a reset.
+- A restore of anything but the simulated device.
 
 Questions for the lab:
 

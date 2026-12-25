@@ -12,6 +12,7 @@ mod support;
 
 mod core;
 mod daemon;
+mod guarded;
 mod linux;
 mod probe;
 mod process;

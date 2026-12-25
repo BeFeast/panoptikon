@@ -1,0 +1,75 @@
+//! The daemon with `panoptikon-guard` as another process.
+
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::process::Child;
+
+use routerd_core_client::manager::Answer;
+use routerd_protocol::transaction::{EndReason, TransactionState};
+use serde_json::json;
+
+use crate::base::{document, linux_json, variant};
+use crate::core::{Core, RawCore};
+use crate::daemon::{is_ordinary_user, refused, Place};
+
+const APPROVER: &str = "secret of the approver";
+
+struct Guard(Child);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn a_separate_guard_reverts_and_a_restart_is_no_reboot() {
+    if !is_ordinary_user("guarded::a_separate_guard_reverts_and_a_restart_is_no_reboot") {
+        return;
+    }
+    let place = Place::new();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(place.path("runtime"))
+        .unwrap();
+    let command = || {
+        let mut command = place.guarded();
+        command
+            .arg("--simulator-approver-file")
+            .arg(place.secret("approver", APPROVER));
+        command
+    };
+    assert!(refused(&mut command()).contains("panoptikon-guard settle"));
+    for step in ["settle", "net"] {
+        assert!(place.guard(step).status().unwrap().success(), "{step}");
+    }
+    let _guard = Guard(place.guard("run").spawn().unwrap());
+    let mut daemon = place.start(&mut command());
+    let mut core = Core::new(place.socket());
+
+    // Nobody confirms.
+    core.change(100, &linux_json(), 10).await;
+    let ended = core.outcome(100).await;
+    assert_eq!(ended.state, TransactionState::Reverted);
+    assert_eq!(ended.reason, Some(EndReason::Deadline));
+
+    // The window goes on without the daemon, and the next one can confirm.
+    core.change(101, &variant(1), 300).await;
+    daemon.signal("KILL");
+    assert!(!daemon.wait().success());
+    drop(core);
+    let daemon = place.start(&mut command());
+    let mut core = Core::new(place.socket());
+    let pending = core.wait_for_confirm().await;
+    match core.confirm(&pending, APPROVER).await {
+        Answer::Transaction(t) => assert_eq!(t.state, TransactionState::Confirmed),
+        other => panic!("{other:?}"),
+    }
+    drop(core);
+    let mut core = RawCore::connect(&place.socket()).await;
+    let state = core.ask("state.observe", json!({})).await.result.unwrap();
+    let expected = serde_json::to_value(document(&variant(1)).resources).unwrap();
+    assert_eq!(state["resources"], expected);
+    daemon.stop();
+}

@@ -72,6 +72,12 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
+    /// Runtime directory that is shared with `panoptikon-guard`, on tmpfs. With it the guard
+    /// is a process of its own, and a restart is no reboot of the simulated device. Only
+    /// for the simulator
+    #[arg(long, value_name = "DIR", requires = "state_dir")]
+    pub runtime_dir: Option<PathBuf>,
+
     /// ID of this device, which it keeps in the state directory [default: the one in the
     /// device certificate, or else a random one]
     #[arg(long, value_name = "UUID", value_parser = uuid)]
@@ -145,6 +151,8 @@ pub struct RemoteConfig {
 pub enum DeviceConfig {
     Simulator {
         state_dir: PathBuf,
+        /// `None` if the guard is in this process.
+        runtime_dir: Option<PathBuf>,
         /// From the command line or the device certificate.
         device_id: Option<Uuid>,
         approver: Option<String>,
@@ -276,6 +284,7 @@ impl Cli {
                 state_dir: self
                     .state_dir
                     .context("the simulator needs --state-dir for its store")?,
+                runtime_dir: self.runtime_dir,
                 device_id,
                 approver: self
                     .simulator_approver_file
@@ -293,6 +302,10 @@ impl Cli {
                 ensure!(
                     self.simulator_approver_file.is_none(),
                     "--simulator-approver-file is only for the simulator"
+                );
+                ensure!(
+                    self.runtime_dir.is_none(),
+                    "--runtime-dir is only for the simulator"
                 );
                 ensure!(
                     device_id.is_some() || self.state_dir.is_some(),
@@ -359,5 +372,9 @@ mod tests {
         assert!(refused(&socket).contains("--state-dir"));
         let linux = [&socket[..], &["--mode", "linux-readonly"]].concat();
         assert!(refused(&linux).contains("--device-id"));
+        let runtime = ["--state-dir", "/x", "--runtime-dir", "/y"];
+        assert!(refused(&[&linux[..], &runtime].concat()).contains("--runtime-dir"));
+        parse(&[&socket[..], &runtime].concat()).unwrap();
+        refused(&[&socket[..], &runtime[2..]].concat());
     }
 }
