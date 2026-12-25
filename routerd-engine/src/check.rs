@@ -288,6 +288,13 @@ fn dhcp(resources: &Resources, known: &dyn Fn(&IfName) -> bool, found: &mut Find
             || path("range_end"),
             "the range ends before it starts",
         );
+        for (j, server) in scope.dns_servers.iter().flatten().enumerate() {
+            found.require(
+                host(server).is_some(),
+                || path(&format!("dns_servers/{j}")),
+                "DHCP for IPv4 can only name IPv4 servers",
+            );
+        }
         if let Some(interface) = managed(&resources.interfaces)
             .and_then(|s| s.items.iter().find(|item| item.name == scope.interface))
         {

@@ -37,11 +37,17 @@
 //! # What an adapter cannot do
 //!
 //! The engine checks the contract, the management policy and the cross-resource rules
-//! itself. An adapter adds findings and risk and cannot take any away.
+//! itself. It also asks which port each management interface stands on, and refuses a
+//! change of a resource that the adapter has no checker for. An adapter adds findings and
+//! risk and cannot take any away.
+//!
+//! [`artifact`] checks the management policy again on a compiled nftables ruleset. That is
+//! a library function so far: no adapter compiles one.
 
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod artifact;
 pub mod canonical;
 mod check;
 pub mod confirm;
@@ -61,7 +67,7 @@ pub mod store;
 pub mod taint;
 pub mod telemetry;
 
-pub use adapter::{Adapter, Context, Probe, Shared, WriteAdapter};
+pub use adapter::{Adapter, Context, Link, Probe, Shared, WriteAdapter};
 pub use confirm::{CommitConfirm, ConfirmRules, Session};
 pub use engine::{DeviceSigner, EngineConfig, ReplayLimits, RouterdEngine};
 pub use guard::Guard;

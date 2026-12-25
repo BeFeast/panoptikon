@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
+
 use routerd_engine::diff::ResourcePlan;
 use routerd_engine::engine::signed_text;
-use routerd_engine::{Adapter, Context, LocalPolicy, Probe, Profile, RouterdEngine};
+use routerd_engine::{Adapter, Context, Link, LocalPolicy, Probe, Profile, RouterdEngine};
 use routerd_protocol::capabilities::Disruption;
+use routerd_protocol::common::ResourceKind;
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::transaction::{ConfigPlan, RiskClass};
 use routerd_protocol::{ErrorCode, ProtocolError};
@@ -198,7 +201,7 @@ fn the_signature_covers_the_report() {
 fn cross_resource_mistakes_are_found() {
     let mut engine = linux();
     type Edit = fn(&mut Value);
-    let cases: [(Edit, &str); 16] = [
+    let cases: [(Edit, &str); 17] = [
         (
             |r| r["interfaces"]["items"][2]["parent"] = json!("eth7"),
             "interfaces/items/2/parent",
@@ -261,6 +264,10 @@ fn cross_resource_mistakes_are_found() {
             "dhcp.v4/scopes/0/gateway",
         ),
         (
+            |r| r["dhcp.v4"]["scopes"][0]["dns_servers"] = json!(["192.0.2.1", "2001:db8::1"]),
+            "dhcp.v4/scopes/0/dns_servers/1",
+        ),
+        (
             |r| r["dhcp.v4"]["scopes"][0]["reservations"][1]["ip"] = json!("192.0.2.20"),
             "dhcp.v4/scopes/0/reservations/1",
         ),
@@ -291,6 +298,12 @@ impl Adapter for Careless {
     }
     fn observe(&self) -> Result<Resources, ProtocolError> {
         self.0.observe()
+    }
+    fn links(&self) -> Result<Vec<Link>, ProtocolError> {
+        self.0.links()
+    }
+    fn checkers(&self) -> BTreeSet<ResourceKind> {
+        self.0.checkers()
     }
     fn validate(&self, _: Context<'_>, _: &DesiredState) -> Vec<ProtocolError> {
         Vec::new()

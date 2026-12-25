@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use routerd_engine::telemetry::Reading;
-use routerd_protocol::common::{IfName, Ip, Prefix, ZoneName};
+use routerd_protocol::common::{IfName, Ip, MacAddr, Prefix, ZoneName};
 use routerd_protocol::desired_state::{
     Interface, Interfaces, Mtu, Resources, Route, Routes, Section, VlanId,
 };
@@ -41,6 +41,9 @@ pub struct Link {
     /// The bridge or bond it belongs to.
     pub master: Option<String>,
     pub vlan: Option<VlanTag>,
+    /// Permanent address of a physical Ethernet port, as text. `None` for loopback and for
+    /// every link that software made.
+    pub hardware: Option<String>,
     pub mtu: u32,
     /// Administratively up. It says nothing about a carrier.
     pub enabled: bool,
@@ -241,6 +244,25 @@ fn collect<T>(
 
 fn prefix(ip: IpAddr, length: u8) -> Result<Prefix, ProtocolError> {
     Prefix::new(format!("{ip}/{length}"))
+}
+
+/// Which port a link is, or `None` if its name has no form in the contract. A management
+/// path cannot name such a link either.
+pub(crate) fn identity(link: &Link) -> Option<routerd_engine::Link> {
+    let name = |text: &String| IfName::new(text.as_str()).ok();
+    Some(routerd_engine::Link {
+        name: name(&link.name)?,
+        hardware: link
+            .hardware
+            .as_ref()
+            .and_then(|text| MacAddr::new(text.as_str()).ok()),
+        parent: link
+            .vlan
+            .as_ref()
+            .and_then(|vlan| vlan.parent.as_ref())
+            .and_then(name),
+        master: link.master.as_ref().and_then(name),
+    })
 }
 
 fn interface(link: &Link) -> Result<Option<Interface>, ProtocolError> {

@@ -1,18 +1,18 @@
 //! A device in memory: the reference for adapters and the platform for tests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use routerd_protocol::capabilities::{
     Access, Backend, BackendKind, ConfirmWindow, Disruption, Limits, OutOfBand, Recovery,
     ResourceCapability, RevertSurvives,
 };
-use routerd_protocol::common::{CapabilityId, IfName, ResourceKind, Sha256, SlotName};
+use routerd_protocol::common::{CapabilityId, IfName, MacAddr, ResourceKind, Sha256, SlotName};
 use routerd_protocol::desired_state::{DesiredState, Resources, SchemaVersion};
 use routerd_protocol::transaction::{DeviceSignature, EvidenceType, Signature};
 use routerd_protocol::{ErrorCode, ProtocolError};
 
-use crate::adapter::{Adapter, Context, Probe, WriteAdapter};
+use crate::adapter::{Adapter, Context, Link, Probe, WriteAdapter};
 use crate::diff::{ResourcePlan, APPLY_ORDER};
 use crate::engine::DeviceSigner;
 use crate::sections::{capability, copy, is_managed, managed};
@@ -201,6 +201,10 @@ pub struct Faults {
     pub observe: bool,
     /// The platform checker refuses every document that manages this resource.
     pub validate: Option<ResourceKind>,
+    /// The platform checker of this resource is not there.
+    pub checker_missing: Option<ResourceKind>,
+    /// The interfaces of the device cannot be listed.
+    pub links: bool,
     /// [`SimulatorAdapter::apply`] and [`WriteAdapter::apply_step`] fail at this resource.
     pub apply: Option<ResourceKind>,
     /// `apply` clears itself after so many failures. `None` keeps it.
@@ -214,19 +218,29 @@ pub struct Faults {
 pub struct SimulatorAdapter {
     probe: Probe,
     running: Resources,
-    ports: BTreeSet<IfName>,
+    ports: BTreeMap<IfName, MacAddr>,
     secrets: BTreeSet<SlotName>,
     faults: Faults,
     recovery: bool,
 }
 
 impl SimulatorAdapter {
-    /// A device with these network ports and nothing configured.
+    /// A device with these network ports and nothing configured. The first port has the
+    /// hardware address `02:00:00:00:00:01`, the second one `02:00:00:00:00:02` and so on.
     pub fn new(profile: Profile, ports: impl IntoIterator<Item = IfName>) -> Self {
         Self {
             probe: profile.probe(),
             running: Resources::default(),
-            ports: ports.into_iter().collect(),
+            ports: ports
+                .into_iter()
+                .zip(1u16..)
+                .map(|(name, n)| {
+                    let [high, low] = n.to_be_bytes();
+                    let address = format!("02:00:00:00:{high:02x}:{low:02x}");
+                    let address = MacAddr::new(address).expect("two digits per byte");
+                    (name, address)
+                })
+                .collect(),
             secrets: BTreeSet::new(),
             faults: Faults::default(),
             recovery: false,
@@ -243,6 +257,16 @@ impl SimulatorAdapter {
     /// Whether the recovery profile is active, in which nothing is forwarded.
     pub fn in_recovery(&self) -> bool {
         self.recovery
+    }
+
+    /// Give the names of two ports to each other's hardware, as another probe order of the
+    /// kernel does. Nothing happens if one of them does not exist.
+    pub fn swap_ports(&mut self, a: &IfName, b: &IfName) {
+        let both = self.ports.get(a).cloned().zip(self.ports.get(b).cloned());
+        if let Some((of_a, of_b)) = both {
+            self.ports.insert(a.clone(), of_b);
+            self.ports.insert(b.clone(), of_a);
+        }
     }
 
     /// Fill a secret slot. The simulator needs no value.
@@ -299,7 +323,7 @@ impl SimulatorAdapter {
         let session = |resources: &Resources| {
             managed(&resources.wan_pppoe).is_some_and(|pppoe| pppoe.interface == *name)
         };
-        self.ports.contains(name)
+        self.ports.contains_key(name)
             || named(desired)
             || session(desired)
             || (!is_managed(desired, ResourceKind::Interfaces) && named(&self.running))
@@ -315,7 +339,7 @@ impl SimulatorAdapter {
         if let Some(section) = managed(&desired.interfaces) {
             for (i, item) in section.items.iter().enumerate() {
                 // A document creates VLANs. Everything else has to be there already.
-                if item.parent.is_none() && !self.ports.contains(&item.name) {
+                if item.parent.is_none() && !self.ports.contains_key(&item.name) {
                     let path = format!("/resources/interfaces/items/{i}/name");
                     findings.push(refuse(path, "the device has no such port"));
                 }
@@ -363,6 +387,39 @@ impl Adapter for SimulatorAdapter {
             ));
         }
         Ok(self.running.clone())
+    }
+
+    fn links(&self) -> Result<Vec<Link>, ProtocolError> {
+        if self.faults.links {
+            return Err(ProtocolError::new(
+                ErrorCode::AdapterCheckFailed,
+                "the interfaces cannot be listed",
+            ));
+        }
+        let ports = self.ports.iter().map(|(name, address)| Link {
+            name: name.clone(),
+            hardware: Some(address.clone()),
+            parent: None,
+            master: None,
+        });
+        let vlans = managed(&self.running.interfaces)
+            .into_iter()
+            .flat_map(|section| &section.items)
+            .filter(|item| item.parent.is_some())
+            .map(|item| Link {
+                name: item.name.clone(),
+                hardware: None,
+                parent: item.parent.clone(),
+                master: None,
+            });
+        Ok(ports.chain(vlans).collect())
+    }
+
+    fn checkers(&self) -> BTreeSet<ResourceKind> {
+        ResourceKind::ALL
+            .into_iter()
+            .filter(|kind| self.faults.checker_missing != Some(*kind))
+            .collect()
     }
 
     fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {

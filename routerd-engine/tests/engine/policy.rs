@@ -1,6 +1,6 @@
 //! Documents that would cut the management path, and ones that only look like it.
 
-use routerd_engine::{LocalPolicy, ManagementPath};
+use routerd_engine::{Link, LocalPolicy, ManagementPath};
 use routerd_protocol::common::{IfName, NonEmpty, Port, Prefix};
 use routerd_protocol::ErrorCode;
 use serde_json::{json, Value};
@@ -10,6 +10,8 @@ use crate::support::*;
 fn path(interface: &str, address: Option<&str>, ports: &[u16], peer: &str) -> ManagementPath {
     ManagementPath {
         interface: IfName::new(interface).unwrap(),
+        // PPPoE runs on eth0, everything else on eth1.
+        hardware: port_address(if interface == "ppp0" { 1 } else { 2 }),
         address: address.map(|a| Prefix::new(a).unwrap()),
         ports: ports.iter().map(|p| Port::new(*p).unwrap()).collect(),
         peers: NonEmpty::new(vec![Prefix::new(peer).unwrap()]).unwrap(),
@@ -233,4 +235,105 @@ fn the_route_to_core_is_kept() {
         }),
         none
     );
+}
+
+/// A link as the kernel shows it: name, number of the port, interface below, bridge.
+fn link(name: &str, port: Option<u8>, parent: Option<&str>, master: Option<&str>) -> Link {
+    let name_of = |name| IfName::new(name).unwrap();
+    Link {
+        name: name_of(name),
+        hardware: port.map(port_address),
+        parent: parent.map(name_of),
+        master: master.map(name_of),
+    }
+}
+
+/// P-15: the management interface is known by its port, whatever stands on it.
+#[test]
+fn p15_the_management_interface_is_found_by_its_hardware() {
+    let ports = |eth0, eth1| {
+        vec![
+            link("eth0", Some(eth0), None, None),
+            link("eth1", Some(eth1), None, None),
+        ]
+    };
+    let check = |interface: &str, links: &[Link], edit: fn(&mut Value)| {
+        let mut doc = linux_json();
+        edit(&mut doc["resources"]);
+        let policy = LocalPolicy {
+            management: vec![path(interface, None, &[], "192.0.2.0/24")],
+        };
+        let found = policy.check_ports(&document(&doc).resources, links);
+        assert!(found
+            .iter()
+            .all(|e| e.code == ErrorCode::LocalPolicyViolation));
+        found.is_empty()
+    };
+    let unmanaged = |r: &mut Value| {
+        r["interfaces"] = json!({"managed": false});
+        r["wan.pppoe"] = json!({"managed": false});
+    };
+
+    // The port itself, a VLAN and a PPPoE session of the document.
+    for interface in ["eth1", "eth1.20", "ppp0"] {
+        assert!(check(interface, &ports(1, 2), |_| {}), "{interface}");
+        assert!(!check(interface, &ports(2, 1), |_| {}), "{interface}");
+        assert!(!check(interface, &[], |_| {}), "{interface}");
+    }
+    // The document moves something to the other port.
+    assert!(!check("eth1.20", &ports(1, 2), |r| {
+        r["interfaces"]["items"][2]["parent"] = json!("eth0");
+    }));
+    assert!(!check("ppp0", &ports(1, 2), |r| {
+        r["wan.pppoe"]["parent"] = json!("eth1");
+    }));
+    // The document takes a VLAN off its port. What the device has now does not count.
+    let mut links = ports(1, 2);
+    links.push(link("eth1.20", None, Some("eth1"), None));
+    assert!(check("eth1.20", &links, |_| {}));
+    assert!(!check("eth1.20", &links, |r| {
+        let item = r["interfaces"]["items"][2].as_object_mut().unwrap();
+        item.remove("parent");
+        item.remove("vlan");
+    }));
+
+    // Interfaces of the platform.
+    let mut links = ports(1, 2);
+    links.push(link("lan0", None, None, None));
+    links.push(link("vlan20", None, Some("eth1"), None));
+    assert!(check("vlan20", &links, unmanaged));
+    assert!(!check("lan0", &links, unmanaged));
+    links[1].master = Some(IfName::new("lan0").unwrap());
+    assert!(check("lan0", &links, unmanaged));
+    links[1].hardware = Some(port_address(7));
+    assert!(!check("lan0", &links, unmanaged));
+
+    // Two ports with the same address, and interfaces that stand on each other.
+    assert!(!check("eth1", &ports(2, 2), |_| {}));
+    let ring = [
+        link("eth0", Some(2), None, None),
+        link("a", None, Some("b"), None),
+        link("b", None, Some("a"), None),
+    ];
+    assert!(!check("a", &ring, unmanaged));
+}
+
+/// P-15: the engine asks the device on every plan.
+#[test]
+fn p15_swapped_or_unreadable_ports_make_a_document_invalid() {
+    let mut engine = linux();
+    let (eth0, eth1) = (IfName::new("eth0").unwrap(), IfName::new("eth1").unwrap());
+    assert!(plan(&mut engine, &variant(1)).valid);
+
+    engine.adapter_mut().swap_ports(&eth0, &eth1);
+    let violation = (
+        ErrorCode::LocalPolicyViolation,
+        "/resources/interfaces".to_owned(),
+    );
+    assert_eq!(codes(&plan(&mut engine, &variant(1))), [violation]);
+
+    engine.adapter_mut().swap_ports(&eth0, &eth1);
+    engine.adapter_mut().faults_mut().links = true;
+    let unreadable = (ErrorCode::AdapterCheckFailed, String::new());
+    assert_eq!(codes(&plan(&mut engine, &variant(1))), [unreadable]);
 }

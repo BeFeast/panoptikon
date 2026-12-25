@@ -4,11 +4,12 @@
 //! the kernel: routerd changes it, the guard restores it, and a reboot forgets it. It has
 //! nothing to do with the network of this host.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use routerd_engine::adapter::{Adapter, Context, Probe, WriteAdapter};
+use routerd_engine::adapter::{Adapter, Context, Link, Probe, WriteAdapter};
 use routerd_engine::diff::ResourcePlan;
 use routerd_engine::store::Image;
 use routerd_engine::SimulatorAdapter;
@@ -79,6 +80,14 @@ impl Adapter for SharedDevice {
 
     fn observe(&self) -> Result<Resources, ProtocolError> {
         self.load()?.observe()
+    }
+
+    fn links(&self) -> Result<Vec<Link>, ProtocolError> {
+        self.load()?.links()
+    }
+
+    fn checkers(&self) -> BTreeSet<ResourceKind> {
+        self.device.checkers()
     }
 
     fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {

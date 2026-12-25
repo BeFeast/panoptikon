@@ -1,5 +1,6 @@
 //! The engine on a simulated device.
 
+mod artifact;
 mod invariants;
 mod plan;
 mod policy;

@@ -20,24 +20,31 @@ fn bits(ip: IpAddr) -> (bool, u128) {
 }
 
 impl Net {
+    /// Without a length it is the single address. `None` if the length is too large.
+    pub fn new(ip: IpAddr, len: Option<u8>) -> Option<Self> {
+        let (v4, address) = bits(ip);
+        let max = if v4 { 32 } else { 128 };
+        let len = len.unwrap_or(max);
+        (len <= max).then_some(Self { v4, address, len })
+    }
+
     /// `None` only for text that [`Prefix`] would not have accepted.
     pub fn parse(prefix: &Prefix) -> Option<Self> {
         let (ip, len) = prefix.as_str().split_once('/')?;
-        let (v4, address) = bits(ip.parse().ok()?);
-        Some(Self {
-            v4,
-            address,
-            len: len.parse().ok()?,
-        })
+        Self::new(ip.parse().ok()?, Some(len.parse().ok()?))
     }
 
     pub fn host(ip: &Ip) -> Option<Self> {
-        let (v4, address) = bits(ip.as_str().parse().ok()?);
-        Some(Self {
-            v4,
-            address,
-            len: if v4 { 32 } else { 128 },
-        })
+        Self::new(ip.as_str().parse().ok()?, None)
+    }
+
+    /// First and last address of the network.
+    pub fn bounds(&self) -> (u128, u128) {
+        let width: u32 = if self.v4 { 32 } else { 128 };
+        let hosts = u128::MAX
+            .checked_shr(128 - width + u32::from(self.len))
+            .unwrap_or(0);
+        (self.address & !hosts, self.address | hosts)
     }
 
     /// The address alone, without its network.
@@ -94,5 +101,21 @@ mod tests {
         assert!(net("::/0").contains(&net("2001:db8::1/128")));
         assert!(!net("::/0").overlaps(&net("0.0.0.0/0")));
         assert!(net("2001:db8::1/128").contains(&net("2001:db8::1/128")));
+    }
+
+    #[test]
+    fn bounds_are_the_first_and_the_last_address() {
+        for (prefix, first, last) in [
+            ("192.0.2.9/24", "192.0.2.0/32", "192.0.2.255/32"),
+            ("192.0.2.9/32", "192.0.2.9/32", "192.0.2.9/32"),
+            ("0.0.0.0/0", "0.0.0.0/32", "255.255.255.255/32"),
+            ("2001:db8::9/126", "2001:db8::8/128", "2001:db8::b/128"),
+            ("2001:db8::9/128", "2001:db8::9/128", "2001:db8::9/128"),
+        ] {
+            let expected = (net(first).address(), net(last).address());
+            assert_eq!(net(prefix).bounds(), expected, "{prefix}");
+        }
+        assert_eq!(net("::/0").bounds(), (0, u128::MAX));
+        assert_eq!(Net::new("192.0.2.1".parse().unwrap(), Some(33)), None);
     }
 }
