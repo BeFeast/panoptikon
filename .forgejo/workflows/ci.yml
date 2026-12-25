@@ -395,8 +395,9 @@ jobs:
       # the engine, Core session and transport tests (Unix socket, and mutual TLS on the
       # loopback interface), which run on a simulated device without privileges. As root, the socket tests start themselves again as an
       # ordinary user, because the socket refuses UID 0. The Linux adapter is tested with
-      # recorded output, and it reads the interfaces and routes of the runner.
-      - name: Test Core-routerd contract, engine, Core session, transport and Linux adapter (routerd-*)
+      # recorded output, and it reads the interfaces and routes of the runner. The OpenWrt
+      # adapter is tested with recorded output of two targets.
+      - name: Test Core-routerd contract, engine, Core session, transport and adapters (routerd-*)
         env:
           LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
         run: |
@@ -406,7 +407,7 @@ jobs:
             export CARGO_PROFILE_DEV_DEBUG=0
             export CARGO_PROFILE_TEST_DEBUG=0
           fi
-          cargo test -p routerd-protocol -p routerd-engine -p routerd-core-client -p routerd-transport -p routerd-linux
+          cargo test -p routerd-protocol -p routerd-engine -p routerd-core-client -p routerd-transport -p routerd-linux -p routerd-openwrt
 
       - name: Package isolated fixtures for Gateway Playwright tests
         env:
