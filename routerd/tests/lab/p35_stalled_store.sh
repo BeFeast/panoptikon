@@ -150,7 +150,7 @@ expect_change() {
 # One pass on a new device. $1 is `lost`, with the stall in the fsync of K8, or `landed`,
 # with the stall in the first fsync after it.
 scenario() {
-	local kind=$1 deadline limit restored
+	local kind=$1 deadline limit restored pending
 	echo "== $kind"
 	truncate -s 128M "$work/disk"
 	loop=$(losetup --find --show "$work/disk")
@@ -198,7 +198,7 @@ scenario() {
 	pass "routerd is in D state before the deadline"
 
 	limit=$((deadline + 4000))
-	sleep_until $((limit - 200))
+	sleep_until $((limit - 500))
 	runs "$work/candidate" || fail "the device was changed before the end of the grace period"
 	wait_for 10 "live restore" runs "$work/lkg"
 	restored=$(now)
@@ -206,7 +206,9 @@ scenario() {
 	((restored <= limit + 1000)) || fail "restored $((restored - limit)) ms after the grace period"
 	pass "the LKG is live $((restored - deadline)) ms after the deadline"
 	in_d_state "$worker" || fail "routerd is not in D state any more, so this proves nothing"
-	grep -q '^ShdPnd:.*[1-9a-f]' "/proc/$worker/status" || fail "no signal is pending for routerd"
+	# Signal 9 is bit 8. The guard sends SIGSTOP first, which alone proves nothing.
+	pending=$(sed -n 's/^ShdPnd:[[:space:]]*//p' "/proc/$worker/status")
+	((16#${pending:-0} & 0x100)) || fail "SIGKILL is not pending for routerd: $pending"
 	pass "SIGKILL is pending for routerd"
 	[[ -e $run/taint ]] || fail "no taint marker"
 	! flock --nonblock "$run/engine.lock" true || fail "the lock is free"

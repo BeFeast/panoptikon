@@ -10,7 +10,7 @@
 //!   active, boot-ok, guard.ack, revert-request, taint
 //!   engine.lock        whoever decides or changes the packet path
 //!   guard.lock         the one guard
-//!   routerd.pid        PID and start time of routerd
+//!   routerd.pid        boot ID, PID and start time of routerd
 //! ```
 //!
 //! routerd waits for the store like any program and hangs with it. Everybody else gives
@@ -84,8 +84,9 @@ impl ProcessHost {
         }
         lead_group().context("cannot get a process group")?;
         let own = Identity::own().context("cannot tell which process this is")?;
+        let record = format!("{}\n{}", host.boot_id.as_str(), own.to_text());
         host.runtime
-            .replace(ROUTERD, own.to_text().as_bytes())
+            .replace(ROUTERD, record.as_bytes())
             .context("cannot record which process this is")?;
         Ok(host)
     }
@@ -122,8 +123,14 @@ impl ProcessHost {
         self.lock.as_ref().map(fs::File::try_clone).transpose()
     }
 
+    /// `None` also for a record of an earlier boot, where PID and start time say nothing.
     fn recorded_routerd(&self) -> Option<Identity> {
-        Identity::from_text(&self.runtime.read(ROUTERD).ok()??)
+        let record = self.runtime.read(ROUTERD).ok()??;
+        let (boot_id, identity) = record.split_once('\n')?;
+        if boot_id != self.boot_id.as_str() {
+            return None;
+        }
+        Identity::from_text(identity)
     }
 
     fn read_store<T: Send + 'static>(
@@ -331,6 +338,21 @@ mod tests {
             host.remove(file).unwrap();
             assert_eq!(host.read(file), Ok(None));
         }
+    }
+
+    #[test]
+    fn a_routerd_of_an_earlier_boot_is_nobody() {
+        let place = place();
+        let (host, _) = guard(&place, Arc::default());
+        let own = Identity::own().unwrap();
+        let record = |boot_id: &str| {
+            let text = format!("{boot_id}\n{}", own.to_text());
+            host.runtime.replace(ROUTERD, text.as_bytes()).unwrap();
+        };
+        record(host.boot_id.as_str());
+        assert_eq!(host.recorded_routerd(), Some(own));
+        record("00000000-0000-4000-8000-000000000000");
+        assert_eq!(host.recorded_routerd(), None);
     }
 
     #[test]

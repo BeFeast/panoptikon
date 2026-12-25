@@ -139,7 +139,9 @@ impl Identity {
                 found.insert(pid, handle);
             }
         }
-        // While routerd is stopped its PID, which is the number of the group, is its own.
+        // As long as routerd exists, also as a zombie, the number of the group is its own. If
+        // something else has ended it by now, the handles below are all that is safe.
+        let leads = leads && self.stat().is_some_and(|found| found.group == self.pid);
         if leads && getpgrp().as_raw_pid() != self.pid {
             if let Some(group) = Pid::from_raw(self.pid) {
                 let _ = kill_process_group(group, Signal::KILL);

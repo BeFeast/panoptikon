@@ -39,8 +39,12 @@ pub fn is_alive(pid: &str) -> bool {
 }
 
 pub fn kill(pid: &str) {
+    signal("KILL", pid);
+}
+
+fn signal(name: &str, pid: &str) {
     let status = Command::new("/bin/sh")
-        .args(["-c", "kill -s KILL \"$1\"", "sh", pid.trim()])
+        .args(["-c", "kill -s \"$1\" \"$2\"", "sh", name, pid.trim()])
         .status()
         .unwrap();
     assert!(status.success());
@@ -56,6 +60,10 @@ impl Process {
 
     pub fn is_running(&mut self) -> bool {
         self.0.try_wait().unwrap().is_none()
+    }
+
+    pub fn stop(&self) {
+        signal("STOP", &self.0.id().to_string());
     }
 
     pub fn kill(&mut self) {
@@ -260,6 +268,12 @@ impl Place {
     /// Whether some process has the engine lock.
     pub fn is_locked(&self) -> bool {
         let lock = File::open(self.path("run/engine.lock")).unwrap();
+        lock.try_lock().is_err()
+    }
+
+    /// Whether some process says that it is the guard.
+    pub fn has_guard(&self) -> bool {
+        let lock = File::open(self.path("run/guard.lock")).unwrap();
         lock.try_lock().is_err()
     }
 

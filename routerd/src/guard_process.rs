@@ -118,7 +118,8 @@ impl Log {
 pub fn run(open: OpenStore, runtime: &Path) -> Result<()> {
     // Another guard that is stopped, or that hangs in the kernel after a SIGKILL, must not
     // leave the device without one. Two of them restore the same LKG.
-    let only = only_guard(&open_runtime(runtime)?, TAKEOVER)?;
+    let lock = open_runtime(runtime)?;
+    let mut only = only_guard(&lock, TAKEOVER)?;
     if only.is_none() {
         tracing::warn!("another guard does not end, going on next to it");
     }
@@ -132,6 +133,11 @@ pub fn run(open: OpenStore, runtime: &Path) -> Result<()> {
     tracing::info!(changes_host = false, "the guard runs");
     let mut log = Log::default();
     loop {
+        // `check` and `settle` ask this lock whether a guard runs. An error here is no reason
+        // to stop guarding.
+        if only.is_none() {
+            only = only_guard(&lock, Duration::ZERO).ok().flatten();
+        }
         budget.renew();
         let report = guard.poll();
         log.write(&report);

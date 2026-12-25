@@ -154,6 +154,11 @@ impl StoreIo {
         if self.is_hung() {
             return Err(StoreFault::Hung);
         }
+        // Nobody would wait for it, and a write would still change the store.
+        let left = self.budget.left();
+        if left.is_zero() {
+            return Err(StoreFault::Hung);
+        }
         let (answer, answered) = channel();
         let (running, ended) = channel::<()>();
         let job: Job = Box::new(move |files| {
@@ -163,7 +168,7 @@ impl StoreIo {
         });
         // Without the thread nothing answers any more.
         self.jobs.send(job).map_err(|_| StoreFault::Hung)?;
-        match answered.recv_timeout(self.budget.left()) {
+        match answered.recv_timeout(left) {
             Ok(result) => result.map_err(fault),
             Err(_) => {
                 *self.unfinished.borrow_mut() = Some(ended);
@@ -234,6 +239,19 @@ mod tests {
         assert!(done < 3, "{done}");
         // Only the last one was given up, and it had at most what was left.
         assert!(begin.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn an_operation_without_time_left_does_not_start() {
+        let place = tempfile::tempdir().unwrap();
+        let (io, budget) = start(&place);
+        budget.renew();
+        thread::sleep(SHORT.total);
+        let refused = io.call(|files| files.replace("file", b"never"));
+        assert_eq!(refused, Err(StoreFault::Hung));
+        assert!(!io.is_hung());
+        budget.renew();
+        assert_eq!(io.call(|files| files.read("file")), Ok(None));
     }
 
     #[test]
