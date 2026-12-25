@@ -98,8 +98,12 @@ test.describe.skip("Scanner Enrichment Settings", () => {
 
     // Mock scanner trigger so this test is deterministic and not tied
     // to real network scan duration/availability in CI.
+    let finishScan = () => {};
+    const scanFinished = new Promise<void>((resolve) => {
+      finishScan = resolve;
+    });
     await page.route("**/api/v1/scanner/trigger", async (route) => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await scanFinished;
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -123,6 +127,7 @@ test.describe.skip("Scanner Enrichment Settings", () => {
     await expect(page.getByRole("button", { name: "Scanning…" })).toBeVisible({
       timeout: 5000,
     });
+    finishScan();
 
     // Wait for scan to complete — the toast should appear with summary
     await expect(page.getByText("Network scan complete")).toBeVisible({
