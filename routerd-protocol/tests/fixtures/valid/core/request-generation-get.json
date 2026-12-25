@@ -1,0 +1,8 @@
+{
+  "kind": "request",
+  "id": 7,
+  "op": "generation.get",
+  "params": {
+    "generation": 41
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/bytes"
+  },
+  "frame": {
+    "kind": "credit",
+    "bytes": 0
+  }
+}

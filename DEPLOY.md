@@ -67,12 +67,28 @@ All variables are optional. MikroTik, Caddy, and Unbound settings can also be co
 
 ### Linux capabilities
 
-The container requires two Linux capabilities (already set in the Compose file):
+The server needs no Linux capability. At startup it logs the set it holds.
 
-| Capability | Reason |
-|---|---|
-| `NET_RAW` | Required for nmap raw-socket scanning |
-| `NET_ADMIN` | Required for ARP table access |
+| Capability | In the Compose file | Without it |
+|---|---|---|
+| `NET_RAW` | Yes, optional | nmap uses TCP connect scans (`--unprivileged -sT`). If `ping` cannot open an ICMP socket, neighbour sweeps send UDP datagrams instead. |
+| `NET_ADMIN` | Yes, not used | No difference. The neighbour table (`/proc/net/arp`) is world-readable. |
+
+**Planned (Gateway Core mode).** Core must run with an empty capability set
+([ADR §4.1](docs/ADR-core-routerd-protocol.md#41-execution-contract)). The repository ships no
+systemd unit for `panoptikon-server`; a unit for this mode must contain:
+
+```ini
+[Service]
+User=panoptikon-core
+Group=panoptikon-core
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+```
+
+Do not add `ProcSubset=pid`: it hides `/proc/net/arp`. CI runs the Playwright suite against a
+server started this way: non-root, no capabilities, `no_new_privs`.
 
 ---
 

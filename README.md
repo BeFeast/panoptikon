@@ -158,8 +158,9 @@ OpenWrt Edge targets will share one binary or backend.
 **Important notes:**
 
 - **`network_mode: host`** is required for ARP scanning and receiving NetFlow UDP packets on the host network.
-- **`NET_RAW` capability** is required for nmap raw socket scanning.
-- **`NET_ADMIN` capability** is required for ARP table access and network administration.
+- **No Linux capability is required.** `NET_RAW` is optional and only enables nmap SYN scans; without it
+  scans use TCP connect and neighbour sweeps use UDP. `NET_ADMIN` is not used. See
+  [DEPLOY.md](DEPLOY.md#linux-capabilities).
 - Data (SQLite database) is persisted in a Docker volume mounted at `/data`.
 
 ## Contributing

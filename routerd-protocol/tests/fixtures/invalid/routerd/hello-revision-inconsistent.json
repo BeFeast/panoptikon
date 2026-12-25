@@ -1,0 +1,27 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/revision/confirmed_digest"
+  },
+  "frame": {
+    "kind": "hello",
+    "device_id": "00000000-0000-4000-8000-000000000010",
+    "boot_id": "00000000-0000-4000-8000-000000000170",
+    "protocols": [
+      {
+        "major": 1,
+        "min_minor": 0,
+        "max_minor": 0
+      }
+    ],
+    "max_frame_bytes": 8388608,
+    "clock_state": "synced",
+    "software": "panoptikon-routerd 0.1.0",
+    "revision": {
+      "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+      "confirmed_generation": 41,
+      "confirmed_digest": null,
+      "head_generation": 41
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "expect": {
+    "code": "stale_generation",
+    "path": null
+  },
+  "current": {
+    "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+    "confirmed_generation": 41,
+    "confirmed_digest": "9999999999999999999999999999999999999999999999999999999999999999",
+    "head_generation": 41
+  },
+  "expected": {
+    "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+    "confirmed_generation": 41,
+    "confirmed_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "head_generation": 41
+  }
+}

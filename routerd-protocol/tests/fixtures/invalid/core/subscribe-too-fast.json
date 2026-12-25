@@ -1,0 +1,19 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/params/topics/0/min_interval_ms"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "telemetry.subscribe",
+    "params": {
+      "topics": [
+        {
+          "topic": "events",
+          "min_interval_ms": 10
+        }
+      ]
+    }
+  }
+}

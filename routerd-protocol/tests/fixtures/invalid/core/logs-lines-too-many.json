@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/params/lines"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "logs.read",
+    "params": {
+      "service": "dns",
+      "lines": 100000
+    }
+  }
+}

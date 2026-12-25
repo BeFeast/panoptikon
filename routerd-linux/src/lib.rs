@@ -1,0 +1,41 @@
+//! Read-only Linux adapter of the **planned** `panoptikon-routerd`.
+//!
+//! [`LinuxReadOnlyAdapter`] tells the engine what a Linux host can do and what it runs.
+//! It cannot change the host, needs no privilege, and no daemon uses it yet.
+//!
+//! # What it can start and read
+//!
+//! [`SystemProbe`] takes a [`ReadCommand`] or a [`SystemFile`], and both are closed
+//! enums. There is no way to pass it a program, an argument or a path. [`HostProbe`]
+//! runs the commands without a shell, with an absolute path, an empty environment, a
+//! timeout and an output limit.
+//!
+//! # What it reports
+//!
+//! * Interfaces and routes are described completely, as far as the v1 schema has a field
+//!   for them. The kernel knows no zones, so every interface is in [`UNASSIGNED_ZONE`].
+//! * Of the firewall, PPPoE, DHCP and DNS it only reports whether there is a
+//!   configuration. Such a section is `Unmanaged`: it belongs to the platform, and this
+//!   adapter does not describe it. So is a section that could not be read, because
+//!   "none" would be wrong.
+//! * [`LinuxState`] has everything else: kernel routes, links without a place in the
+//!   schema, nftables tables, conntrack and services.
+//!
+//! Reading nftables needs `CAP_NET_ADMIN`. Without it the firewall resources have
+//! access `none`, with the reason.
+
+#![forbid(unsafe_code)]
+
+mod adapter;
+mod host;
+mod parse;
+mod state;
+mod system;
+
+pub use adapter::LinuxReadOnlyAdapter;
+pub use host::HostProbe;
+pub use state::{
+    Address, Conntrack, Firewall, Link, LinuxState, NextHop, RouteEntry, ServiceHealth, Table,
+    VlanTag, UNASSIGNED_ZONE,
+};
+pub use system::{ProbeError, ReadCommand, Service, SystemFile, SystemProbe, Tool};

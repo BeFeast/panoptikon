@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/params/service"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "logs.read",
+    "params": {
+      "service": "../../etc/shadow",
+      "lines": 1
+    }
+  }
+}

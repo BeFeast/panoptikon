@@ -1,0 +1,10 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": null
+  },
+  "frame": {
+    "kind": "response",
+    "id": 7
+  }
+}

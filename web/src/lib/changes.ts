@@ -16,6 +16,7 @@
  *   GET  /api/v1/ingress/state                     desired / applied / observed
  */
 import { apiGet, apiPost } from "./api";
+import type { GatewayConfirmInfo } from "./gateway/confirm";
 
 export type ChangeStatus = "pending" | "confirmed" | "rolled_back" | "failed";
 export type ChangeStepState = "ok" | "warn" | "failed" | "skipped" | "active";
@@ -65,6 +66,35 @@ export interface Change {
   restore_attempts?: number;
   /** When the server retries the restore. */
   next_restore_at?: string | null;
+  /** Gateway changes only: what a confirm affects and still needs. */
+  gateway?: GatewayConfirmInfo;
+}
+
+/** The device's `remaining_ms` pinned to the browser's monotonic clock. */
+export interface CountdownAnchor {
+  id: string;
+  remainingMs: number;
+  /** `performance.now()` when the answer arrived. */
+  at: number;
+}
+
+/**
+ * Re-anchor the countdown on each answer of the server. The browser's wall
+ * clock is never read. A server clock with one-second resolution reports up
+ * to a second too much, so a rise of at most one second is rounding and the
+ * local count stays.
+ */
+export function nextAnchor(prev: CountdownAnchor | null, change: Change | null, at: number): CountdownAnchor | null {
+  if (!change || change.status !== "pending" || !change.deadline) return null;
+  const reported = Math.max(0, change.remaining_ms ?? Date.parse(change.deadline) - Date.parse(change.server_time));
+  if (!Number.isFinite(reported)) return null;
+  const local = prev?.id === change.id ? anchorRemaining(prev, at) : null;
+  const keep = local !== null && reported > local && reported - local <= 1000;
+  return { id: change.id, remainingMs: keep ? local : reported, at };
+}
+
+export function anchorRemaining(anchor: CountdownAnchor, now: number): number {
+  return Math.max(0, anchor.remainingMs - Math.max(0, now - anchor.at));
 }
 
 /** The automatic restore failed and is retried; the change stays pending. */
@@ -290,9 +320,32 @@ export function formatFieldValue(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** What this tab knows about a pending change right now. */
+export interface PendingView {
+  contactLost: boolean;
+  remainingMs: number | null;
+}
+
+/**
+ * A pending Gateway change whose real state this tab cannot tell: no contact
+ * (`unknown`), or the window closed and the device has not reported yet
+ * (`waiting`). Neither may read as applied or failed (ADR #836 §9.5).
+ */
+export function pendingDoubt(
+  c: Pick<Change, "status"> & { module?: string; restore_state?: string | null },
+  view: PendingView | undefined,
+): "unknown" | "waiting" | null {
+  if (!view || c.module !== "gateway" || c.status !== "pending" || c.restore_state === "restore_failed") return null;
+  if (view.contactLost) return "unknown";
+  return view.remainingMs === 0 ? "waiting" : null;
+}
+
 export function statusLabel(
   c: Pick<Change, "status" | "resolved_by"> & { deadline?: string | null; module?: string; restore_state?: string | null },
+  view?: PendingView,
 ): string {
+  const doubt = pendingDoubt(c, view);
+  if (doubt) return doubt === "unknown" ? "no contact, outcome unknown" : "waiting for the device";
   switch (c.status) {
     case "pending":
       if (c.restore_state === "restore_failed") return "restore failed, retrying";

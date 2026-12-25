@@ -1,0 +1,22 @@
+[package]
+name = "routerd-openwrt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only OpenWrt adapter for the planned panoptikon-routerd"
+
+[lib]
+name = "routerd_openwrt"
+path = "src/lib.rs"
+
+# Child processes and files are std only. The set of both is closed, see src/system.rs.
+[dependencies]
+routerd-engine = { path = "../routerd-engine" }
+routerd-protocol = { path = "../routerd-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# One test connects Core to the engine on this adapter.
+[dev-dependencies]
+routerd-core-client = { path = "../routerd-core-client" }

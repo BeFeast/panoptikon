@@ -1,0 +1,37 @@
+{
+  "kind": "response",
+  "id": 7,
+  "result": {
+    "plan_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "capability_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "base": {
+      "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+      "confirmed_generation": 41,
+      "confirmed_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "head_generation": 41
+    },
+    "valid": true,
+    "no_change": false,
+    "affected": [
+      {
+        "resource": "firewall.nat",
+        "disruption": "none",
+        "summary": "TCP 443 on WAN"
+      }
+    ],
+    "diagnostics": [],
+    "state_diff": "+ port forward",
+    "risk": "high",
+    "management_touched": false,
+    "external_effects": [
+      {
+        "resource": "dhcp.v4",
+        "summary": "Leases stay valid for 3600 s"
+      }
+    ],
+    "device_signature": {
+      "key_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "signature": "c2lnbmF0dXJl"
+    }
+  }
+}

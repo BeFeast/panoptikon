@@ -121,6 +121,7 @@ export function GatewayApplyDialog({
         plan.meta.title,
         plan.etag,
         plan.idempotencyKey,
+        plan.meta.fields,
       );
       // The Gateway stores no per-field view: keep the planned fields for the banner's Diff.
       track({ ...c, fields: plan.meta.fields, host_ids: plan.meta.keys });

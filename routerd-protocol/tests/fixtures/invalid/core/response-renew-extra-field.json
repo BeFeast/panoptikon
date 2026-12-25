@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "code": "unknown_field",
+    "path": "/result/command"
+  },
+  "frame": {
+    "kind": "response",
+    "id": 3,
+    "result": {
+      "certificate_chain_pem": "x",
+      "command": "id"
+    }
+  }
+}
