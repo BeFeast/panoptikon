@@ -160,10 +160,13 @@ impl ManagementPath {
             return true;
         }
         let session = managed(&resources.wan_pppoe).filter(|p| p.interface == *name);
-        let below = session
-            .map(|pppoe| &pppoe.parent)
-            .or_else(|| interface(resources, name)?.parent.as_ref())
-            .or_else(|| link?.parent.as_ref());
+        let below =
+            session
+                .map(|pppoe| &pppoe.parent)
+                .or_else(|| match interface(resources, name) {
+                    Some(item) => item.parent.as_ref(),
+                    None => link?.parent.as_ref(),
+                });
         let members = links
             .iter()
             .filter(|link| link.master.as_ref() == Some(name))

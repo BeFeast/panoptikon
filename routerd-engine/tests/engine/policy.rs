@@ -287,6 +287,15 @@ fn p15_the_management_interface_is_found_by_its_hardware() {
     assert!(!check("ppp0", &ports(1, 2), |r| {
         r["wan.pppoe"]["parent"] = json!("eth1");
     }));
+    // The document takes a VLAN off its port. What the device has now does not count.
+    let mut links = ports(1, 2);
+    links.push(link("eth1.20", None, Some("eth1"), None));
+    assert!(check("eth1.20", &links, |_| {}));
+    assert!(!check("eth1.20", &links, |r| {
+        let item = r["interfaces"]["items"][2].as_object_mut().unwrap();
+        item.remove("parent");
+        item.remove("vlan");
+    }));
 
     // Interfaces of the platform.
     let mut links = ports(1, 2);
