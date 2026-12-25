@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   Radar,
   CheckCircle,
@@ -12,6 +12,9 @@ import { Label } from "@/components/ui/label";
 import { PageTransition } from "@/components/PageTransition";
 import { SettingsSection } from "@/components/settings/SettingsSection";
 import { SaveButton } from "@/components/settings/SaveButton";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
+import { fetchSettings } from "@/lib/api";
 import Link from "next/link";
 
 type Status = "idle" | "loading" | "success" | "error";
@@ -24,28 +27,14 @@ export default function SpeedtestSettingsPage() {
   const [speedtestStatus, setSpeedtestStatus] = useState<Status>("idle");
   const [speedtestMsg, setSpeedtestMsg] = useState("");
 
-  const settingsLoadTokenRef = useRef(0);
-
-  useEffect(() => {
-    const loadToken = ++settingsLoadTokenRef.current;
-    fetch("/api/v1/settings", { credentials: "include" })
-      .then((res) => res.json())
-      .then(
-        (data: {
-          speedtest_retention_days: number | null;
-          speedtest_auto_interval_hours: number | null;
-        }) => {
-          if (loadToken !== settingsLoadTokenRef.current) return;
-          const stRetDays = String(data.speedtest_retention_days ?? 90);
-          setSpeedtestRetDays(stRetDays);
-          setSavedSpeedtestRetDays(stRetDays);
-          const stAutoHours = String(data.speedtest_auto_interval_hours ?? 0);
-          setSpeedtestAutoHours(stAutoHours);
-          setSavedSpeedtestAutoHours(stAutoHours);
-        }
-      )
-      .catch(() => {});
-  }, []);
+  const stored = useStoredSettings(fetchSettings, (data) => {
+    const stRetDays = String(data.speedtest_retention_days ?? 90);
+    setSpeedtestRetDays(stRetDays);
+    setSavedSpeedtestRetDays(stRetDays);
+    const stAutoHours = String(data.speedtest_auto_interval_hours ?? 0);
+    setSpeedtestAutoHours(stAutoHours);
+    setSavedSpeedtestAutoHours(stAutoHours);
+  });
 
   const speedtestDirty =
     speedtestRetDays !== savedSpeedtestRetDays ||
@@ -66,7 +55,6 @@ export default function SpeedtestSettingsPage() {
         : "error";
 
   async function handleSpeedtestSave() {
-    settingsLoadTokenRef.current++;
     setSpeedtestStatus("loading");
     setSpeedtestMsg("");
     try {
@@ -133,87 +121,89 @@ export default function SpeedtestSettingsPage() {
           title="Speed Test Configuration"
           description="Configure automatic speed tests and result retention."
         >
-          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="speedtest-auto" className="text-xs text-mesh-text-dim">
-                Auto-run interval (hours)
-              </Label>
-              <div className="relative">
-                <Input
-                  id="speedtest-auto"
-                  type="number"
-                  min={0}
-                  value={speedtestAutoHours}
-                  onChange={(e) => setSpeedtestAutoHours(e.target.value)}
-                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                    autoValid === "valid"
-                      ? "border-[#4ade80]/40"
-                      : autoValid === "error"
-                        ? "border-[#fb7185]/40"
-                        : ""
-                  }`}
-                  placeholder="0 = disabled"
-                />
-                {autoValid === "valid" && (
-                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                  </div>
+          <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={2}>
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="speedtest-auto" className="text-xs text-mesh-text-dim">
+                  Auto-run interval (hours)
+                </Label>
+                <div className="relative">
+                  <Input
+                    id="speedtest-auto"
+                    type="number"
+                    min={0}
+                    value={speedtestAutoHours}
+                    onChange={(e) => setSpeedtestAutoHours(e.target.value)}
+                    className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                      autoValid === "valid"
+                        ? "border-[#4ade80]/40"
+                        : autoValid === "error"
+                          ? "border-[#fb7185]/40"
+                          : ""
+                    }`}
+                    placeholder="0 = disabled"
+                  />
+                  {autoValid === "valid" && (
+                    <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                      <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                    </div>
+                  )}
+                </div>
+                <p className="text-[10px] text-mesh-text-mute">
+                  Set to 0 to disable. E.g. 6 = every 6 hours.
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="speedtest-ret" className="text-xs text-mesh-text-dim">
+                  History retention (days)
+                </Label>
+                <div className="relative">
+                  <Input
+                    id="speedtest-ret"
+                    type="number"
+                    min={1}
+                    value={speedtestRetDays}
+                    onChange={(e) => setSpeedtestRetDays(e.target.value)}
+                    className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                      retValid === "valid"
+                        ? "border-[#4ade80]/40"
+                        : retValid === "error"
+                          ? "border-[#fb7185]/40"
+                          : ""
+                    }`}
+                    placeholder="90"
+                  />
+                  {retValid === "valid" && (
+                    <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                      <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                    </div>
+                  )}
+                </div>
+                {retValid === "error" && (
+                  <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 day.</p>
                 )}
               </div>
-              <p className="text-[10px] text-mesh-text-mute">
-                Set to 0 to disable. E.g. 6 = every 6 hours.
-              </p>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="speedtest-ret" className="text-xs text-mesh-text-dim">
-                History retention (days)
-              </Label>
-              <div className="relative">
-                <Input
-                  id="speedtest-ret"
-                  type="number"
-                  min={1}
-                  value={speedtestRetDays}
-                  onChange={(e) => setSpeedtestRetDays(e.target.value)}
-                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                    retValid === "valid"
-                      ? "border-[#4ade80]/40"
-                      : retValid === "error"
-                        ? "border-[#fb7185]/40"
-                        : ""
-                  }`}
-                  placeholder="90"
-                />
-                {retValid === "valid" && (
-                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                  </div>
-                )}
+
+            {speedtestStatus === "success" && speedtestMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
+                <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
+                <p className="text-xs text-[#4ade80]">{speedtestMsg}</p>
               </div>
-              {retValid === "error" && (
-                <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 day.</p>
-              )}
-            </div>
-          </div>
+            )}
+            {speedtestStatus === "error" && speedtestMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
+                <p className="text-xs text-[#fb7185]">{speedtestMsg}</p>
+              </div>
+            )}
 
-          {speedtestStatus === "success" && speedtestMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
-              <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
-              <p className="text-xs text-[#4ade80]">{speedtestMsg}</p>
-            </div>
-          )}
-          {speedtestStatus === "error" && speedtestMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
-              <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
-              <p className="text-xs text-[#fb7185]">{speedtestMsg}</p>
-            </div>
-          )}
-
-          <SaveButton
-            status={speedtestStatus}
-            disabled={!speedtestDirty}
-            onClick={handleSpeedtestSave}
-          />
+            <SaveButton
+              status={speedtestStatus}
+              disabled={!speedtestDirty}
+              onClick={handleSpeedtestSave}
+            />
+          </StoredSettingsGate>
         </SettingsSection>
       </div>
     </PageTransition>

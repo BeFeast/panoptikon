@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   Shield,
   Plug,
@@ -20,8 +20,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { testPfsenseConnection } from "@/lib/api";
+import { fetchSettings, testPfsenseConnection } from "@/lib/api";
 import { PageTransition } from "@/components/PageTransition";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
 import Link from "next/link";
 
 type Status = "idle" | "loading" | "success" | "error";
@@ -48,40 +50,22 @@ function PfsensePanel() {
   const [saveMsg, setSaveMsg] = useState("");
   const [testStatus, setTestStatus] = useState<Status>("idle");
   const [testMsg, setTestMsg] = useState("");
-  const loadTokenRef = useRef(0);
 
-  useEffect(() => {
-    const loadToken = ++loadTokenRef.current;
-    fetch("/api/v1/settings", { credentials: "include" })
-      .then((res) => res.json())
-      .then(
-        (data: {
-          pfsense_host: string | null;
-          pfsense_port: number | null;
-          pfsense_username: string | null;
-          pfsense_auth_type: string | null;
-          pfsense_password_set: boolean;
-          pfsense_private_key_set: boolean;
-          pfsense_enabled: boolean;
-        }) => {
-          if (loadToken !== loadTokenRef.current) return;
-          setHost(data.pfsense_host ?? "");
-          setSavedHost(data.pfsense_host ?? null);
-          setPort(data.pfsense_port ?? 22);
-          setSavedPort(data.pfsense_port ?? 22);
-          setUsername(data.pfsense_username ?? "");
-          setSavedUsername(data.pfsense_username ?? null);
-          const at = (data.pfsense_auth_type === "key" ? "key" : "password") as "password" | "key";
-          setAuthType(at);
-          setSavedAuthType(at);
-          setPasswordSet(data.pfsense_password_set);
-          setPrivateKeySet(data.pfsense_private_key_set);
-          setEnabled(data.pfsense_enabled);
-          setSavedEnabled(data.pfsense_enabled);
-        }
-      )
-      .catch(() => {});
-  }, []);
+  const stored = useStoredSettings(fetchSettings, (data) => {
+    setHost(data.pfsense_host ?? "");
+    setSavedHost(data.pfsense_host ?? null);
+    setPort(data.pfsense_port ?? 22);
+    setSavedPort(data.pfsense_port ?? 22);
+    setUsername(data.pfsense_username ?? "");
+    setSavedUsername(data.pfsense_username ?? null);
+    const at = (data.pfsense_auth_type === "key" ? "key" : "password") as "password" | "key";
+    setAuthType(at);
+    setSavedAuthType(at);
+    setPasswordSet(data.pfsense_password_set);
+    setPrivateKeySet(data.pfsense_private_key_set);
+    setEnabled(data.pfsense_enabled);
+    setSavedEnabled(data.pfsense_enabled);
+  });
 
   const dirty =
     host !== (savedHost ?? "") ||
@@ -93,7 +77,6 @@ function PfsensePanel() {
     enabled !== savedEnabled;
 
   async function handleSave() {
-    loadTokenRef.current++;
     setSaveStatus("loading");
     setSaveMsg("");
     try {
@@ -189,161 +172,163 @@ function PfsensePanel() {
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <Label htmlFor="pf-enabled" className="text-xs text-mesh-text-dim">
-          Enable pfSense integration
-        </Label>
-        <Switch
-          id="pf-enabled"
-          checked={enabled}
-          onCheckedChange={setEnabled}
-        />
-      </div>
-
-      <div className="space-y-1.5">
-        <Label htmlFor="pf-host" className="text-xs text-mesh-text-dim">
-          Host
-        </Label>
-        <Input
-          id="pf-host"
-          type="text"
-          value={host}
-          onChange={(e) => setHost(e.target.value)}
-          className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-          placeholder="10.10.0.1"
-        />
-      </div>
-
-      <div className="space-y-1.5">
-        <Label htmlFor="pf-port" className="text-xs text-mesh-text-dim">
-          Port
-        </Label>
-        <Input
-          id="pf-port"
-          type="number"
-          value={port}
-          onChange={(e) => setPort(Number(e.target.value) || 22)}
-          className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-          placeholder="22"
-        />
-      </div>
-
-      <div className="space-y-1.5">
-        <Label htmlFor="pf-username" className="text-xs text-mesh-text-dim">
-          Username
-        </Label>
-        <Input
-          id="pf-username"
-          type="text"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-          placeholder="root"
-        />
-      </div>
-
-      <div className="space-y-1.5">
-        <Label className="text-xs text-mesh-text-dim">Authentication</Label>
-        <div className="flex gap-1 mesh-card p-1">
-          <button
-            type="button"
-            onClick={() => setAuthType("password")}
-            className={`flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
-              authType === "password"
-                ? "bg-mesh-primary text-white"
-                : "text-mesh-text-dim hover:text-white"
-            }`}
-          >
-            Password
-          </button>
-          <button
-            type="button"
-            onClick={() => setAuthType("key")}
-            className={`flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
-              authType === "key"
-                ? "bg-mesh-primary text-white"
-                : "text-mesh-text-dim hover:text-white"
-            }`}
-          >
-            SSH Key
-          </button>
-        </div>
-      </div>
-
-      {authType === "password" ? (
-        <div className="space-y-1.5">
-          <Label htmlFor="pf-password" className="text-xs text-mesh-text-dim">
-            Password{" "}
-            {passwordSet && <span className="text-[#4ade80]">(saved)</span>}
+    <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={5}>
+      <div className="space-y-4">
+        <div className="flex items-center justify-between">
+          <Label htmlFor="pf-enabled" className="text-xs text-mesh-text-dim">
+            Enable pfSense integration
           </Label>
-          <Input
-            id="pf-password"
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-            placeholder={
-              passwordSet
-                ? "••••••••  (leave blank to keep current)"
-                : "Enter password"
-            }
+          <Switch
+            id="pf-enabled"
+            checked={enabled}
+            onCheckedChange={setEnabled}
           />
         </div>
-      ) : (
+
         <div className="space-y-1.5">
-          <Label htmlFor="pf-key" className="text-xs text-mesh-text-dim">
-            Private key path{" "}
-            {privateKeySet && <span className="text-[#4ade80]">(saved)</span>}
+          <Label htmlFor="pf-host" className="text-xs text-mesh-text-dim">
+            Host
           </Label>
           <Input
-            id="pf-key"
+            id="pf-host"
             type="text"
-            value={privateKey}
-            onChange={(e) => setPrivateKey(e.target.value)}
+            value={host}
+            onChange={(e) => setHost(e.target.value)}
             className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-            placeholder={
-              privateKeySet
-                ? "(leave blank to keep current)"
-                : "/root/.ssh/id_rsa"
-            }
+            placeholder="10.10.0.1"
           />
         </div>
-      )}
 
-      <StatusMessages
-        saveStatus={saveStatus}
-        saveMsg={saveMsg}
-        testStatus={testStatus}
-        testMsg={testMsg}
-      />
+        <div className="space-y-1.5">
+          <Label htmlFor="pf-port" className="text-xs text-mesh-text-dim">
+            Port
+          </Label>
+          <Input
+            id="pf-port"
+            type="number"
+            value={port}
+            onChange={(e) => setPort(Number(e.target.value) || 22)}
+            className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+            placeholder="22"
+          />
+        </div>
 
-      <div className="flex gap-2">
-        <Button
-          onClick={handleSave}
-          disabled={!dirty || saveStatus === "loading"}
-          className="bg-mesh-primary text-white hover:bg-mesh-primary disabled:opacity-40"
-        >
-          {saveStatus === "loading" && (
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-          )}
-          Save
-        </Button>
-        <Button
-          variant="outline"
-          onClick={handleTest}
-          disabled={!host || testStatus === "loading"}
-          className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55 disabled:opacity-40"
-        >
-          {testStatus === "loading" ? (
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Plug className="mr-1.5 h-3.5 w-3.5" />
-          )}
-          Test Connection
-        </Button>
+        <div className="space-y-1.5">
+          <Label htmlFor="pf-username" className="text-xs text-mesh-text-dim">
+            Username
+          </Label>
+          <Input
+            id="pf-username"
+            type="text"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+            placeholder="root"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <Label className="text-xs text-mesh-text-dim">Authentication</Label>
+          <div className="flex gap-1 mesh-card p-1">
+            <button
+              type="button"
+              onClick={() => setAuthType("password")}
+              className={`flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
+                authType === "password"
+                  ? "bg-mesh-primary text-white"
+                  : "text-mesh-text-dim hover:text-white"
+              }`}
+            >
+              Password
+            </button>
+            <button
+              type="button"
+              onClick={() => setAuthType("key")}
+              className={`flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
+                authType === "key"
+                  ? "bg-mesh-primary text-white"
+                  : "text-mesh-text-dim hover:text-white"
+              }`}
+            >
+              SSH Key
+            </button>
+          </div>
+        </div>
+
+        {authType === "password" ? (
+          <div className="space-y-1.5">
+            <Label htmlFor="pf-password" className="text-xs text-mesh-text-dim">
+              Password{" "}
+              {passwordSet && <span className="text-[#4ade80]">(saved)</span>}
+            </Label>
+            <Input
+              id="pf-password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+              placeholder={
+                passwordSet
+                  ? "••••••••  (leave blank to keep current)"
+                  : "Enter password"
+              }
+            />
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            <Label htmlFor="pf-key" className="text-xs text-mesh-text-dim">
+              Private key path{" "}
+              {privateKeySet && <span className="text-[#4ade80]">(saved)</span>}
+            </Label>
+            <Input
+              id="pf-key"
+              type="text"
+              value={privateKey}
+              onChange={(e) => setPrivateKey(e.target.value)}
+              className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+              placeholder={
+                privateKeySet
+                  ? "(leave blank to keep current)"
+                  : "/root/.ssh/id_rsa"
+              }
+            />
+          </div>
+        )}
+
+        <StatusMessages
+          saveStatus={saveStatus}
+          saveMsg={saveMsg}
+          testStatus={testStatus}
+          testMsg={testMsg}
+        />
+
+        <div className="flex gap-2">
+          <Button
+            onClick={handleSave}
+            disabled={!dirty || saveStatus === "loading"}
+            className="bg-mesh-primary text-white hover:bg-mesh-primary disabled:opacity-40"
+          >
+            {saveStatus === "loading" && (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            )}
+            Save
+          </Button>
+          <Button
+            variant="outline"
+            onClick={handleTest}
+            disabled={!host || testStatus === "loading"}
+            className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55 disabled:opacity-40"
+          >
+            {testStatus === "loading" ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plug className="mr-1.5 h-3.5 w-3.5" />
+            )}
+            Test Connection
+          </Button>
+        </div>
       </div>
-    </div>
+    </StoredSettingsGate>
   );
 }
 

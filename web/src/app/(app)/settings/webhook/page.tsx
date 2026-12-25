@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   Bell,
   Send,
@@ -15,6 +15,9 @@ import { Label } from "@/components/ui/label";
 import { PageTransition } from "@/components/PageTransition";
 import { SettingsSection } from "@/components/settings/SettingsSection";
 import { SaveButton } from "@/components/settings/SaveButton";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
+import { fetchSettings } from "@/lib/api";
 import Link from "next/link";
 
 type Status = "idle" | "loading" | "success" | "error";
@@ -27,23 +30,10 @@ export default function WebhookSettingsPage() {
   const [testStatus, setTestStatus] = useState<Status>("idle");
   const [testMsg, setTestMsg] = useState("");
 
-  const settingsLoadTokenRef = useRef(0);
-  // Set once the operator types: the initial load must not overwrite the field.
-  const editedRef = useRef(false);
-
-  useEffect(() => {
-    const loadToken = ++settingsLoadTokenRef.current;
-    fetch("/api/v1/settings", { credentials: "include" })
-      .then((res) => res.json())
-      .then(
-        (data: { webhook_url: string | null }) => {
-          if (loadToken !== settingsLoadTokenRef.current) return;
-          if (!editedRef.current) setWebhookUrl(data.webhook_url ?? "");
-          setSavedWebhookUrl(data.webhook_url ?? null);
-        }
-      )
-      .catch(() => {});
-  }, []);
+  const stored = useStoredSettings(fetchSettings, (data) => {
+    setWebhookUrl(data.webhook_url ?? "");
+    setSavedWebhookUrl(data.webhook_url ?? null);
+  });
 
   const webhookDirty = webhookUrl !== (savedWebhookUrl ?? "");
 
@@ -56,7 +46,6 @@ export default function WebhookSettingsPage() {
         : "error";
 
   async function handleWebhookSave() {
-    settingsLoadTokenRef.current++;
     setWebhookStatus("loading");
     setWebhookMsg("");
     try {
@@ -127,84 +116,83 @@ export default function WebhookSettingsPage() {
           title="Webhook Configuration"
           description="POST alert payloads to Discord, Slack, ntfy.sh, or any URL."
         >
-          <div className="space-y-1.5">
-            <Label htmlFor="webhook-url" className="text-xs text-mesh-text-dim">
-              Webhook URL
-            </Label>
-            <div className="relative">
-              <Input
-                id="webhook-url"
-                type="url"
-                value={webhookUrl}
-                onChange={(e) => {
-                  editedRef.current = true;
-                  setWebhookUrl(e.target.value);
-                }}
-                className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                  urlValid === "valid"
-                    ? "border-[#4ade80]/40"
-                    : urlValid === "error"
-                      ? "border-[#fb7185]/40"
-                      : ""
-                }`}
-                placeholder="https://ntfy.sh/my-topic or Discord webhook URL"
-              />
-              {urlValid === "valid" && (
-                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                  <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                </div>
+          <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={1}>
+            <div className="space-y-1.5">
+              <Label htmlFor="webhook-url" className="text-xs text-mesh-text-dim">
+                Webhook URL
+              </Label>
+              <div className="relative">
+                <Input
+                  id="webhook-url"
+                  type="url"
+                  value={webhookUrl}
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                    urlValid === "valid"
+                      ? "border-[#4ade80]/40"
+                      : urlValid === "error"
+                        ? "border-[#fb7185]/40"
+                        : ""
+                  }`}
+                  placeholder="https://ntfy.sh/my-topic or Discord webhook URL"
+                />
+                {urlValid === "valid" && (
+                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                  </div>
+                )}
+              </div>
+              {urlValid === "error" && (
+                <p className="animate-fade-in text-xs text-[#fb7185]">Enter a valid URL (http:// or https://).</p>
               )}
             </div>
-            {urlValid === "error" && (
-              <p className="animate-fade-in text-xs text-[#fb7185]">Enter a valid URL (http:// or https://).</p>
+
+            {webhookStatus === "success" && webhookMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
+                <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
+                <p className="text-xs text-[#4ade80]">{webhookMsg}</p>
+              </div>
             )}
-          </div>
+            {webhookStatus === "error" && webhookMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
+                <p className="text-xs text-[#fb7185]">{webhookMsg}</p>
+              </div>
+            )}
+            {testStatus === "success" && testMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
+                <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
+                <p className="text-xs text-[#4ade80]">{testMsg}</p>
+              </div>
+            )}
+            {testStatus === "error" && testMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
+                <p className="text-xs text-[#fb7185]">{testMsg}</p>
+              </div>
+            )}
 
-          {webhookStatus === "success" && webhookMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
-              <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
-              <p className="text-xs text-[#4ade80]">{webhookMsg}</p>
+            <div className="flex gap-2">
+              <SaveButton
+                status={webhookStatus}
+                disabled={!webhookDirty}
+                onClick={handleWebhookSave}
+              />
+              <Button
+                variant="outline"
+                onClick={handleWebhookTest}
+                disabled={!savedWebhookUrl || testStatus === "loading"}
+                className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55 disabled:opacity-40"
+              >
+                {testStatus === "loading" ? (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="mr-1.5 h-3.5 w-3.5" />
+                )}
+                Test
+              </Button>
             </div>
-          )}
-          {webhookStatus === "error" && webhookMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
-              <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
-              <p className="text-xs text-[#fb7185]">{webhookMsg}</p>
-            </div>
-          )}
-          {testStatus === "success" && testMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
-              <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
-              <p className="text-xs text-[#4ade80]">{testMsg}</p>
-            </div>
-          )}
-          {testStatus === "error" && testMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
-              <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
-              <p className="text-xs text-[#fb7185]">{testMsg}</p>
-            </div>
-          )}
-
-          <div className="flex gap-2">
-            <SaveButton
-              status={webhookStatus}
-              disabled={!webhookDirty}
-              onClick={handleWebhookSave}
-            />
-            <Button
-              variant="outline"
-              onClick={handleWebhookTest}
-              disabled={!savedWebhookUrl || testStatus === "loading"}
-              className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55 disabled:opacity-40"
-            >
-              {testStatus === "loading" ? (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Send className="mr-1.5 h-3.5 w-3.5" />
-              )}
-              Test
-            </Button>
-          </div>
+          </StoredSettingsGate>
         </SettingsSection>
       </div>
     </PageTransition>

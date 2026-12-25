@@ -626,6 +626,7 @@ export interface SettingsData extends GatewayConnectionSettings {
   xiaomi_mesh_ip: string | null;
   xiaomi_mesh_password_set: boolean;
   xiaomi_mesh_poll_interval: number | null;
+  xiaomi_mesh_proxy_host: string | null;
   // Cloudflare Tunnel
   cloudflare_api_token_set: boolean;
   cloudflare_account_id: string | null;
