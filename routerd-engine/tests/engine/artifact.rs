@@ -422,6 +422,12 @@ fn p12_another_chain_on_the_way_is_refused() {
             "can be dropped by rule 2",
         ),
         (
+            "a wildcard that the interface matches",
+            |r| insert(r, "antispoof", 0, json!([meta("iifname", "eth*"), drop()])),
+            FILTER,
+            "can be dropped by rule 1",
+        ),
+        (
             "a jump that nobody follows",
             |r| {
                 insert(
