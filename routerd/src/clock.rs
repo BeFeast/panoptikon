@@ -1,7 +1,10 @@
 //! The boot-scoped clock.
 
+use std::fs;
 use std::time::Duration;
 
+use anyhow::{Context, Result};
+use routerd_protocol::common::Uuid;
 use rustix::time::{clock_gettime, ClockId};
 
 /// `CLOCK_BOOTTIME`. In contrast to [`Instant`](std::time::Instant) it goes on while the
@@ -11,6 +14,13 @@ pub fn boottime() -> Duration {
     clock_gettime(ClockId::Boottime)
         .try_into()
         .unwrap_or_default()
+}
+
+/// The ID that the kernel gave to this boot.
+pub fn boot_id() -> Result<Uuid> {
+    let text =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").context("cannot read the boot ID")?;
+    Uuid::new(text.trim()).context("the boot ID is malformed")
 }
 
 #[cfg(test)]

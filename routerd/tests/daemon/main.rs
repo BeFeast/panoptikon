@@ -3,6 +3,8 @@
 #[path = "../../../routerd-engine/tests/engine/support.rs"]
 #[allow(dead_code, unused_imports)]
 mod base;
+#[path = "../common/fast_directory.rs"]
+mod fast_directory;
 #[path = "../../../routerd-transport/tests/transport/setup.rs"]
 #[allow(dead_code, unused_imports)]
 mod setup;
@@ -12,6 +14,7 @@ mod support;
 
 mod core;
 mod daemon;
+mod guarded;
 mod linux;
 mod probe;
 mod process;

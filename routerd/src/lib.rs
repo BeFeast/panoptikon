@@ -1,5 +1,5 @@
-//! The **planned** `panoptikon-routerd` daemon: transports, sessions and engine in one
-//! process.
+//! The **planned** `panoptikon-routerd` daemon with transports, sessions and engine, and
+//! the **planned** `panoptikon-guard` that reverts what it does.
 //!
 //! **It cannot change a host.** It runs with one of two devices, see [`cli::Mode`]:
 //!
@@ -18,11 +18,23 @@
 //! * [`reader`] reads the host in a thread of its own, within a deadline.
 //! * [`remote`] dials Core over mutual TLS.
 //!
+//! With `--runtime-dir` the simulated device belongs to several processes, as a real one
+//! would. The guard then works without routerd and against a routerd that is stuck:
+//!
+//! * [`guard_process`] has the steps of `panoptikon-guard`: `settle`, `net`, `run` and
+//!   `check`.
+//! * [`process_host`] has the files, the lock, the clock and the boot of the kernel.
+//! * [`store_io`] gives up on storage that hangs, and [`fence`] kills the right routerd.
+//! * [`shared_device`] is the simulated device in a file.
+//!
 //! # What is not here
 //!
-//! * In the simulator the guard is part of this process, and a restart of the process is
-//!   a reboot of the device. Neither says anything about the separate guard and the boot
-//!   units that a real device needs.
+//! * Without `--runtime-dir` the guard is part of the daemon, and a restart of the daemon is
+//!   a reboot of the device. That says nothing about a separate guard.
+//! * A watchdog. If the guard cannot restore the live state, it says so in its log.
+//! * Proof on storage that really hangs. The tests of this crate let the I/O thread wait in
+//!   the kernel and keep the lock taken. `tests/lab/p35_stalled_store.sh` is for a routerd
+//!   in `D` state, in a VM that can be thrown away.
 //! * `admin.sock` and `ctl`, enrollment and renewal of certificates, a device key (plans
 //!   have the label of the simulator in place of a signature) and
 //!   `core_instance_conflict`.
@@ -34,12 +46,21 @@
 pub mod cli;
 pub mod clock;
 pub mod device;
+pub mod fence;
 pub mod files;
+pub mod guard_process;
+pub mod process_host;
 pub mod random;
 pub mod reader;
 pub mod remote;
 pub mod server;
+pub mod shared_device;
 pub mod state;
+pub mod store_io;
+
+#[cfg(test)]
+#[path = "../tests/common/fast_directory.rs"]
+mod fast_directory;
 
 /// Documents and requests of the engine tests.
 #[cfg(test)]

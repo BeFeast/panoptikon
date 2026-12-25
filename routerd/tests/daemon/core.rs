@@ -197,15 +197,19 @@ impl Core {
         };
         let now = self.now();
         self.manager.apply(apply, now).unwrap();
-        let second = self
-            .wait("pending change", |core| {
-                let snapshot = core.snapshot();
-                let ready = snapshot.pending.as_ref()?.confirm == ConfirmState::Ready;
-                ready.then_some(snapshot)
-            })
-            .await;
+        let second = self.wait_for_confirm().await;
         assert_ne!(second.session_id, first.session_id);
         second
+    }
+
+    /// Wait until a session shows a change that can be confirmed.
+    pub async fn wait_for_confirm(&mut self) -> GatewaySessionSnapshot {
+        self.wait("pending change", |core| {
+            let snapshot = core.snapshot();
+            let ready = snapshot.pending.as_ref()?.confirm == ConfirmState::Ready;
+            ready.then_some(snapshot)
+        })
+        .await
     }
 
     /// Confirm the change that a snapshot shows, signed by an approver.

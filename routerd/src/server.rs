@@ -490,6 +490,24 @@ pub async fn run_linux(
     Ok(())
 }
 
+/// Serve a simulated device until `stop`, and keep the events that Core does not have.
+async fn serve_simulator<A: Platform>(
+    state: &StateDir,
+    device: Device<A>,
+    links: Links,
+    stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<()> {
+    log_start(Mode::Simulator, &device, &links)?;
+    // From here on new events get numbers.
+    state.forget_events()?;
+    let mut device = serve(device, None, links, stop).await?;
+    // Every other record was durable before anybody heard of it.
+    if let Some(streams) = device.streams() {
+        state.save_events(&streams.save())?;
+    }
+    Ok(())
+}
+
 /// Run until `stop`. The caller has checked the command line.
 ///
 /// What can fail comes first: the state directory, the ID and the links. A start that
@@ -504,6 +522,7 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
     match device {
         DeviceConfig::Simulator {
             state_dir,
+            runtime_dir,
             device_id,
             approver,
         } => {
@@ -516,14 +535,16 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             if approver.is_none() {
                 tracing::warn!("no approver is enrolled, so no change can be confirmed");
             }
-            let device = Device::simulator(&state, id, approver.as_deref(), saved)?;
-            log_start(Mode::Simulator, &device, &links)?;
-            // From here on new events get numbers.
-            state.forget_events()?;
-            let mut device = serve(device, None, links, stop).await?;
-            // Every other record was durable before anybody heard of it.
-            if let Some(streams) = device.streams() {
-                state.save_events(&streams.save())?;
+            let approver = approver.as_deref();
+            match runtime_dir {
+                Some(runtime) => {
+                    let device = Device::guarded(&state, &runtime, id, approver, saved)?;
+                    serve_simulator(&state, device, links, stop).await?;
+                }
+                None => {
+                    let device = Device::simulator(&state, id, approver, saved)?;
+                    serve_simulator(&state, device, links, stop).await?;
+                }
             }
         }
         DeviceConfig::LinuxReadOnly {

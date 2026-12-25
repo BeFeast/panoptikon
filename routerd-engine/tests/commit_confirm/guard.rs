@@ -5,6 +5,7 @@ use std::time::Duration;
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::guard::GuardState;
 use routerd_engine::host::{CrashPoint, File, Slot, Target};
+use routerd_engine::settle::{selected, settle, RecoveryReason, SafeState};
 use routerd_engine::simulated_host::{Crash, DiskFault};
 use routerd_engine::Host;
 use routerd_protocol::transaction::{EndReason, TransactionState};
@@ -377,6 +378,33 @@ fn the_guard_repairs_the_live_state_after_a_boot() {
     world.poll_guard();
     world.assert_at_rest();
     world.stage(101, &candidate(Target::Linux, 1));
+}
+
+/// The network step is another process than the settle step. It loads the same image, also
+/// with the sections that the platform gets back, and nothing before a settle step has run.
+#[test]
+fn the_network_step_loads_what_the_settle_step_selected() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        let network_step = |world: &World| selected(Box::new(world.host.start_process()));
+        let SafeState::Lkg(image) = network_step(&world) else {
+            panic!("the device has booted");
+        };
+        assert_eq!(image.differences(world.live.lock().running()).unwrap(), []);
+
+        world.pending(100, &candidate(target, 1));
+        world.host.cut_power();
+        world.host.power_on();
+        let nothing = SafeState::Recovery(RecoveryReason::NotSettled);
+        assert_eq!(network_step(&world), nothing);
+        let settled = settle(Box::new(world.host.start_process()), true);
+        assert!(matches!(settled.state, SafeState::Lkg(_)));
+        assert_eq!(network_step(&world), settled.state, "{target:?}");
+
+        let settled = settle(Box::new(world.host.start_process()), false);
+        assert!(matches!(settled.state, SafeState::Recovery(_)));
+        assert_eq!(network_step(&world), nothing);
+    }
 }
 
 /// A machine that was paused resumes in the window or after it.

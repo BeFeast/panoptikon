@@ -1,0 +1,64 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::ensure;
+use clap::{Parser, ValueEnum};
+use routerd::guard_process::{check, existing_store, net, new_or_existing_store, run, settle};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Step {
+    /// Boot, first: select the last-known-good configuration and close an open change
+    Settle,
+    /// Boot, second: load what was selected
+    Net,
+    /// Watch the open change and revert it when it is due. Does not end
+    Run,
+    /// Do once what `run` does, in case it is not running
+    Check,
+}
+
+/// Revert guard of `panoptikon-routerd`. It restores the simulated device only and does not
+/// change the network of this host.
+#[derive(Debug, Parser)]
+#[command(name = "panoptikon-guard", version)]
+struct Cli {
+    #[arg(value_enum)]
+    step: Step,
+
+    /// State directory of routerd, with the store
+    #[arg(long, value_name = "DIR")]
+    state_dir: PathBuf,
+
+    /// Runtime directory that is shared with routerd, on tmpfs
+    #[arg(long, value_name = "DIR")]
+    runtime_dir: PathBuf,
+}
+
+fn start(cli: Cli) -> anyhow::Result<()> {
+    let (state, runtime) = (cli.state_dir, cli.runtime_dir);
+    ensure!(
+        state != runtime,
+        "the state directory cannot be the runtime directory"
+    );
+    match cli.step {
+        Step::Settle => settle(new_or_existing_store(state), &runtime),
+        Step::Net => net(existing_store(state), &runtime),
+        Step::Run => run(existing_store(state), &runtime),
+        Step::Check => check(existing_store(state), &runtime),
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    match start(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

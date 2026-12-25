@@ -7,9 +7,11 @@
 //! store/        the store of the simulated device
 //! ```
 //!
-//! [`FileHost`] is the [`Host`] of the **simulated** device. Its files are real and every
-//! write is durable. Its boot is the run of this process: the boot ID, the clock, the
-//! engine lock and the files that belong on tmpfs are in memory and end with the process.
+//! [`FileHost`] is the [`Host`] of a simulated device that is all in one process. Its files
+//! are real and every write is durable. Its boot is the run of this process: the boot ID,
+//! the clock, the engine lock and the files that belong on tmpfs are in memory and end with
+//! the process. With a guard of its own the device has a
+//! [`ProcessHost`](crate::process_host::ProcessHost) in its place.
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, TryLockError};
@@ -33,6 +35,13 @@ use crate::random::new_uuid;
 const DEVICE_ID: &str = "device-id";
 const EVENTS: &str = "events.json";
 const STORE: &str = "store";
+
+/// The store in a state directory that another process may have open.
+pub(crate) fn open_store(state: &Path) -> io::Result<Directory> {
+    Directory::open(state)?
+        .subdirectory(STORE)?
+        .ok_or_else(|| ErrorKind::NotFound.into())
+}
 
 /// The state directory. Only one process can have it open.
 pub struct StateDir {
@@ -99,9 +108,22 @@ impl StateDir {
         Ok(())
     }
 
-    /// The device with its store. A missing store is created, and a damaged one is left
-    /// as it is.
+    /// The device with its store.
     pub fn host(&self) -> Result<FileHost> {
+        Ok(FileHost::new(self.store()?))
+    }
+
+    /// The store if there is one. Nothing is changed, because a guard can be using it.
+    pub fn existing_store(&self) -> Result<Directory> {
+        self.directory
+            .subdirectory(STORE)
+            .context("cannot open the store")?
+            .context("there is no store, run `panoptikon-guard settle` first")
+    }
+
+    /// The store, for the only process that uses it. A missing one is created, and a
+    /// damaged one is left as it is.
+    pub fn store(&self) -> Result<Directory> {
         let open = || {
             self.directory
                 .subdirectory(STORE)
@@ -121,7 +143,7 @@ impl StateDir {
                     .context("cannot remove a temporary file")?;
             }
         }
-        Ok(FileHost::new(store))
+        Ok(store)
     }
 
     /// The store gets its name when it is complete, so there is never a part of one.
@@ -206,7 +228,7 @@ pub struct FileHost {
     process: Process,
 }
 
-fn file_name(file: File) -> String {
+pub(crate) fn file_name(file: File) -> String {
     match file {
         File::Head => "head".into(),
         File::Document(n) => format!("gen-{n}.document"),
@@ -228,7 +250,7 @@ fn file_name(file: File) -> String {
 }
 
 /// The file that has this name, `None` for a temporary or foreign one.
-fn file_named(name: &str) -> Option<File> {
+pub(crate) fn file_named(name: &str) -> Option<File> {
     const FIXED: [File; 7] = [
         File::Head,
         File::Lkg(Slot::A),
@@ -255,7 +277,7 @@ fn file_named(name: &str) -> Option<File> {
 }
 
 /// An error that says nothing about the content counts as a store that takes no writes.
-fn fault(error: io::Error) -> StoreFault {
+pub(crate) fn fault(error: io::Error) -> StoreFault {
     match error.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => StoreFault::Full,
         ErrorKind::InvalidData => StoreFault::Corrupt,
