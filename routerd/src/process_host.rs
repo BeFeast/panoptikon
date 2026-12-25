@@ -67,6 +67,8 @@ pub struct ProcessHost {
     /// lock lasts until the last copy of it is closed.
     lock: Option<fs::File>,
     boot_id: Uuid,
+    /// It was said that `running` cannot be written. The guard tries again and again.
+    reported: bool,
 }
 
 impl ProcessHost {
@@ -77,6 +79,7 @@ impl ProcessHost {
             runtime: open_runtime(runtime)?,
             lock: None,
             boot_id: clock::boot_id()?,
+            reported: false,
         })
     }
 
@@ -194,12 +197,18 @@ impl Host for ProcessHost {
 
     fn replace(&mut self, file: File, content: &str) -> Result<(), StoreFault> {
         let name = file_name(file);
-        if matches!(file, File::GuardAck | File::ResetRequest) && self.role == Role::Check {
+        let is_for_guard = matches!(file, File::GuardAck | File::ResetRequest | File::Running);
+        if is_for_guard && self.role == Role::Check {
             return Err(StoreFault::ReadOnly);
         }
         if file.is_runtime() {
-            let content = content.as_bytes();
-            return self.runtime.replace(&name, content).map_err(fault);
+            let written = self.runtime.replace(&name, content.as_bytes());
+            if let (File::Running, Err(error)) = (file, &written) {
+                if !std::mem::replace(&mut self.reported, true) {
+                    tracing::error!("cannot record that the device runs: {error}");
+                }
+            }
+            return written.map_err(fault);
         }
         let content = content.to_owned();
         self.write_store(move |files| files.replace(&name, content.as_bytes()))
@@ -421,8 +430,9 @@ mod tests {
             role: Role::Check,
             ..host
         };
-        for file in [File::GuardAck, File::ResetRequest] {
+        for file in [File::GuardAck, File::ResetRequest, File::Running] {
             assert!(host.replace(file, "a").is_err());
+            assert_eq!(host.read(file), Ok(None));
         }
         host.replace(File::Taint, "t").unwrap();
     }

@@ -17,6 +17,7 @@
 //!    that, the next one still is the one of the boot.
 //! 3. The guard writes `Running` before each acknowledgement, and routerd changes nothing
 //!    without that. So `Running` stays when the change has ended, also if step 2 was cut short.
+//!    It also writes it when it has verified the boot.
 
 use routerd_protocol::transaction::EndReason;
 
@@ -221,7 +222,7 @@ pub fn network_step<A: WriteAdapter>(host: Box<dyn Host + Send>, adapter: &mut A
     let state = selection(&store);
     if !state.is_refusal() {
         put(&state, adapter);
-        // Last, see the module. Without it the guard writes it with its next acknowledgement.
+        // Last, see the module. If this fails, the host says so and the guard makes up for it.
         let _ = store.replace(File::Running, &true);
     }
     state
@@ -237,9 +238,11 @@ fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
     let is_acknowledged = store.exists(File::GuardAck);
     if !is_acknowledged && !store.exists(File::Running) {
         // A `tx.json` that is left could not be removed by the settle step, and the LKG
-        // replaces that change. No newer LKG can exist, so then the slot is in doubt.
+        // replaces that change.
         return read_image(store, active).map_err(|reason| match reason {
-            RecoveryReason::StaleSelection => RecoveryReason::NotSettled,
+            // No change can be confirmed before that, so this is a boot and the slot is in
+            // doubt. After it the device runs, and `Running` is what is missing.
+            RecoveryReason::StaleSelection if is_unverified(store) => RecoveryReason::NotSettled,
             reason => reason,
         });
     }
@@ -250,6 +253,14 @@ fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
         RecoveryReason::StaleSelection => RecoveryReason::StaleSelection,
         _ => RecoveryReason::RunningInDoubt,
     })
+}
+
+/// Whether the guard still has to verify this boot.
+fn is_unverified(store: &Store) -> bool {
+    matches!(
+        store.read::<BootOk>(File::BootOk),
+        Ok(Some(BootOk { verify: true, .. }))
+    )
 }
 
 /// The image of the LKG, if that is the one which was selected.

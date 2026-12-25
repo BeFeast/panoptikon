@@ -424,9 +424,21 @@ once, and the next read can work. Between K8 and K9 it would be wrong to go back
 in memory because of it. The guard repeats reads that fail every 50 ms, and gives the store
 up after at least three looks in 1 s (proposed). It also looks at the deadline itself and not
 up to a second later. The live restore then comes about 1 s after the deadline, or after
-routerd was killed, and so within the 2 s and 2 s of section 5.3. If the lock becomes free at
-the very end of that time and the errors have begun only then, three looks can take 100 ms
-more.
+routerd was killed.
+
+An error can also take almost the second after which a read counts as a hang. The bound for a
+guard with a copy in memory: **the restore starts no later than the deadline + 2 s + 2 s, or
+with the end of the one read that is running then.** So it is 1 s more at most. After an error
+no read starts past the limit, and an error that comes back past it is enough, also if it is
+the only one. Up to the limit a single error never decides. If slow reads that work come first
+in the same look, the end of that look is the bound, which has 2 s for all its reads. For a
+revert that is due without a deadline, the limit is 2 s after the first error.
+
+As long as the guard waits for the lock it does not ask the store, because the answer counts
+only with the lock. So a slow error on `tx.json` cannot delay the kill. A guard without a copy
+in memory asks again after the kill. It also looks for one before it waits, which takes up to
+2 s in a look and can delay its kill by as much. The time between two looks (50 ms) comes on top
+of all these limits.
 
 | Case | Request |
 |---|---|
@@ -503,14 +515,19 @@ guard, both on tmpfs, tell which one it is. If neither is there, it is a boot. T
 | 1 | Settle removes `running` and `guard.ack`, before anything else | A boot. Settle has to run again. |
 | 2 | Settle writes `active`, then `boot-ok` | A boot. The network step loads the LKG, or the recovery profile if it cannot read it. |
 | 3 | The network step loads the configuration, and then writes `running` | Before the write it still is a boot, so the step can be repeated |
-| 4 | The guard writes `running` again, and then `guard.ack`, before the first change | A running device |
+| 4 | The guard has verified the boot. It writes `running` if it is missing, and then `boot-ok`. | A running device |
+| 5 | The guard writes `running` again, and then `guard.ack`, before the first change | A running device |
 
 On a running device the step refuses with exit code 4 and changes nothing if a change is open,
 if the LKG is a newer generation than the selected one, or if the store or a record cannot be
-read. If the step of the boot ended between the load and `running`, one started by hand still
-takes the device for a boot until the first change. It then loads the LKG once more, or the
-recovery profile if the store fails. A `tx.json` that the settle step could not remove does
-not stop a boot. **Current** on the simulated device only.
+read. A failed write of `running` is logged.
+
+`running` can be missing on a running device, after an upgrade in place or a failed write. The
+guard adds it on Linux as soon as it sees a verified boot. On Edge a boot without an open change
+has nothing to verify, so there the file waits for the next change. Until then a newer LKG is
+still refused, but a store that fails means the recovery profile, as at a boot. A `tx.json`
+that the settle step could not remove does not stop a boot. **Current** on the simulated device
+only.
 
 ### 5.5 OpenWrt Edge
 

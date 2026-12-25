@@ -14,7 +14,7 @@
 //! | `wait-before-k8` | `ok`. Do `wait` before the next write of a last-known-good slot |
 //! | `keep-lock` | `ok`. The next time, a foreign process gets a handle of the lock |
 
-use std::fs::File as OsFile;
+use std::fs::{File as OsFile, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -103,7 +103,15 @@ impl StoreFiles for Gated {
             let text = std::fs::read_to_string(&self.errors).unwrap_or_default();
             let left: u32 = text.parse().unwrap_or(0);
             if left > 0 {
-                std::fs::write(&self.errors, (left - 1).to_string()).unwrap();
+                // The test can have removed the file by now, and then it has to stay away.
+                let opened = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&self.errors);
+                match opened {
+                    Ok(mut file) => write!(file, "{}", left - 1).unwrap(),
+                    Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+                }
                 return Err(io::Error::other("the test wants an error"));
             }
         }

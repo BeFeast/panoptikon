@@ -705,3 +705,28 @@ fn a_network_step_leaves_a_running_device_alone_if_the_store_is_in_doubt() {
     let live = fs::read_to_string(place.path("run/simulated-device")).unwrap();
     assert_eq!(json(&live)["recovery"], true, "{live}");
 }
+
+/// `running` cannot be written. The device gets its configuration all the same, and the log
+/// says it. A check of a timer does not write the file either.
+#[test]
+fn a_running_file_that_cannot_be_written_is_reported() {
+    let place = Place::new();
+    let running = place.path("run/running");
+    fs::remove_file(&running).unwrap();
+    assert!(place.step("check").success());
+    assert!(
+        !running.exists(),
+        "a check does not say that the device runs"
+    );
+
+    fs::create_dir(&running).unwrap();
+    let (code, text) = place.net();
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("cannot record that the device runs"),
+        "{text}"
+    );
+    fs::remove_dir(&running).unwrap();
+    let _guard = place.guard();
+    wait("running file", || running.exists().then_some(()));
+}
