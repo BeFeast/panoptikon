@@ -207,6 +207,7 @@ fn a_check_reverts_when_no_guard_runs() {
             while place.is_open() {
                 assert!(place.step("check").success());
                 assert!(!place.path("run/guard.ack").exists());
+                sleep(Duration::from_millis(200));
             }
         });
         checks.join()
