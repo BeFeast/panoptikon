@@ -30,7 +30,7 @@ use routerd::guard_process;
 use routerd::process_host::ProcessHost;
 use routerd::shared_device::SharedDevice;
 use routerd::state::StateDir;
-use routerd::store_io::{OpenStore, StoreFiles};
+use routerd::store_io::{OpenStore, Patience, StoreFiles};
 use routerd_engine::confirm::SimulatedApprovers;
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::host::{CrashPoint, File, Host, StoreFault, Target};
@@ -411,8 +411,8 @@ fn ctl() {
     let (open, runtime) = (gated(&place), place.join("run"));
     let answer = match command.as_str() {
         "status" => ctl::status(open, &runtime, true),
-        "lkg" => ctl::resolve(open, &runtime, Keep::Lkg),
-        "running" => ctl::resolve(open, &runtime, Keep::Running),
+        "lkg" => ctl::resolve(open, &runtime, Keep::Lkg, ctl::RESOLVE_PATIENCE),
+        "running" => ctl::resolve(open, &runtime, Keep::Running, ctl::RESOLVE_PATIENCE),
         // The way the program opens the store.
         "running-alone" => {
             let state = place.join("state");
@@ -424,7 +424,12 @@ fn ctl() {
                     reads: false,
                 }) as Box<dyn StoreFiles>)
             });
-            ctl::resolve(open, &runtime, Keep::Running)
+            // It must not give up while the test looks at it.
+            let patience = Patience {
+                operation: Duration::from_secs(300),
+                total: Duration::from_secs(600),
+            };
+            ctl::resolve(open, &runtime, Keep::Running, patience)
         }
         other => panic!("unknown command {other:?}"),
     };

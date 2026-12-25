@@ -1,6 +1,8 @@
 //! A person decides which configuration is right after a store that hung.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -174,6 +176,8 @@ struct Dying {
     after: bool,
     /// This file cannot be read once `since` was written, or from the start.
     unreadable: Option<(File, Option<File>)>,
+    /// How often the guard asked for more time.
+    more_time: Arc<AtomicUsize>,
     /// Stop before the first try to get the lock: say so, and wait.
     pause: Option<(Sender<()>, Receiver<()>)>,
 }
@@ -185,6 +189,7 @@ impl Dying {
             left: None,
             after: false,
             unreadable: None,
+            more_time: Arc::default(),
             pause: None,
         }
     }
@@ -260,6 +265,11 @@ impl Host for Dying {
     }
     fn wall_clock(&self) -> Option<i64> {
         self.host.wall_clock()
+    }
+    fn verifying(&mut self) {
+        assert!(self.host.holds_lock(), "a change could start meanwhile");
+        assert_eq!(self.host.peek(File::Tx), None, "a deadline could pass");
+        self.more_time.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -347,6 +357,24 @@ fn a_decision_survives_a_power_cut_in_every_write() {
                         other => panic!("{what}: generation {other}"),
                     };
                     assert!(world.runs(&doc), "{what}");
+                    // The journal names the side that took effect.
+                    let events = world.journal().entries.into_iter().map(|entry| entry.event);
+                    let decisions: Vec<Event> = events
+                        .filter(|event| {
+                            matches!(event, Event::TaintDecided(_) | Event::TaintResolved(_))
+                        })
+                        .collect();
+                    if !decisions.is_empty() {
+                        let side = if lkg == 3 { Keep::Running } else { Keep::Lkg };
+                        assert!(
+                            matches!(
+                                decisions.last(),
+                                Some(Event::TaintResolved(d))
+                                    if d.keep == side && d.generation == generation(lkg)
+                            ),
+                            "{what}: {decisions:?}"
+                        );
+                    }
                     slots.push(lkg);
                     assert_agreement(&mut world, &what);
                 }
@@ -678,30 +706,25 @@ fn an_unreadable_journal_at_boot_starts_nothing_that_was_not_chosen() {
                 ..Dying::new(world.host.start_process())
             };
             let settled = settle(Box::new(host), true);
-            match settled.state {
-                SafeState::Lkg(image) => {
-                    let doc = if world.lkg() == 3 {
-                        base_doc(target)
-                    } else {
-                        candidate(target, 1)
-                    };
-                    let resources = document(&doc).resources;
-                    assert_eq!(image.differences(&resources).unwrap(), [], "{what}");
-                }
-                SafeState::Recovery(reason) => {
-                    assert_eq!(target, Target::OpenWrt, "{what}");
-                    assert_eq!(reason, RecoveryReason::Store(StoreFault::ReadOnly));
-                    assert_eq!(world.lkg(), 3, "{what}");
-                    interrupted += 1;
-                }
-            }
+            let SafeState::Lkg(image) = settled.state else {
+                panic!("{what}: {settled:?}");
+            };
+            let adopted = world.lkg() == 3;
+            let doc = if adopted {
+                base_doc(target)
+            } else {
+                candidate(target, 1)
+            };
+            let resources = document(&doc).resources;
+            assert_eq!(image.differences(&resources).unwrap(), [], "{what}");
+            interrupted += usize::from(adopted);
             // With a journal that can be read again the slot decides.
             world.host.cut_power();
             world.converge();
             world.assert_at_rest();
             assert_agreement(&mut world, &what);
         }
-        assert_eq!(interrupted > 0, target == Target::OpenWrt, "{interrupted}");
+        assert!(interrupted > 1, "{interrupted}");
     }
 }
 
@@ -759,4 +782,131 @@ fn an_inspection_does_not_take_damage_for_an_answer() {
     assert_eq!(unknown(&look(&world)), ["head", "running"]);
     world.host.edit(File::Head, None);
     assert_eq!(unknown(&look(&world)), ["head", "running"]);
+}
+
+/// Damage the last entry of the journal, which has to be this one, and leave its line whole.
+fn damage_last_entry(world: &World, kind: &str) {
+    let journal = world.host.peek(File::Journal).unwrap();
+    let start = journal.trim_end().rfind('\n').unwrap() + 1;
+    let (before, last) = journal.split_at(start);
+    assert!(last.contains(kind) && last.ends_with('\n'), "{last}");
+    let last = last.replacen("boot_ms", "boot_mt", 1);
+    world
+        .host
+        .edit(File::Journal, Some(format!("{before}{last}")));
+    assert!(world.journal().end_damaged);
+}
+
+/// The slot names the adopted generation, `/etc/config` and the copy have the one before, and
+/// the only entry that says so is damaged.
+#[test]
+fn a_damaged_decision_does_not_hide_an_unfinished_adoption() {
+    for target in [Target::OpenWrt, Target::Linux] {
+        for power in [true, false] {
+            let what = format!("{target:?} {power}");
+            // The process ends right after the slot or right after the request to the guard.
+            let mut world = (1..)
+                .map(|number| {
+                    let world = landed(target);
+                    assert!(die_at(&world, Keep::Running, number, true), "{what}");
+                    world
+                })
+                .find(|world| {
+                    let asked = look(world)
+                        .write_block
+                        .is_some_and(|block| block.code == WriteBlock::RestoreFailed);
+                    world.lkg() == 3 && (power || asked)
+                })
+                .unwrap();
+            damage_last_entry(&world, "taint_decided");
+            assert_eq!(unknown(&look(&world)), ["outcomes"], "{what}");
+            if power {
+                world.host.cut_power();
+                let settled = world.boot();
+                assert!(matches!(settled.state, SafeState::Lkg(_)), "{what}");
+                assert!(world.runs(&base_doc(target)), "{what}");
+            }
+            for _ in 0..5 {
+                world.tick(secs(1));
+            }
+            assert_eq!(world.lkg(), 3);
+            assert!(world.runs(&base_doc(target)), "{what}");
+            assert!(matches!(
+                world.journal().entries.last().unwrap().event,
+                Event::TaintResolved(ref d) if d.keep == Keep::Running
+            ));
+            assert_agreement(&mut world, &what);
+        }
+    }
+}
+
+/// Without the copy nothing proves what `/etc/config` has.
+#[test]
+fn a_damaged_decision_and_copy_start_the_recovery_profile() {
+    let target = Target::OpenWrt;
+    let mut world = (1..)
+        .map(|number| {
+            let world = landed(target);
+            assert!(die_at(&world, Keep::Running, number, true));
+            world
+        })
+        .find(|world| world.lkg() == 3)
+        .unwrap();
+    damage_last_entry(&world, "taint_decided");
+    world.host.corrupt(File::LkgCopy);
+    world.host.cut_power();
+    let damaged = RecoveryReason::Store(StoreFault::Corrupt);
+    assert_eq!(world.boot().state, SafeState::Recovery(damaged));
+
+    // Damage alone is no reason, and neither is an append that was cut short.
+    let mut world = two_confirmed(target);
+    damage_last_entry(&world, "decided");
+    world.host.cut_power();
+    assert!(matches!(world.boot().state, SafeState::Lkg(_)));
+    let mut world = two_confirmed(target);
+    let journal = world.host.peek(File::Journal).unwrap();
+    world
+        .host
+        .edit(File::Journal, Some(format!("{journal}{{\"rec")));
+    assert!(!world.journal().end_damaged);
+    world.host.corrupt(File::LkgCopy);
+    world.host.cut_power();
+    assert!(matches!(world.boot().state, SafeState::Lkg(_)));
+}
+
+/// The selected slot is damaged after the settle step, and the other one names an older
+/// generation.
+#[test]
+fn a_selection_that_cannot_be_read_is_not_a_stale_one() {
+    let mut world = two_confirmed(Target::Linux);
+    world.boot();
+    assert!(matches!(selection(&world), Some(SafeState::Lkg(_))));
+    world.host.corrupt(File::Lkg(Slot::B));
+    assert_eq!(world.lkg(), 1);
+    let closed = SafeState::Recovery(RecoveryReason::NotSettled);
+    assert_eq!(selection(&world), Some(closed));
+}
+
+/// The guard takes more time only for the comparison after a boot. The host of this test
+/// checks that no change is open and none can start.
+#[test]
+fn a_guard_with_an_open_change_takes_no_more_time() {
+    for target in TARGETS {
+        let mut world = World::new(target);
+        world.pending(99, &candidate(target, 3));
+        world.host.cut_power();
+        world.boot();
+        let host = Dying::new(world.host.start_process());
+        let more_time = Arc::clone(&host.more_time);
+        world.guard = Some(Guard::new(world.live.clone(), Box::new(host)));
+        world.poll_guard();
+        assert_eq!(more_time.load(Ordering::Relaxed), 1);
+        world.start_routerd().unwrap();
+        world.pending(100, &candidate(target, 1));
+        world.converge();
+        world.assert_at_rest();
+        assert!(world.runs(&base_doc(target)));
+        assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+        assert_eq!(more_time.load(Ordering::Relaxed), 1);
+    }
 }

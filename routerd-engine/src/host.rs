@@ -179,6 +179,11 @@ pub trait Host {
     /// there and nothing else asks for it.
     fn wall_clock(&self) -> Option<i64>;
 
+    /// The guard compares the live state with the LKG and may take longer than for a revert.
+    /// It has the engine lock and has seen that no transaction is open, so none can start
+    /// and no deadline can pass meanwhile.
+    fn verifying(&mut self) {}
+
     /// Failpoint for tests. An error means that the process ended here.
     fn reached(&mut self, _point: CrashPoint) -> Result<(), StoreFault> {
         Ok(())

@@ -233,3 +233,53 @@ pub fn net(open: OpenStore, runtime: &Path) -> Result<()> {
     load(&settled, &mut device);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
+
+    use super::*;
+    use crate::fast_directory::fast_directory;
+
+    /// A store that works and needs its time for every read.
+    struct Slow(Directory);
+
+    impl StoreFiles for Slow {
+        fn read(&self, name: &str) -> io::Result<Option<String>> {
+            sleep(Duration::from_millis(350));
+            self.0.read(name)
+        }
+        fn replace(&self, name: &str, content: &[u8]) -> io::Result<()> {
+            self.0.replace(name, content)
+        }
+        fn append(&self, name: &str, text: &[u8]) -> io::Result<()> {
+            self.0.append(name, text)
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.0.remove(name)
+        }
+        fn names(&self) -> io::Result<Vec<String>> {
+            self.0.names()
+        }
+    }
+
+    /// Every read is far below its limit, and together they need more than a revert may.
+    #[test]
+    fn a_slow_store_does_not_stop_the_comparison_after_a_boot() {
+        let place = fast_directory();
+        let (state, runtime) = (place.path().join("state"), place.path().join("run"));
+        DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        settle(new_or_existing_store(state.clone()), &runtime).unwrap();
+        net(existing_store(state.clone()), &runtime).unwrap();
+        let verified = || {
+            let boot = fs::read_to_string(runtime.join("boot-ok")).unwrap();
+            boot.contains("\"verify\":false")
+        };
+        assert!(!verified());
+        let open: OpenStore = Box::new(move || Ok(Box::new(Slow(open_store(&state)?))));
+        // It tries again for a minute.
+        check(open, &runtime).unwrap();
+        assert!(verified());
+    }
+}

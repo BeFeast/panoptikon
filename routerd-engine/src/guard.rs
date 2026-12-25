@@ -326,6 +326,7 @@ impl<A: WriteAdapter> Guard<A> {
                 return report(GuardState::Idle, Duration::ZERO);
             }
         };
+        self.store.host_mut().verifying();
         let found = match self.store.lkg() {
             Ok(Some(lkg)) => self
                 .store

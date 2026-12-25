@@ -305,6 +305,11 @@ impl Place {
         self.path("run/taint").exists()
     }
 
+    /// Generation that one slot names.
+    pub fn lkg_in(&self, slot: &str) -> u64 {
+        self.record(slot).unwrap()["generation"].as_u64().unwrap()
+    }
+
     /// Generation that the newer slot names.
     pub fn lkg(&self) -> u64 {
         let slots = ["state/store/lkg.a", "state/store/lkg.b"];

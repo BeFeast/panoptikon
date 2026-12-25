@@ -26,7 +26,7 @@ pub enum RecoveryReason {
     ManagementMissing,
     /// No settle step of this boot has selected a configuration.
     NotSettled,
-    /// Another generation is the LKG by now, so this is no boot.
+    /// A newer generation is the LKG by now, so this is no boot.
     StaleSelection,
 }
 
@@ -191,7 +191,13 @@ fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
     };
     let lkg = store.lkg().map_err(failed)?.ok_or(RecoveryReason::NoLkg)?;
     if lkg.record.generation != active {
-        return Err(RecoveryReason::StaleSelection);
+        // A confirm or an operator can only bring a higher number. A lower one means that the
+        // slot which was selected cannot be read any more.
+        return Err(if lkg.record.generation > active {
+            RecoveryReason::StaleSelection
+        } else {
+            RecoveryReason::NotSettled
+        });
     }
     if store.host().target() == Target::OpenWrt {
         return store.boot_config().map_err(failed);

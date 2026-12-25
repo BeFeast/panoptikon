@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::path::Path;
 
 use rustix::process::{
     getpgrp, getpid, kill_process_group, pidfd_open, pidfd_send_signal, setpgid, Pid, PidfdFlags,
@@ -46,6 +47,12 @@ fn parse(stat: &str) -> Option<Stat> {
         group: fields.get(2)?.parse().ok()?,
         start: fields.get(19)?.parse().ok()?,
     })
+}
+
+/// Whether there is no such process, or it ended while it was read.
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
 fn stat(pid: i32) -> Option<Stat> {
@@ -95,6 +102,23 @@ impl Identity {
     /// Whether the process exists and has not ended.
     pub fn is_running(self) -> bool {
         self.stat().is_some_and(|found| !found.ended)
+    }
+
+    /// The same for somebody who must not take an error for the end of the process. `proc` is
+    /// `/proc`.
+    pub fn is_running_in(self, proc: &Path) -> io::Result<bool> {
+        let bytes = match fs::read(proc.join(format!("{}/stat", self.pid))) {
+            Ok(bytes) => bytes,
+            Err(error) if is_missing(&error) => {
+                // Not if there is no process table at all.
+                fs::read(proc.join("self/stat"))?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let found = parse(&String::from_utf8_lossy(&bytes))
+            .ok_or_else(|| io::Error::other("the state of the process cannot be read"))?;
+        Ok(found.start == self.start && !found.ended)
     }
 
     /// A handle that never means another process.
@@ -192,6 +216,33 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn an_error_is_not_the_end_of_a_process() {
+        let place = tempfile::tempdir().unwrap();
+        let proc = place.path();
+        let own = Identity::own().unwrap();
+        assert!(own.is_running_in(Path::new("/proc")).unwrap());
+        assert!(own.is_running_in(proc).is_err(), "no process table");
+        fs::create_dir(proc.join("self")).unwrap();
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        fs::write(proc.join("self/stat"), &stat).unwrap();
+        assert!(!own.is_running_in(proc).unwrap(), "no such process");
+        let process = proc.join(own.pid.to_string());
+        fs::create_dir(&process).unwrap();
+        fs::write(process.join("stat"), &stat).unwrap();
+        assert!(own.is_running_in(proc).unwrap());
+        let later = Identity {
+            start: own.start + 1,
+            ..own
+        };
+        assert!(!later.is_running_in(proc).unwrap(), "the PID was reused");
+        fs::write(process.join("stat"), "1 (x").unwrap();
+        assert!(own.is_running_in(proc).is_err(), "damaged");
+        fs::remove_file(process.join("stat")).unwrap();
+        fs::create_dir(process.join("stat")).unwrap();
+        assert!(own.is_running_in(proc).is_err(), "not readable");
+    }
 
     fn identity(pid: i32) -> Identity {
         let start = stat(pid).unwrap().start;

@@ -86,6 +86,12 @@ impl Budget {
         *self.until.lock().unwrap_or_else(PoisonError::into_inner) = until;
     }
 
+    /// Allow `total` from now on, if that is longer than what is left.
+    pub fn extend(&self, total: Duration) {
+        let mut until = self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        *until = (*until).max(Instant::now() + total);
+    }
+
     fn left(&self) -> Duration {
         let until = *self.until.lock().unwrap_or_else(PoisonError::into_inner);
         until
@@ -131,6 +137,10 @@ impl StoreIo {
             budget,
             unfinished: RefCell::new(None),
         })
+    }
+
+    pub fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     /// Whether an operation that was given up is still running.

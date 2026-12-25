@@ -338,6 +338,7 @@ fn no_routerd_starts_during_a_decision() {
     let (place, _guard, _gate) = landed();
     make_gate(&place.path(CTL_GATE));
     let ctl = place.start_gated_ctl("running-alone");
+    // By then it has the engine lock and has opened the store.
     let reached = place.path(CTL_GATE).with_extension("reached");
     wait("first write of the decision", || {
         reached.exists().then_some(())
@@ -351,13 +352,30 @@ fn no_routerd_starts_during_a_decision() {
 
     let _open = place.open_gate_named(CTL_GATE);
     let (first, text) = place.answer_of(ctl);
-    if first != "0" {
-        // This machine was so busy that the store counted as hung. Then it is repeated.
-        assert!(text.contains("does not answer"), "{text}");
-        assert_eq!(place.ctl(&["resolve", "--keep", "running"]).0, 0);
-    }
-    assert!(place.runs(1) && !place.is_tainted() && place.lkg() >= 3);
+    assert_eq!(first, "0", "{text}");
+    assert!(place.runs(1) && !place.is_tainted() && place.lkg() == 3);
     assert_at_rest(&mut place.routerd());
+}
+
+/// The slot that the boot selected is damaged before the network step. The other one names an
+/// older generation, which may open what was closed since.
+#[test]
+fn a_network_step_without_the_selected_slot_loads_the_recovery_profile() {
+    let place = Place::new();
+    let mut guard = place.guard();
+    let mut routerd = place.routerd_with_lkg();
+    routerd.process.kill();
+    guard.kill();
+    for entry in fs::read_dir(place.path("run")).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert!(place.step("settle").success());
+    // The first confirm went to the second slot.
+    fs::write(place.path("state/store/lkg.b"), "damaged").unwrap();
+    assert_eq!(place.lkg_in("state/store/lkg.a"), 0);
+    assert!(place.step("net").success());
+    let live = fs::read_to_string(place.path("run/simulated-device")).unwrap();
+    assert_eq!(json(&live)["recovery"], true, "{live}");
 }
 
 /// Whoever interrupts `ctl` also ends the process that does its work.

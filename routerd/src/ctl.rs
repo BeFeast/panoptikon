@@ -249,8 +249,8 @@ pub fn status(open: OpenStore, runtime: &Path, json: bool) -> Result<Answer> {
 }
 
 /// Decide about a tainted device.
-pub fn resolve(open: OpenStore, runtime: &Path, keep: Keep) -> Result<Answer> {
-    let mut host = ProcessHost::check(open, Budget::new(RESOLVE_PATIENCE), runtime)?;
+pub fn resolve(open: OpenStore, runtime: &Path, keep: Keep, patience: Patience) -> Result<Answer> {
+    let mut host = ProcessHost::check(open, Budget::new(patience), runtime)?;
     ensure!(host.wait_for_lock(LOCK_PATIENCE), Refusal::Busy);
     // It has the generations in memory and would not learn of a new one.
     let running = host.routerd_is_running();
@@ -442,7 +442,9 @@ fn act(cli: Cli) -> Answer {
     let open = |alone| opener(cli.state_dir.clone(), alone, notes.clone());
     let result = match cli.action {
         Action::Status { json } => status(open(false), &cli.runtime_dir, json),
-        Action::Resolve { keep } => resolve(open(true), &cli.runtime_dir, keep.into()),
+        Action::Resolve { keep } => {
+            resolve(open(true), &cli.runtime_dir, keep.into(), RESOLVE_PATIENCE)
+        }
     };
     let mut answer = result.unwrap_or_else(|error| Answer {
         errors: format!("{error:#}\n"),
@@ -704,11 +706,15 @@ mod tests {
         });
         let io = StoreIo::start(open, budget).unwrap();
         let (release, held) = channel::<()>();
+        let (begin, begun) = channel();
         let hung = io.call(move |files| {
+            begin.send(()).unwrap();
             let _ = held.recv();
             files.replace("late", b"write")
         });
         assert_eq!(hung, Err(StoreFault::Hung));
+        // On a busy machine the thread may open the store only after that.
+        begun.recv().unwrap();
         drop(io);
         assert!(StateDir::open(&state).is_err());
         release.send(()).unwrap();

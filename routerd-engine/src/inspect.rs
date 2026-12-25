@@ -167,8 +167,11 @@ fn read<A: Adapter>(adapter: &A, store: &Store, rules: &ConfirmRules) -> Inspect
     let mut outcomes = Vec::new();
     match store.journal() {
         Ok(journal) => {
-            if !journal.intact {
-                cannot_tell("outcomes", "the journal has gaps".to_owned());
+            if !journal.is_complete() {
+                cannot_tell(
+                    "outcomes",
+                    "the journal has gaps or damaged entries".to_owned(),
+                );
             }
             if open_transaction.is_none() {
                 open_transaction = journal.undecided().map(|staged| OpenTransaction {

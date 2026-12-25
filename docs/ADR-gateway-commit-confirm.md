@@ -981,13 +981,24 @@ could read the journal and record the end of the decision. The command reports s
 only after it has read that the live state is verified and the marker is gone.
 
 A reboot at any point follows the slot, and the settle step closes the decision in the
-journal. If the journal cannot be read, Edge boots the LKG only if `lkg-copy/` names it.
-That copy is written after `/etc/config`. Otherwise the platform could load the side
-that was not chosen, so the recovery profile starts.
+journal. The entry names the side that took effect: `lkg` if the slot was not written.
+
+`lkg-copy/` is written after `/etc/config`, and a confirm keeps `tx.json` until then. So
+without `tx.json` a copy of an older generation than the LKG proves that `running` was
+interrupted after step 3, also if the journal entry is damaged or cannot be read. The
+settle step or the guard then finishes the work. If the journal may miss an entry and the
+copy is damaged too, nothing proves what `/etc/config` has, and Edge starts the recovery
+profile. An append that was cut short is not a damaged entry.
 
 `active` names what the boot selected, and a confirm does not change it. The network step
-therefore refuses a selection that is not the LKG any more and leaves the device as it is.
-Before this proposal it loaded the recovery profile.
+therefore refuses a selection if the LKG is a newer generation, and leaves the device as it
+is. Before this proposal it loaded the recovery profile. It still does if the LKG is an
+older generation than the selection, because then the selected slot was damaged.
+
+The comparison after a boot has a limit of its own for store I/O (8 s, one operation 1 s),
+because it reads more than a revert. The guard asks for it only with the engine lock and
+after it has read that no transaction is open. No transaction can start before it gives
+the lock back, so no deadline can pass meanwhile. The limits for fencing and reverts stay.
 
 It is refused, and changes nothing, without a taint marker, with an open transaction,
 while the store does not answer, while another process has the engine lock, and
