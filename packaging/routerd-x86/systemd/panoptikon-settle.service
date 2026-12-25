@@ -1,0 +1,51 @@
+# PLANNED x86-64 Gateway packaging, not active. See ../README.md.
+#
+# Boot decision of #836 section 5.4: select the last-known-good generation, close
+# an open transaction, create `active` and `boot-ok`. Needs no network, no clock
+# and no Core.
+[Unit]
+Description=Panoptikon boot settle step (select last-known-good)
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/panoptikon-routerd
+# tmpfiles creates the socket and state directories, after sysusers made the user.
+After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Wants=network-pre.target
+Before=network-pre.target nftables.service unbound.service dnsmasq.service chrony.service ppp@wan.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/panoptikon/panoptikon-guard settle
+TimeoutStartSec=60s
+User=panoptikon-routerd
+Group=panoptikon-routerd
+# Writes routerd's own records only, so it needs no capability.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/panoptikon-routerd /run/panoptikon-routerd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=sysinit.target

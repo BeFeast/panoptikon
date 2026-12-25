@@ -1,0 +1,53 @@
+# PLANNED x86-64 Gateway packaging, not active. See ../README.md.
+#
+# There is no panoptikon-routerd.socket on purpose. SO_PEERCRED shows Core the
+# credentials of the process that called listen(), so routerd has to create
+# routerd.sock itself (#884 section 6.2). UMask=0077 keeps every other file in the
+# shared directory private; routerd sets the socket to 0660 explicitly.
+#
+# F-03: stopping or killing routerd must not change forwarding. So there is no
+# ExecStop=, no RuntimeDirectory= (systemd would delete `active` on stop) and no
+# dependency that stops a managed daemon together with routerd.
+[Unit]
+Description=Panoptikon routerd (privileged network executor)
+Wants=panoptikon-settle.service panoptikon-guard.service
+After=panoptikon-settle.service panoptikon-net.service panoptikon-guard.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/panoptikon-routerd serve
+Restart=always
+RestartSec=5s
+User=panoptikon-routerd
+Group=panoptikon-routerd
+# The whole privilege of this unit (#884 section 5.2). An operation that needs
+# more moves to a one-shot helper; this line does not grow.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/panoptikon-routerd /run/panoptikon-routerd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Left off on purpose: net.* sysctls are written under CAP_NET_ADMIN. Other
+# sysctls stay read-only for a non-root user.
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
