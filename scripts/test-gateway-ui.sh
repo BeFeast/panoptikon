@@ -20,8 +20,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The Gateway syncs its generation store to disk. CI sets GATEWAY_E2E_WRAPPER to
+# `eatmydata` for slow disks. The Controller keeps its database in memory.
 GATEWAY_E2E_DIR="$scratch" GATEWAY_E2E_FIXTURES="$repo/gateway/tests/fixtures" \
-  "$gateway_test" --exact playwright_gateway --ignored --nocapture >"$scratch/gateway.log" 2>&1 &
+  ${GATEWAY_E2E_WRAPPER:-} "$gateway_test" --exact playwright_gateway --ignored --nocapture >"$scratch/gateway.log" 2>&1 &
 gateway_pid=$!
 gateway_deadline=$((SECONDS + 60))
 until [[ -s "$scratch/gateway-ready" ]]; do

@@ -292,7 +292,7 @@ cargo test --test caddy_integration -- --test-threads=1
 
 ### Continuous integration
 
-CI runs on Forgejo Actions (`.forgejo/workflows/ci.yml` in <https://git.oklabs.uk/BeFeast/panoptikon>) for every push to `main` and every pull request. It executes the same split as above — the Caddy suite against a real Caddy 2.11.x with the `cloudflare` DNS module started inside the job — plus `cargo fmt`/`clippy`, the frontend lint/build, and the mandatory Playwright E2E gate. Because the default `ubuntu-latest` runner has no Docker socket, CI starts Caddy as a background process rather than a container; locally either approach works.
+CI runs on Forgejo Actions (`.forgejo/workflows/ci.yml` in <https://git.oklabs.uk/BeFeast/panoptikon>) for every push to `main` and every pull request. It executes the same split as above — the Caddy suite against a real Caddy 2.11.x with the `cloudflare` DNS module started inside the job — plus `cargo fmt`/`clippy`, the frontend lint/build, and the mandatory Playwright E2E gate. The Rust work is split into three jobs, so that each one fits the smallest runner: `Rust build, lint & test` (format, clippy, release binary, rendered gateway config), `Rust server tests` (server, agent and Caddy suites) and `Rust gateway & routerd tests`. Because the default `ubuntu-latest` runner has no Docker socket, CI starts Caddy as a background process rather than a container; locally either approach works.
 
 ### Current test coverage
 

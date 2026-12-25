@@ -1,0 +1,94 @@
+# Common start of the Rust jobs in ../../workflows/ci.yml. Needs a checkout, and
+# RUST_TOOLCHAIN in the environment of the workflow.
+name: Rust setup
+description: Report the runner memory, install build dependencies and the pinned Rust toolchain
+outputs:
+  test-jobs:
+    description: Number of rustc processes that a test build may use on this runner
+    value: ${{ steps.runner-memory.outputs.test_jobs }}
+  deps-hash:
+    description: Hash of everything that decides how third-party crates are compiled
+    value: ${{ steps.deps-hash.outputs.hash }}
+runs:
+  using: composite
+  steps:
+    - name: Report runner memory
+      id: runner-memory
+      shell: bash
+      run: |
+        set -euo pipefail
+        free -m
+        for metric in memory.max memory.current; do
+          if [[ -r "/sys/fs/cgroup/$metric" ]]; then
+            printf 'cgroup %s (bytes): %s\n' "$metric" "$(cat "/sys/fs/cgroup/$metric")"
+          fi
+        done
+        mem_max=""
+        if [[ -r /sys/fs/cgroup/memory.max ]]; then
+          mem_max="$(tr -d '[:space:]' < /sys/fs/cgroup/memory.max)"
+        fi
+        # 8 GiB in bytes (8 * 1024^3). Runners with cgroup memory.max < 8 GiB
+        # (e.g. 5 GiB) SIGKILL rustc while compiling panoptikon_server tests
+        # with --jobs 2 (#993, #1000).
+        if [[ "$mem_max" =~ ^[0-9]+$ ]] && (( mem_max < 8589934592 )); then
+          echo "test_jobs=1" >> "$GITHUB_OUTPUT"
+          echo "Runner cgroup memory.max (${mem_max} bytes) < 8 GiB: one compile job for test builds"
+        else
+          echo "test_jobs=2" >> "$GITHUB_OUTPUT"
+          echo "Runner cgroup memory.max (${mem_max:-unknown}) >= 8 GiB or unbounded: two compile jobs for test builds"
+        fi
+
+    # act-24.04 already carries all of this: buildpack-deps:24.04 brings
+    # gcc/g++/make/libssl-dev/libsqlite3-dev and pkgconf (a dependency of
+    # libglib2.0-dev), the act layer adds jq/curl. The workspace needs it:
+    # openssl-sys is not vendored (no openssl-src in Cargo.lock) and locates
+    # libssl through pkg-config; libssh2-sys and libsqlite3-sys compile C.
+    # So this step is a cheap, idempotent guard against image drift.
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+        export DEBIAN_FRONTEND=noninteractive
+        $SUDO apt-get update -qq
+        $SUDO apt-get install -y -qq --no-install-recommends \
+          build-essential pkg-config libssl-dev ca-certificates curl jq
+
+    # Plain rustup instead of dtolnay/rust-toolchain: no dependency on a
+    # GitHub-hosted action working here, and the toolchain download from
+    # static.rust-lang.org is ~40 s on the runner.
+    - name: Install Rust toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --no-modify-path --profile minimal \
+              --default-toolchain "$RUST_TOOLCHAIN" -c clippy -c rustfmt
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        "$HOME/.cargo/bin/rustc" --version --verbose | tee /tmp/rustc-version.txt
+        "$HOME/.cargo/bin/cargo" --version --verbose | tee /tmp/cargo-version.txt
+        grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/rustc-version.txt \
+          || { echo "expected rustc $RUST_TOOLCHAIN" >&2; exit 1; }
+        grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/cargo-version.txt \
+          || { echo "expected cargo $RUST_TOOLCHAIN" >&2; exit 1; }
+
+    # For the key of the cargo cache. hashFiles('Cargo.lock') changes with every
+    # automatic version bump, so it wrote a new entry of 2 to 3 GB per merge.
+    # Only packages with a `source` are third-party. The manifests decide their
+    # features, and the root manifest the profiles.
+    - name: Hash third-party dependencies
+      id: deps-hash
+      shell: bash
+      run: |
+        set -euo pipefail
+        hash=$(
+          {
+            printf '%s\n' "$RUST_TOOLCHAIN" "${RUSTFLAGS:-}" \
+              "${CARGO_PROFILE_DEV_DEBUG:-}" "${CARGO_PROFILE_TEST_DEBUG:-}"
+            awk 'BEGIN { RS = ""; ORS = "\n\n" } /\nsource = /' Cargo.lock
+            sed '/^version = /d' Cargo.toml
+            cat -- */Cargo.toml
+          } | sha256sum | cut -d ' ' -f 1
+        )
+        echo "hash=$hash" >> "$GITHUB_OUTPUT"
+        echo "third-party dependencies: $hash"
