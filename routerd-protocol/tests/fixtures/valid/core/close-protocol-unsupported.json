@@ -1,0 +1,12 @@
+{
+  "kind": "close",
+  "code": "protocol_unsupported",
+  "message": "no common major",
+  "protocols": [
+    {
+      "major": 1,
+      "min_minor": 0,
+      "max_minor": 4
+    }
+  ]
+}

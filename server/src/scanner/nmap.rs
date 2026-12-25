@@ -2,6 +2,8 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use crate::capabilities::{Capabilities, CAP_NET_RAW};
+
 /// Result of an nmap scan for a single host.
 #[derive(Debug, Clone)]
 pub struct NmapResult {
@@ -24,6 +26,20 @@ const NMAP_CONCURRENCY: usize = 4;
 
 /// Timeout for a single nmap scan.
 const NMAP_TIMEOUT_SECS: u64 = 30;
+
+/// Extra nmap arguments for a process holding `caps`.
+///
+/// nmap decides by UID: run as root without `CAP_NET_RAW` it still tries a raw
+/// SYN scan and aborts. Without the capability, ask for a connect scan. `-Pn`
+/// is needed because unprivileged host discovery only tries TCP 80 and 443 and
+/// would skip live hosts; callers pass hosts that are already known.
+/// An unknown capability set (`None`) keeps nmap's own choice.
+pub(super) fn privilege_args(caps: Option<Capabilities>) -> &'static [&'static str] {
+    match caps {
+        Some(caps) if !caps.has(CAP_NET_RAW) => &["--unprivileged", "-sT", "-Pn"],
+        _ => &[],
+    }
+}
 
 /// Check if nmap is available on the system.
 pub async fn is_available() -> bool {
@@ -85,6 +101,7 @@ async fn scan_single_host(ip: &str) -> Option<NmapResult> {
     let result = tokio::time::timeout(
         Duration::from_secs(NMAP_TIMEOUT_SECS),
         tokio::process::Command::new("nmap")
+            .args(privilege_args(Capabilities::current()))
             .args(["-sV", "-T4", "--top-ports", "100", "-oG", "-", ip])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -93,6 +110,10 @@ async fn scan_single_host(ip: &str) -> Option<NmapResult> {
     .await;
 
     match result {
+        Ok(Ok(output)) if !output.status.success() => {
+            warn!(ip = %ip, status = %output.status, "nmap exited with error, skipping host");
+            None
+        }
         Ok(Ok(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             Some(parse_nmap_grepable(&stdout, ip))
@@ -177,6 +198,22 @@ fn infer_os_from_version(version: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_scan_without_net_raw() {
+        let caps = |mask| {
+            Some(Capabilities {
+                effective: mask,
+                permitted: mask,
+            })
+        };
+        let unprivileged = ["--unprivileged", "-sT", "-Pn"];
+        assert_eq!(privilege_args(caps(0)), unprivileged);
+        // NET_ADMIN alone does not allow raw sockets.
+        assert_eq!(privilege_args(caps(1 << 12)), unprivileged);
+        assert!(privilege_args(caps(1 << CAP_NET_RAW)).is_empty());
+        assert!(privilege_args(None).is_empty());
+    }
 
     #[test]
     fn test_parse_nmap_grepable_basic() {

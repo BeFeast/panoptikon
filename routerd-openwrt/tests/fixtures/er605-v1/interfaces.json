@@ -1,0 +1,213 @@
+{
+	"interface": [
+		{
+			"interface": "lan",
+			"up": true,
+			"pending": false,
+			"available": true,
+			"autostart": true,
+			"dynamic": false,
+			"uptime": 13,
+			"l3_device": "br-lan",
+			"proto": "static",
+			"device": "br-lan",
+			"updated": [
+				"addresses"
+			],
+			"metric": 0,
+			"dns_metric": 0,
+			"delegation": true,
+			"ipv4-address": [
+				{
+					"address": "192.0.2.1",
+					"mask": 24
+				}
+			],
+			"ipv6-address": [],
+			"ipv6-prefix": [],
+			"ipv6-prefix-assignment": [
+				{
+					"address": "fd00:db8:605::",
+					"mask": 60,
+					"local-address": {
+						"address": "fd00:db8:605::1",
+						"mask": 60
+					}
+				}
+			],
+			"route": [],
+			"dns-server": [],
+			"dns-search": [],
+			"neighbors": [],
+			"inactive": {
+				"ipv4-address": [],
+				"ipv6-address": [],
+				"route": [],
+				"dns-server": [],
+				"dns-search": [],
+				"neighbors": []
+			},
+			"data": {}
+		},
+		{
+			"interface": "loopback",
+			"up": true,
+			"pending": false,
+			"available": true,
+			"autostart": true,
+			"dynamic": false,
+			"uptime": 12,
+			"l3_device": "lo",
+			"proto": "static",
+			"device": "lo",
+			"updated": [
+				"addresses"
+			],
+			"metric": 0,
+			"dns_metric": 0,
+			"delegation": true,
+			"ipv4-address": [
+				{
+					"address": "127.0.0.1",
+					"mask": 8
+				}
+			],
+			"ipv6-address": [],
+			"ipv6-prefix": [],
+			"ipv6-prefix-assignment": [],
+			"route": [],
+			"dns-server": [],
+			"dns-search": [],
+			"neighbors": [],
+			"inactive": {
+				"ipv4-address": [],
+				"ipv6-address": [],
+				"route": [],
+				"dns-server": [],
+				"dns-search": [],
+				"neighbors": []
+			},
+			"data": {}
+		},
+		{
+			"interface": "wan",
+			"up": true,
+			"pending": false,
+			"available": true,
+			"autostart": true,
+			"dynamic": false,
+			"uptime": 3600,
+			"l3_device": "wan",
+			"proto": "dhcp",
+			"device": "wan",
+			"updated": [
+				"addresses",
+				"routes",
+				"data"
+			],
+			"metric": 0,
+			"dns_metric": 0,
+			"delegation": true,
+			"ipv4-address": [
+				{
+					"address": "198.51.100.23",
+					"mask": 24
+				}
+			],
+			"ipv6-address": [],
+			"ipv6-prefix": [],
+			"ipv6-prefix-assignment": [],
+			"route": [
+				{
+					"target": "0.0.0.0",
+					"mask": 0,
+					"nexthop": "198.51.100.1",
+					"source": "198.51.100.23/32"
+				}
+			],
+			"dns-server": [
+				"198.51.100.53"
+			],
+			"dns-search": [],
+			"neighbors": [],
+			"inactive": {
+				"ipv4-address": [],
+				"ipv6-address": [],
+				"route": [],
+				"dns-server": [],
+				"dns-search": [],
+				"neighbors": []
+			},
+			"data": {}
+		},
+		{
+			"interface": "wan6",
+			"up": true,
+			"pending": false,
+			"available": true,
+			"autostart": true,
+			"dynamic": false,
+			"uptime": 3600,
+			"l3_device": "wan",
+			"proto": "dhcpv6",
+			"device": "wan",
+			"updated": [
+				"addresses",
+				"routes",
+				"data"
+			],
+			"metric": 0,
+			"dns_metric": 0,
+			"delegation": true,
+			"ipv4-address": [],
+			"ipv6-address": [
+				{
+					"address": "2001:db8:0:1::23",
+					"mask": 128,
+					"preferred": 1800,
+					"valid": 3600
+				}
+			],
+			"ipv6-prefix": [
+				{
+					"address": "2001:db8:605::",
+					"mask": 56,
+					"preferred": 1800,
+					"valid": 3600,
+					"class": "wan6",
+					"assigned": {
+						"lan": {
+							"address": "2001:db8:605::",
+							"mask": 60
+						}
+					}
+				}
+			],
+			"ipv6-prefix-assignment": [],
+			"route": [
+				{
+					"target": "::",
+					"mask": 0,
+					"nexthop": "fe80::1",
+					"metric": 512,
+					"valid": 1800,
+					"source": "2001:db8:605::/56"
+				}
+			],
+			"dns-server": [
+				"2001:db8:0:1::53"
+			],
+			"dns-search": [],
+			"neighbors": [],
+			"inactive": {
+				"ipv4-address": [],
+				"ipv6-address": [],
+				"route": [],
+				"dns-server": [],
+				"dns-search": [],
+				"neighbors": []
+			},
+			"data": {}
+		}
+	]
+}

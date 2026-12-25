@@ -1,0 +1,11 @@
+{
+  "kind": "request",
+  "id": 7,
+  "op": "state.observe",
+  "params": {
+    "resources": [
+      "interfaces",
+      "dns.resolver"
+    ]
+  }
+}

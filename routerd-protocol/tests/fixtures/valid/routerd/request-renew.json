@@ -1,0 +1,8 @@
+{
+  "kind": "request",
+  "id": 3,
+  "op": "identity.renew",
+  "params": {
+    "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\nMA==\n-----END CERTIFICATE REQUEST-----\n"
+  }
+}

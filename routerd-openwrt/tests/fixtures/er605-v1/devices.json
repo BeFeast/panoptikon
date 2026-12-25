@@ -1,0 +1,56 @@
+{
+	"br-lan": {
+		"external": false,
+		"present": true,
+		"type": "bridge",
+		"up": true,
+		"carrier": true,
+		"bridge-members": [
+			"lan1",
+			"lan2"
+		],
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:01"
+	},
+	"lan1": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:02"
+	},
+	"lan2": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:03"
+	},
+	"lo": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 65536,
+		"mtu6": 65536,
+		"macaddr": "00:00:00:00:00:00"
+	},
+	"wan": {
+		"external": false,
+		"present": true,
+		"type": "Network device",
+		"up": true,
+		"carrier": true,
+		"mtu": 1500,
+		"mtu6": 1500,
+		"macaddr": "02:00:00:00:00:04"
+	}
+}

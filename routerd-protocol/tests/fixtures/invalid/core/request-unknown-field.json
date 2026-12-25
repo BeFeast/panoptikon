@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "code": "unknown_field",
+    "path": "/sudo"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "status.get",
+    "params": {},
+    "sudo": true
+  }
+}

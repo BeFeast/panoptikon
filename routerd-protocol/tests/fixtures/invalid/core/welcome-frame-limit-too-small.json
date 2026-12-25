@@ -1,0 +1,16 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/max_frame_bytes"
+  },
+  "frame": {
+    "kind": "welcome",
+    "core_id": "00000000-0000-4000-8000-000000000020",
+    "core_instance_id": "00000000-0000-4000-8000-000000000021",
+    "protocol": {
+      "major": 1,
+      "minor": 0
+    },
+    "max_frame_bytes": 1024
+  }
+}

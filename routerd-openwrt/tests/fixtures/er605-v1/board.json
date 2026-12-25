@@ -1,0 +1,17 @@
+{
+	"kernel": "6.12.122",
+	"hostname": "OpenWrt",
+	"system": "MediaTek MT7621 ver:1 eco:3",
+	"model": "TP-Link ER605 v1",
+	"board_name": "tplink,er605-v1",
+	"rootfs_type": "squashfs",
+	"release": {
+		"distribution": "OpenWrt",
+		"version": "25.12.7",
+		"firmware_url": "https://downloads.openwrt.org/",
+		"revision": "r33553-be3d18fc70",
+		"target": "ramips/mt7621",
+		"description": "OpenWrt 25.12.7 r33553-be3d18fc70",
+		"builddate": "1797698925"
+	}
+}

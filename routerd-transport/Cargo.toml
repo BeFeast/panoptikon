@@ -1,0 +1,33 @@
+[package]
+name = "routerd-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unix socket and mutual TLS transports and peer authorization for the planned Core-routerd protocol"
+
+[lib]
+name = "routerd_transport"
+path = "src/lib.rs"
+
+# Sockets only: no netlink, process or privilege dependency belongs here.
+# TLS is rustls with ring, in the versions that the server uses. rcgen signs the
+# certificates of devices, as it does in the gateway.
+[dependencies]
+base64 = "0.22"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "x509-parser"] }
+routerd-protocol = { path = "../routerd-protocol" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.9"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+x509-parser = "0.18"
+
+# The tests run Core against the real engine on its simulated device.
+[dev-dependencies]
+routerd-core-client = { path = "../routerd-core-client" }
+routerd-engine = { path = "../routerd-engine" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "test-util"] }

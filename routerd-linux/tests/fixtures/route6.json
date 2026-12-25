@@ -1,0 +1,74 @@
+[
+  {
+    "dst": "2001:db8:1::/64",
+    "dev": "br-lan",
+    "protocol": "kernel",
+    "metric": 256,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "type": "blackhole",
+    "dst": "2001:db8:dead::/48",
+    "dev": "lo",
+    "metric": 1024,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "dst": "2001:db8:ffff::/48",
+    "gateway": "2001:db8:1::3",
+    "dev": "br-lan",
+    "metric": 1024,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "dst": "fe80::/64",
+    "dev": "eth0",
+    "protocol": "kernel",
+    "metric": 256,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "dst": "fe80::/64",
+    "dev": "eth0.20",
+    "protocol": "kernel",
+    "metric": 256,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "dst": "fe80::/64",
+    "dev": "svc30",
+    "protocol": "kernel",
+    "metric": 256,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "dst": "fe80::/64",
+    "dev": "eth1",
+    "protocol": "kernel",
+    "metric": 256,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "dst": "fe80::/64",
+    "dev": "br-lan",
+    "protocol": "kernel",
+    "metric": 256,
+    "flags": [],
+    "pref": "medium"
+  },
+  {
+    "dst": "default",
+    "gateway": "2001:db8:1::2",
+    "dev": "br-lan",
+    "metric": 1024,
+    "flags": [],
+    "pref": "medium"
+  }
+]
