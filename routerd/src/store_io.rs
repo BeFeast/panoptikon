@@ -181,6 +181,7 @@ impl StoreIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fast_directory::fast_directory;
 
     const SHORT: Patience = Patience {
         operation: Duration::from_secs(1),
@@ -196,7 +197,7 @@ mod tests {
 
     #[test]
     fn an_operation_that_hangs_is_given_up_and_nothing_queues_behind_it() {
-        let place = tempfile::tempdir().unwrap();
+        let place = fast_directory();
         let (io, budget) = start(&place);
         budget.renew();
         io.call(|files| files.replace("file", b"old")).unwrap();
@@ -227,7 +228,7 @@ mod tests {
 
     #[test]
     fn slow_operations_together_do_not_take_longer_than_the_budget() {
-        let place = tempfile::tempdir().unwrap();
+        let place = fast_directory();
         let (io, budget) = start(&place);
         budget.renew();
         let begin = Instant::now();
@@ -243,7 +244,7 @@ mod tests {
 
     #[test]
     fn an_operation_without_time_left_does_not_start() {
-        let place = tempfile::tempdir().unwrap();
+        let place = fast_directory();
         let (io, budget) = start(&place);
         budget.renew();
         thread::sleep(SHORT.total);
@@ -256,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_store_that_cannot_be_opened_is_tried_again() {
-        let place = tempfile::tempdir().unwrap();
+        let place = fast_directory();
         let path = place.path().join("store");
         let open = {
             let path = path.clone();

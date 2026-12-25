@@ -17,6 +17,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::base::{document, variant};
+use crate::fast_directory::fast_directory;
 use crate::worker::PLACE;
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -120,7 +121,7 @@ pub struct Place {
 impl Place {
     /// A device after its boot, without a process.
     pub fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = fast_directory();
         let runtime = directory.path().join("run");
         DirBuilder::new().mode(0o700).create(&runtime).unwrap();
         let device = SharedDevice::open(simulated_adapter().unwrap(), &runtime).unwrap();

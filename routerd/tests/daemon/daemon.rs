@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use crate::base::uuid;
+use crate::fast_directory::fast_directory;
 use crate::setup::own;
 
 const BINARY: &str = "ROUTERD_TEST_BINARY";
@@ -74,7 +75,7 @@ pub struct Place {
 impl Place {
     pub fn new() -> Self {
         Self {
-            directory: tempfile::tempdir().unwrap(),
+            directory: fast_directory(),
         }
     }
 

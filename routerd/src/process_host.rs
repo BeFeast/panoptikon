@@ -270,7 +270,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::fast_directory::fast_directory;
     use crate::store_io::Patience;
+
+    /// For a store that works, on a machine that may be busy.
+    const LONG: Duration = Duration::from_secs(60);
 
     /// A store whose next replacement waits for the test.
     struct Held(Directory, Arc<Mutex<Option<Receiver<()>>>>);
@@ -297,30 +301,33 @@ mod tests {
     }
 
     fn place() -> TempDir {
-        let place = tempfile::tempdir().unwrap();
+        let place = fast_directory();
         for name in ["store", "run"] {
             fs::create_dir(place.path().join(name)).unwrap();
         }
         place
     }
 
-    fn guard(place: &TempDir, held: Arc<Mutex<Option<Receiver<()>>>>) -> (ProcessHost, Budget) {
+    fn guard(
+        place: &TempDir,
+        held: Arc<Mutex<Option<Receiver<()>>>>,
+        operation: Duration,
+    ) -> ProcessHost {
         let budget = Budget::new(Patience {
-            operation: Duration::from_secs(2),
-            total: Duration::from_secs(20),
+            operation,
+            total: LONG,
         });
         let store = place.path().join("store");
         let open: OpenStore = Box::new(move || {
             Ok(Box::new(Held(Directory::open(&store)?, Arc::clone(&held))) as Box<dyn StoreFiles>)
         });
-        let host = ProcessHost::guard(open, budget.clone(), &place.path().join("run")).unwrap();
-        (host, budget)
+        ProcessHost::guard(open, budget, &place.path().join("run")).unwrap()
     }
 
     #[test]
     fn files_are_in_the_directory_where_they_belong() {
         let place = place();
-        let (mut host, _) = guard(&place, Arc::default());
+        let mut host = guard(&place, Arc::default(), LONG);
         host.replace(File::Head, "h").unwrap();
         host.append(File::Journal, "j").unwrap();
         host.replace(File::GuardAck, "a").unwrap();
@@ -343,7 +350,7 @@ mod tests {
     #[test]
     fn a_routerd_of_an_earlier_boot_is_nobody() {
         let place = place();
-        let (host, _) = guard(&place, Arc::default());
+        let host = guard(&place, Arc::default(), LONG);
         let own = Identity::own().unwrap();
         let record = |boot_id: &str| {
             let text = format!("{boot_id}\n{}", own.to_text());
@@ -358,7 +365,7 @@ mod tests {
     #[test]
     fn a_check_acknowledges_nothing() {
         let place = place();
-        let (host, _) = guard(&place, Arc::default());
+        let host = guard(&place, Arc::default(), LONG);
         let mut host = ProcessHost {
             role: Role::Check,
             ..host
@@ -371,8 +378,8 @@ mod tests {
     fn a_write_that_hangs_keeps_the_lock_until_it_has_landed() {
         let place = place();
         let held = Arc::new(Mutex::new(None));
-        let (mut first, budget) = guard(&place, Arc::clone(&held));
-        let (mut second, _) = guard(&place, Arc::default());
+        let mut first = guard(&place, Arc::clone(&held), Duration::from_secs(2));
+        let mut second = guard(&place, Arc::default(), LONG);
         assert!(first.try_lock() && first.holds_lock());
         assert!(!second.try_lock());
         first.unlock();
@@ -388,7 +395,6 @@ mod tests {
         assert!(!second.try_lock());
         assert!(!first.try_lock());
         assert_eq!(first.read(File::Head), Err(StoreFault::Hung));
-        budget.renew();
         assert_eq!(second.read(File::Tx), Ok(None));
         drop(first);
         assert!(!second.try_lock());

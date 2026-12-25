@@ -11,6 +11,8 @@
 #[path = "../../../routerd-engine/tests/engine/support.rs"]
 #[allow(dead_code, unused_imports)]
 mod base;
+#[path = "../common/fast_directory.rs"]
+mod fast_directory;
 
 mod lab;
 mod place;

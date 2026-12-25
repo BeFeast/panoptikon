@@ -58,6 +58,10 @@ pub mod shared_device;
 pub mod state;
 pub mod store_io;
 
+#[cfg(test)]
+#[path = "../tests/common/fast_directory.rs"]
+mod fast_directory;
+
 /// Documents and requests of the engine tests.
 #[cfg(test)]
 #[path = "../../routerd-engine/tests/engine/support.rs"]
