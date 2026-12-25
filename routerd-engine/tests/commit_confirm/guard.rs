@@ -390,7 +390,7 @@ fn the_network_step_loads_what_the_settle_step_selected() {
         let SafeState::Lkg(image) = network_step(&world) else {
             panic!("the device has booted");
         };
-        assert!(image.differences(world.live.lock().running()).unwrap() == []);
+        assert_eq!(image.differences(world.live.lock().running()).unwrap(), []);
 
         world.pending(100, &candidate(target, 1));
         world.host.cut_power();
