@@ -4,13 +4,14 @@
 //! front of everything a document asks for. This module refuses documents that would
 //! still take a management path away, and tells whether a change touches one.
 
-use routerd_protocol::common::{IfName, NonEmpty, Port, Prefix, ZoneName};
+use routerd_protocol::common::{IfName, MacAddr, NonEmpty, Port, Prefix, ZoneName};
 use routerd_protocol::desired_state::{
     Filter, FilterRule, Interface, IpProtocol, Match, PortForward, Pppoe, Resources, Route,
     RuleAction,
 };
 use routerd_protocol::{ErrorCode, ProtocolError};
 
+use crate::adapter::Link;
 use crate::net::Net;
 use crate::sections::managed;
 
@@ -21,11 +22,15 @@ pub(crate) const SELF_ZONE: &str = "self";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagementPath {
     pub interface: IfName,
+    /// Permanent address of the network port that carries this path: the interface itself,
+    /// or the port below its VLAN, its PPPoE session or its bridge. The name says nothing
+    /// about the port, because names can be swapped.
+    pub hardware: MacAddr,
     /// Address that has to stay on the interface. `None` if it is assigned by the
     /// network, as on a WAN link.
     pub address: Option<Prefix>,
     /// TCP ports the device serves on this path. Empty for a path that only carries
-    /// connections from the device to Core.
+    /// connections from the device to Core. If one interface has both, declare two paths.
     pub ports: Vec<Port>,
     /// The other ends. Name the real networks: with `0.0.0.0/0` every route that leaves
     /// through another interface is a conflict.
@@ -135,6 +140,53 @@ impl ManagementPath {
             }
             (None, None) => false,
         }
+    }
+
+    /// Whether an interface stands on the port of this path once the document is applied.
+    /// The document decides about the interfaces it lists, the device about the others.
+    fn is_on_port<'a>(
+        &self,
+        name: &'a IfName,
+        resources: &'a Resources,
+        links: &'a [Link],
+        seen: &mut Vec<&'a IfName>,
+    ) -> bool {
+        if seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+        let link = links.iter().find(|link| link.name == *name);
+        if link.is_some_and(|link| link.hardware.as_ref() == Some(&self.hardware)) {
+            return true;
+        }
+        let session = managed(&resources.wan_pppoe).filter(|p| p.interface == *name);
+        let below = session
+            .map(|pppoe| &pppoe.parent)
+            .or_else(|| interface(resources, name)?.parent.as_ref())
+            .or_else(|| link?.parent.as_ref());
+        let members = links
+            .iter()
+            .filter(|link| link.master.as_ref() == Some(name))
+            .map(|link| &link.name);
+        below
+            .into_iter()
+            .chain(members)
+            .any(|lower| self.is_on_port(lower, resources, links, seen))
+    }
+
+    fn check_port(&self, resources: &Resources, links: &[Link]) -> Result<(), ProtocolError> {
+        let same = |link: &&Link| link.hardware.as_ref() == Some(&self.hardware);
+        let is_unique = links.iter().filter(same).count() == 1;
+        if is_unique && self.is_on_port(&self.interface, resources, links, &mut Vec::new()) {
+            return Ok(());
+        }
+        Err(violation(
+            "/resources/interfaces",
+            format!(
+                "{} is not on the network port that local policy names",
+                self.interface
+            ),
+        ))
     }
 
     fn check_interface(&self, resources: &Resources) -> Result<(), ProtocolError> {
@@ -327,6 +379,16 @@ impl LocalPolicy {
         self.management
             .iter()
             .filter_map(|path| path.check(resources).err())
+            .collect()
+    }
+
+    /// Refuse a document if a management interface is not on its port, as after WAN and
+    /// LAN were swapped. A port that is missing, that exists twice or that cannot be found
+    /// below the interface is refused too. One finding per path.
+    pub fn check_ports(&self, resources: &Resources, links: &[Link]) -> Vec<ProtocolError> {
+        self.management
+            .iter()
+            .filter_map(|path| path.check_port(resources, links).err())
             .collect()
     }
 

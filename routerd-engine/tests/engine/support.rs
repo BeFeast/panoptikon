@@ -6,7 +6,9 @@ use routerd_engine::{
     EngineConfig, History, LocalPolicy, ManagementPath, Profile, ReplayLimits, RouterdEngine,
     SimulatorAdapter, SimulatorSigner, StoredGeneration,
 };
-use routerd_protocol::common::{Actor, Generation, IfName, NonEmpty, Port, Prefix, SlotName, Uuid};
+use routerd_protocol::common::{
+    Actor, Generation, IfName, MacAddr, NonEmpty, Port, Prefix, SlotName, Uuid,
+};
 use routerd_protocol::desired_state::DesiredState;
 use routerd_protocol::frame::{RequestEnvelope, Response};
 use routerd_protocol::handshake::{AuthContext, Grant, Principal, Transport};
@@ -74,11 +76,17 @@ pub fn source(doc: &DesiredState) -> DesiredSource {
     }
 }
 
+/// Hardware address of the n-th port of [`device`]: 1 is eth0, 2 is eth1.
+pub fn port_address(n: u8) -> MacAddr {
+    MacAddr::new(format!("02:00:00:00:00:{n:02x}")).unwrap()
+}
+
 /// Management on the LAN: SSH and HTTPS on eth1.
 pub fn lan_policy() -> LocalPolicy {
     LocalPolicy {
         management: vec![ManagementPath {
             interface: IfName::new("eth1").unwrap(),
+            hardware: port_address(2),
             address: Some(Prefix::new("192.0.2.1/24").unwrap()),
             ports: vec![Port::new(22).unwrap(), Port::new(443).unwrap()],
             peers: NonEmpty::new(vec![Prefix::new("192.0.2.0/24").unwrap()]).unwrap(),

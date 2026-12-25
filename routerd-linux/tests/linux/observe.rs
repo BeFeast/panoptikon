@@ -222,3 +222,54 @@ fn readings_for_telemetry() {
         ])
     );
 }
+
+/// P-15: which link is which port, as the engine compares it with local policy.
+#[test]
+fn links_tell_ports_from_what_software_made() {
+    let link = |name: &str, rest: &str| {
+        format!(
+            r#"{{"ifname":"{name}","flags":["UP"],"mtu":1500,"link_type":"ether","address":"02:00:00:00:00:01"{rest}}}"#
+        )
+    };
+    let text = format!(
+        "[{},{},{},{}]",
+        link(
+            "eth1",
+            r#","permaddr":"02:00:00:00:00:02","master":"br-lan""#
+        ),
+        link("br-lan", r#","linkinfo":{"info_kind":"bridge"}"#),
+        link(
+            "lan20",
+            r#","link":"br-lan","linkinfo":{"info_kind":"vlan","info_data":{"protocol":"802.1Q","id":20}}"#
+        ),
+        link("_odd", ""),
+    );
+    let host = Recorded::router().answering(ReadCommand::Addresses, Ok(&text));
+    let links = host.adapter().links().unwrap();
+    let shown: Vec<_> = links
+        .iter()
+        .map(|link| {
+            let name = |name: &Option<routerd_protocol::common::IfName>| {
+                name.as_ref().map(|name| name.as_str().to_owned())
+            };
+            (
+                link.name.as_str(),
+                link.hardware.as_ref().map(|address| address.as_str()),
+                name(&link.parent),
+                name(&link.master),
+            )
+        })
+        .collect();
+    let br_lan = || Some("br-lan".to_owned());
+    assert_eq!(
+        shown,
+        [
+            ("eth1", Some("02:00:00:00:00:02"), None, br_lan()),
+            ("br-lan", None, None, None),
+            ("lan20", None, br_lan(), None),
+        ]
+    );
+
+    let broken = Recorded::router().answering(ReadCommand::Addresses, Ok("["));
+    assert!(broken.adapter().links().is_err());
+}

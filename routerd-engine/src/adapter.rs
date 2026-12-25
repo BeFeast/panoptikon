@@ -1,12 +1,13 @@
 //! The interface between the engine and a platform.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use routerd_protocol::capabilities::{
     Backend, CapabilityReport, Limits, Recovery, ResourceCapability,
 };
-use routerd_protocol::common::ResourceKind;
+use routerd_protocol::common::{IfName, MacAddr, ResourceKind};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::ProtocolError;
 
@@ -25,6 +26,19 @@ pub struct Probe {
     pub resources: Vec<ResourceCapability>,
     pub recovery: Recovery,
     pub limits: Limits,
+}
+
+/// A network interface of the device, as far as it tells which port is which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub name: IfName,
+    /// Permanent address of a physical port. `None` for a VLAN, a bridge and everything
+    /// else that is made by software, also if it has an address.
+    pub hardware: Option<MacAddr>,
+    /// The interface below, for a VLAN.
+    pub parent: Option<IfName>,
+    /// The bridge or bond it belongs to.
+    pub master: Option<IfName>,
 }
 
 /// Facts an adapter needs next to a document.
@@ -46,11 +60,21 @@ pub trait Adapter {
     /// the platform has a configuration for it and `None` if it has none.
     fn observe(&self) -> Result<Resources, ProtocolError>;
 
+    /// Every interface of the device right now. The engine compares it with the hardware
+    /// that local policy names, because a name alone can move to another port.
+    fn links(&self) -> Result<Vec<Link>, ProtocolError>;
+
+    /// Resources that [`validate`](Self::validate) can check completely right now. The
+    /// engine refuses a change of any other one. Leave a resource out if its checker is
+    /// not installed or lacks a privilege.
+    fn checkers(&self) -> BTreeSet<ResourceKind>;
+
     /// Platform checks of a document that fits the capabilities. Every finding makes
     /// the document invalid. A checker that could not run is a finding too.
     ///
     /// The engine has checked the management policy and the cross-resource rules.
-    /// An adapter repeats the policy check on whatever it compiles.
+    /// An adapter repeats the policy check on whatever it compiles, for nftables with
+    /// [`LocalPolicy::check_ruleset`].
     fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError>;
 
     /// Differences between two configurations. [`ResourcePlan::between`] is the
@@ -133,6 +157,14 @@ impl<A: Adapter> Adapter for Shared<A> {
 
     fn observe(&self) -> Result<Resources, ProtocolError> {
         self.lock().observe()
+    }
+
+    fn links(&self) -> Result<Vec<Link>, ProtocolError> {
+        self.lock().links()
+    }
+
+    fn checkers(&self) -> BTreeSet<ResourceKind> {
+        self.lock().checkers()
     }
 
     fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {

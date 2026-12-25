@@ -1,9 +1,10 @@
 //! A whole device: routerd, the guard, the boot and the disk, each of which can fail.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use routerd_engine::adapter::{Adapter, Context, Probe, WriteAdapter};
+use routerd_engine::adapter::{Adapter, Context, Link, Probe, WriteAdapter};
 use routerd_engine::confirm::{
     ApprovalVerifier, CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedChallenges,
     SocketTable,
@@ -180,6 +181,14 @@ impl Adapter for SlowDevice {
     fn observe(&self) -> Result<Resources, ProtocolError> {
         self.delay.pass();
         self.live.observe()
+    }
+
+    fn links(&self) -> Result<Vec<Link>, ProtocolError> {
+        self.live.links()
+    }
+
+    fn checkers(&self) -> BTreeSet<ResourceKind> {
+        self.live.checkers()
     }
 
     fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {

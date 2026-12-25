@@ -735,7 +735,15 @@ impl<A: Adapter> RouterdEngine<A> {
             .err()
             .into_iter()
             .collect();
+        let floor = ResourcePlan::between(context, &current, resources)?;
         let mut findings = self.policy.check(resources);
+        if !self.policy.management.is_empty() {
+            match self.adapter.links() {
+                Ok(links) => findings.extend(self.policy.check_ports(resources, &links)),
+                // Without the ports nobody knows where management is.
+                Err(error) => findings.push(error),
+            }
+        }
         findings.extend(check::check(resources));
         if contract.is_empty() {
             // An adapter only sees documents that it claims to support.
@@ -744,11 +752,28 @@ impl<A: Adapter> RouterdEngine<A> {
                     findings.push(finding);
                 }
             }
+            let checkers = self.adapter.checkers();
+            let changed = |kind: &ResourceKind| {
+                let id = kind.as_str();
+                floor.affected.iter().any(|a| a.resource.as_str() == id)
+            };
+            findings.extend(
+                ResourceKind::ALL
+                    .into_iter()
+                    .filter(|kind| is_managed(resources, *kind) && changed(kind))
+                    .filter(|kind| !checkers.contains(kind))
+                    .map(|kind| {
+                        ProtocolError::at(
+                            ErrorCode::AdapterCheckFailed,
+                            format!("/resources/{}", kind.as_str()),
+                            "the device has no working checker for this resource",
+                        )
+                    }),
+            );
         }
 
         findings.truncate(MAX_FINDINGS);
 
-        let floor = ResourcePlan::between(context, &current, resources)?;
         let plan = self
             .adapter
             .plan(context, &current, resources)?

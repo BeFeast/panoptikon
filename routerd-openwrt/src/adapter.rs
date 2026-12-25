@@ -1,11 +1,11 @@
 //! The adapter: capabilities, state, and a refusal of every change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use routerd_engine::diff::ResourcePlan;
 use routerd_engine::store::Image;
-use routerd_engine::{Adapter, Context, Probe, WriteAdapter};
+use routerd_engine::{Adapter, Context, Link, Probe, WriteAdapter};
 use routerd_protocol::capabilities::{
     Access, Backend, BackendKind, ConfirmWindow, Disruption, Limits, Recovery, ResourceCapability,
 };
@@ -300,6 +300,18 @@ impl<H: OpenWrtHost> Adapter for OpenWrtReadOnlyAdapter<H> {
     /// report has the reason.
     fn observe(&self) -> Result<Resources, ProtocolError> {
         Ok(self.snapshot().resources())
+    }
+
+    /// Not read yet, so a device with a management path accepts no document.
+    fn links(&self) -> Result<Vec<Link>, ProtocolError> {
+        Err(ProtocolError::new(
+            ErrorCode::AdapterCheckFailed,
+            "this adapter does not read the hardware addresses of the ports",
+        ))
+    }
+
+    fn checkers(&self) -> BTreeSet<ResourceKind> {
+        BTreeSet::new()
     }
 
     /// Every managed section is a finding. This adapter has no checker for it, and a

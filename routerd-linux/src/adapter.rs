@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use routerd_engine::diff::ResourcePlan;
 use routerd_engine::store::Image;
-use routerd_engine::{Adapter, Context, Probe, WriteAdapter};
+use routerd_engine::{Adapter, Context, Link, Probe, WriteAdapter};
 use routerd_protocol::capabilities::{
     Access, Backend, BackendKind, ConfirmWindow, Disruption, Limits, Recovery, ResourceCapability,
 };
@@ -16,7 +16,7 @@ use routerd_protocol::{ErrorCode, ProtocolError};
 
 use crate::host::HostProbe;
 use crate::parse::{self, Family};
-use crate::state::{Conntrack, Firewall, LinuxState, RouteEntry};
+use crate::state::{self, Conntrack, Firewall, LinuxState, RouteEntry};
 use crate::system::{ProbeError, ReadCommand, SystemFile, SystemProbe, Tool};
 
 const DESCRIBED: &str = "this adapter is read-only";
@@ -235,6 +235,15 @@ impl<P: SystemProbe> Adapter for LinuxReadOnlyAdapter<P> {
 
     fn observe(&self) -> Result<Resources, ProtocolError> {
         self.snapshot().resources()
+    }
+
+    fn links(&self) -> Result<Vec<Link>, ProtocolError> {
+        let links = parse::links(&self.system.run(ReadCommand::Addresses)?)?;
+        Ok(links.iter().filter_map(state::identity).collect())
+    }
+
+    fn checkers(&self) -> BTreeSet<ResourceKind> {
+        BTreeSet::new()
     }
 
     /// Every managed section is a finding. This adapter has no checker for it, and a

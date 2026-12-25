@@ -41,6 +41,10 @@ struct RawLink {
     link: Option<String>,
     master: Option<String>,
     flags: Vec<String>,
+    link_type: Option<String>,
+    address: Option<String>,
+    /// Only there if it differs from `address`, which can be changed.
+    permaddr: Option<String>,
     mtu: u32,
     linkinfo: Option<RawLinkInfo>,
     #[serde(default)]
@@ -106,8 +110,11 @@ fn link(raw: RawLink) -> Result<Link, ProbeError> {
             })
         })
         .collect::<Result<_, _>>()?;
+    // The kernel names a kind for everything that is not a driver of real hardware.
+    let is_port = kind.is_none() && raw.link_type.as_deref() == Some("ether");
     Ok(Link {
         name: raw.ifname,
+        hardware: raw.permaddr.or(raw.address).filter(|_| is_port),
         kind,
         master: raw.master,
         vlan,
@@ -343,6 +350,28 @@ mod tests {
         assert!(link(r#""linkinfo":{"info_kind":"bridge"}"#).is_ok());
         assert!(link(r#""addr_info":[{"local":"192.0.2.1","prefixlen":33}]"#).is_err());
         assert!(link(r#""addr_info":[{"local":"eth0; id","prefixlen":3}]"#).is_err());
+    }
+
+    /// P-15: a port is known by its permanent address, and nothing that software made is one.
+    #[test]
+    fn only_a_physical_port_has_a_hardware_address() {
+        let hardware = |rest: &str| {
+            let text = format!(
+                r#"[{{"ifname":"x","flags":[],"mtu":1500,"address":"02:00:00:00:00:01",{rest}}}]"#
+            );
+            links(&text).unwrap().remove(0).hardware
+        };
+        let port = r#""link_type":"ether""#;
+        assert_eq!(hardware(port).as_deref(), Some("02:00:00:00:00:01"));
+        let changed = format!(r#"{port},"permaddr":"02:00:00:00:00:09""#);
+        assert_eq!(hardware(&changed).as_deref(), Some("02:00:00:00:00:09"));
+        for made in [
+            r#""link_type":"loopback""#,
+            r#""link_type":"ether","linkinfo":{"info_kind":"bridge"}"#,
+            r#""link_type":"ether","linkinfo":{"info_kind":"dummy"}"#,
+        ] {
+            assert_eq!(hardware(made), None, "{made}");
+        }
     }
 
     #[test]
