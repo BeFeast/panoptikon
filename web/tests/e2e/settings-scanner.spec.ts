@@ -50,6 +50,43 @@ test.describe("Settings — scan interval is the scanner's source of truth", () 
     });
   });
 
+  test("enrichment sources, subnets and ping sweep survive a reload", async ({ page }) => {
+    const defaults = {
+      scan_subnets: "", ping_sweep_enabled: true, nmap_scan_enabled: false,
+      netbios_scan_enabled: false, snmp_scan_enabled: false, http_fingerprint_enabled: false,
+    };
+    const reset = async () => expect((await page.request.patch("/api/v1/settings", { data: defaults })).ok()).toBeTruthy();
+    // Only the first section has a switch without a name of its own.
+    const pingSweep = page.getByTestId("settings-section").filter({ hasText: "Scan Configuration" }).getByRole("switch");
+    const sources = { nmap: true, netbios: true, snmp: false, "http-fingerprint": false };
+    const subnets = "127.0.0.1/32, 127.0.0.2/32";
+
+    await reset();
+    try {
+      await page.goto("/settings/scanner");
+      await expect(pingSweep).toBeChecked({ timeout: 15000 });
+      for (const [source, on] of Object.entries(sources)) {
+        const toggle = page.getByTestId(`${source}-toggle`);
+        await expect(toggle).not.toBeChecked();
+        if (on) await toggle.click();
+      }
+      await pingSweep.click();
+      await page.locator("#scan-subnets").fill(subnets);
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText("Scanner settings saved.")).toBeVisible({ timeout: 15000 });
+
+      await page.reload();
+      await expect(page.locator("#scan-subnets")).toHaveValue(subnets, { timeout: 15000 });
+      await expect(pingSweep).not.toBeChecked();
+      for (const [source, on] of Object.entries(sources)) {
+        await expect(page.getByTestId(`${source}-toggle`)).toBeChecked({ checked: on });
+      }
+      await page.screenshot({ path: "tests/screenshots/settings-scanner-persisted.png", fullPage: true });
+    } finally {
+      await reset();
+    }
+  });
+
   test("server rejects an interval below the scanner minimum", async ({ page }) => {
     const ok = await page.request.patch("/api/v1/settings", {
       data: { scan_interval_seconds: 90 },

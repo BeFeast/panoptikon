@@ -1,71 +1,214 @@
-import { test, expect, login } from '../../e2e/fixtures';
+import type { Page } from "@playwright/test";
+import { test, expect, loginViaApi } from "../../e2e/fixtures";
 
-test.describe('Devices page (mesh U1 layout)', () => {
+const seen = new Date().toISOString();
+const base = { icon: "device", notes: null, is_favorite: false, first_seen_at: seen, last_seen_at: seen, name: null };
+const SWITCH = {
+  ...base, id: "e2e-switch", mac: "02:00:00:00:00:10", custom_name: "Rack switch", hostname: "core-switch",
+  vendor: "MikroTik", ips: ["192.0.2.10"], is_online: true, is_known: true,
+};
+const NAS = {
+  ...base, id: "e2e-nas", mac: "02:00:00:00:00:20", hostname: "nas-basement",
+  vendor: "Synology", ips: ["192.0.2.20"], is_online: false, is_known: true,
+};
+/** Nothing but an address and a MAC is known about it. */
+const UNNAMED = {
+  ...base, id: "e2e-unnamed", mac: "02:00:00:00:00:30", hostname: null,
+  vendor: "Espressif", ips: ["192.0.2.30"], is_online: true, is_known: false,
+};
+
+const rows = (page: Page) => page.getByTestId("device-row");
+const drawer = (page: Page) => page.getByTestId("device-drawer");
+const title = (page: Page, name: string) => drawer(page).getByRole("heading", { name, level: 1, exact: true });
+
+test.describe("Devices page with a fixed inventory", () => {
+  let inventory: object[];
+
   test.beforeEach(async ({ page }) => {
-    await login(page);
-    await page.goto('/devices/');
+    inventory = [SWITCH, NAS, UNNAMED];
+    await loginViaApi(page);
+    await page.route("**/api/v1/devices", (route) => route.fulfill({ json: inventory }));
+    await page.route("**/api/v1/devices/*/events*", (route) => route.fulfill({ json: [] }));
+    await page.route("**/api/v1/devices/*/scan", (route) => route.fulfill({
+      json: {
+        device_id: "e2e-switch",
+        scanned_at: seen,
+        ports: [
+          { port: 22, protocol: "tcp", state: "open", service: "ssh", version: "OpenSSH 9.9" },
+          { port: 8291, protocol: "tcp", state: "open", service: "winbox", version: null },
+        ],
+      },
+    }));
+    await page.goto("/devices/");
+    await expect(rows(page)).toHaveCount(3, { timeout: 15_000 });
   });
 
-  test('page loads with mesh header', async ({ page }) => {
-    await expect(page.locator('[data-testid="devices-root"]')).toBeVisible({ timeout: 15000 });
-    await expect(page.getByRole('heading', { name: 'Devices', level: 1 })).toBeVisible();
-    // NETWORK eyebrow
-    await expect(page.getByText('Network', { exact: true }).first()).toBeVisible();
-    await page.screenshot({ path: 'tests/screenshots/devices-mesh-page.png', fullPage: true });
+  test("status filters count and show the matching devices", async ({ page }) => {
+    for (const [chip, count, names] of [
+      ["online", 2, ["Rack switch", "192.0.2.30"]],
+      ["offline", 1, ["nas-basement"]],
+      ["unknown", 1, ["192.0.2.30"]],
+      ["all", 3, ["Rack switch", "nas-basement", "192.0.2.30"]],
+    ] as const) {
+      const filter = page.getByTestId(`filter-chip-${chip}`);
+      await expect(filter).toContainText(String(count));
+      await filter.click();
+      await expect(filter).toHaveAttribute("aria-selected", "true");
+      await expect(rows(page)).toHaveCount(count);
+      for (const name of names) await expect(rows(page).filter({ hasText: name })).toHaveCount(1);
+    }
+    await page.screenshot({ path: "tests/screenshots/devices-filters.png", fullPage: true });
   });
 
-  test('query bar + filter chips render', async ({ page }) => {
-    await expect(page.locator('[data-testid="query-bar"]')).toBeVisible({ timeout: 15000 });
-    await expect(page.locator('[data-testid="devices-query-input"]')).toBeVisible();
-    await expect(page.locator('[data-testid="filter-chip-all"]')).toBeVisible();
-    await expect(page.locator('[data-testid="filter-chip-online"]')).toBeVisible();
-    await expect(page.locator('[data-testid="filter-chip-offline"]')).toBeVisible();
-    await expect(page.locator('[data-testid="filter-chip-unknown"]')).toBeVisible();
+  test("search matches name, host name, address, MAC and vendor", async ({ page }) => {
+    const search = page.getByLabel("Search devices");
+    for (const [query, match] of [
+      ["rack SW", SWITCH.mac],
+      ["core-switch", SWITCH.mac],
+      ["192.0.2.20", NAS.mac],
+      ["00:00:30", UNNAMED.mac],
+      ["synology", NAS.mac],
+    ]) {
+      await search.fill(query);
+      await expect(rows(page)).toHaveCount(1);
+      await expect(rows(page)).toContainText(match);
+    }
+    await search.fill("no such device");
+    await expect(page.getByText("No devices match")).toBeVisible();
+    await search.fill("");
+    await expect(rows(page)).toHaveCount(3);
   });
 
-  test('action buttons render (Rescan, Add device)', async ({ page }) => {
-    await expect(page.locator('[data-testid="devices-rescan"]')).toBeVisible({ timeout: 15000 });
-    await expect(page.locator('[data-testid="devices-add"]')).toBeVisible();
+  test("the drawer names the device, lists its ports and closes", async ({ page }) => {
+    await rows(page).filter({ hasText: SWITCH.mac }).click();
+    // The name given by the operator goes before the detected host name.
+    await expect(title(page, "Rack switch")).toBeVisible();
+    await expect(drawer(page)).toContainText("192.0.2.10");
+    for (const tab of ["Overview", "Traffic", "Ports", "DNS", "Alerts", "Audit"]) {
+      await expect(drawer(page).getByRole("tab", { name: tab })).toBeVisible();
+    }
+    await drawer(page).getByRole("tab", { name: "Ports" }).click();
+    await expect(drawer(page).getByRole("heading", { name: /Listening · 2 ports/ })).toBeVisible();
+    await expect(drawer(page)).toContainText("OpenSSH 9.9");
+    await page.screenshot({ path: "tests/screenshots/devices-drawer-ports.png", fullPage: true });
+
+    await drawer(page).getByRole("button", { name: "Close", exact: true }).click();
+    await expect(drawer(page)).toHaveCount(0);
+    await rows(page).filter({ hasText: NAS.mac }).click();
+    await expect(title(page, "nas-basement")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(drawer(page)).toHaveCount(0);
   });
 
-  test('filter chip click changes selection', async ({ page }) => {
-    await page.waitForTimeout(2000);
-    await page.locator('[data-testid="filter-chip-online"]').click();
-    await expect(page.locator('[data-testid="filter-chip-online"]')).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    await page.locator('[data-testid="filter-chip-all"]').click();
-    await expect(page.locator('[data-testid="filter-chip-all"]')).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+  test("a device without a name is titled by its address, not its MAC", async ({ page }) => {
+    const row = rows(page).filter({ hasText: UNNAMED.mac });
+    await expect(row).toContainText("NEW");
+    await row.click();
+    await expect(title(page, "192.0.2.30")).toBeVisible();
+    await page.screenshot({ path: "tests/screenshots/devices-unnamed.png", fullPage: true });
   });
 
-  test('search input filters by name/ip/mac', async ({ page }) => {
-    await page.waitForTimeout(2000);
-    const input = page.locator('[data-testid="devices-query-input"]');
-    await expect(input).toBeVisible();
-    await input.fill('192.168');
-    await page.waitForTimeout(400);
-    await page.screenshot({ path: 'tests/screenshots/devices-mesh-search.png', fullPage: true });
+  test("Rescan shows its progress, the result and the new device", async ({ page }) => {
+    let finish = () => {};
+    const finished = new Promise<void>((resolve) => { finish = resolve; });
+    await page.route("**/api/v1/scanner/trigger", async (route) => {
+      await finished;
+      inventory = [...inventory, { ...NAS, id: "e2e-new", mac: "02:00:00:00:00:40", hostname: "found-by-scan" }];
+      await route.fulfill({ json: { new_devices: 1, updated_devices: 1, offline_devices: 0, total_scanned: 4 } });
+    });
+
+    await page.getByRole("button", { name: "Rescan" }).click();
+    await expect(page.getByRole("button", { name: "Scanning…" })).toBeDisabled();
+    finish();
+    await expect(page.getByText("Network scan complete")).toBeVisible();
+    await expect(page.getByText("4 scanned — 1 new, 1 updated")).toBeVisible();
+    await expect(rows(page).filter({ hasText: "found-by-scan" })).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Rescan" })).toBeEnabled();
+    await page.screenshot({ path: "tests/screenshots/devices-scan-complete.png" });
+  });
+});
+
+/** The API cannot delete a device, so each test leaves one with a name of its own. */
+test.describe("Devices page against the server", () => {
+  let name: string;
+  let address: string;
+
+  test.beforeEach(async ({ page }) => {
+    const n = Date.now();
+    name = `e2e-device-${n}`;
+    // Documentation range (RFC 5737): never a real host.
+    address = `198.51.100.${1 + (n % 254)}`;
+    await loginViaApi(page);
   });
 
-  test('shows IPs or empty state', async ({ page }) => {
-    await page.waitForTimeout(2000);
-    const pageText = (await page.textContent('body')) ?? '';
-    const hasDevices = /\d+\.\d+\.\d+\.\d+/.test(pageText);
-    const hasEmpty = pageText.includes('No devices match');
-    expect(hasDevices || hasEmpty).toBeTruthy();
+  const createDevice = async (page: Page) => {
+    const created = await page.request.post("/api/v1/devices", {
+      data: { is_manual: true, custom_name: name, custom_vendor: "E2E Works", ip: address },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    return (await created.json()) as { id: string; mac: string };
+  };
+
+  test("an added device can be pinned, and both survive a reload", async ({ page }) => {
+    await page.goto("/devices/");
+    await page.getByRole("button", { name: "Add device" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add Asset" });
+    await dialog.getByPlaceholder("e.g. Office Switch, Main Printer").fill(name);
+    await dialog.getByPlaceholder("e.g. 10.10.0.1").fill(address);
+    await dialog.getByRole("button", { name: "Create Asset" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 15_000 });
+
+    const row = rows(page).filter({ hasText: name });
+    await expect(row).toContainText(address, { timeout: 15_000 });
+    await row.click();
+    await drawer(page).getByRole("button", { name: "Pin", exact: true }).click();
+    await expect(page.getByText("Pinned · critical")).toBeVisible({ timeout: 15_000 });
+
+    await page.reload();
+    await row.click({ timeout: 15_000 });
+    await expect(drawer(page).getByRole("button", { name: "Unpin" })).toBeVisible();
+    await page.screenshot({ path: "tests/screenshots/devices-pinned.png", fullPage: true });
   });
 
-  test('row click opens DetailsDrawer', async ({ page }) => {
-    await page.waitForTimeout(2500);
-    const firstRow = page.locator('[data-testid="device-row"]').first();
-    const rowCount = await page.locator('[data-testid="device-row"]').count();
-    test.skip(rowCount === 0, 'No devices available to open drawer for');
-    await firstRow.click();
-    await expect(page.locator('[data-testid="device-drawer"]')).toBeVisible({ timeout: 5000 });
-    await page.screenshot({ path: 'tests/screenshots/devices-mesh-drawer.png', fullPage: true });
+  test("a link opens the device; a device never scanned says so", async ({ page }) => {
+    const device = await createDevice(page);
+    const scan = page.waitForResponse((r) => r.url().endsWith(`/api/v1/devices/${device.id}/scan`));
+    await page.goto(`/devices?selected=${device.id}`);
+    await expect(title(page, name)).toBeVisible({ timeout: 15_000 });
+    await expect(page).toHaveURL(/\/devices\/?$/);
+
+    // The page shows the same text after an error, so check the answer too.
+    expect((await scan).status()).toBe(200);
+    await drawer(page).getByRole("tab", { name: "Ports" }).click();
+    await expect(drawer(page).getByText("No port scan on record yet.")).toBeVisible();
+
+    await drawer(page).getByRole("button", { name: "Asset detail" }).click();
+    await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole("heading", { name: "Hardware" })).toBeVisible();
+    await expect(page.getByText("E2E Works").first()).toBeVisible();
+    await expect(page.getByText(device.mac).first()).toBeVisible();
+    await page.screenshot({ path: "tests/screenshots/asset-detail.png", fullPage: true });
+  });
+
+  test("sidebar search opens the chosen device", async ({ page }) => {
+    await createDevice(page);
+    await page.goto("/alerts/");
+    const sidebar = page.getByRole("complementary").first();
+    await sidebar.getByPlaceholder("Search").fill(name);
+    await sidebar.getByRole("button", { name: address }).click({ timeout: 15_000 });
+    await expect(title(page, name)).toBeVisible({ timeout: 15_000 });
+    await page.screenshot({ path: "tests/screenshots/devices-sidebar-search.png", fullPage: true });
+  });
+
+  test("the command palette opens the chosen device", async ({ page }) => {
+    await createDevice(page);
+    await page.goto("/alerts/");
+    await expect(page.getByRole("heading", { name: "Alerts", level: 1 })).toBeVisible({ timeout: 15_000 });
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await page.keyboard.press("Control+k");
+    await palette.getByRole("combobox").fill(name);
+    await palette.getByRole("option", { name }).click({ timeout: 15_000 });
+    await expect(title(page, name)).toBeVisible({ timeout: 15_000 });
+    await page.screenshot({ path: "tests/screenshots/devices-command-palette.png", fullPage: true });
   });
 });

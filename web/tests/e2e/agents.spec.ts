@@ -6,34 +6,6 @@ test.describe('Agents page', () => {
     await page.goto('/agents/');
   });
 
-  test.skip('agents page loads with heading', async ({ page }) => {
-    await expect(page.getByRole('heading', { name: 'Agents', level: 1 })).toBeVisible({ timeout: 15000 });
-    await page.screenshot({ path: 'tests/screenshots/agents-page.png', fullPage: true });
-  });
-
-  test.skip('Add Agent button is visible', async ({ page }) => {
-    await expect(page.getByRole('button', { name: 'Add Agent', exact: true }).first()).toBeVisible({ timeout: 15000 });
-  });
-
-  test.skip('Add Agent dialog opens', async ({ page }) => {
-    await page.getByRole('button', { name: 'Add Agent', exact: true }).first().click();
-    
-    // Dialog should appear with "Add New Agent" title
-    await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 3000 });
-    await expect(page.getByRole('heading', { name: 'Add New Agent' })).toBeVisible();
-    await expect(page.locator('[role="dialog"]').getByText('Agent Name')).toBeVisible();
-    
-    // Name input should be present
-    const nameInput = page.getByPlaceholder(/docker-lxc/);
-    await expect(nameInput).toBeVisible();
-    
-    // Generate API Key button should be disabled when name is empty
-    const createBtn = page.getByRole('button', { name: 'Generate API Key' });
-    await expect(createBtn).toBeVisible();
-    
-    await page.screenshot({ path: 'tests/screenshots/agents-dialog-open.png' });
-  });
-
   test('Agent creation flow', async ({ page }) => {
     const agentName = `e2e-agent-${Date.now()}`;
     

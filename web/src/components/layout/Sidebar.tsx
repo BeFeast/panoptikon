@@ -499,7 +499,7 @@ function SidebarSearch() {
   function navigateTo(type: string, id: string) {
     setIsOpen(false);
     setQuery("");
-    if (type === "device") window.location.href = `/devices?highlight=${id}`;
+    if (type === "device") window.location.href = `/devices?selected=${id}`;
     else if (type === "agent") window.location.href = "/agents";
     else if (type === "ssh_target") window.location.href = "/ssh-hosts";
     else if (type === "asset") window.location.href = "/assets";

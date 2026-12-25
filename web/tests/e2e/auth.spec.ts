@@ -1,43 +1,58 @@
-import { test, expect, PASSWORD } from '../../e2e/fixtures';
+import { test, expect, setupIfNeeded, PASSWORD } from "../../e2e/fixtures";
 
-test.describe.skip('Authentication', () => {
-  test('login page loads correctly', async ({ page }) => {
-    await page.goto('/login/');
-
-    await expect(page.getByRole('heading', { name: 'Panoptikon', level: 1 })).toBeVisible();
-    await expect(page.getByLabel('Operator')).toHaveValue('operator', { timeout: 15000 });
-    await expect(page.getByRole('button', { name: 'reset key' })).toBeVisible();
-    // Continue with SSO is only rendered when authStatus.sso_enabled is true
-    // (default backend response has sso_enabled=false), so it must not be visible.
-    await expect(page.getByRole('button', { name: 'Continue with SSO' })).toHaveCount(0);
-    await expect(page.getByText('all systems healthy')).toBeVisible();
-    await expect(page.locator('#password')).toBeVisible();
-    await expect(page.getByRole('button', { name: /Sign in/i })).toBeVisible();
-
-    await page.screenshot({ path: 'tests/screenshots/login-page.png', fullPage: true });
+/**
+ * Sign-in against the real server. The look of the login page is covered by
+ * login-visual, login-rebrand and login-sso-visibility, the 429 message by
+ * login-rate-limit. The server blocks an address after 5 failures in 60 s and
+ * every successful login clears the count, so this file makes only one.
+ */
+test.describe("Authentication", () => {
+  test.beforeEach(async ({ page }) => {
+    // Only the cookie of this browser context goes, other sessions stay.
+    await setupIfNeeded(page);
+    await page.context().clearCookies();
   });
 
-  test('login with wrong password shows error', async ({ page }) => {
-    await page.goto('/login/');
-    await expect(page.getByLabel('Operator')).toHaveValue('operator', { timeout: 15000 });
+  test("a wrong password is refused and opens no session", async ({ page }) => {
+    await page.goto("/login/");
+    await page.locator("#password").fill("wrongpassword");
+    await page.getByRole("button", { name: "Sign In" }).click();
 
-    await page.fill('#password', 'wrongpassword');
-    await page.getByRole('button', { name: /Sign in/i }).click();
+    await expect(page.getByText("Invalid password")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("Too many login attempts")).toHaveCount(0);
+    await expect(page).toHaveURL(/\/login\/?$/);
+    await page.screenshot({ path: "tests/screenshots/login-error.png", fullPage: true });
 
-    await expect(page.getByText('Invalid password')).toBeVisible({ timeout: 10000 });
-    await page.screenshot({ path: 'tests/screenshots/login-error.png', fullPage: true });
+    await page.goto("/devices/");
+    await expect(page).toHaveURL(/\/login\/?$/, { timeout: 15_000 });
   });
 
-  test('login with correct password redirects to dashboard', async ({ page }) => {
-    await page.goto('/login/');
-    await expect(page.getByLabel('Operator')).toHaveValue('operator', { timeout: 15000 });
+  test("the right password opens the dashboard until logout", async ({ page }) => {
+    const dashboard = page.getByRole("heading", { name: "Dashboard", level: 1 });
+    await page.goto("/login/");
+    await page.locator("#password").fill(PASSWORD);
+    await page.getByRole("button", { name: "Sign In" }).click();
+    await expect(page).toHaveURL(/\/dashboard\/?$/, { timeout: 15_000 });
+    await expect(dashboard).toBeVisible({ timeout: 15_000 });
 
-    await page.fill('#password', PASSWORD);
-    await page.getByRole('button', { name: /Sign in/i }).click();
+    await page.reload();
+    await expect(dashboard).toBeVisible({ timeout: 15_000 });
+    await page.screenshot({ path: "tests/screenshots/dashboard-after-login.png", fullPage: true });
 
-    await page.waitForURL('**/dashboard**', { timeout: 15000 });
+    await page.getByRole("button", { name: /admin/ }).click();
+    await page.getByRole("menuitem", { name: "Logout" }).click();
+    await expect(page).toHaveURL(/\/login\/?$/, { timeout: 15_000 });
+    await expect(page.getByRole("button", { name: "Sign In" })).toBeVisible({ timeout: 15_000 });
 
-    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible({ timeout: 10000 });
-    await page.screenshot({ path: 'tests/screenshots/dashboard-after-login.png', fullPage: true });
+    await page.goto("/dashboard/");
+    await expect(page).toHaveURL(/\/login\/?$/, { timeout: 15_000 });
+    await expect(dashboard).toHaveCount(0);
+  });
+
+  test("a protected page without a session leads to the login page", async ({ page }) => {
+    await page.goto("/settings/scanner/");
+    await expect(page).toHaveURL(/\/login\/?$/, { timeout: 15_000 });
+    await expect(page.locator("#password")).toBeVisible({ timeout: 15_000 });
+    await page.screenshot({ path: "tests/screenshots/unauth-redirect.png", fullPage: true });
   });
 });

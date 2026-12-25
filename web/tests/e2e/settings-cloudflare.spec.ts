@@ -1,115 +1,53 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { test, expect, loginViaApi } from "../../e2e/fixtures";
 
-test.describe.skip("Cloudflare Tunnel Settings", () => {
+const ACCOUNT_ID = "1a2b3c4d5e6f7890abcdef1234567890";
+const TUNNEL_ID = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+
+test.describe("Cloudflare Tunnel Settings", () => {
+  const clear = { cloudflare_api_token: "", cloudflare_account_id: "", cloudflare_tunnel_id: "" };
+
   test.beforeEach(async ({ page }) => {
-    await login(page);
+    await loginViaApi(page);
+    expect((await page.request.patch("/api/v1/settings", { data: clear })).ok()).toBeTruthy();
     await page.goto("/settings/cloudflare-tunnel/");
-    await expect(page.locator("#cf-api-token")).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState("networkidle");
   });
 
-  test("page renders with all three fields", async ({ page }) => {
-    await expect(page.locator("#cf-api-token")).toBeVisible();
-    await expect(page.locator("#cf-account-id")).toBeVisible();
-    await expect(page.locator("#cf-tunnel-id")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-cloudflare-tunnel.png",
-    });
+  test.afterEach(async ({ page }) => {
+    await page.request.patch("/api/v1/settings", { data: clear });
   });
 
-  test("save and reload persists account ID, tunnel ID and API token", async ({
-    page,
-  }) => {
-    const testAccountId = "e2e-account-id-abc123";
-    const testTunnelId = "e2e-tunnel-id-xyz789";
+  test("save and reload persists account ID, tunnel ID and API token", async ({ page }) => {
+    const token = page.locator("#cf-api-token");
+    const tokenLabel = page.locator('label[for="cf-api-token"]');
+    await expect(tokenLabel).toBeVisible({ timeout: 15_000 });
+    await expect(tokenLabel).not.toContainText("(saved)");
 
-    await page.locator("#cf-api-token").fill("e2e-cf-token-secret");
-    await page.locator("#cf-account-id").fill(testAccountId);
-    await page.locator("#cf-tunnel-id").fill(testTunnelId);
-
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(
-      page.getByText("Cloudflare Tunnel settings saved."),
-    ).toBeVisible({ timeout: 10000 });
+    await token.fill("e2e-cf-token-secret");
+    await page.locator("#cf-account-id").fill(ACCOUNT_ID);
+    await page.locator("#cf-tunnel-id").fill(TUNNEL_ID);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Cloudflare Tunnel settings saved.")).toBeVisible({ timeout: 15_000 });
 
     await page.reload();
-    await expect(page.locator("#cf-api-token")).toBeVisible({ timeout: 15000 });
-
-    await expect(page.locator("#cf-account-id")).toHaveValue(testAccountId);
-    await expect(page.locator("#cf-tunnel-id")).toHaveValue(testTunnelId);
-    // API token is never returned; the "(saved)" badge confirms it was stored
-    await expect(
-      page.locator('label[for="cf-api-token"]'),
-    ).toContainText("(saved)");
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-cloudflare-tunnel-persisted.png",
-    });
+    await expect(page.locator("#cf-account-id")).toHaveValue(ACCOUNT_ID, { timeout: 15_000 });
+    await expect(page.locator("#cf-tunnel-id")).toHaveValue(TUNNEL_ID);
+    // The server never returns the token; the badge says that one is stored.
+    await expect(tokenLabel).toContainText("(saved)");
+    await expect(token).toHaveValue("");
+    await page.screenshot({ path: "tests/screenshots/settings-cloudflare-tunnel-persisted.png" });
   });
 
-  test("inline help text is visible for all three fields", async ({ page }) => {
-    // API Token help text
-    const apiTokenHelp = page.locator(
-      'text=Create at: dash.cloudflare.com → My Profile → API Tokens → Create Token',
-    );
-    await expect(apiTokenHelp).toBeVisible();
-    await expect(apiTokenHelp).toContainText("Account:Cloudflare Tunnel:Edit");
-    await expect(apiTokenHelp).toContainText("Zone:DNS:Edit");
+  test("malformed IDs are marked while typing", async ({ page }) => {
+    const accountError = page.getByText("Must be a 32-character hex string.");
+    const tunnelError = page.getByText("Must be a valid UUID format.");
+    await page.locator("#cf-account-id").fill("not-an-account");
+    await page.locator("#cf-tunnel-id").fill("not-a-tunnel");
+    await expect(accountError).toBeVisible();
+    await expect(tunnelError).toBeVisible();
 
-    // Account ID help text
-    const accountIdHelp = page.locator(
-      'text=Found at: dash.cloudflare.com → any domain → right sidebar → Account ID',
-    );
-    await expect(accountIdHelp).toBeVisible();
-    await expect(accountIdHelp).toContainText("32-character hex string");
-
-    // Tunnel ID help text
-    const tunnelIdHelp = page.locator(
-      'text=Found at: dash.cloudflare.com → Zero Trust → Networks → Tunnels',
-    );
-    await expect(tunnelIdHelp).toBeVisible();
-    await expect(tunnelIdHelp).toContainText("UUID");
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-cloudflare-tunnel-help-text.png",
-    });
-  });
-
-  test("settings index shows Cloudflare Tunnel card under Integrations", async ({
-    page,
-  }) => {
-    await page.goto("/settings/");
-    await expect(
-      page.getByText("Cloudflare Tunnel", { exact: true }),
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-index-cloudflare.png",
-    });
-  });
-
-  test("settings index does not show Nginx Proxy Manager card", async ({
-    page,
-  }) => {
-    await page.goto("/settings/");
-    await page.waitForLoadState("networkidle");
-
-    await expect(
-      page.getByText("Nginx Proxy Manager"),
-    ).not.toBeVisible();
-  });
-
-  test("cloudflare tunnel page links to settings/cloudflare-tunnel", async ({
-    page,
-  }) => {
-    await page.goto("/cloudflare-tunnel/");
-    await page.waitForLoadState("networkidle");
-
-    // The "Not Configured" message may or may not show depending on state.
-    // If configured, tunnel status is shown. Either way, check the page loaded.
-    await expect(
-      page.getByText("Cloudflare Tunnel"),
-    ).toBeVisible({ timeout: 15000 });
+    await page.locator("#cf-account-id").fill(ACCOUNT_ID);
+    await page.locator("#cf-tunnel-id").fill(TUNNEL_ID);
+    await expect(accountError).toHaveCount(0);
+    await expect(tunnelError).toHaveCount(0);
   });
 });

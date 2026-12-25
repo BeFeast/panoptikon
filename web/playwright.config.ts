@@ -2,6 +2,8 @@ import { defineConfig, devices } from "@playwright/test";
 
 // These specs all create transactions in the Controller's single pending slot.
 const controllerChanges = /(?:caddy|caddy-add-host|caddy-host-page|caddy-reverse-proxy|caddy-v2-fields|ingress-acl-changes|ingress-changes|ingress-gaps)\.spec\.ts$/;
+// A password change ends every session on the server, so this spec runs last and alone.
+const endsAllSessions = /settings-password\.spec\.ts$/;
 const chrome = devices["Desktop Chrome"];
 
 export default defineConfig({
@@ -17,7 +19,13 @@ export default defineConfig({
     headless: true,
   },
   projects: [
-    { name: "chromium", testIgnore: controllerChanges, use: chrome },
+    { name: "chromium", testIgnore: [controllerChanges, endsAllSessions], use: chrome },
     { name: "chromium-controller-changes", testMatch: controllerChanges, workers: 1, use: chrome },
+    {
+      name: "chromium-ends-sessions",
+      testMatch: endsAllSessions,
+      dependencies: ["chromium", "chromium-controller-changes"],
+      use: chrome,
+    },
   ],
 });
