@@ -1,0 +1,731 @@
+//! `panoptikon-routerd ctl --offline`: look at a device and decide about it without routerd.
+//!
+//! ```text
+//! ctl --offline --state-dir DIR --runtime-dir DIR status [--json]
+//! ctl --offline --state-dir DIR --runtime-dir DIR resolve --keep lkg|running
+//! ```
+//!
+//! `status` only reads, takes no lock and works next to routerd and the guard. `resolve` is
+//! for the marker that a restore without the store leaves, see [`routerd_engine::taint`]. It
+//! works on the [simulated device](crate::shared_device) only, like everything here.
+//!
+//! It runs as the user of routerd, because the store takes no files of another user.
+//!
+//! # Storage that hangs
+//!
+//! Store I/O is given up after a time, see [`store_io`](crate::store_io). A thread in `D`
+//! state still keeps its process from ending, and whoever waits for it hangs too. So a second
+//! process does the work. The first one waits for its answer, and not for its end, and kills
+//! it if there is none in time. A write that is stuck then keeps the engine lock, because the
+//! kernel closes the files of a process only when its last thread has ended. A decision that
+//! is cut short can be repeated.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use routerd_engine::confirm::ConfirmRules;
+use routerd_engine::inspect::{inspect, Inspection, Unknown};
+use routerd_engine::store::{Event, TaintDecision};
+use routerd_engine::taint::{self, Keep, Refusal};
+use routerd_engine::Store;
+use rustix::process::{getpid, getppid, set_parent_process_death_signal, Pid, Signal};
+use serde_json::{json, Value};
+
+use crate::device::simulated_adapter;
+use crate::files::Directory;
+use crate::process_host::ProcessHost;
+use crate::shared_device::SharedDevice;
+use crate::state::{open_store, StateDir};
+use crate::store_io::{Budget, OpenStore, Patience, StoreFiles};
+
+pub const STATUS_PATIENCE: Patience = Patience {
+    operation: Duration::from_secs(5),
+    total: Duration::from_secs(10),
+};
+/// A decision needs about 20 durable writes, also on a slow disk.
+pub const RESOLVE_PATIENCE: Patience = Patience {
+    operation: Duration::from_secs(10),
+    total: Duration::from_secs(60),
+};
+/// How long the guard may need the engine lock for a look at the store.
+const LOCK_PATIENCE: Duration = Duration::from_secs(3);
+
+/// How long to wait for the whole answer. It is longer than the limits above, for what they
+/// do not cover: the runtime directory and the device.
+const STATUS_LIMIT: Duration = Duration::from_secs(30);
+const RESOLVE_LIMIT: Duration = Duration::from_secs(120);
+
+/// What an operator has to know before the choice of `lkg`.
+const NO_WAY_BACK: &str = "`lkg` has no confirm window and no automatic way back. If it cuts \
+     off your access, only the console is left.";
+
+/// Refused, or it did not work.
+const FAILED: u8 = 1;
+/// `status` could not read everything.
+const INCOMPLETE: u8 = 3;
+
+const HIDDEN: &str = "--answer-to-parent";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Side {
+    /// The confirmed configuration in the store. It is loaded now, as a reboot would do.
+    /// There is no confirm window and no automatic way back: if it cuts off your access, only
+    /// the console is left
+    Lkg,
+    /// The configuration that the device runs. It becomes the last-known-good one under a new
+    /// generation number, and the live state does not change
+    Running,
+}
+
+impl From<Side> for Keep {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Lkg => Self::Lkg,
+            Side::Running => Self::Running,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Show the last-known-good generation, an open change, the last outcomes and why changes
+    /// are blocked. Changes nothing. Exit code 3 if something could not be read
+    Status {
+        /// Machine-readable, in a stable form
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decide which configuration is right after a store that hung, so that changes are
+    /// accepted again. routerd has to be stopped. The guard can go on
+    Resolve {
+        /// The side that is right. There is no default
+        #[arg(long, value_enum)]
+        keep: Side,
+    },
+}
+
+/// Work on a device without routerd. It knows the simulated device only and does not change
+/// the network of this host.
+#[derive(Debug, Parser)]
+#[command(name = "panoptikon-routerd ctl", version)]
+struct Cli {
+    /// Work on the files directly. The way through a running routerd is planned, so this is
+    /// needed
+    #[arg(long)]
+    offline: bool,
+
+    /// State directory of routerd, with the store
+    #[arg(long, value_name = "DIR")]
+    state_dir: PathBuf,
+
+    /// Runtime directory that routerd shares with `panoptikon-guard`
+    #[arg(long, value_name = "DIR")]
+    runtime_dir: PathBuf,
+
+    /// PID of the process that waits for the answer
+    #[arg(long, hide = true)]
+    answer_to_parent: Option<i32>,
+
+    #[command(subcommand)]
+    action: Action,
+}
+
+/// What to print, and the exit code.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub output: String,
+    pub errors: String,
+    pub code: u8,
+}
+
+/// Why the store could not be opened. The I/O thread has no other way to say it.
+#[derive(Clone, Default)]
+struct Notes(Arc<Mutex<Option<String>>>);
+
+impl Notes {
+    fn keep(&self, error: &anyhow::Error) -> io::Error {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = Some(format!("{error:#}"));
+        io::Error::other("the store cannot be opened")
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+/// The store with the lock of the state directory, which every routerd needs. So also one with
+/// its guard inside, which does not know the engine lock, cannot start next to this.
+struct Alone {
+    store: Directory,
+    _state: StateDir,
+}
+
+impl StoreFiles for Alone {
+    fn read(&self, name: &str) -> io::Result<Option<String>> {
+        self.store.read(name)
+    }
+    fn replace(&self, name: &str, content: &[u8]) -> io::Result<()> {
+        self.store.replace(name, content)
+    }
+    fn append(&self, name: &str, text: &[u8]) -> io::Result<()> {
+        self.store.append(name, text)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.store.remove(name)
+    }
+    fn names(&self) -> io::Result<Vec<String>> {
+        self.store.names()
+    }
+}
+
+/// Open the store of a device without a routerd. The I/O thread owns the result, so the lock
+/// lasts until its last operation has ended.
+pub fn open_alone(state: &Path) -> Result<Box<dyn StoreFiles>> {
+    // First, because the other one creates a missing directory.
+    let store = open_store(state).context("cannot open the store")?;
+    Ok(Box::new(Alone {
+        store,
+        _state: StateDir::open(state)?,
+    }))
+}
+
+fn opener(state: PathBuf, alone: bool, notes: Notes) -> OpenStore {
+    Box::new(move || {
+        let opened = if alone {
+            open_alone(&state)
+        } else {
+            open_store(&state)
+                .context("cannot open the store")
+                .map(|store| Box::new(store) as Box<dyn StoreFiles>)
+        };
+        opened.map_err(|error| notes.keep(&error))
+    })
+}
+
+/// Look at a device.
+pub fn status(open: OpenStore, runtime: &Path, json: bool) -> Result<Answer> {
+    let host = ProcessHost::check(open, Budget::new(STATUS_PATIENCE), runtime)?;
+    let routerd_running = host.routerd_is_running();
+    let device = SharedDevice::open(simulated_adapter()?, runtime)?;
+    let store = Store::new(Box::new(host));
+    let mut found = inspect(&device, &store, &ConfirmRules::default());
+    let routerd_running = routerd_running.map_or_else(
+        |error| {
+            found.unknown.push(Unknown {
+                what: "routerd",
+                reason: error.to_string(),
+            });
+            None
+        },
+        Some,
+    );
+    let code = if found.unknown.is_empty() {
+        0
+    } else {
+        INCOMPLETE
+    };
+    let output = if json {
+        let mut full = serde_json::to_value(&found)?;
+        full["routerd_running"] = json!(routerd_running);
+        format!("{full:#}\n")
+    } else {
+        text(&found, routerd_running)?
+    };
+    Ok(Answer {
+        output,
+        errors: String::new(),
+        code,
+    })
+}
+
+/// Decide about a tainted device.
+pub fn resolve(open: OpenStore, runtime: &Path, keep: Keep, patience: Patience) -> Result<Answer> {
+    let mut host = ProcessHost::check(open, Budget::new(patience), runtime)?;
+    ensure!(host.wait_for_lock(LOCK_PATIENCE), Refusal::Busy);
+    // It has the generations in memory and would not learn of a new one.
+    let running = host.routerd_is_running();
+    let running = running.context("cannot tell whether routerd is running")?;
+    ensure!(!running, "routerd is running, stop it first");
+    let device = SharedDevice::open(simulated_adapter()?, runtime)?;
+    let resolved = taint::resolve(device, Box::new(host), keep)?;
+    let generation = resolved.generation;
+    ensure!(
+        resolved.finished,
+        "decided for generation {generation}, but it is not verified yet: the guard goes on, \
+         see `ctl --offline status`"
+    );
+    Ok(Answer {
+        output: format!(
+            "Generation {generation} is the last-known-good configuration and the device runs \
+             it. Changes are accepted again.\n"
+        ),
+        ..Answer::default()
+    })
+}
+
+/// The name that a value has on the wire.
+fn name(value: Value) -> String {
+    match value {
+        Value::String(name) => name,
+        other => other.to_string(),
+    }
+}
+
+fn describe(event: &Event) -> Result<String> {
+    let side = |decision: &TaintDecision| {
+        let keep = name(json!(decision.keep));
+        format!("{keep}, generation {}", decision.generation)
+    };
+    Ok(match event {
+        Event::Decided(decision) => {
+            let mut text = format!(
+                "generation {} {}",
+                decision.generation,
+                name(json!(decision.state))
+            );
+            if let Some(reason) = decision.reason {
+                write!(text, " ({})", name(json!(reason)))?;
+            }
+            write!(text, ", change {}", decision.transaction_id)?;
+            text
+        }
+        Event::Restored { transaction_id } => {
+            format!("restored after the failed change {transaction_id}")
+        }
+        Event::ExposureReset => "exposure limit reset by an operator".to_owned(),
+        Event::TaintCleared => "difference accepted by an operator".to_owned(),
+        Event::TaintDecided(decision) => format!("operator chose {}", side(decision)),
+        Event::TaintResolved(decision) => {
+            format!("store and device agree again: {}", side(decision))
+        }
+        other => name(json!(other)),
+    })
+}
+
+fn text(found: &Inspection, routerd_running: Option<bool>) -> Result<String> {
+    let cannot = |what: &str| {
+        let unknown = found.unknown.iter().find(|unknown| unknown.what == what);
+        unknown.map(|unknown| format!("cannot tell: {}", unknown.reason))
+    };
+    let otherwise = |what: &str, none: &str| cannot(what).unwrap_or_else(|| none.to_owned());
+    let mut out = String::new();
+
+    let lkg = match &found.lkg {
+        Some(lkg) => {
+            let by = match lkg.confirmed_by {
+                Some(kind) => format!(", confirmed by {}", name(json!(kind))),
+                None => String::new(),
+            };
+            let damaged = if lkg.other_record_damaged {
+                ", the other record is damaged and may have been newer"
+            } else {
+                ""
+            };
+            format!("generation {}{by}{damaged}", lkg.generation)
+        }
+        None => otherwise("lkg", "none"),
+    };
+    writeln!(out, "Last known good:  {lkg}")?;
+
+    let running = match found.running {
+        Some(running) => match running.generation {
+            Some(generation) if running.is_lkg => format!("generation {generation}"),
+            Some(generation) => {
+                format!("generation {generation}, which is NOT the last-known-good one")
+            }
+            None => match cannot("running") {
+                Some(cannot) => format!("NOT the last-known-good generation, {cannot}"),
+                None => "NOT the last-known-good generation or the one before it".to_owned(),
+            },
+        },
+        None => otherwise("running", "unknown"),
+    };
+    writeln!(out, "Device runs:      {running}")?;
+
+    let open = match &found.open_transaction {
+        Some(open) => {
+            let mut text = format!(
+                "{} for generation {}, {}",
+                open.transaction_id,
+                open.generation,
+                name(json!(open.state))
+            );
+            if let Some(phase) = open.phase {
+                write!(text, ", phase {}", name(json!(phase)))?;
+            }
+            match open.remaining_ms {
+                Some(0) => text.push_str(", its time is over"),
+                Some(left) => write!(text, ", {} s left", left.div_ceil(1000))?,
+                None if open.phase.is_some() => text.push_str(", time left unknown"),
+                None => {}
+            }
+            text
+        }
+        None => otherwise("open_transaction", "none"),
+    };
+    writeln!(out, "Open change:      {open}")?;
+
+    let block = match &found.write_block {
+        Some(block) => format!("blocked, {}: {}", name(json!(block.code)), block.reason),
+        None => "accepted".to_owned(),
+    };
+    writeln!(out, "Changes:          {block}")?;
+
+    let taint = match &found.taint {
+        Some(taint) => match &taint.transaction_id {
+            Some(id) => format!("yes, by change {id}"),
+            None => "yes, and the marker is damaged".to_owned(),
+        },
+        None => otherwise("taint", "no"),
+    };
+    writeln!(out, "Tainted:          {taint}")?;
+    let routerd = match routerd_running {
+        Some(true) => "running".to_owned(),
+        Some(false) => "stopped".to_owned(),
+        None => otherwise("routerd", "unknown"),
+    };
+    writeln!(out, "routerd:          {routerd}")?;
+    for (what, label) in [
+        ("head", "Highest number:   "),
+        ("boot", "Boot:             "),
+    ] {
+        if let Some(cannot) = cannot(what) {
+            writeln!(out, "{label}{cannot}")?;
+        }
+    }
+
+    writeln!(out, "Last outcomes:")?;
+    if let Some(cannot) = cannot("outcomes") {
+        writeln!(out, "  {cannot}")?;
+    } else if found.outcomes.is_empty() {
+        writeln!(out, "  none")?;
+    }
+    for outcome in &found.outcomes {
+        writeln!(out, "  #{} {}", outcome.seq, describe(&outcome.event)?)?;
+    }
+    if let Some(cannot) = cannot("consistency") {
+        writeln!(out, "\nThis may not fit together, {cannot}.")?;
+    }
+
+    if found.taint.is_some() {
+        if found.open_transaction.is_some() || !found.unknown.is_empty() {
+            writeln!(
+                out,
+                "\nA decision is needed later. It is possible when the store answers and no \
+                 change is open."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "\nDecide which configuration is right. Stop routerd first, then use one of:\n  \
+                 ctl --offline ... resolve --keep lkg      load the last-known-good generation\n  \
+                 ctl --offline ... resolve --keep running  keep what the device runs\n\
+                 {NO_WAY_BACK}"
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn act(cli: Cli) -> Answer {
+    let notes = Notes::default();
+    let open = |alone| opener(cli.state_dir.clone(), alone, notes.clone());
+    let result = match cli.action {
+        Action::Status { json } => status(open(false), &cli.runtime_dir, json),
+        Action::Resolve { keep } => {
+            resolve(open(true), &cli.runtime_dir, keep.into(), RESOLVE_PATIENCE)
+        }
+    };
+    let mut answer = result.unwrap_or_else(|error| Answer {
+        errors: format!("{error:#}\n"),
+        code: FAILED,
+        ..Answer::default()
+    });
+    if let Some(note) = notes.take() {
+        answer.errors.push_str(&note);
+        answer.errors.push('\n');
+    }
+    answer
+}
+
+/// Send an answer to the process that waits for it: two texts, each with a zero byte after
+/// it, and the exit code.
+fn send(answer: &Answer) -> io::Result<()> {
+    let mut frame = Vec::new();
+    for text in [&answer.output, &answer.errors] {
+        frame.extend(text.bytes().filter(|byte| *byte != 0));
+        frame.push(0);
+    }
+    frame.push(answer.code);
+    let mut to = io::stdout().lock();
+    to.write_all(&frame)?;
+    to.flush()
+}
+
+/// Read what [`send`] wrote.
+fn read_answer(from: impl Read) -> Result<Answer> {
+    let mut from = BufReader::new(from);
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        let mut text = Vec::new();
+        from.read_until(0, &mut text)?;
+        if text.pop() != Some(0) {
+            bail!("the process that reads the store has ended without an answer");
+        }
+        texts.push(String::from_utf8(text)?);
+    }
+    let mut code = [0];
+    from.read_exact(&mut code)?;
+    let errors = texts.pop().unwrap_or_default();
+    let output = texts.pop().unwrap_or_default();
+    Ok(Answer {
+        output,
+        errors,
+        code: code[0],
+    })
+}
+
+/// Start a process and wait for its answer, but not for its end.
+fn receive(command: &mut Command, limit: Duration) -> Result<Answer> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        // An open handle would let the reader of a pipe wait for the end after all.
+        .stderr(Stdio::null())
+        .spawn()
+        .context("cannot start the process that reads the store")?;
+    let from = child.stdout.take().context("there is no pipe")?;
+    let (answer, answered) = channel();
+    thread::spawn(move || {
+        let _ = answer.send(read_answer(from));
+    });
+    let result = answered.recv_timeout(limit).unwrap_or_else(|_| {
+        Err(anyhow!(
+            "no answer after {} s, gave up. A decision may be recorded in part, see `status`, \
+             and can be repeated",
+            limit.as_secs()
+        ))
+    });
+    // It has nothing left to do. In `D` state it ends later, and nobody waits for that.
+    let _ = child.kill();
+    let _ = child.try_wait();
+    result
+}
+
+/// End this process when `parent` ends. An error if it has ended already.
+pub fn end_with(parent: i32) -> Result<()> {
+    set_parent_process_death_signal(Some(Signal::KILL))
+        .context("cannot follow the process that waits")?;
+    // It can have ended before that call.
+    ensure!(
+        getppid().map(Pid::as_raw_pid) == Some(parent),
+        "nobody waits for the answer"
+    );
+    Ok(())
+}
+
+fn check(cli: &Cli) -> Result<()> {
+    ensure!(
+        cli.offline,
+        "only --offline works, the way through a running routerd is planned"
+    );
+    ensure!(
+        cli.state_dir != cli.runtime_dir,
+        "the state directory cannot be the runtime directory"
+    );
+    Ok(())
+}
+
+/// Run the command line after `panoptikon-routerd ctl`.
+pub fn main(arguments: Vec<OsString>) -> ExitCode {
+    let own = OsString::from("panoptikon-routerd ctl");
+    let cli = Cli::parse_from(std::iter::once(&own).chain(&arguments));
+    let checked = check(&cli);
+    if let (Ok(()), Some(parent)) = (&checked, cli.answer_to_parent) {
+        let sent = end_with(parent).and_then(|()| Ok(send(&act(cli))?));
+        return if sent.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let result = checked.and_then(|()| {
+        let limit = match cli.action {
+            Action::Status { .. } => STATUS_LIMIT,
+            Action::Resolve { .. } => RESOLVE_LIMIT,
+        };
+        // Not the path, which can be another program by now.
+        let mut command = Command::new("/proc/self/exe");
+        command.arg("ctl").arg(HIDDEN);
+        command.arg(getpid().as_raw_pid().to_string());
+        receive(command.args(&arguments), limit)
+    });
+    let answer = result.unwrap_or_else(|error| Answer {
+        errors: format!("{error:#}\n"),
+        code: FAILED,
+        ..Answer::default()
+    });
+    // A closed pipe is no reason for another exit code.
+    let _ = io::stdout().write_all(answer.output.as_bytes());
+    let _ = io::stderr().write_all(answer.errors.as_bytes());
+    ExitCode::from(answer.code)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use routerd_engine::host::StoreFault;
+
+    use super::*;
+    use crate::fast_directory::fast_directory;
+    use crate::store_io::StoreIo;
+
+    fn parse(arguments: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("ctl").chain(arguments.split_whitespace()))
+    }
+
+    #[test]
+    fn a_decision_has_no_default_side() {
+        let base = "--offline --state-dir /s --runtime-dir /r";
+        for refused in [
+            "resolve",
+            "resolve --keep",
+            "resolve --keep yes",
+            "resolve lkg",
+            "",
+        ] {
+            assert!(parse(&format!("{base} {refused}")).is_err(), "{refused}");
+        }
+        for (text, side) in [("lkg", Side::Lkg), ("running", Side::Running)] {
+            let cli = parse(&format!("{base} resolve --keep {text}")).unwrap();
+            assert!(matches!(cli.action, Action::Resolve { keep } if keep == side));
+        }
+        assert!(parse(&format!("{base} {HIDDEN} 7 status --json"))
+            .unwrap()
+            .answer_to_parent
+            .is_some());
+        assert!(parse("--offline status").is_err());
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    const LONG: Duration = Duration::from_secs(120);
+
+    fn wait(what: &str, done: impl Fn() -> bool) {
+        let begin = Instant::now();
+        while !done() {
+            assert!(begin.elapsed() < LONG, "no {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn has_ended(pid: &str) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        stat.map_or(true, |stat| {
+            stat.rsplit_once(')').unwrap().1.starts_with(" Z")
+        })
+    }
+
+    /// A process whose thread hangs in the kernel does not end after its answer.
+    #[test]
+    fn an_answer_does_not_wait_for_the_end_of_the_process() {
+        let begin = Instant::now();
+        let script = r"echo $$; printf '\000why\000\003'; exec sleep 300";
+        let answer = receive(&mut shell(script), LONG).unwrap();
+        assert!(begin.elapsed() < LONG);
+        assert_eq!((answer.errors.as_str(), answer.code), ("why", INCOMPLETE));
+        wait("end of the process", || has_ended(&answer.output));
+        for cut in [
+            "exit 0",
+            "printf text",
+            r"printf 'a\000b'",
+            r"printf '\000\000'",
+        ] {
+            assert!(receive(&mut shell(cut), LONG).is_err(), "{cut}");
+        }
+    }
+
+    /// Before its first byte, and in the middle of an answer.
+    #[test]
+    fn a_process_that_does_not_answer_is_given_up_and_killed() {
+        let place = fast_directory();
+        let file = place.path().join("pid");
+        for start in ["", "printf text; "] {
+            let begin = Instant::now();
+            let script = format!("{start}echo $$ > '{}'; exec sleep 300", file.display());
+            let limit = Duration::from_secs(3);
+            let error = receive(&mut shell(&script), limit).unwrap_err();
+            assert!(format!("{error}").contains("no answer"), "{error}");
+            assert!((limit..LONG).contains(&begin.elapsed()));
+            // Without the file it was killed before it got that far.
+            if let Ok(pid) = std::fs::read_to_string(&file) {
+                wait("end of the process", || has_ended(&pid));
+            }
+        }
+    }
+
+    #[test]
+    fn the_hidden_option_skips_no_check() {
+        for arguments in [
+            "--state-dir /s --runtime-dir /r",
+            "--offline --state-dir /s --runtime-dir /s",
+        ] {
+            let cli = parse(&format!("{HIDDEN} 1 {arguments} status")).unwrap();
+            assert!(check(&cli).is_err(), "{arguments}");
+        }
+    }
+
+    /// Whoever has the lock can still change the store.
+    #[test]
+    fn a_late_write_keeps_the_state_directory() {
+        let place = fast_directory();
+        let state = place.path().join("state");
+        drop(StateDir::open(&state).unwrap().store().unwrap());
+        let open: OpenStore = {
+            let state = state.clone();
+            Box::new(move || open_alone(&state).map_err(io::Error::other))
+        };
+        let budget = Budget::new(Patience {
+            operation: Duration::from_secs(3),
+            total: LONG,
+        });
+        let io = StoreIo::start(open, budget).unwrap();
+        let (release, held) = channel::<()>();
+        let (begin, begun) = channel();
+        let hung = io.call(move |files| {
+            begin.send(()).unwrap();
+            let _ = held.recv();
+            files.replace("late", b"write")
+        });
+        assert_eq!(hung, Err(StoreFault::Hung));
+        // On a busy machine the thread may open the store only after that.
+        begun.recv().unwrap();
+        drop(io);
+        assert!(StateDir::open(&state).is_err());
+        release.send(()).unwrap();
+        wait("free state directory", || StateDir::open(&state).is_ok());
+        assert!(state.join("store/late").exists());
+    }
+
+    #[test]
+    fn the_help_says_that_there_is_no_way_back() {
+        let help = parse("resolve --help").unwrap_err().to_string();
+        assert!(help.contains("no automatic way back"), "{help}");
+        assert!(help.contains("console"), "{help}");
+    }
+}

@@ -23,16 +23,18 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use routerd::clock::boottime;
+use routerd::ctl;
 use routerd::device::{simulated_adapter, simulated_engine};
 use routerd::files::Directory;
 use routerd::guard_process;
 use routerd::process_host::ProcessHost;
 use routerd::shared_device::SharedDevice;
 use routerd::state::StateDir;
-use routerd::store_io::{OpenStore, StoreFiles};
+use routerd::store_io::{OpenStore, Patience, StoreFiles};
 use routerd_engine::confirm::SimulatedApprovers;
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::host::{CrashPoint, File, Host, StoreFault, Target};
+use routerd_engine::taint::Keep;
 use routerd_engine::{RouterdEngine, Session};
 use routerd_protocol::common::{Actor, Uuid};
 use routerd_protocol::transaction::{
@@ -46,6 +48,10 @@ use crate::base::{core, stage_request, uuid, variant};
 
 /// Directory with `state`, `run` and what else the processes share.
 pub const PLACE: &str = "GUARD_TEST_PLACE";
+/// Command of [`ctl`](self::ctl): `status`, `lkg` or `running`.
+pub const CTL: &str = "GUARD_TEST_CTL";
+/// The answer of [`ctl`](self::ctl).
+pub const ANSWER: &str = "ctl-answer";
 const APPROVER: &str = "secret of the approver";
 
 fn place() -> Option<PathBuf> {
@@ -55,14 +61,19 @@ fn place() -> Option<PathBuf> {
 /// A store that blocks while there is a FIFO with this name. To open a FIFO without a
 /// writer is a system call that does not return.
 struct Gated {
-    files: Directory,
+    files: Box<dyn StoreFiles>,
     gate: PathBuf,
     /// Whether reading blocks too.
     reads: bool,
 }
 
+/// The gate of a decision that stops at its first write.
+pub const CTL_GATE: &str = "ctl-gate";
+
 fn wait_at(gate: &Path) {
     while gate.exists() {
+        // For a test that has to know that somebody is here.
+        let _ = std::fs::write(gate.with_extension("reached"), "");
         let _ = OsFile::open(gate);
     }
 }
@@ -326,7 +337,7 @@ fn routerd() {
     let state = StateDir::open(&place.join("state")).unwrap();
     let runtime = place.join("run");
     let files = Gated {
-        files: state.existing_store().unwrap(),
+        files: Box::new(state.existing_store().unwrap()),
         gate: place.join("gate"),
         reads: false,
     };
@@ -375,13 +386,85 @@ fn routerd() {
 #[ignore = "a process of the other tests"]
 fn guard() {
     let Some(place) = place() else { return };
+    guard_process::run(gated(&place), &place.join("run")).unwrap();
+}
+
+fn gated(place: &Path) -> OpenStore {
     let (store, gate) = (place.join("state/store"), place.join("gate"));
-    let open: OpenStore = Box::new(move || {
+    Box::new(move || {
         Ok(Box::new(Gated {
-            files: Directory::open(&store)?,
+            files: Box::new(Directory::open(&store)?),
             gate: gate.clone(),
             reads: true,
         }) as Box<dyn StoreFiles>)
-    });
-    guard_process::run(open, &place.join("run")).unwrap();
+    })
+}
+
+/// `panoptikon-routerd ctl` over a store with a gate. The first line of the answer is the
+/// exit code or `refused`.
+#[test]
+#[ignore = "a process of the other tests"]
+fn ctl() {
+    let (Some(place), Ok(command)) = (place(), std::env::var(CTL)) else {
+        return;
+    };
+    let (open, runtime) = (gated(&place), place.join("run"));
+    let answer = match command.as_str() {
+        "status" => ctl::status(open, &runtime, true),
+        "lkg" => ctl::resolve(open, &runtime, Keep::Lkg, ctl::RESOLVE_PATIENCE),
+        "running" => ctl::resolve(open, &runtime, Keep::Running, ctl::RESOLVE_PATIENCE),
+        // The way the program opens the store.
+        "running-alone" => {
+            let state = place.join("state");
+            let gate = place.join(CTL_GATE);
+            let open: OpenStore = Box::new(move || {
+                Ok(Box::new(Gated {
+                    files: ctl::open_alone(&state).map_err(io::Error::other)?,
+                    gate: gate.clone(),
+                    reads: false,
+                }) as Box<dyn StoreFiles>)
+            });
+            // It must not give up while the test looks at it.
+            let patience = Patience {
+                operation: Duration::from_secs(300),
+                total: Duration::from_secs(600),
+            };
+            ctl::resolve(open, &runtime, Keep::Running, patience)
+        }
+        other => panic!("unknown command {other:?}"),
+    };
+    let text = match answer {
+        Ok(answer) => format!("{}\n{}", answer.code, answer.output),
+        Err(error) => format!("refused\n{error:#}"),
+    };
+    std::fs::write(place.join(ANSWER), text).unwrap();
+}
+
+/// A process that waits for another one, as `ctl` does.
+#[test]
+#[ignore = "a process of the other tests"]
+fn parent() {
+    if place().is_none() {
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "worker::follower", "--ignored"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+#[ignore = "a process of the other tests"]
+fn follower() {
+    let Some(place) = place() else { return };
+    let parent = std::os::unix::process::parent_id();
+    ctl::end_with(i32::try_from(parent).unwrap()).unwrap();
+    assert!(ctl::end_with(1).is_err() || parent == 1);
+    Directory::open(&place)
+        .unwrap()
+        .replace("follower", std::process::id().to_string().as_bytes())
+        .unwrap();
+    sleep(Duration::from_secs(600));
 }

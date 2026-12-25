@@ -40,7 +40,11 @@ impl Mode {
 /// Executor of the Core-routerd protocol. It does not change the network of this host in
 /// any mode.
 #[derive(Debug, Parser)]
-#[command(name = "panoptikon-routerd", version)]
+#[command(
+    name = "panoptikon-routerd",
+    version,
+    after_help = "`panoptikon-routerd ctl --help` is about looking at a device without the daemon."
+)]
 pub struct Cli {
     #[arg(long, value_enum, default_value = "simulator")]
     pub mode: Mode,

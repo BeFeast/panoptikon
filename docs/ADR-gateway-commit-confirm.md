@@ -291,7 +291,7 @@ as undecided and the LKG wins.
 | Not enough space for a new generation and its records | `tx.stage` fails with `store_unavailable`. Nothing is allocated. |
 | Disk fills while a change is pending | The guard releases `reserve` for its records. A revert does not wait for a successful write. |
 | Store turns read-only while pending | Confirm fails, because K8 cannot complete. The guard restores the live state from the copy it loaded into memory. The next boot also selects the LKG. |
-| Storage hangs | Same live restore from memory. If the slot later proves to name the candidate, routerd reports drift and blocks writes until an operator decides. |
+| Storage hangs | Same live restore from memory. If the slot later proves to name the candidate, routerd reports drift and blocks writes until an operator decides ([section 11.1.1](#1111-proposal-deciding-about-a-tainted-store)). |
 | LKG artifact fails its manifest check | Use `lkg-copy/`. If both are damaged, start the recovery profile ([section 11.2](#112-recovery-profile)). routerd does not choose an older generation by itself, because an older firewall may open ports that were closed since. |
 
 The LKG, the candidate, its base and five more generations are kept. Cleanup runs
@@ -371,7 +371,8 @@ at arming (K5), writes a taint marker on tmpfs (`/run`) so no new write can star
 and triggers a watchdog reset/reboot if live verification cannot complete. When
 storage recovers, the pending `SIGKILL` terminates the old `routerd`; if the LKG
 slot later proves to name the candidate, a restarted `routerd` reports drift and
-blocks writes until an operator decides (as in [section 4.4](#44-storage-faults)).
+blocks writes until an operator decides (as in [section 4.4](#44-storage-faults)
+and [section 11.1.1](#1111-proposal-deciding-about-a-tainted-store)).
 
 A restarted routerd takes the lock and reads the store before it touches anything.
 It never continues an interrupted apply.
@@ -909,6 +910,103 @@ with the same library.
 | `ctl recovery enter`, `ctl recovery leave` | Switch to the recovery profile and back to the LKG |
 | `ctl backup`, `ctl import` | [Section 11.5](#115-backup-restore-and-provenance) |
 | `ctl factory-reset` | [Section 11.4](#114-factory-reset) |
+| `ctl resolve --keep lkg\|running` | Proposed. Decide about a tainted store, see below |
+
+**Status: planned.** The repository has two of these commands, and only as
+`ctl --offline` on the simulated device: `status` and `resolve`. There is no
+`admin.sock` and no write path to a real network configuration. All other
+commands are not implemented.
+
+`ctl --offline status` only reads. It takes no lock, so it also works next to
+routerd and the guard, and it gives up on storage that hangs. It names what it could
+not read and then ends with exit code 3. `--json` prints the same in a stable form. A
+damaged record is reported as unknown and not as a negative answer. This includes
+the record that tells whether routerd runs.
+
+A child process does the work of each command, because a thread in `D` state would
+keep the command itself from ending. The command waits for a limited time and then
+kills the child, and the child also ends with the command. A write that is stuck
+keeps the engine lock until it has ended.
+
+The offline commands run as the user of routerd, because the store accepts only
+files of one user. Whether `ctl` started by root changes to that user by itself
+is open until `admin.sock` exists.
+
+#### 11.1.1 Proposal: deciding about a tainted store
+
+> **Proposal**, added with
+> [#1056](https://git.oklabs.uk/BeFeast/panoptikon/issues/1056). Sections 4.4 and
+> 5.3 say that an operator decides, and not how.
+
+The state: a confirm hung at K8, the guard restored the old LKG from memory, and
+later the slot turned out to name the candidate. The store and the device
+disagree, the taint marker is set and every change is refused.
+
+`ctl --offline resolve --keep <side>` ends it. The side has no default.
+
+| Side | Meaning | Result |
+|---|---|---|
+| `lkg` | The confirm counts | The LKG of the store is loaded and verified. This is what a reset of the machine would do. |
+| `running` | The restored configuration counts | The base of the confirmed generation gets a **new** generation number and becomes the LKG. The packet path does not change. |
+
+- **A new number**, because Core takes a lower confirmed generation for a diverged
+  history (P§8.4, row 7). A higher one is an ordinary local change (row 6).
+- **`running` needs a stored generation.** The live state has to match the
+  generation before the confirm. If somebody has edited the device since, only `lkg`
+  is accepted, and the edit can be staged as a normal change afterwards. On
+  OpenWrt `running` is also refused if the confirmed change took over sections of
+  the platform, because `/etc/config` has lost those.
+- **No confirm window.** T6 forbids an unguarded apply. `running` applies nothing, and
+  `lkg` loads a generation that was already confirmed. It has no automatic way back.
+  An operator who may lose access with it needs the console, as for a reset. The help
+  and the status say so.
+- **T2 for `running`.** The slot is written once, by this command and nothing else.
+  It is the second write that can name a new LKG, next to K8.
+
+Order of writes, under the engine lock:
+
+| # | Write | Crash right after it leads to |
+|---|---|---|
+| 1 | Only `running`: `head`, then the generation and its manifest | Number burned, still tainted. The operator repeats the command. |
+| 2 | Journal: `taint_decided` | Still tainted. The operator repeats the command, with either side. |
+| 3 | Only `running`: LKG slot | Store and device agree. The marker is left, and repeating the command removes it. |
+| 4 | `boot-ok` with the request to verify | The guard finishes: it compares the live state with the LKG, restores it if it differs, and does the rest |
+| 5 | `active`, on Edge `/etc/config`, LKG copy, journal `taint_resolved`, marker removed | Same |
+| 6 | `boot-ok` verified | Done |
+
+The command does steps 4 to 6 with the code of the guard, so there is still one
+restore path. The guard reads `boot-ok` and `tx.json` again under the lock, so one
+that was delayed does not act on an old request. It removes the marker only after it
+could read the journal and record the end of the decision. The command reports success
+only after it has read that the live state is verified and the marker is gone.
+
+A reboot at any point follows the slot, and the settle step closes the decision in the
+journal. The entry names the side that took effect: `lkg` if the slot was not written.
+
+`lkg-copy/` is written after `/etc/config`, and a confirm keeps `tx.json` until then. So
+without `tx.json` a copy of an older generation than the LKG proves that `running` was
+interrupted after step 3, also if the journal entry is damaged or cannot be read. The
+settle step or the guard then finishes the work. If the journal may miss an entry and the
+copy is damaged too, nothing proves what `/etc/config` has, and Edge starts the recovery
+profile. An append that was cut short is not a damaged entry.
+
+`active` names what the boot selected, and a confirm does not change it. The network step
+therefore refuses a selection if the LKG is a newer generation, and leaves the device as it
+is. Before this proposal it loaded the recovery profile. It still does if the LKG is an
+older generation than the selection, because then the selected slot was damaged.
+
+The comparison after a boot has a limit of its own for store I/O (8 s, one operation 1 s),
+because it reads more than a revert. The guard asks for it only with the engine lock and
+after it has read that no transaction is open. No transaction can start before it gives
+the lock back, so no deadline can pass meanwhile. The limits for fencing and reverts stay.
+
+It is refused, and changes nothing, without a taint marker, with an open transaction,
+while the store does not answer, while another process has the engine lock, and
+while routerd runs, because routerd has the generations in memory, or while nobody can
+tell whether it runs. The command also holds the lock of the state directory, so no
+routerd starts until it has ended. One that tries fails at once and has to be started
+again. A running guard is no obstacle. With `admin.sock` (planned) routerd could make the same decision
+itself.
 
 ### 11.2 Recovery profile
 

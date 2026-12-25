@@ -7,7 +7,8 @@
 use std::time::Duration;
 
 use routerd_protocol::common::{Generation, ResourceKind, Sha256, Uuid};
-use routerd_protocol::desired_state::{DesiredState, Resources};
+use routerd_protocol::desired_state::{DesiredState, Resources, SchemaVersion};
+use routerd_protocol::telemetry::WriteBlock;
 use routerd_protocol::transaction::{
     EndReason, EvidenceType, Phase, TransactionState, TransactionStatus,
 };
@@ -17,10 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::canonical::{digest, to_canonical};
+use crate::confirm::ConfirmRules;
 use crate::diff::APPLY_ORDER;
 use crate::history::{History, StoredGeneration};
 use crate::host::{File, Host, Slot, StoreFault, Target};
 use crate::sections::{copy, is_managed, to_map};
+use crate::taint::Keep;
 
 /// Version of the stored artifact form.
 const ARTIFACT_FORMAT: u32 = 1;
@@ -158,6 +161,16 @@ pub struct Decision {
     pub exposure_ms: Option<u64>,
 }
 
+/// Which side is right after the store and the live state came apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintDecision {
+    /// `None` if the marker was damaged.
+    pub transaction_id: Option<Uuid>,
+    pub keep: Keep,
+    /// The LKG that the decision leads to.
+    pub generation: Generation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -183,6 +196,27 @@ pub enum Event {
     ExposureReset,
     /// An operator took note that the store and the live state disagree.
     TaintCleared,
+    /// An operator decided which of the two is right. It is recorded before anything
+    /// changes, and `TaintResolved` ends it.
+    TaintDecided(TaintDecision),
+    /// The two agree again on this generation, and this side took effect. It is the LKG of
+    /// before if the machine was reset before the slot was written.
+    TaintResolved(TaintDecision),
+}
+
+impl Event {
+    /// Whether it tells how something ended, or what an operator did.
+    pub(crate) fn is_outcome(&self) -> bool {
+        match self {
+            Self::Created | Self::Imported { .. } | Self::Staged { .. } => false,
+            Self::Decided(_)
+            | Self::Restored { .. }
+            | Self::ExposureReset
+            | Self::TaintCleared
+            | Self::TaintDecided(_)
+            | Self::TaintResolved(_) => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +236,8 @@ pub struct Journal {
     pub entries: Vec<JournalEntry>,
     /// The hash chain has no gap. An incomplete last line is not a gap.
     pub intact: bool,
+    /// A complete line after the last entry is damaged. The next entry will not show that.
+    pub end_damaged: bool,
     last: Option<Sha256>,
     ends_in_newline: bool,
 }
@@ -215,6 +251,11 @@ pub struct Exposure {
 }
 
 impl Journal {
+    /// Whether no entry can be missing. An interrupted append does not count as one.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.intact && !self.end_damaged
+    }
+
     pub fn decision(&self, id: &Uuid) -> Option<&Decision> {
         self.entries
             .iter()
@@ -237,6 +278,17 @@ impl Journal {
             })?;
         let open = !last.state.is_decided() && self.decision(&last.transaction_id).is_none();
         open.then_some(last.as_ref())
+    }
+
+    /// A decision about the store and the live state that is not carried out yet.
+    pub(crate) fn unfinished_decision(&self) -> Option<&TaintDecision> {
+        let mut last = self.entries.iter().rev();
+        last.find_map(|entry| match &entry.event {
+            Event::TaintDecided(decision) => Some(Some(decision)),
+            // After a new change it has no meaning any more.
+            Event::TaintResolved(_) | Event::TaintCleared | Event::Staged { .. } => Some(None),
+            _ => None,
+        })?
     }
 
     /// `None` if entries are missing, because then nobody knows.
@@ -273,6 +325,9 @@ impl Journal {
             .find_map(|entry| match &entry.event {
                 Event::Decided(d) if d.generation == number => Some(d.state),
                 Event::Imported { generation, state } if *generation == number => Some(*state),
+                Event::TaintResolved(d) if d.generation == number => {
+                    Some(TransactionState::Confirmed)
+                }
                 Event::Staged { transaction, .. }
                     if transaction.generation == number && transaction.state.is_decided() =>
                 {
@@ -421,6 +476,10 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn into_host(self) -> Box<dyn Host + Send> {
+        self.host
+    }
+
     pub(crate) fn host(&self) -> &dyn Host {
         self.host.as_ref()
     }
@@ -484,6 +543,56 @@ impl Store {
         }
     }
 
+    pub(crate) fn document(&self, number: Generation) -> Result<DesiredState, StoreFault> {
+        self.generation(number).map(|(_, document)| document)
+    }
+
+    /// The base of a generation and its document. The configuration of the platform has no
+    /// document, so generation 0 manages nothing.
+    pub(crate) fn before(
+        &self,
+        number: Generation,
+    ) -> Result<(Generation, DesiredState), StoreFault> {
+        let manifest: Manifest = self
+            .read(File::Manifest(number))?
+            .ok_or(StoreFault::Corrupt)?;
+        let base = manifest.base_generation;
+        let document = if base == Generation::MIN {
+            DesiredState {
+                schema: SchemaVersion::V1,
+                requires: Vec::new(),
+                resources: Resources::default(),
+            }
+        } else {
+            self.document(base)?
+        };
+        Ok((base, document))
+    }
+
+    /// Why no change can start now. `skip_tx` if the caller knows the open transaction.
+    pub(crate) fn write_block(&self, skip_tx: bool, rules: &ConfirmRules) -> Option<WriteBlock> {
+        match self.read::<BootOk>(File::BootOk) {
+            Ok(Some(boot)) if !boot.verify => {}
+            // The guard has not seen the LKG running yet.
+            Ok(Some(_)) => return Some(WriteBlock::RestoreFailed),
+            _ => return Some(WriteBlock::RecoveryProfile),
+        }
+        if self.exists(File::Taint) {
+            return Some(WriteBlock::StoreUnavailable);
+        }
+        if !skip_tx {
+            match self.tx() {
+                Ok(None) => {}
+                Ok(Some(tx)) if tx.failed => return Some(WriteBlock::RestoreFailed),
+                _ => return Some(WriteBlock::StoreUnavailable),
+            }
+        }
+        let exposure = self.journal().ok().and_then(|journal| journal.exposure());
+        rules
+            .is_used_up(exposure)
+            .then_some(WriteBlock::UnconfirmedBudget)
+    }
+
     pub(crate) fn read<T: DeserializeOwned>(&self, file: File) -> Result<Option<T>, StoreFault> {
         self.host
             .read(file)?
@@ -527,6 +636,11 @@ impl Store {
     pub(crate) fn ensure_reserve(&mut self) -> Result<(), StoreFault> {
         // Written every time: a disk that takes the reserve takes the records too.
         self.replace(File::Reserve, &RESERVE)
+    }
+
+    pub(crate) fn next_generation(&self) -> Result<Generation, StoreFault> {
+        let head: Head = self.read(File::Head)?.ok_or(StoreFault::Corrupt)?;
+        head.generation.successor().ok_or(StoreFault::Full)
     }
 
     pub(crate) fn allocate(&mut self, generation: Generation) -> Result<(), StoreFault> {
@@ -652,9 +766,30 @@ impl Store {
         tx: &TxRecord,
         evidence: EvidenceType,
     ) -> Result<bool, StoreFault> {
+        let (slot, record) = self.next_lkg(tx.generation, evidence)?;
+        if !self.in_window(tx) {
+            return Ok(false);
+        }
+        self.replace(File::Lkg(slot), &record)?;
+        Ok(true)
+    }
+
+    /// The commit point of a decision that what the device runs is right. The generation
+    /// describes the live state, so there is nothing to apply and no window.
+    pub(crate) fn adopt(&mut self, generation: Generation) -> Result<(), StoreFault> {
+        let (slot, record) = self.next_lkg(generation, EvidenceType::Local)?;
+        self.replace(File::Lkg(slot), &record)
+    }
+
+    /// The record that makes a generation the LKG, and the slot that does not count now.
+    fn next_lkg(
+        &self,
+        generation: Generation,
+        evidence: EvidenceType,
+    ) -> Result<(Slot, LkgRecord), StoreFault> {
         let current = self.lkg()?.ok_or(StoreFault::Corrupt)?;
         // What is damaged now could not be restored later.
-        let (_, artifact_digest) = self.stored_artifact(tx.generation)?;
+        let (_, artifact_digest) = self.stored_artifact(generation)?;
         let slot = match current.slot {
             Slot::A => Slot::B,
             Slot::B => Slot::A,
@@ -662,15 +797,11 @@ impl Store {
         let record = LkgRecord {
             seq: current.record.seq + 1,
             store_epoch: current.record.store_epoch,
-            generation: tx.generation,
+            generation,
             artifact_digest,
             evidence: Some(evidence),
         };
-        if !self.in_window(tx) {
-            return Ok(false);
-        }
-        self.replace(File::Lkg(slot), &record)?;
-        Ok(true)
+        Ok((slot, record))
     }
 
     fn copy(&self, lkg: &Lkg) -> Result<Option<LkgCopy>, StoreFault> {
@@ -788,15 +919,18 @@ impl Store {
         let mut journal = Journal {
             entries: Vec::new(),
             intact: text.is_some(),
+            end_damaged: false,
             last: None,
             ends_in_newline: text.as_ref().is_none_or(|t| t.ends_with('\n')),
         };
-        for line in text.iter().flat_map(|t| t.lines()) {
-            // An append that was cut short. If more than that is missing, the next
-            // entry does not fit.
+        for line in text.iter().flat_map(|t| t.split_inclusive('\n')) {
+            // An append that was cut short has no end of the line, until the next one adds
+            // it. If more than that is missing, the next entry does not fit.
             let Ok((entry, sha256)) = unseal::<JournalEntry>(line) else {
+                journal.end_damaged |= line.ends_with('\n');
                 continue;
             };
+            journal.end_damaged = false;
             journal.intact &= entry.previous == journal.last;
             journal.last = Some(sha256);
             journal.entries.push(entry);
@@ -928,6 +1062,73 @@ impl Store {
         self.host.remove(File::RevertRequest)?;
         self.host.remove(File::GuardAck)?;
         Ok(decision)
+    }
+
+    /// Whether `lkg-copy/` names the LKG. It is written after `/etc/config`, by a confirm and
+    /// by an operator's decision, so then that has the LKG too or a later edit.
+    pub(crate) fn has_copy(&self, lkg: &Lkg) -> Result<bool, StoreFault> {
+        Ok(self.copy(lkg)?.is_some())
+    }
+
+    /// Whether the slot was written for an operator's decision and nothing after it. This
+    /// needs no journal: a confirm keeps `tx.json` until the copy names the new LKG. A copy
+    /// that names a newer generation belongs to a slot that was damaged since.
+    fn is_adoption_unfinished(&self, lkg: &Lkg) -> Result<bool, StoreFault> {
+        let older = match self.read::<LkgCopy>(File::LkgCopy) {
+            Ok(copy) => copy.is_some_and(|copy| copy.generation < lkg.record.generation),
+            Err(StoreFault::Corrupt) => false,
+            Err(fault) => return Err(fault),
+        };
+        Ok(older && self.tx()?.is_none())
+    }
+
+    /// Carry out what is left on the disk of a decision about the store and the live state.
+    /// Like for a transaction, only the slot tells how it ended. It can be repeated after a
+    /// crash at any point, because the journal goes last.
+    ///
+    /// An error means that something is left, or that nobody can tell.
+    pub(crate) fn finish_decision(&mut self, lkg: &Lkg) -> Result<(), StoreFault> {
+        let journal = self.journal();
+        if let Err(fault) = &journal {
+            if fault.is_fatal() {
+                return Err(*fault);
+            }
+        }
+        let recorded = journal.as_ref().ok().and_then(Journal::unfinished_decision);
+        let generation = lkg.record.generation;
+        let decision = match recorded.cloned() {
+            Some(decision) if decision.generation == generation => decision,
+            // The slot was never written, so the LKG of before has won.
+            Some(decision) => TaintDecision {
+                keep: Keep::Lkg,
+                generation,
+                ..decision
+            },
+            None if self.is_adoption_unfinished(lkg)? => TaintDecision {
+                transaction_id: None,
+                keep: Keep::Running,
+                generation,
+            },
+            None => {
+                let journal = journal?;
+                // It can be the entry that is missing.
+                return if journal.is_complete() || self.has_copy(lkg)? {
+                    Ok(())
+                } else {
+                    Err(StoreFault::Corrupt)
+                };
+            }
+        };
+        if self.host.target() == Target::OpenWrt {
+            let image = self.artifact(lkg)?;
+            self.write_boot_config(&image)?;
+        }
+        match self.write_copy(lkg, Image::default()) {
+            Ok(()) | Err(StoreFault::Corrupt) => {}
+            Err(fault) => return Err(fault),
+        }
+        journal?;
+        self.append(Event::TaintResolved(decision))
     }
 
     /// Record that a restore failed. The outcome stays `failed`, whatever happens later.

@@ -90,7 +90,7 @@ impl fmt::Display for StoreFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Full => "the store is full",
-            Self::ReadOnly => "the store is read-only",
+            Self::ReadOnly => "the store refuses access",
             Self::Hung => "the store does not answer",
             Self::Corrupt => "a stored record is damaged",
             Self::Dead => "the process has ended",
@@ -178,6 +178,11 @@ pub trait Host {
     /// Wall time in milliseconds, for people who read the journal. The store writes it
     /// there and nothing else asks for it.
     fn wall_clock(&self) -> Option<i64>;
+
+    /// The guard compares the live state with the LKG and may take longer than for a revert.
+    /// It has the engine lock and has seen that no transaction is open, so none can start
+    /// and no deadline can pass meanwhile.
+    fn verifying(&mut self) {}
 
     /// Failpoint for tests. An error means that the process ended here.
     fn reached(&mut self, _point: CrashPoint) -> Result<(), StoreFault> {

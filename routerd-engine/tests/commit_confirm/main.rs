@@ -11,3 +11,4 @@ mod lifecycle;
 mod model;
 mod storage;
 mod support;
+mod taint;

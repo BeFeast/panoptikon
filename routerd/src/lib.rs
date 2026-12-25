@@ -26,6 +26,7 @@
 //! * [`process_host`] has the files, the lock, the clock and the boot of the kernel.
 //! * [`store_io`] gives up on storage that hangs, and [`fence`] kills the right routerd.
 //! * [`shared_device`] is the simulated device in a file.
+//! * [`ctl`] shows such a device and decides about a tainted one while routerd is stopped.
 //!
 //! # What is not here
 //!
@@ -35,7 +36,7 @@
 //! * Proof on storage that really hangs. The tests of this crate let the I/O thread wait in
 //!   the kernel and keep the lock taken. `tests/lab/p35_stalled_store.sh` is for a routerd
 //!   in `D` state, in a VM that can be thrown away.
-//! * `admin.sock` and `ctl`, enrollment and renewal of certificates, a device key (plans
+//! * `admin.sock` and with it `ctl` through a running routerd, enrollment and renewal of certificates, a device key (plans
 //!   have the label of the simulator in place of a signature) and
 //!   `core_instance_conflict`.
 //! * The clock state in `hello` is always `synced`. A device without a valid clock
@@ -45,6 +46,7 @@
 
 pub mod cli;
 pub mod clock;
+pub mod ctl;
 pub mod device;
 pub mod fence;
 pub mod files;

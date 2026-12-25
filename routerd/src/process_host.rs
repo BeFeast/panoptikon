@@ -40,6 +40,10 @@ pub fn open_runtime(path: &Path) -> Result<Directory> {
     Directory::open(path).context("cannot use the runtime directory")
 }
 
+/// Time for the store I/O of one comparison after a boot. One operation still has the limit
+/// of the caller. Shorter than a starting routerd waits for the engine lock.
+const VERIFY_TOTAL: Duration = Duration::from_secs(8);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Routerd,
@@ -97,12 +101,29 @@ impl ProcessHost {
         Self::new(Role::Guard, Access::Patient(io), runtime)
     }
 
-    /// The view of a guard that looks once. It can revert and it acknowledges nothing.
+    /// The view of a guard that looks once, and of `ctl`. It can revert and it acknowledges
+    /// nothing.
     pub fn check(open: OpenStore, budget: Budget, runtime: &Path) -> Result<Self> {
         Ok(Self {
             role: Role::Check,
             ..Self::guard(open, budget, runtime)?
         })
+    }
+
+    /// Whether the routerd that uses the runtime directory has not ended. An error means
+    /// that nobody can tell.
+    pub fn routerd_is_running(&self) -> io::Result<bool> {
+        let Some(record) = self.runtime.read(ROUTERD)? else {
+            return Ok(false);
+        };
+        let damaged = || io::Error::new(ErrorKind::InvalidData, "the record of it is damaged");
+        let (boot_id, identity) = record.split_once('\n').ok_or_else(damaged)?;
+        let boot_id = Uuid::new(boot_id).map_err(|_| damaged())?;
+        let identity = Identity::from_text(identity).ok_or_else(damaged)?;
+        if boot_id != self.boot_id {
+            return Ok(false);
+        }
+        identity.is_running_in(Path::new("/proc"))
     }
 
     /// Try to get the engine lock for some time.
@@ -256,6 +277,12 @@ impl Host for ProcessHost {
         Some(clock::boottime())
     }
 
+    fn verifying(&mut self) {
+        if let Access::Patient(io) = &self.store {
+            io.budget().extend(VERIFY_TOTAL);
+        }
+    }
+
     fn wall_clock(&self) -> Option<i64> {
         let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         i64::try_from(since.ok()?.as_millis()).ok()
@@ -360,6 +387,29 @@ mod tests {
         assert_eq!(host.recorded_routerd(), Some(own));
         record("00000000-0000-4000-8000-000000000000");
         assert_eq!(host.recorded_routerd(), None);
+    }
+
+    #[test]
+    fn a_damaged_record_of_routerd_tells_nothing() {
+        let place = place();
+        let host = guard(&place, Arc::default(), LONG);
+        assert!(!host.routerd_is_running().unwrap(), "no record");
+        let own = Identity::own().unwrap().to_text();
+        let boot_id = host.boot_id.as_str();
+        for (record, running) in [
+            (format!("{boot_id}\n{own}"), Some(true)),
+            (format!("{boot_id}\n{}\n", "2147483647 1"), Some(false)),
+            (
+                format!("00000000-0000-4000-8000-000000000000\n{own}"),
+                Some(false),
+            ),
+            (format!("{}\n{own}", &boot_id[1..]), None),
+            (format!("{boot_id}\n"), None),
+            (boot_id.to_owned(), None),
+        ] {
+            host.runtime.replace(ROUTERD, record.as_bytes()).unwrap();
+            assert_eq!(host.routerd_is_running().ok(), running, "{record:?}");
+        }
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub enum RecoveryReason {
     ManagementMissing,
     /// No settle step of this boot has selected a configuration.
     NotSettled,
+    /// A newer generation is the LKG by now, so this is no boot.
+    StaleSelection,
 }
 
 /// The two states a device can boot into.
@@ -121,6 +123,16 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
             Err(_) => {}
         }
     }
+    if image.is_ok() {
+        // The machine was reset while an operator's decision was carried out.
+        if let Err(fault) = store.finish_decision(&lkg) {
+            // On Linux the image below is all that gets loaded. `/etc/config` may still have
+            // what the decision was against, and then the LKG would not be what runs.
+            if edge && !store.has_copy(&lkg).map_err(failed)? {
+                return Err(failed(fault));
+            }
+        }
+    }
     let image = image.map_err(|fault| match fault {
         StoreFault::Corrupt => RecoveryReason::ArtifactDamaged,
         fault => failed(fault),
@@ -155,6 +167,9 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
 
 /// What the last [`settle`] selected, for a network step in another process. It changes
 /// nothing. The reason for a recovery profile is not stored, so that one is `NotSettled`.
+///
+/// Do not load anything for [`RecoveryReason::StaleSelection`]: a confirm or an operator has
+/// changed the LKG since the boot, and the device is running.
 pub fn selected(host: Box<dyn Host + Send>) -> SafeState {
     let store = Store::for_recovery(host);
     match read_selection(&store) {
@@ -176,7 +191,13 @@ fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
     };
     let lkg = store.lkg().map_err(failed)?.ok_or(RecoveryReason::NoLkg)?;
     if lkg.record.generation != active {
-        return Err(RecoveryReason::NotSettled);
+        // A confirm or an operator can only bring a higher number. A lower one means that the
+        // slot which was selected cannot be read any more.
+        return Err(if lkg.record.generation > active {
+            RecoveryReason::StaleSelection
+        } else {
+            RecoveryReason::NotSettled
+        });
     }
     if store.host().target() == Target::OpenWrt {
         return store.boot_config().map_err(failed);
