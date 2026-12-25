@@ -609,7 +609,8 @@ jobs:
     name: E2E tests (Playwright)
     runs-on: ubuntu-latest
     needs: [rust, rust-server-tests, rust-gateway-tests]
-    timeout-minutes: 45
+    # About 52 minutes on the smallest runner (calculated), which stops a job after 60.
+    timeout-minutes: 55
     steps:
       - name: Check out repository
         uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
