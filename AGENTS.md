@@ -29,7 +29,9 @@ Use `bun` for all JavaScript operations, never npm/yarn.
 | Frontend | `cd web && bun install && bun run build` | not measured locally |
 | E2E | `cd web && bunx playwright test` (smoke only: `bunx playwright test smoke`) | not measured locally |
 | Post-deploy smoke | `scripts/smoke-test.sh` | not measured locally |
-| CI `Rust build, lint & test` | `.forgejo/workflows/ci.yml` | ~14 min (run of 2026-11-20) |
+| CI `Rust build, lint & test` | `.forgejo/workflows/ci.yml` | 21 min without a cargo cache (run 597, 2026-12-25) |
+| CI `Rust server tests` | same | about 32 min without a cache on the smallest runner (calculated from run 597) |
+| CI `Rust gateway & routerd tests` | same, never cached | 10 min (run 597) |
 | CI `Frontend lint & build` | same | ~1 min |
 | CI `E2E tests (Playwright)` | same, after the build jobs | ~6 min |
 

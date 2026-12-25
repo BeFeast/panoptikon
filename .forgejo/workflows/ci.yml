@@ -288,7 +288,12 @@ jobs:
     timeout-minutes: 55
     env:
       # With `=`, so that the shell finds no file that matches `routerd*`.
-      SERVER_TEST_PACKAGES: --workspace --exclude=panoptikon-gw --exclude=routerd*
+      # debug-embed puts the web export into the test binaries, as a release build
+      # does. The Controller fixture needs it, and with the same selection
+      # everywhere the server is compiled once and not twice.
+      SERVER_TEST_PACKAGES: >-
+        --workspace --exclude=panoptikon-gw --exclude=routerd*
+        --features rust-embed/debug-embed
     steps:
       - name: Check out repository
         uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -343,8 +348,8 @@ jobs:
           CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
         run: |
           set -euo pipefail
-          controller=$(cargo test -p panoptikon-server --test integration --no-run \
-            --features rust-embed/debug-embed --message-format=json-render-diagnostics \
+          controller=$(cargo test $SERVER_TEST_PACKAGES --test integration --no-run \
+            --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "integration" and .executable) | .executable')
           install -D "$controller" gateway-e2e/controller-test
 
@@ -463,12 +468,26 @@ jobs:
           curl -sf http://localhost:2019/config/ > /dev/null \
             || { echo "Caddy admin API not reachable via http://localhost:2019 (name resolution / Host check)"; cat /tmp/caddy.log; exit 1; }
 
+      # About 100 unit tests (mesh_manage, xiaomi::ledger, db) create a database
+      # file, and its migrations alone sync it to disk about 175 times. On a slow
+      # disk each test took up to 10 minutes instead of seconds (#1058).
+      # eatmydata makes fsync do nothing, for the next step only. The databases are
+      # deleted after each test, and no server test checks what survives a power
+      # loss. Never use it for the routerd* tests: they do check durability.
+      - name: Install eatmydata
+        run: |
+          set -euo pipefail
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+          export DEBIAN_FRONTEND=noninteractive
+          $SUDO apt-get install -y -qq --no-install-recommends eatmydata
+          eatmydata grep -m 1 libeatmydata /proc/self/maps
+
       # Canonical test split: the Caddy suite mutates shared Caddy state and
       # must run separately and sequentially.
       - name: Test (unit + other integration)
         env:
           CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
-        run: cargo test $SERVER_TEST_PACKAGES --lib --bins --test integration
+        run: eatmydata cargo test $SERVER_TEST_PACKAGES --lib --bins --test integration
 
       - name: Test (Caddy integration, sequential — shared Caddy state)
         env:
