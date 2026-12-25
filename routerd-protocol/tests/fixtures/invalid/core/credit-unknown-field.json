@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "code": "unknown_field",
+    "path": "/unlimited"
+  },
+  "frame": {
+    "kind": "credit",
+    "bytes": 1,
+    "unlimited": true
+  }
+}

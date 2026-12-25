@@ -1,0 +1,12 @@
+{
+  "kind": "request",
+  "id": 7,
+  "op": "action.run",
+  "params": {
+    "action_id": "00000000-0000-4000-8000-000000000041",
+    "actor": "operator@example.test",
+    "action": {
+      "type": "ddns_update"
+    }
+  }
+}

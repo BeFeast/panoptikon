@@ -1,0 +1,17 @@
+{
+  "expect": {
+    "code": "unknown_field",
+    "path": "/params/cancel"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "tx.revert",
+    "params": {
+      "transaction_id": "5f0f6f0e-6b1b-4f7e-9a39-0c6f0f1f2a3b",
+      "generation": 42,
+      "actor": "operator@example.test",
+      "cancel": true
+    }
+  }
+}

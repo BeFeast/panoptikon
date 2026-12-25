@@ -1,0 +1,110 @@
+{
+  "kind": "ready",
+  "session_id": "00000000-0000-4000-8000-000000000030",
+  "grants": [
+    "observe",
+    "plan",
+    "identity"
+  ],
+  "capabilities": {
+    "digest": "9f2c1f0e6b7a4d3c8e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5",
+    "backend": {
+      "family": "openwrt_uci",
+      "adapter_version": "0.1.0",
+      "arch": "mipsel_24kc",
+      "os": "OpenWrt",
+      "kernel": "6.6"
+    },
+    "desired_state_schemas": [
+      "panoptikon.routerd/v1"
+    ],
+    "operations": [
+      "capabilities.get",
+      "status.get",
+      "state.observe",
+      "logs.read",
+      "telemetry.subscribe",
+      "identity.core_pin"
+    ],
+    "resources": [
+      {
+        "id": "interfaces",
+        "access": "read",
+        "features": [
+          "vlan"
+        ],
+        "constraints": {
+          "max_vlans": 16
+        },
+        "disruption": "link"
+      },
+      {
+        "id": "firewall.filter",
+        "access": "read",
+        "features": [
+          "zones"
+        ],
+        "constraints": {
+          "max_rules": 200
+        },
+        "disruption": "none"
+      },
+      {
+        "id": "dns.resolver",
+        "access": "read",
+        "features": [
+          "host_overrides"
+        ],
+        "constraints": {},
+        "disruption": "none"
+      },
+      {
+        "id": "vpn.wireguard",
+        "access": "none",
+        "features": [],
+        "constraints": {},
+        "disruption": "none",
+        "reason": "kernel module not installed"
+      }
+    ],
+    "recovery": {
+      "revert_survives": [],
+      "out_of_band": [
+        "serial",
+        "failsafe"
+      ],
+      "confirm_evidence": [],
+      "watchdog": false
+    },
+    "limits": {
+      "max_frame_bytes": 262144,
+      "confirm_window_seconds": {
+        "min": 10,
+        "default": 300,
+        "max": 1800
+      },
+      "event_buffer_bytes": 1048576,
+      "sample_buffer_bytes": 262144,
+      "generations_kept": 5,
+      "max_open_transactions": 1
+    }
+  },
+  "status": {
+    "revision": {
+      "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+      "confirmed_generation": 41,
+      "confirmed_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "head_generation": 41
+    },
+    "applied_generation": 41,
+    "open_transaction": null,
+    "write_block": "not_adopted",
+    "drift": {
+      "state": "none",
+      "digest": null,
+      "items": []
+    },
+    "boot_id": "00000000-0000-4000-8000-000000000170",
+    "uptime_ms": 123456
+  }
+}

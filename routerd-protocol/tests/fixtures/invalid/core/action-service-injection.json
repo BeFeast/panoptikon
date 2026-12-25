@@ -1,0 +1,19 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/params/action"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 7,
+    "op": "action.run",
+    "params": {
+      "action_id": "00000000-0000-4000-8000-000000000040",
+      "actor": "operator@example.test",
+      "action": {
+        "type": "service_restart",
+        "service": "dns; reboot"
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "expect": {
+    "code": "bad_frame",
+    "path": null
+  },
+  "frame": {
+    "nonce": 1
+  }
+}

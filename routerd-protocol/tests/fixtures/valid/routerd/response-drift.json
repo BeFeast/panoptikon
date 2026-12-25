@@ -1,0 +1,27 @@
+{
+  "kind": "response",
+  "id": 7,
+  "result": {
+    "revision": {
+      "store_epoch": "0c7f2a52-55a0-4f0a-8b43-3d9a6b1f7c10",
+      "confirmed_generation": 41,
+      "confirmed_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "head_generation": 41
+    },
+    "applied_generation": 41,
+    "open_transaction": null,
+    "write_block": null,
+    "drift": {
+      "state": "detected",
+      "digest": "4444444444444444444444444444444444444444444444444444444444444444",
+      "items": [
+        {
+          "resource": "firewall.filter",
+          "message": "rule added outside of routerd"
+        }
+      ]
+    },
+    "boot_id": "00000000-0000-4000-8000-000000000170",
+    "uptime_ms": 123456
+  }
+}

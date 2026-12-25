@@ -1,0 +1,8 @@
+{
+  "kind": "request",
+  "id": 7,
+  "op": "identity.core_pin",
+  "params": {
+    "next_pin": "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  }
+}

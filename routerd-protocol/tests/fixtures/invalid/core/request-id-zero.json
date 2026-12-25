@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "code": "schema_invalid",
+    "path": "/id"
+  },
+  "frame": {
+    "kind": "request",
+    "id": 0,
+    "op": "status.get",
+    "params": {}
+  }
+}

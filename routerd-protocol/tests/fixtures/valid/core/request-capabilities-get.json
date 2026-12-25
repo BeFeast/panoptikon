@@ -1,0 +1,6 @@
+{
+  "kind": "request",
+  "id": 7,
+  "op": "capabilities.get",
+  "params": {}
+}

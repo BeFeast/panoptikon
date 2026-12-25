@@ -1,0 +1,21 @@
+[package]
+name = "routerd-core-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Transport-free Core side of the planned Core-routerd protocol: sessions and reconciliation"
+
+[lib]
+name = "routerd_core_client"
+path = "src/lib.rs"
+
+# Pure logic: no runtime, socket, netlink or process dependency belongs here.
+[dependencies]
+routerd-protocol = { path = "../routerd-protocol" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+# The tests run Core against the real engine on its simulated device.
+[dev-dependencies]
+routerd-engine = { path = "../routerd-engine" }
+serde_json = "1"

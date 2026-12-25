@@ -1,0 +1,37 @@
+{
+  "kind": "response",
+  "id": 7,
+  "result": {
+    "no_change": false,
+    "transaction": {
+      "transaction_id": "5f0f6f0e-6b1b-4f7e-9a39-0c6f0f1f2a3b",
+      "generation": 42,
+      "base_generation": 41,
+      "state": "failed",
+      "phase": null,
+      "applied": false,
+      "principal": "core:3b0a5b9e-0d5c-4a54-9d38-5a9f3c1b7e21",
+      "actor": "operator@example.test",
+      "document_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+      "plan_digest": null,
+      "affected": [],
+      "risk": null,
+      "management_touched": false,
+      "external_effects": [],
+      "checks": [],
+      "remaining_ms": null,
+      "apply_challenge": null,
+      "confirm_challenge": null,
+      "required_evidence": [
+        "operator_signed",
+        "local"
+      ],
+      "reason": "validation",
+      "error": {
+        "code": "adapter_check_failed",
+        "message": "the ruleset does not load",
+        "retryable": false
+      }
+    }
+  }
+}
