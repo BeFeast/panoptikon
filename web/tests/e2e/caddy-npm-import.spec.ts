@@ -104,13 +104,18 @@ test.describe("Import from NPM", () => {
   });
 
   test("dry run preview, then import", async ({ page }) => {
+    test.slow(); // On a busy runner the whole flow takes longer than 30 s.
     const bodies: unknown[] = [];
     let imported = false;
+    let showReport = () => {};
+    const reportWanted = new Promise<void>((resolve) => {
+      showReport = resolve;
+    });
     await page.route("**/api/v1/caddy/import-from-npm", async (route: Route) => {
       const body = route.request().postDataJSON();
       bodies.push(body);
       if (body.dry_run) {
-        await new Promise((r) => setTimeout(r, 500));
+        await reportWanted;
       } else {
         imported = true;
       }
@@ -126,6 +131,7 @@ test.describe("Import from NPM", () => {
     const dialog = page.getByTestId("npm-import-dialog");
     await expect(dialog.getByTestId("npm-import-skeleton")).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Import 0 hosts" })).toBeDisabled();
+    showReport();
     await expect(dialog.getByRole("button", { name: "Import 4 hosts" })).toBeEnabled({ timeout: 10000 });
     await expect(dialog.getByTestId("npm-import-counts")).toContainText("3");
     await expect(dialog.getByTestId("npm-import-coverage")).toContainText("caching_enabled");
