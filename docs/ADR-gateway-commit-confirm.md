@@ -10,7 +10,7 @@
 > [PR #1034](https://git.oklabs.uk/BeFeast/panoptikon/pulls/1034) as
 > `docs/ADR-core-routerd-protocol.md`. "P§n" below means section n of that document.
 >
-> **Updated:** 2026-12-23
+> **Updated:** 2026-12-25
 
 This record defines how a network change is applied, confirmed, reverted and
 recovered on a Panoptikon Gateway or Edge. It is design only and ships no code.
@@ -78,7 +78,7 @@ ADR keeps what the lab proved and changes the parts listed in
 | Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
 | Confirm | HTTP call over the Controller's mTLS session. Checks generation, boot, deadline and `applied`. No operator proof beyond the Controller's word. | New session, challenge, path evidence and an approval ([section 9](#9-confirmation-and-health)) | #884, CC-5, CC-6 |
-| Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact | CC-3 |
+| Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
 | Core and routerd split | Not in the repository | `panoptikon-core` and `panoptikon-routerd` on x86-64 | #884, this ADR, then implementation |
@@ -588,12 +588,14 @@ what the kernel and the daemons will see.
 | Routes | None | Next hop on-link in the candidate's addresses, no loop through a tunnel's own endpoint, route to every management peer kept |
 | VPN (WireGuard) | None | Secret slot filled, key format, allowed IPs do not cover the endpoint or a management path unless a more specific route exists |
 | DNS (unbound) | `unbound-checkconf` | Listen addresses exist in the candidate, upstream not reachable only through a tunnel that needs this resolver |
-| DHCP (dnsmasq) | `dnsmasq --test`, with reservations inlined, because the test does not read the hosts file | Range inside the prefix, gateway and DNS options point to live addresses, no duplicate MAC or IP |
+| DHCP (dnsmasq) | `dnsmasq --test`, with reservations inlined, because the test does not read the hosts file | Range and gateway inside the prefix, DNS options are IPv4 addresses, no duplicate MAC or IP. Whether an address answers cannot be known before the apply. That is a matter of health. |
 | WAN (pppd) | None | Typed fields only, secret slots filled, parent exists |
 | OpenWrt | `uci` parse, `fw4 check`, `dnsmasq --test` where present | The same cross-resource rules on the UCI model |
 
 - For a changed resource, a checker that is missing, was skipped or ran without
-  kernel access is a failure.
+  kernel access is a failure. **Current** in the engine: an adapter names the
+  resources that it can check, and a change of any other one fails with
+  `adapter_check_failed`. No adapter for a real platform names one yet.
 - `nft -f` replaces the ruleset in one kernel transaction. The kernel uses the old
   ruleset or the new one, never a mix. No other resource has this property, which
   is why [section 7](#7-apply-order-and-partial-failure) exists.
@@ -692,7 +694,9 @@ later base chain on the same hook can still drop the packet. So the design is:
   the document. The matching reply traffic is allowed the same way on `output`.
 - The validator reads the compiled ruleset, not the document. It refuses an
   artifact in which a management rule is missing, comes after another verdict, or
-  is overtaken by a NAT rule that redirects the management address and port.
+  is overtaken by a NAT rule that redirects the management address and port. It also
+  refuses a second filter base chain on `input`, and any other base chain that could
+  drop, redirect or change this traffic.
 - The validator refuses a document that removes or renames a management interface,
   its address or the route to a management peer.
 - `verify` checks the same facts in the kernel after the apply. A foreign base
@@ -701,7 +705,36 @@ later base chain on the same hook can still drop the packet. So the design is:
   in the generated ruleset.
 
 DNS and DHCP are not part of a management path. Access must work with a literal
-address and a static client configuration.
+address and a static client configuration. IPv6 neighbour discovery is part of it for
+every IPv6 peer. Without it nobody finds the device, and a filter with a drop policy
+stops it. The compiler puts its rules next to the management rules, and the validator
+refuses a ruleset without them.
+
+**Current**, as a library with tests on golden rulesets that were written by hand:
+
+- The document check, `LocalPolicy::check` in `routerd-engine`. The engine runs it for
+  every plan, stage and apply.
+- The port check, `LocalPolicy::check_ports`. Each management path names the permanent
+  hardware address of its port. The engine compares it with the links of the device at
+  every plan, stage and apply. A port that is missing, that exists twice or that cannot be
+  found below the interface is refused. The simulator and the read-only Linux adapter
+  report their links. The OpenWrt adapter does not, so with a management path it
+  refuses every document.
+- The ruleset check, `LocalPolicy::check_ruleset`. It reads the complete ruleset in the
+  JSON form of `nft -j list ruleset`. It refuses what it does not understand, which
+  includes a jump, a named set, a limit or a verdict map that could meet management
+  traffic.
+
+**Planned:** the compiler and its call of the ruleset check (CC-8b), the same check in
+`verify`, and the position check on OpenWrt (CC-9). **Blocked** until then: nothing here
+protects a real device, and the ruleset check has not been compared with a kernel.
+
+Two limits of the ruleset check:
+
+- An interface that serves management ports and also carries the connection to Core needs
+  two paths in local policy. Policy does not say which path Core is on.
+- It does not judge interface names in rules for other traffic. The compiler has the
+  list of names and has to do that (CC-8b).
 
 ### 8.3 Moving a management path
 
@@ -955,7 +988,7 @@ row ends in S1 unless stated otherwise. Test IDs refer to
 | Variant | Transition | On disk | Recovery | Test |
 |---|---|---|---|---|
 | The document names an interface that does not exist | `staged → failed` | LKG 41 | routerd compares names with observed links. `nft -c` alone would accept the name. | P-15 |
-| WAN and LAN swapped | `staged → failed` for a management interface, otherwise `applied-pending → reverted` | LKG 41 | Local policy knows the management interface by hardware identity, not by name | P-15 |
+| WAN and LAN swapped | `staged → failed` for a management interface, otherwise `applied-pending → reverted` | LKG 41 | Local policy knows the management interface by hardware identity, not by name. Compared at the stage and again at the apply. | P-15 |
 | Wrong address, VLAN or MTU that passes validation | `applied-pending → reverted` | LKG 41 | No path evidence, or a WAN regression in the UI. Revert at the deadline. | P-16 |
 | Link fails to configure during the apply | `applying → reverted` | LKG 41 | [Section 7.2](#72-partial-failure) | P-16 |
 | The kernel or hypervisor renames a NIC without a transaction | No transaction. Boot goes to S1 or **S2**. | LKG 41 | Packaged link files pin names to hardware identity. If the management identity still does not match, the device starts the recovery profile. It does not guess which port is the WAN. | P-17 |
@@ -1402,7 +1435,7 @@ numbers refer to that table.
 |---|---|---|---|
 | CC-1 | Store library: generations, two LKG slots, `tx.json`, journal, clock rules | #884 A1 | Crash after every write in a temporary directory gives one valid outcome. A test fails if a decision path reads the wall clock. |
 | CC-2 | State machine and guard on the simulator adapter, with failpoints | CC-1, A3 | Model test over all orders of crash, confirm, revert and deadline. V1 to V5. |
-| CC-3 | Risk classes, management paths and artifact validator | CC-2 | P-12, P-15 and P-18 as unit and property tests on golden artifacts |
+| CC-3 | Risk classes, management paths and artifact validator | CC-2 | P-12, P-15 and P-18 as unit and property tests on golden artifacts. For P-18 the platform checkers are simulated. The real ones come with CC-8a and CC-8b. |
 | CC-4 | x86 packaging: settle, net, guard and check timer, recovery profile, `ctl` status, revert and offline mode | CC-2, B2 | P-04 to P-09, P-20 to P-26 in the lab, with a dummy resource |
 | CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit | CC-2 | Test vectors, P-31 against the simulator |
 | CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
