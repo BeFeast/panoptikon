@@ -296,6 +296,10 @@ impl Worker {
 }
 
 /// `sleep` in a process group of its own, but still a child.
+#[expect(
+    clippy::zombie_processes,
+    reason = "the guard kills it with this process"
+)]
 fn child() -> String {
     let child = Command::new("sleep")
         .arg("600")
