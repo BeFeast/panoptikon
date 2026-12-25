@@ -5,6 +5,18 @@
 //!
 //! An open transaction ends here. If the slot names its candidate, the power went after
 //! the commit point and the change stays. Otherwise it is reverted.
+//!
+//! The [network step](network_step) loads the result. Somebody can also start it by hand, and
+//! then the device already runs. What to do in doubt is different: at a boot nothing is loaded
+//! yet and the recovery profile is the answer, and a running device is left as it is. Only
+//! [`File::Running`] and the acknowledgement of the guard tell which one it is. The order of
+//! the changes on tmpfs:
+//!
+//! 1. The settle step removes both, before anything else.
+//! 2. The network step writes `Running` after it has loaded something. If it ends before
+//!    that, the next one still is the one of the boot.
+//! 3. The guard writes `Running` before each acknowledgement, and routerd changes nothing
+//!    without that. So `Running` stays when the change has ended, also if step 2 was cut short.
 
 use routerd_protocol::transaction::EndReason;
 
@@ -28,6 +40,10 @@ pub enum RecoveryReason {
     NotSettled,
     /// A newer generation is the LKG by now, so this is no boot.
     StaleSelection,
+    /// The device runs, and a change is not decided, or nobody can tell.
+    ChangeOpen,
+    /// The device runs, and what the boot selected cannot be read any more.
+    RunningInDoubt,
 }
 
 /// The two states a device can boot into.
@@ -37,6 +53,20 @@ pub enum SafeState {
     Lkg(Box<Image>),
     /// S2: no forwarding and no WAN, only management access.
     Recovery(RecoveryReason),
+}
+
+impl SafeState {
+    /// Whether the device runs and has to stay as it is, so this is no state to load.
+    pub fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Recovery(
+                RecoveryReason::ChangeOpen
+                    | RecoveryReason::RunningInDoubt
+                    | RecoveryReason::StaleSelection
+            )
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,11 +107,13 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
     let failed = RecoveryReason::Store;
     // tmpfs survives a restart of user space only, and nothing in it holds any more.
     for file in [
+        File::Running,
+        File::GuardAck,
         File::BootOk,
         File::Active,
-        File::GuardAck,
         File::RevertRequest,
         File::Taint,
+        File::ResetRequest,
     ] {
         store.remove(file).map_err(failed)?;
     }
@@ -168,21 +200,62 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
 /// What the last [`settle`] selected, for a network step in another process. It changes
 /// nothing. The reason for a recovery profile is not stored, so that one is `NotSettled`.
 ///
-/// Do not load anything for [`RecoveryReason::StaleSelection`]: a confirm or an operator has
-/// changed the LKG since the boot, and the device is running.
+/// Do not load anything if [`SafeState::is_refusal`] says so.
 pub fn selected(host: Box<dyn Host + Send>) -> SafeState {
-    let store = Store::for_recovery(host);
-    match read_selection(&store) {
+    selection(&Store::for_recovery(host))
+}
+
+fn selection(store: &Store) -> SafeState {
+    match read_selection(store) {
         Ok(image) => SafeState::Lkg(Box::new(image)),
         Err(reason) => SafeState::Recovery(reason),
     }
 }
 
+/// The network step: load what [`settle`] has selected, unless the device runs and something
+/// is open or in doubt. The caller has the engine lock, so that this stays true meanwhile.
+///
+/// Nothing was loaded if [`SafeState::is_refusal`] is true for the result.
+pub fn network_step<A: WriteAdapter>(host: Box<dyn Host + Send>, adapter: &mut A) -> SafeState {
+    let mut store = Store::for_recovery(host);
+    let state = selection(&store);
+    if !state.is_refusal() {
+        put(&state, adapter);
+        // Last, see the module. Without it the guard writes it with its next acknowledgement.
+        let _ = store.replace(File::Running, &true);
+    }
+    state
+}
+
 fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
-    let (Ok(Some(boot)), Ok(Some(Active::Generation(active)))) = (
-        store.read::<BootOk>(File::BootOk),
-        store.read::<Active>(File::Active),
-    ) else {
+    let active = store.read::<Active>(File::Active).ok().flatten();
+    if active == Some(Active::Recovery) {
+        // Nothing starts in the recovery profile, and to load it again changes nothing.
+        return Err(RecoveryReason::NotSettled);
+    }
+    // A file that cannot be read exists. The settle step could not have removed it.
+    let is_acknowledged = store.exists(File::GuardAck);
+    if !is_acknowledged && !store.exists(File::Running) {
+        // A `tx.json` that is left could not be removed by the settle step, and the LKG
+        // replaces that change. No newer LKG can exist, so then the slot is in doubt.
+        return read_image(store, active).map_err(|reason| match reason {
+            RecoveryReason::StaleSelection => RecoveryReason::NotSettled,
+            reason => reason,
+        });
+    }
+    if is_acknowledged || store.tx() != Ok(None) {
+        return Err(RecoveryReason::ChangeOpen);
+    }
+    read_image(store, active).map_err(|reason| match reason {
+        RecoveryReason::StaleSelection => RecoveryReason::StaleSelection,
+        _ => RecoveryReason::RunningInDoubt,
+    })
+}
+
+/// The image of the LKG, if that is the one which was selected.
+fn read_image(store: &Store, active: Option<Active>) -> Result<Image, RecoveryReason> {
+    let boot = store.read::<BootOk>(File::BootOk).ok().flatten();
+    let (Some(boot), Some(Active::Generation(active))) = (boot, active) else {
         return Err(RecoveryReason::NotSettled);
     };
     let failed = |fault| match fault {
@@ -205,10 +278,14 @@ fn read_selection(store: &Store) -> Result<Image, RecoveryReason> {
     store.restore_image(&lkg, &boot.taken).map_err(failed)
 }
 
-/// The network step after [`settle`]: load what it selected. If this does not work, the
-/// guard sees the difference and repeats it.
+/// Load what [`settle`] selected, in the same process. If this does not work, the guard sees
+/// the difference and repeats it.
 pub fn load<A: WriteAdapter>(settled: &Settled, adapter: &mut A) {
-    match &settled.state {
+    put(&settled.state, adapter);
+}
+
+fn put<A: WriteAdapter>(state: &SafeState, adapter: &mut A) {
+    match state {
         SafeState::Lkg(image) => {
             adapter.restore(image);
         }

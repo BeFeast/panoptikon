@@ -597,6 +597,26 @@ queued while the device was offline is an operator's draft: after reconnect it
 gets a new plan against current capabilities and revision, and needs a new
 approval.
 
+**A write block that ends.** There is no event for `write_block`. Core reads the status of
+an idle device every 30 s, so it can show changes as blocked for up to that long, plus the
+time of the answer, after the block has ended. This is safe in both directions: the device
+checks the block again for every `tx.stage` and `tx.apply`, and after a refusal Core reads
+the status at once. An event would add protocol surface for a delay that mostly matters once
+after a boot. Checked for #1056 on the simulated device:
+
+| `write_block` changes because | What makes Core read the status |
+|---|---|
+| The guard has verified the boot | The interval |
+| A failed restore has worked later | The interval. The transaction was `failed` before and stays so. |
+| The exposure budget is used up, or a confirm frees it | `tx.state`, or the end of the transaction that Core reads every 2 s |
+| The exposure budget is reset on the device | The interval |
+| A taint is resolved with `ctl --offline` | A new session, because routerd has to be stopped for it |
+| A taint goes because the guard could record the revert | `tx.state` |
+| The store can be read again | The interval. If it hung, routerd did not answer and there is a new session. |
+
+`state.drift` does not help here. routerd looks for drift only every 5 minutes, and none of
+these cases has to change it.
+
 **Drift.** routerd compares observed state with the applied generation at
 start, on platform events and every five minutes. A difference, for example an
 edit in LuCI or a manual `nft` command, raises `state.drift` and is not

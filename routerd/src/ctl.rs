@@ -696,9 +696,16 @@ mod tests {
         let place = fast_directory();
         let state = place.path().join("state");
         drop(StateDir::open(&state).unwrap().store().unwrap());
+        let started = Instant::now();
         let open: OpenStore = {
             let state = state.clone();
-            Box::new(move || open_alone(&state).map_err(io::Error::other))
+            // Right after a fork, a child of another test has a copy of the lock above.
+            Box::new(move || loop {
+                match open_alone(&state) {
+                    Err(_) if started.elapsed() < LONG => thread::sleep(Duration::from_millis(5)),
+                    opened => return opened.map_err(io::Error::other),
+                }
+            })
         };
         let budget = Budget::new(Patience {
             operation: Duration::from_secs(3),

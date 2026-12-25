@@ -4,6 +4,23 @@
 //! restore before the first change is made, and decides with the boot-scoped clock.
 //!
 //! [`Guard::poll`] does what is due and returns when to call it again. It never waits.
+//!
+//! # Reset
+//!
+//! A revert that is due needs the way back: from memory, or else from the store. If neither
+//! gives a live state that verifies, only a boot leads to a safe state. The guard then writes
+//! [`ResetRequest`] to tmpfs. That record is the whole interface. The guard resets nothing,
+//! and something with the privilege to do it has to follow the record. **Planned:** nothing in
+//! this repository does.
+//!
+//! It asks only if all of this holds:
+//!
+//! - The store has not given the way back for [`RESET_PATIENCE`] and [`RESET_ATTEMPTS`]. The
+//!   wait between two attempts starts again at 1 s when the store fails, so they fit in.
+//! - No guard has restored and verified the live state. See [`Taint`].
+//! - The change was acknowledged in this boot. The settle step removes the acknowledgement,
+//!   so after a reset nothing asks again until somebody applies another change. This is the
+//!   protection against a loop. It needs no counter on the disk that has just failed.
 
 use std::time::Duration;
 
@@ -13,7 +30,8 @@ use routerd_protocol::transaction::{EndReason, Phase};
 use crate::adapter::WriteAdapter;
 use crate::host::{CrashPoint, File, Host, StoreFault};
 use crate::store::{
-    Active, BootOk, Decision, GuardAck, Image, Lkg, RevertRequest, Store, Taint, TxRecord,
+    Active, BootOk, Decision, GuardAck, Image, Lkg, ResetRequest, RevertRequest, Store, Taint,
+    TxRecord,
 };
 
 /// How long the lock may stay busy after a revert is due.
@@ -26,6 +44,22 @@ pub const LOCK_RETRY: Duration = Duration::from_millis(50);
 pub const IDLE_POLL: Duration = Duration::from_secs(1);
 /// Longest time between two attempts to restore.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// How long reads may fail with an error before the guard goes on without the store. An error
+/// comes back at once, and the next read can work. It fits between a deadline and the end of
+/// [`FENCE_GRACE`], also after routerd had to be killed.
+pub const READ_PATIENCE: Duration = Duration::from_secs(1);
+/// Least number of looks at the store that fail before that.
+pub const READ_ATTEMPTS: u32 = 3;
+/// The same without a clock.
+const READ_ATTEMPTS_UNTIMED: u32 = 20;
+
+/// How long a due revert must have been impossible before the guard asks for a reset. A disk
+/// command that times out, 30 s by default on Linux, and the recovery after it fit in.
+pub const RESET_PATIENCE: Duration = Duration::from_secs(60);
+/// Least number of attempts in that time. After a pause of the whole machine the clock alone
+/// proves nothing.
+pub const RESET_ATTEMPTS: u32 = 5;
 
 /// Attempts that make up [`FENCE_GRACE`] when there is no clock to measure it.
 const FENCE_ATTEMPTS: u32 = 40;
@@ -54,8 +88,7 @@ pub struct Report {
     pub state: GuardState,
     /// Call [`Guard::poll`] again after this time at the latest.
     pub next: Duration,
-    /// The live state could not be restored and the store does not answer. Let the
-    /// watchdog reset the machine: the boot selects the LKG.
+    /// The guard has asked for a [reset](self#reset), and nothing has made it needless yet.
     pub reset: bool,
     /// Outcome that this call recorded.
     pub decided: Option<Decision>,
@@ -86,6 +119,15 @@ pub struct Guard<A> {
     restored_live: Option<Uuid>,
     /// Time of the next attempt and the wait after it.
     backoff: Option<(Duration, Duration)>,
+    /// Since when the due revert has been impossible, and the attempts since.
+    stuck: Option<(Duration, u32)>,
+    /// The request for a reset is written.
+    asked: bool,
+    /// Since when the store answers reads with errors, if there is a clock, and in how many
+    /// looks.
+    failing: Option<(Option<Duration>, u32)>,
+    /// A read has failed with an error in this look.
+    unread: bool,
 }
 
 fn report(state: GuardState, next: Duration) -> Report {
@@ -106,10 +148,23 @@ impl<A: WriteAdapter> Guard<A> {
             fence: None,
             restored_live: None,
             backoff: None,
+            stuck: None,
+            asked: false,
+            failing: None,
+            unread: false,
         }
     }
 
     pub fn poll(&mut self) -> Report {
+        self.unread = false;
+        let result = self.look();
+        Report {
+            reset: self.asked,
+            ..result
+        }
+    }
+
+    fn look(&mut self) -> Report {
         if matches!(self.store.read(File::Active), Ok(Some(Active::Recovery))) {
             self.forget();
             return report(GuardState::Recovery, IDLE_POLL);
@@ -127,12 +182,18 @@ impl<A: WriteAdapter> Guard<A> {
                 return self.revert(EndReason::ApplyError, None);
             }
             Err(StoreFault::Dead) => return report(GuardState::Idle, IDLE_POLL),
-            Err(_) => return self.poll_hung(),
+            Err(fault) => {
+                self.read_error(fault);
+                return self.poll_hung();
+            }
         };
         self.keep_only(Some(&tx.transaction_id));
         if let Some((reason, due)) = self.trigger(&tx) {
-            // Fencing may end without the disk. If this fails, so does the revert.
-            let _ = self.prepare(&tx);
+            // With the lock, the revert reads what it needs and has more time for it.
+            if self.wait().is_some() || !self.store.host_mut().try_lock() {
+                // Fencing may end without the disk. If this fails, so does the revert.
+                let _ = self.prepare(&tx);
+            }
             return self.revert(reason, due);
         }
         // routerd holds the lock from before it writes this phase until it leaves it. If
@@ -143,7 +204,7 @@ impl<A: WriteAdapter> Guard<A> {
                 .tx()
                 .is_ok_and(|now| now.is_some_and(|now| now.phase == Phase::Applying));
             if still {
-                return self.revert_locked(EndReason::ApplyError);
+                return self.revert_locked(EndReason::ApplyError, None);
             }
             self.store.host_mut().unlock();
             // It has moved on. Look again.
@@ -152,9 +213,45 @@ impl<A: WriteAdapter> Guard<A> {
         self.arm(tx)
     }
 
-    /// The store hangs. The acknowledgement on tmpfs still tells which transaction is
-    /// open and until when, also to a guard that has just started.
+    /// A read of the store has failed. If that is an error and no hang, it is worth another
+    /// try. Counted once in a look.
+    fn read_error(&mut self, fault: StoreFault) -> StoreFault {
+        if !fault.is_fatal() && !self.unread {
+            self.unread = true;
+            let now = self.store.host().boottime();
+            let (since, before) = self.failing.unwrap_or((now, 0));
+            self.failing = Some((since, before.saturating_add(1)));
+        }
+        fault
+    }
+
+    /// Whether the store has answered with errors for so long that it counts as one that
+    /// hangs. The first limit is the time, and the last one is the end of a fencing.
+    fn has_failed(&self, due: Option<Duration>) -> bool {
+        let Some((since, attempts)) = self.failing else {
+            return false;
+        };
+        let (Some(now), Some(since)) = (self.store.host().boottime(), since) else {
+            return attempts >= READ_ATTEMPTS_UNTIMED;
+        };
+        let is_late = |due| now >= due + LOCK_PATIENCE + FENCE_GRACE;
+        attempts >= READ_ATTEMPTS
+            && (now.saturating_sub(since) >= READ_PATIENCE || due.is_some_and(is_late))
+    }
+
+    /// The next regular look, and at the deadline at the latest.
+    fn until(&self, deadline_ms: u64) -> Duration {
+        let left = self.store.host().boottime().map(|now| {
+            let deadline = Duration::from_millis(deadline_ms);
+            deadline.saturating_sub(now)
+        });
+        IDLE_POLL.min(left.unwrap_or(IDLE_POLL))
+    }
+
+    /// The store hangs or answers with an error. The acknowledgement on tmpfs still tells which
+    /// transaction is open and until when, also to a guard that has just started.
     fn poll_hung(&mut self) -> Report {
+        let mut next = IDLE_POLL;
         let due = match self.store.read::<GuardAck>(File::GuardAck) {
             // routerd changes nothing without it, and it goes last when a transaction ends.
             Ok(None) => {
@@ -166,6 +263,7 @@ impl<A: WriteAdapter> Guard<A> {
                 if self.restored_live.is_some() {
                     Some((EndReason::Deadline, None))
                 } else {
+                    next = self.until(ack.deadline_ms);
                     self.overdue(&ack.transaction_id, ack.deadline_ms)
                 }
             }
@@ -181,11 +279,16 @@ impl<A: WriteAdapter> Guard<A> {
             } else {
                 GuardState::Unready
             };
-            return report(state, IDLE_POLL);
+            return report(state, next);
         };
+        if self.stuck.is_none() && self.restored_live.is_none() {
+            // The waits so far were for a device that refuses the restore.
+            self.backoff = None;
+        }
         let result = self.revert(reason, due);
         if let Some(fence) = &mut self.fence {
-            fence.hung = true;
+            // An error comes back at once, so that is no reason to stop asking.
+            fence.hung |= !self.unread;
         }
         result
     }
@@ -229,6 +332,41 @@ impl<A: WriteAdapter> Guard<A> {
         self.fence = None;
         self.backoff = None;
         self.restored_live = None;
+        self.withdraw();
+    }
+
+    /// No reset is needed, or not any more.
+    fn withdraw(&mut self) {
+        self.stuck = None;
+        self.asked = false;
+        self.failing = None;
+        if self.store.exists(File::ResetRequest) {
+            let _ = self.store.remove(File::ResetRequest);
+        }
+    }
+
+    /// The revert is due and impossible now. Ask for a [reset](self#reset) if that has lasted.
+    fn ask_for_reset(&mut self) {
+        // There is no other clock, and without one nobody knows how long it has lasted.
+        let Some(now) = self.store.host().boottime().filter(|_| !self.asked) else {
+            return;
+        };
+        let (since, before) = self.stuck.unwrap_or((now, 0));
+        let attempts = before.saturating_add(1);
+        self.stuck = Some((since, attempts));
+        if attempts < RESET_ATTEMPTS || now.saturating_sub(since) < RESET_PATIENCE {
+            return;
+        }
+        let Ok(Some(ack)) = self.store.read::<GuardAck>(File::GuardAck) else {
+            // Not a change of this boot. The boot has loaded the LKG already.
+            return;
+        };
+        let request = ResetRequest {
+            transaction_id: ack.transaction_id,
+        };
+        // A guard before this one can have asked.
+        self.asked = self.store.read(File::ResetRequest) == Ok(Some(request.clone()))
+            || self.store.replace(File::ResetRequest, &request).is_ok();
     }
 
     /// Load the way back of the open transaction, unless it is in memory. The LKG can
@@ -270,6 +408,7 @@ impl<A: WriteAdapter> Guard<A> {
     /// Load the way back and tell routerd.
     fn arm(&mut self, tx: TxRecord) -> Report {
         self.fence = None;
+        self.withdraw();
         if self.prepare(&tx).is_err() {
             return report(GuardState::Unready, LOCK_RETRY);
         }
@@ -278,9 +417,11 @@ impl<A: WriteAdapter> Guard<A> {
             deadline_ms: tx.deadline_ms,
         };
         if self.store.read(File::GuardAck) != Ok(Some(ack.clone())) {
+            // In this order, see `settle`: from the first change on, the device runs.
             let written = self
                 .store
-                .replace(File::GuardAck, &ack)
+                .replace(File::Running, &true)
+                .and_then(|()| self.store.replace(File::GuardAck, &ack))
                 .and_then(|()| self.store.host_mut().reached(CrashPoint::K5));
             if written.is_err() {
                 return report(GuardState::Unready, LOCK_RETRY);
@@ -289,7 +430,7 @@ impl<A: WriteAdapter> Guard<A> {
         let next = if tx.phase == Phase::Applying {
             LOCK_RETRY
         } else {
-            IDLE_POLL
+            self.until(tx.deadline_ms)
         };
         report(GuardState::Armed, next)
     }
@@ -300,6 +441,7 @@ impl<A: WriteAdapter> Guard<A> {
         self.armed = None;
         self.fence = None;
         self.restored_live = None;
+        self.withdraw();
         let Ok(Some(boot)) = self.store.read::<BootOk>(File::BootOk) else {
             return report(GuardState::Idle, IDLE_POLL);
         };
@@ -326,7 +468,7 @@ impl<A: WriteAdapter> Guard<A> {
                 return report(GuardState::Idle, Duration::ZERO);
             }
         };
-        self.store.host_mut().verifying();
+        self.store.host_mut().needs_time();
         let found = match self.store.lkg() {
             Ok(Some(lkg)) => self
                 .store
@@ -406,7 +548,7 @@ impl<A: WriteAdapter> Guard<A> {
             return report(state, wait);
         }
         if self.store.host_mut().try_lock() {
-            return self.revert_locked(reason);
+            return self.revert_locked(reason, due);
         }
         if self.restored_live.is_some() {
             return report(GuardState::RestoredLive, IDLE_POLL);
@@ -456,36 +598,86 @@ impl<A: WriteAdapter> Guard<A> {
     fn restore_from_memory(&mut self) -> Report {
         let mut result = report(GuardState::Restoring, IDLE_POLL);
         let Some(armed) = &self.armed else {
-            // This guard started when the store hung already. The live state is not the
-            // LKG and nothing here can change that, so there is nothing to mark either.
-            result.reset = true;
+            // This guard started when the store hung already, so it has nothing to restore.
+            // The one before it may have done it.
+            self.restored_live = self.restored_before();
+            if self.restored_live.is_some() {
+                self.withdraw();
+                result.state = GuardState::RestoredLive;
+            } else {
+                self.ask_for_reset();
+            }
             return result;
         };
         let taint = Taint {
             transaction_id: armed.transaction_id.clone(),
+            restored: false,
         };
         // tmpfs. If even that fails, `tx.json` still blocks every new transaction.
         let _ = self.store.replace(File::Taint, &taint);
         if self.adapter.restore(&armed.image) {
-            self.restored_live = Some(taint.transaction_id);
+            self.mark_restored(taint.transaction_id);
             self.backoff = None;
+            self.withdraw();
             result.state = GuardState::RestoredLive;
         } else {
-            result.reset = true;
+            if self.stuck.is_none() {
+                // So that enough attempts fit into the time before the request.
+                self.backoff = None;
+            }
+            self.ask_for_reset();
             result.next = self.back_off();
         }
         result
     }
 
+    /// The live state is the LKG. Say so on tmpfs, for a guard that starts after this one.
+    fn mark_restored(&mut self, transaction_id: Uuid) {
+        let taint = Taint {
+            transaction_id: transaction_id.clone(),
+            restored: true,
+        };
+        let _ = self.store.replace(File::Taint, &taint);
+        self.restored_live = Some(transaction_id);
+    }
+
+    /// The open transaction, if a guard has restored the live state from memory. Nothing can
+    /// have changed it since, because the marker blocks every write.
+    fn restored_before(&self) -> Option<Uuid> {
+        let taint = self.store.read::<Taint>(File::Taint).ok()??;
+        let ack = self.store.read::<GuardAck>(File::GuardAck).ok()??;
+        (taint.restored && taint.transaction_id == ack.transaction_id)
+            .then_some(taint.transaction_id)
+    }
+
     /// Revert under the lock. A confirm that got the lock first wins.
-    fn revert_locked(&mut self, reason: EndReason) -> Report {
-        let result = self.decide(reason);
+    fn revert_locked(&mut self, reason: EndReason, due: Option<Duration>) -> Report {
+        if self.armed.is_none() {
+            // A slow store is the only way back, and it is not one that hangs.
+            self.store.host_mut().needs_time();
+        }
+        self.fence = None;
+        let result = if self.unread {
+            // This look has asked the store already.
+            Err(StoreFault::ReadOnly)
+        } else {
+            self.decide(reason)
+        };
         self.store.host_mut().unlock();
         match result {
             Ok(result) => result,
             // The lock was free and the disk hangs. The live state cannot wait for it.
             Err(StoreFault::Hung) if self.restored_live.is_none() => self.restore_from_memory(),
             Err(_) if self.restored_live.is_some() => report(GuardState::RestoredLive, IDLE_POLL),
+            // One error says nothing. The slot can name the candidate already, and then the
+            // copy in memory would undo a confirmed change.
+            Err(_) if self.unread => {
+                if self.has_failed(due) {
+                    self.restore_from_memory()
+                } else {
+                    report(GuardState::Restoring, LOCK_RETRY)
+                }
+            }
             Err(_) => {
                 let next = self.back_off();
                 report(GuardState::Restoring, next)
@@ -494,7 +686,6 @@ impl<A: WriteAdapter> Guard<A> {
     }
 
     fn decide(&mut self, reason: EndReason) -> Result<Report, StoreFault> {
-        self.fence = None;
         let tx = match self.store.tx() {
             // routerd finished it in the meantime.
             Ok(None) => {
@@ -503,24 +694,37 @@ impl<A: WriteAdapter> Guard<A> {
             }
             Ok(tx) => tx,
             Err(StoreFault::Corrupt) => None,
-            Err(fault) => return Err(fault),
+            Err(fault) => return Err(self.read_error(fault)),
         };
-        let lkg = self.store.lkg()?;
+        let lkg = self.store.lkg().map_err(|fault| self.read_error(fault))?;
         let candidate = match &tx {
             Some(tx) => Some(tx.generation),
-            None => self.store.journal()?.undecided().map(|t| t.generation),
+            None => {
+                let journal = self.store.journal();
+                let journal = journal.map_err(|fault| self.read_error(fault))?;
+                journal.undecided().map(|t| t.generation)
+            }
         };
         // Before anything else, because from here on a hang falls back to this copy.
         let image = match self.way_back(tx.as_ref(), lkg.as_ref()) {
             Err(fault) if fault.is_fatal() => return Err(fault),
             image => image,
         };
+        if image.is_ok() {
+            self.stuck = None;
+        }
         if let Some(lkg) = lkg
             .as_ref()
             .filter(|lkg| candidate == Some(lkg.record.generation))
         {
             return self.finish_confirmed(tx.as_ref(), lkg, reason);
         }
+        let image = match image {
+            Ok(image) => Some(image),
+            Err(StoreFault::Corrupt) => None,
+            Err(fault) => return Err(self.read_error(fault)),
+        };
+        self.failing = None;
 
         // The disk may refuse this. The next boot selects the LKG without it.
         let tx = tx.map(|tx| TxRecord {
@@ -534,20 +738,17 @@ impl<A: WriteAdapter> Guard<A> {
                 _ => {}
             }
         }
-        let image = match image {
-            Ok(image) => image,
-            Err(StoreFault::Corrupt) => {
-                let failed = self.restore_failed(tx);
-                return Ok(Report {
-                    decided: failed.decided,
-                    ..self.enter_recovery()
-                });
-            }
-            Err(fault) => return Err(fault),
+        let Some(image) = image else {
+            let failed = self.restore_failed(tx);
+            return Ok(Report {
+                decided: failed.decided,
+                ..self.enter_recovery()
+            });
         };
         if !self.adapter.restore(&image) {
             return Ok(self.restore_failed(tx));
         }
+        self.withdraw();
         let reason = tx.as_ref().and_then(|tx| tx.reason).unwrap_or(reason);
         let closed = match &lkg {
             Some(lkg) => self.store.close(tx.as_ref(), lkg, reason),
@@ -570,11 +771,7 @@ impl<A: WriteAdapter> Guard<A> {
                     Some(armed.transaction_id.clone())
                 });
                 if let Some(transaction_id) = id {
-                    let taint = Taint {
-                        transaction_id: transaction_id.clone(),
-                    };
-                    self.store.replace(File::Taint, &taint)?;
-                    self.restored_live = Some(transaction_id);
+                    self.mark_restored(transaction_id);
                 }
                 self.back_off();
                 Ok(report(GuardState::RestoredLive, IDLE_POLL))

@@ -18,6 +18,8 @@ pub enum DiskFault {
     /// Only the reserve is left.
     Full,
     ReadOnly,
+    /// Every operation returns an error.
+    Unreadable,
     /// No operation returns.
     Hung,
 }
@@ -67,6 +69,12 @@ struct Device {
     reads: usize,
     cut: Option<(usize, Landed)>,
     hang: Option<usize>,
+    /// Reads of persistent files until the disk hangs.
+    hang_read: Option<usize>,
+    /// Reads that still work, and then reads that fail with an error.
+    failing_reads: Option<(usize, usize)>,
+    /// A file that cannot be read.
+    broken: Option<File>,
     crash: Option<(CrashPoint, Crash)>,
     reached: BTreeSet<CrashPoint>,
 }
@@ -125,6 +133,9 @@ impl SimulatedHost {
             reads: 0,
             cut: None,
             hang: None,
+            hang_read: None,
+            failing_reads: None,
+            broken: None,
             crash: None,
             reached: BTreeSet::new(),
         };
@@ -213,6 +224,7 @@ impl SimulatedHost {
         device.clock_readable = true;
         device.cut = None;
         device.hang = None;
+        device.hang_read = None;
         device.crash = None;
         drop(device);
         self.pid = 0;
@@ -290,6 +302,27 @@ impl SimulatedHost {
         device.hang = Some(device.writes + number);
     }
 
+    /// Let the disk hang in the read of a persistent file with this number, counted from now.
+    pub fn hang_at_read(&self, number: usize) {
+        self.device().hang_read = Some(number);
+    }
+
+    /// Let `count` reads of persistent files fail, from the one with this number on, counted
+    /// from now.
+    pub fn fail_reads(&self, number: usize, count: usize) {
+        self.device().failing_reads = Some((number - 1, count));
+    }
+
+    /// Whether reads of [`fail_reads`](Self::fail_reads) are left.
+    pub fn has_failing_reads(&self) -> bool {
+        self.device().failing_reads.is_some()
+    }
+
+    /// Let every read of one file fail with an error, until it is another one or none.
+    pub fn break_file(&self, file: Option<File>) {
+        self.device().broken = file;
+    }
+
     /// Persistent writes so far.
     pub fn writes(&self) -> usize {
         self.device().writes
@@ -356,9 +389,31 @@ impl SimulatedHost {
         }
         let Some(content) = write else {
             device.reads += 1;
+            device.hang_read = device.hang_read.map(|left| left.saturating_sub(1));
+            if device.hang_read == Some(0) {
+                device.hang_read = None;
+                device.fault = Some(DiskFault::Hung);
+            }
             if device.fault == Some(DiskFault::Hung) {
                 self.block(&mut device, None);
                 return Err(StoreFault::Hung);
+            }
+            let fails = match &mut device.failing_reads {
+                Some((0, left)) => {
+                    *left -= 1;
+                    if *left == 0 {
+                        device.failing_reads = None;
+                    }
+                    true
+                }
+                Some((working, _)) => {
+                    *working -= 1;
+                    false
+                }
+                None => false,
+            };
+            if fails || device.broken == Some(file) || device.fault == Some(DiskFault::Unreadable) {
+                return Err(StoreFault::ReadOnly);
             }
             return Ok(());
         };
@@ -367,7 +422,7 @@ impl SimulatedHost {
                 self.block(&mut device, content.map(|c| (file, c.to_owned())));
                 return Err(StoreFault::Hung);
             }
-            Some(DiskFault::ReadOnly) => return Err(StoreFault::ReadOnly),
+            Some(DiskFault::ReadOnly | DiskFault::Unreadable) => return Err(StoreFault::ReadOnly),
             Some(DiskFault::Full)
                 if content.is_some()
                     && (file == File::Reserve || device.disk.contains_key(&File::Reserve)) =>

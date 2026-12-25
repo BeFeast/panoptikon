@@ -2,7 +2,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread::sleep;
@@ -153,6 +153,36 @@ impl Place {
         Process(self.command(step).spawn().unwrap()).wait()
     }
 
+    /// `panoptikon-guard net`. Returns the exit code and what it printed.
+    pub fn net(&self) -> (i32, String) {
+        let output = self.command("net").output().unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    /// What a power cut or a reset does to tmpfs. No process may be left.
+    pub fn forget_runtime(&self) {
+        for entry in fs::read_dir(self.path("run")).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+    }
+
+    /// Both steps of a boot with a store that can hang.
+    pub fn gated_boot(&self) {
+        let mut worker = self.worker("worker::boot");
+        worker.stdin(Stdio::null()).stdout(Stdio::null());
+        assert!(Process(worker.spawn().unwrap()).wait().success());
+    }
+
+    /// The request for a reset and the inode that it is in. Nothing here follows a request:
+    /// the tests are the watchdog. Another write would be another inode.
+    pub fn reset_request(&self) -> Option<(u64, Value)> {
+        let inode = fs::metadata(self.path("run/reset-request")).ok()?.ino();
+        Some((inode, self.record("run/reset-request")?))
+    }
+
     /// `panoptikon-guard run`. Returns when it has compared the device with the store.
     pub fn guard(&self) -> Process {
         self.verified(Process(self.command("run").spawn().unwrap()))
@@ -231,9 +261,13 @@ impl Place {
 
     /// The same guard with a store that can hang.
     pub fn gated_guard(&self) -> Process {
+        self.verified(self.start_gated_guard())
+    }
+
+    pub fn start_gated_guard(&self) -> Process {
         let mut command = self.worker("worker::guard");
         command.stdin(Stdio::null()).stdout(Stdio::null());
-        self.verified(Process(command.spawn().unwrap()))
+        Process(command.spawn().unwrap())
     }
 
     fn verified(&self, guard: Process) -> Process {
@@ -285,7 +319,7 @@ impl Place {
         wait("restored device", || self.runs(n).then(boottime))
     }
 
-    fn record(&self, name: &str) -> Option<Value> {
+    pub fn record(&self, name: &str) -> Option<Value> {
         let text = fs::read_to_string(self.path(name)).ok()?;
         let sealed: Value = serde_json::from_str(&text).unwrap();
         Some(sealed["record"].clone())

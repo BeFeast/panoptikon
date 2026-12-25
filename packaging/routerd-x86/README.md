@@ -83,13 +83,18 @@ B2 is not accepted by these files. Its machine-checkable result still needs:
 - The binaries. The `ExecStart=` paths and subcommands are placeholders until then.
 
 `panoptikon-guard` has the four steps that the units name (`settle`, `net`, `run` and
-`check`). What is still missing there:
+`check`). `net` is for a boot: on a running device with an open change, with a newer
+last-known-good configuration, or with a store that cannot be read, it changes nothing and
+ends with exit code 4. What is still missing there:
 
 - P-35 of #836 with storage that really hangs.
   [`p35_stalled_store.sh`](../../routerd/tests/lab/p35_stalled_store.sh) is written for a
   disposable VM and **has not been run**.
-- A watchdog. A guard that cannot restore the live state without the store only logs that
-  the machine needs a reset.
+- A reset. A guard that cannot restore the live state without the store writes
+  `/run/panoptikon-routerd/reset-request`, and nothing follows it. **Planned:** a root unit
+  that does, because the guard keeps its sandbox, and a hardware watchdog that PID 1 feeds
+  (`RuntimeWatchdogSec=`) for a user space that has stopped. When the guard asks and why it
+  cannot loop is in section 5.3.1 of #836.
 - A restore of anything but the simulated device.
 
 Questions for the lab:
@@ -101,8 +106,9 @@ Questions for the lab:
 - Which polkit details does systemd send for transient units? If it sends the unit
   name, a listed unit that is not installed could be created by routerd. Until this
   is known, all five units must be installed.
-- The rule refuses `org.freedesktop.login1.reboot`. The watchdog reset and the
-  optional reboot of #836 (sections 5.3 and 7.2) need their own mechanism.
+- The rule refuses `org.freedesktop.login1.reboot`. The optional reboot of #836
+  (section 7.2) needs its own mechanism. For the reset of section 5.3.1 the lab has to show
+  that the planned unit starts and resets the machine while the storage hangs.
 
 The recovery profile and the `boot-ok` condition on the gated daemons belong to CC-4
 of #836 and are not included.
