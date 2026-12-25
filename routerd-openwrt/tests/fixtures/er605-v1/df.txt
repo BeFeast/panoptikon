@@ -1,0 +1,2 @@
+Filesystem           1K-blocks      Used Available Use% Mounted on
+/dev/mtdblock6            7424       320      7104   4% /overlay

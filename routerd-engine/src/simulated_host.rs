@@ -63,6 +63,8 @@ struct Device {
     /// The write that a blocked process is stuck in.
     in_flight: Option<(File, String)>,
     writes: usize,
+    /// Reads of persistent files since [`SimulatedHost::watch_reads`].
+    reads: usize,
     cut: Option<(usize, Landed)>,
     hang: Option<usize>,
     crash: Option<(CrashPoint, Crash)>,
@@ -120,6 +122,7 @@ impl SimulatedHost {
             fault: None,
             in_flight: None,
             writes: 0,
+            reads: 0,
             cut: None,
             hang: None,
             crash: None,
@@ -292,6 +295,16 @@ impl SimulatedHost {
         self.device().writes
     }
 
+    /// Count the reads of persistent files from now on.
+    pub fn watch_reads(&self) {
+        self.device().reads = 0;
+    }
+
+    /// Reads of persistent files since [`watch_reads`](Self::watch_reads).
+    pub fn reads(&self) -> usize {
+        self.device().reads
+    }
+
     pub fn reached(&self) -> BTreeSet<CrashPoint> {
         self.device().reached.clone()
     }
@@ -342,6 +355,7 @@ impl SimulatedHost {
             device.fault = Some(DiskFault::Hung);
         }
         let Some(content) = write else {
+            device.reads += 1;
             if device.fault == Some(DiskFault::Hung) {
                 self.block(&mut device, None);
                 return Err(StoreFault::Hung);

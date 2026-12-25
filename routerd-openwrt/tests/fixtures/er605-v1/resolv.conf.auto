@@ -1,0 +1,4 @@
+# Interface wan
+nameserver 198.51.100.53
+# Interface wan6
+nameserver 2001:db8:0:1::53

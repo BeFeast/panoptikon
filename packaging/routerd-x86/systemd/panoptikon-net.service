@@ -1,0 +1,54 @@
+# PLANNED x86-64 Gateway packaging, not active. See ../README.md.
+#
+# Loads the last-known-good firewall, then links, addresses, routes and VPN.
+# Without a settled generation there is nothing safe to load, hence Requires=.
+#
+# nftables.service is ordered before network-pre.target by the distribution, so
+# After=network-pre.target also puts it before this unit. Listing it in Before=
+# would create an ordering cycle. There is no ExecStop=: stopping this unit must
+# not change forwarding.
+[Unit]
+Description=Panoptikon last-known-good network state
+Requires=panoptikon-settle.service
+After=panoptikon-settle.service network-pre.target
+Wants=network.target
+Before=network.target unbound.service dnsmasq.service chrony.service ppp@wan.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/panoptikon/panoptikon-guard net
+TimeoutStartSec=2min
+User=panoptikon-routerd
+Group=panoptikon-routerd
+# The whole privilege of this unit (#884 section 5.2). An operation that needs
+# more moves to a one-shot helper; this line does not grow.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/panoptikon-routerd /run/panoptikon-routerd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Left off on purpose: net.* sysctls are written under CAP_NET_ADMIN. Other
+# sysctls stay read-only for a non-root user.
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

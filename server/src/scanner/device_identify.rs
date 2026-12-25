@@ -347,7 +347,7 @@ mod tests {
         }];
 
         for _ in 0..5 {
-            process_scan_results(&pool, &devices, 300, &ws_hub, &ctx)
+            process_scan_results(&pool, &devices, Some(300), &ws_hub, &ctx)
                 .await
                 .expect("scan cycle");
         }

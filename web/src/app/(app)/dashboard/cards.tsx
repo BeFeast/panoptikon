@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 import { formatBps, formatBytes, timeAgo } from "@/lib/format";
 import type { Alert, MeshManageState } from "@/lib/types";
 import { MODULE_LABELS, type Change } from "@/lib/changes";
-import { ChangeDiffDialog, ChangeStatusPill, formatCountdown, useChangeCountdown, useOptionalChange } from "@/components/changes";
+import { ChangeDiffDialog, ChangeStatusPill, formatCountdown, HealthRegressions, useChangeCountdown, useConfirmGate, useOptionalChange } from "@/components/changes";
 import {
   meshFieldLabel,
   meshNodeDown,
@@ -620,7 +620,8 @@ export function MeshCard({ mesh }: { mesh: Loaded<MeshManageState> }) {
 export function PendingChangeCard({ lastConfirmed }: { lastConfirmed: Change | null | undefined }) {
   const ctx = useOptionalChange();
   const pending = ctx?.pending ?? null;
-  const remaining = useChangeCountdown(pending, ctx?.clockOffsetMs ?? 0);
+  const remaining = useChangeCountdown();
+  const gate = useConfirmGate();
   const [diffOpen, setDiffOpen] = useState(false);
   if (!pending) {
     return (
@@ -647,7 +648,7 @@ export function PendingChangeCard({ lastConfirmed }: { lastConfirmed: Change | n
         {MODULE_LABELS[pending.module] ?? pending.module} · {pending.target}
       </div>
       <div style={{ marginTop: 8 }} className="flex flex-wrap items-center gap-2">
-        <ChangeStatusPill change={pending} />
+        <ChangeStatusPill change={pending} view={{ contactLost: ctx?.contactLost ?? false, remainingMs: remaining }} />
         {pending.deadline ? (
           <>
             <span className={s.mono} data-testid="pending-countdown">
@@ -660,13 +661,14 @@ export function PendingChangeCard({ lastConfirmed }: { lastConfirmed: Change | n
         )}
       </div>
       <div className="mt-2.5 flex flex-wrap gap-2">
+        <HealthRegressions info={pending.gateway} className="w-full" />
         <button type="button" className={cn(s.btn, s.sm)} onClick={() => setDiffOpen(true)}>
           Diff
         </button>
-        <button type="button" className={cn(s.btn, s.sm, s.badBtn)} disabled={ctx?.busy} onClick={() => ctx?.rollback()}>
+        <button type="button" className={cn(s.btn, s.sm, s.badBtn)} disabled={ctx?.rollingBack} onClick={() => ctx?.rollback()}>
           Roll back
         </button>
-        <button type="button" className={cn(s.btn, s.sm, s.okBtn)} disabled={ctx?.busy || remaining === 0 || !pending.deadline} onClick={() => ctx?.confirm()}>
+        <button type="button" className={cn(s.btn, s.sm, s.okBtn)} disabled={ctx?.busy || !gate?.canConfirm} title={gate?.missing.join(". ") || undefined} onClick={() => ctx?.confirm()}>
           Confirm
         </button>
       </div>
