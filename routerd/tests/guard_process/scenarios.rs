@@ -8,6 +8,8 @@ use std::time::Duration;
 use routerd::clock::boottime;
 use routerd_engine::guard::{FENCE_GRACE, LOCK_PATIENCE};
 
+use serde_json::Value;
+
 use crate::place::{is_alive, kill, wait, Place, Process, Routerd};
 use crate::worker::make_gate;
 
@@ -191,6 +193,143 @@ fn a_confirm_that_landed_in_a_hung_store_is_drift_and_blocks_changes() {
     assert_eq!(status["write_block"], "store_unavailable", "{status}");
     assert_eq!(status["revision"]["confirmed_generation"], 2, "{status}");
     assert_eq!(routerd.ask("change 3 300"), "refused store_unavailable");
+}
+
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}"))
+}
+
+/// The state of `a_confirm_that_landed...`, seen and decided with `ctl`.
+fn landed() -> (Place, Process, fs::File) {
+    let (place, guard) = hang_in_confirm(Some("at K8 hang"));
+    let before = place.files();
+    // Something else has the engine lock.
+    let (first, text) = place.gated_ctl("lkg");
+    assert_eq!(first, "refused");
+    assert!(text.contains("engine lock"), "{text}");
+    // Then only the store is in the way.
+    kill(&fs::read_to_string(place.path("holder")).unwrap());
+    for side in ["lkg", "running"] {
+        let (first, text) = place.gated_ctl(side);
+        assert_eq!(first, "refused");
+        assert!(text.contains("the store does not answer"), "{text}");
+    }
+    let (code, text) = place.gated_ctl("status");
+    let status = json(&text);
+    assert_eq!(code, "3", "{status}");
+    assert!(status["taint"]["transaction_id"].is_string(), "{status}");
+    assert_eq!(status["write_block"]["code"], "store_unavailable");
+    let unknown = status["unknown"].as_array().unwrap();
+    for what in ["lkg", "open_transaction", "outcomes", "running"] {
+        let found = unknown.iter().any(|unknown| unknown["what"] == what);
+        assert!(found, "{what} {status}");
+    }
+    assert!(place.path("gate").exists(), "it still hangs");
+    assert_eq!(place.files(), before);
+    assert!(place.runs(1) && place.is_open());
+
+    let gate = place.open_gate();
+    place.wait_until_closed();
+    // The change is closed. The last file of that is the acknowledgement.
+    wait("end of the cleanup", || {
+        (!place.path("run/guard.ack").exists()).then_some(())
+    });
+    let before = place.files();
+    let (code, text) = place.ctl(&["status", "--json"]);
+    let status = json(&text);
+    assert_eq!(code, 0, "{status}");
+    assert_eq!(status["format"], 1);
+    assert_eq!(status["lkg"]["generation"], 2, "{status}");
+    assert_eq!(status["running"]["generation"], 1, "{status}");
+    assert_eq!(status["running"]["is_lkg"], false);
+    assert!(status["taint"]["transaction_id"].is_string(), "{status}");
+    assert!(status["open_transaction"].is_null(), "{status}");
+    assert_eq!(status["write_block"]["code"], "store_unavailable");
+    assert_eq!(status["routerd_running"], false);
+    let last = status["outcomes"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["event"]["state"], "confirmed", "{status}");
+    let (code, text) = place.ctl(&["status"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("generation 1, which is NOT"), "{text}");
+    assert!(text.contains("--keep running"), "{text}");
+
+    // Its generations are in memory.
+    let mut routerd = place.routerd();
+    let (code, text) = place.ctl(&["resolve", "--keep", "running"]);
+    assert_eq!(code, 1);
+    assert!(text.contains("routerd is running"), "{text}");
+    routerd.process.kill();
+    assert_eq!(place.ctl(&["resolve"]).0, 2, "there is no default side");
+    assert_eq!(place.files(), before);
+    (place, guard, gate)
+}
+
+/// After a decision the guard leaves the device alone and changes work again.
+fn assert_resolved(place: &Place, guard: &mut Process, runs: u64, generation: u64) {
+    assert!(place.runs(runs) && !place.is_tainted());
+    assert_eq!(place.lkg(), generation);
+    // Long enough for a guard that would still do something.
+    sleep(Duration::from_secs(3));
+    assert!(place.runs(runs) && guard.is_running());
+    let (code, text) = place.ctl(&["status", "--json"]);
+    let status = json(&text);
+    assert_eq!(code, 0, "{status}");
+    assert_eq!(status["running"]["is_lkg"], true, "{status}");
+    assert!(status["taint"].is_null() && status["write_block"].is_null());
+    let (code, text) = place.ctl(&["resolve", "--keep", "lkg"]);
+    assert_eq!(code, 1);
+    assert!(text.contains("nothing to decide"), "{text}");
+
+    let mut routerd = place.routerd();
+    assert_at_rest(&mut routerd);
+    assert_eq!(
+        routerd.status()["revision"]["confirmed_generation"],
+        generation
+    );
+    assert_eq!(routerd.ask("change 3 300"), "pending");
+    let (_, text) = place.ctl(&["status", "--json"]);
+    let status = json(&text);
+    let open = &status["open_transaction"];
+    assert_eq!(open["phase"], "applied", "{status}");
+    assert!(open["remaining_ms"].as_u64().unwrap() > 0, "{status}");
+    assert!(status["write_block"].is_null(), "{status}");
+    assert_eq!(status["running"]["generation"], generation + 1, "{status}");
+    assert_eq!(routerd.ask("confirm"), "confirmed");
+    assert!(place.runs(3));
+    assert_eq!(place.lkg(), generation + 1);
+    assert_at_rest(&mut routerd);
+}
+
+#[test]
+fn an_operator_can_load_the_configuration_of_the_store() {
+    let (place, mut guard, _gate) = landed();
+    let (code, text) = place.ctl(&["resolve", "--keep", "lkg"]);
+    assert_eq!(code, 0, "{text}");
+    assert_resolved(&place, &mut guard, 2, 2);
+}
+
+#[test]
+fn an_operator_can_keep_the_configuration_that_runs() {
+    let (place, mut guard, _gate) = landed();
+    let (code, text) = place.ctl(&["resolve", "--keep", "running"]);
+    assert_eq!(code, 0, "{text}");
+    assert_resolved(&place, &mut guard, 1, 3);
+}
+
+#[test]
+fn ctl_says_what_it_cannot_do() {
+    let place = Place::new();
+    let files = place.files();
+    let (code, text) = place.ctl(&["resolve", "--keep", "lkg"]);
+    assert_eq!(code, 1);
+    assert!(text.contains("nothing to decide"), "{text}");
+    assert_eq!(place.files(), files);
+    fs::rename(place.path("state"), place.path("elsewhere")).unwrap();
+    let (code, text) = place.ctl(&["status"]);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("cannot tell"), "{text}");
+    assert!(text.contains("cannot open the store"), "{text}");
+    assert!(!place.path("state").exists(), "nothing is created");
 }
 
 /// The second guard starts next to one that does not end, and takes its place later.

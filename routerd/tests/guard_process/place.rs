@@ -18,7 +18,7 @@ use tempfile::TempDir;
 
 use crate::base::{document, variant};
 use crate::fast_directory::fast_directory;
-use crate::worker::PLACE;
+use crate::worker::{ANSWER, CTL, PLACE};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -158,6 +158,40 @@ impl Place {
         self.verified(Process(self.command("run").spawn().unwrap()))
     }
 
+    /// `panoptikon-routerd ctl --offline`. Returns the exit code and what it printed.
+    pub fn ctl(&self, arguments: &[&str]) -> (i32, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_panoptikon-routerd"))
+            .args(["ctl", "--offline", "--state-dir"])
+            .arg(self.path("state"))
+            .arg("--runtime-dir")
+            .arg(self.path("run"))
+            .args(arguments)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(text).unwrap(),
+        )
+    }
+
+    /// The same code over a store that can hang. Returns the first line of its answer and
+    /// the rest.
+    pub fn gated_ctl(&self, command: &str) -> (String, String) {
+        let answer = self.path(ANSWER);
+        let _ = fs::remove_file(&answer);
+        let mut worker = self.worker("worker::ctl");
+        worker
+            .env(CTL, command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        assert!(Process(worker.spawn().unwrap()).wait().success());
+        let text = fs::read_to_string(answer).unwrap();
+        let (first, rest) = text.split_once('\n').unwrap();
+        (first.to_owned(), rest.to_owned())
+    }
+
     fn worker(&self, test: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -260,6 +294,21 @@ impl Place {
             .filter(|event| event["type"] == "decided")
             .map(|event| (text(&event["state"]).unwrap(), text(&event["reason"])))
             .collect()
+    }
+
+    /// Every file of the store and of the runtime directory that decides something.
+    pub fn files(&self) -> Vec<(PathBuf, String)> {
+        let store = fs::read_dir(self.path("state/store")).unwrap();
+        let mut paths: Vec<PathBuf> = store.map(|entry| entry.unwrap().path()).collect();
+        for name in ["taint", "boot-ok", "active", "simulated-device"] {
+            paths.push(self.path("run").join(name));
+        }
+        paths.sort();
+        let read = |path: PathBuf| {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            (path, text)
+        };
+        paths.into_iter().map(read).collect()
     }
 
     pub fn wait_until_closed(&self) {

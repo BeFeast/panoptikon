@@ -294,8 +294,9 @@ impl<A: WriteAdapter> Guard<A> {
         report(GuardState::Armed, next)
     }
 
-    /// No transaction is open. After a boot, compare the live state with the LKG once.
-    fn idle(&mut self) -> Report {
+    /// No transaction is open. After a boot, compare the live state with the LKG once. The
+    /// same follows when an operator has [decided](crate::taint) about a marker.
+    pub(crate) fn idle(&mut self) -> Report {
         self.armed = None;
         self.fence = None;
         self.restored_live = None;
@@ -312,14 +313,20 @@ impl<A: WriteAdapter> Guard<A> {
         if !self.store.host_mut().try_lock() {
             return report(GuardState::Restoring, LOCK_RETRY);
         }
-        let image = match self.store.lkg() {
-            Ok(Some(lkg)) => self.store.restore_image(&lkg, &boot.taken),
+        let found = match self.store.lkg() {
+            Ok(Some(lkg)) => self
+                .store
+                .restore_image(&lkg, &boot.taken)
+                .map(|image| (lkg, image)),
             Ok(None) => Err(StoreFault::Corrupt),
             Err(fault) => Err(fault),
         };
         // Compare first. After a normal boot there is nothing to do.
-        let done = match &image {
-            Ok(image) => self.adapter.verify(image) || self.adapter.restore(image),
+        let done = match &found {
+            Ok((lkg, image)) => {
+                (self.adapter.verify(image) || self.adapter.restore(image))
+                    && self.clear_taint(lkg).is_ok()
+            }
             Err(StoreFault::Corrupt) => return self.enter_recovery(),
             Err(_) => false,
         };
@@ -335,6 +342,15 @@ impl<A: WriteAdapter> Guard<A> {
         } else {
             report(GuardState::Restoring, self.back_off())
         }
+    }
+
+    /// The live state is the LKG, so the marker has no meaning any more.
+    fn clear_taint(&mut self, lkg: &Lkg) -> Result<(), StoreFault> {
+        if self.store.exists(File::Taint) {
+            self.store.finish_decision(lkg)?;
+            self.store.remove(File::Taint)?;
+        }
+        Ok(())
     }
 
     /// Time left until the next attempt, if it is not due.

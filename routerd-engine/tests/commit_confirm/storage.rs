@@ -16,7 +16,7 @@ use crate::support::*;
 
 /// routerd hangs in the `fsync` of the confirm: `D` state, with the lock. Returns when
 /// the guard has restored the live state.
-fn hang_in_confirm(target: Target) -> World {
+pub fn hang_in_confirm(target: Target) -> World {
     let mut world = World::new(target);
     let transaction = world.stage(100, &candidate(target, 1));
     let deadline = world.now() + secs(WINDOW.into());
@@ -369,7 +369,7 @@ fn a_revert_is_recorded_when_the_disk_works_again() {
     }
 }
 
-fn two_confirmed(target: Target) -> World {
+pub fn two_confirmed(target: Target) -> World {
     let mut world = World::new(target);
     let transaction = world.pending(100, &candidate(target, 1));
     world.confirm(&transaction).unwrap();
@@ -453,7 +453,7 @@ fn a_revert_uses_the_copy_in_memory() {
 }
 
 /// A device whose first change took sections over from the platform, applied through K7.
-fn first_change(target: Target) -> World {
+pub fn first_change(target: Target) -> World {
     let own = document(&base_doc(target)).resources;
     let mut world = World::with(target, History::adopted(), own);
     let transaction = world.pending(100, &candidate(target, 1));
@@ -463,7 +463,7 @@ fn first_change(target: Target) -> World {
 }
 
 /// The first change touches the management path, so it takes a person at the device.
-fn confirm_at_the_console(world: &mut World) -> Result<TransactionStatus, ProtocolError> {
+pub fn confirm_at_the_console(world: &mut World) -> Result<TransactionStatus, ProtocolError> {
     let transaction = world.look(100);
     let evidence = ConfirmEvidence {
         kind: EvidenceType::Local,

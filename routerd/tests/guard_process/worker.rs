@@ -23,6 +23,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use routerd::clock::boottime;
+use routerd::ctl;
 use routerd::device::{simulated_adapter, simulated_engine};
 use routerd::files::Directory;
 use routerd::guard_process;
@@ -33,6 +34,7 @@ use routerd::store_io::{OpenStore, StoreFiles};
 use routerd_engine::confirm::SimulatedApprovers;
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::host::{CrashPoint, File, Host, StoreFault, Target};
+use routerd_engine::taint::Keep;
 use routerd_engine::{RouterdEngine, Session};
 use routerd_protocol::common::{Actor, Uuid};
 use routerd_protocol::transaction::{
@@ -46,6 +48,10 @@ use crate::base::{core, stage_request, uuid, variant};
 
 /// Directory with `state`, `run` and what else the processes share.
 pub const PLACE: &str = "GUARD_TEST_PLACE";
+/// Command of [`ctl`](self::ctl): `status`, `lkg` or `running`.
+pub const CTL: &str = "GUARD_TEST_CTL";
+/// The answer of [`ctl`](self::ctl).
+pub const ANSWER: &str = "ctl-answer";
 const APPROVER: &str = "secret of the approver";
 
 fn place() -> Option<PathBuf> {
@@ -375,13 +381,38 @@ fn routerd() {
 #[ignore = "a process of the other tests"]
 fn guard() {
     let Some(place) = place() else { return };
+    guard_process::run(gated(&place), &place.join("run")).unwrap();
+}
+
+fn gated(place: &Path) -> OpenStore {
     let (store, gate) = (place.join("state/store"), place.join("gate"));
-    let open: OpenStore = Box::new(move || {
+    Box::new(move || {
         Ok(Box::new(Gated {
             files: Directory::open(&store)?,
             gate: gate.clone(),
             reads: true,
         }) as Box<dyn StoreFiles>)
-    });
-    guard_process::run(open, &place.join("run")).unwrap();
+    })
+}
+
+/// `panoptikon-routerd ctl` over a store with a gate. The first line of the answer is the
+/// exit code or `refused`.
+#[test]
+#[ignore = "a process of the other tests"]
+fn ctl() {
+    let (Some(place), Ok(command)) = (place(), std::env::var(CTL)) else {
+        return;
+    };
+    let (open, runtime) = (gated(&place), place.join("run"));
+    let answer = match command.as_str() {
+        "status" => ctl::status(open, &runtime, true),
+        "lkg" => ctl::resolve(open, &runtime, Keep::Lkg),
+        "running" => ctl::resolve(open, &runtime, Keep::Running),
+        other => panic!("unknown command {other:?}"),
+    };
+    let text = match answer {
+        Ok(answer) => format!("{}\n{}", answer.code, answer.output),
+        Err(error) => format!("refused\n{error:#}"),
+    };
+    std::fs::write(place.join(ANSWER), text).unwrap();
 }

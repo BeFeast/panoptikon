@@ -25,9 +25,7 @@ use crate::canonical::digest;
 use crate::confirm::{check_path, signed_message, CommitConfirm, Session};
 use crate::host::{CrashPoint, File, StoreFault};
 use crate::sections::is_managed;
-use crate::store::{
-    millis, BootOk, Decision, Event, GuardAck, Image, RevertRequest, Store, TxRecord,
-};
+use crate::store::{millis, Decision, Event, GuardAck, Image, RevertRequest, Store, TxRecord};
 
 /// Time the guard has to acknowledge a transaction.
 pub const ARM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -319,28 +317,7 @@ impl<A: Adapter> RouterdEngine<A> {
         if writes.halted {
             return Some(WriteBlock::StoreUnavailable);
         }
-        match store.read::<BootOk>(File::BootOk) {
-            Ok(Some(boot)) if !boot.verify => {}
-            // The guard has not seen the LKG running yet.
-            Ok(Some(_)) => return Some(WriteBlock::RestoreFailed),
-            _ => return Some(WriteBlock::RecoveryProfile),
-        }
-        if store.exists(File::Taint) {
-            return Some(WriteBlock::StoreUnavailable);
-        }
-        if writes.run.is_none() {
-            match store.tx() {
-                Ok(None) => {}
-                Ok(Some(tx)) if tx.failed => return Some(WriteBlock::RestoreFailed),
-                _ => return Some(WriteBlock::StoreUnavailable),
-            }
-        }
-        let exposure = store.journal().ok().and_then(|journal| journal.exposure());
-        writes
-            .commit
-            .rules
-            .is_used_up(exposure)
-            .then_some(WriteBlock::UnconfirmedBudget)
+        store.write_block(writes.run.is_some(), &writes.commit.rules)
     }
 
     /// Refuse a new change while the device is not in a known state. A used-up exposure

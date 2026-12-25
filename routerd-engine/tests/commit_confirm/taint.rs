@@ -1,0 +1,520 @@
+//! A person decides which configuration is right after a store that hung.
+
+use std::time::Duration;
+
+use routerd_engine::confirm::ConfirmRules;
+use routerd_engine::host::{CrashPoint, File, Host, Slot, StoreFault, Target};
+use routerd_engine::inspect::{inspect, Inspection};
+use routerd_engine::simulated_host::{DiskFault, Landed};
+use routerd_engine::store::Event;
+use routerd_engine::taint::{resolve, Keep, Refusal, Resolved};
+use routerd_engine::{History, SimulatedHost, Store};
+use routerd_protocol::common::{ResourceKind, Uuid};
+use routerd_protocol::telemetry::WriteBlock;
+use routerd_protocol::transaction::{Phase, TransactionState};
+
+use crate::storage::{confirm_at_the_console, first_change, hang_in_confirm, two_confirmed};
+use crate::support::*;
+
+const SIDES: [Keep; 2] = [Keep::Lkg, Keep::Running];
+
+/// The store names the candidate as generation 2, the device runs generation 1, and routerd
+/// is stopped.
+fn landed(target: Target) -> World {
+    let mut world = hang_in_confirm(target);
+    world.host.recover(true);
+    world.engine = None;
+    world.converge();
+    world.kill_routerd();
+    assert_eq!(world.lkg(), 2);
+    assert!(world.runs(&base_doc(target)));
+    assert!(world.host.peek(File::Taint).is_some());
+    world
+}
+
+fn choose(world: &World, keep: Keep) -> Result<Resolved, Refusal> {
+    let host = world.host.start_process();
+    let result = resolve(world.live.clone(), Box::new(host.clone()), keep);
+    host.kill();
+    result
+}
+
+fn look(world: &World) -> Inspection {
+    let host = world.host.start_process();
+    let found = inspect(
+        &world.live,
+        &Store::new(Box::new(host.clone())),
+        &ConfirmRules::default(),
+    );
+    host.kill();
+    found
+}
+
+fn unknown(found: &Inspection) -> Vec<&str> {
+    found.unknown.iter().map(|unknown| unknown.what).collect()
+}
+
+/// Every file that decides something.
+fn files(world: &World) -> Vec<Option<String>> {
+    let mut files = vec![
+        File::Head,
+        File::Lkg(Slot::A),
+        File::Lkg(Slot::B),
+        File::LkgCopy,
+        File::Tx,
+        File::Journal,
+        File::Reserve,
+        File::Active,
+        File::BootOk,
+        File::Taint,
+    ];
+    for number in 0..5 {
+        let number = generation(number);
+        files.extend([
+            File::Document(number),
+            File::Artifact(number),
+            File::Manifest(number),
+        ]);
+    }
+    files.extend(ResourceKind::ALL.map(File::Uci));
+    files
+        .into_iter()
+        .map(|file| world.host.peek(file))
+        .collect()
+}
+
+/// Store, live state and marker agree, also after a boot, and the next change works.
+fn assert_agreement(world: &mut World, what: &str) {
+    assert_eq!(world.host.peek(File::Taint), None, "{what}");
+    assert!(world.journal().intact, "{what}");
+    world.converge();
+    world.assert_at_rest();
+    let lkg = world.lkg();
+    world.host.cut_power();
+    world.converge();
+    world.assert_at_rest();
+    assert_eq!(world.lkg(), lkg, "{what}");
+    let next = world.pending(110, &candidate(world.target, 2));
+    assert_eq!(next.base_generation, generation(lkg), "{what}");
+    world.confirm(&next).unwrap();
+    world.converge();
+    world.assert_at_rest();
+    assert!(world.runs(&candidate(world.target, 2)), "{what}");
+}
+
+#[test]
+fn both_decisions_end_the_disagreement() {
+    for target in TARGETS {
+        for (keep, doc, lkg) in [
+            (Keep::Lkg, candidate(target, 1), 2),
+            (Keep::Running, base_doc(target), 3),
+        ] {
+            let mut world = landed(target);
+            let resolved = choose(&world, keep).unwrap();
+            assert!(resolved.finished);
+            assert_eq!(resolved.generation, generation(lkg));
+            assert_eq!(world.lkg(), lkg);
+            assert!(!world.host.is_locked());
+            // The guard that was there all the time has nothing left to do.
+            for _ in 0..5 {
+                world.tick(secs(1));
+            }
+            assert!(world.runs(&doc), "{target:?} {keep:?}");
+            let events: Vec<Event> = world
+                .journal()
+                .entries
+                .into_iter()
+                .map(|e| e.event)
+                .collect();
+            assert!(matches!(
+                &events[events.len() - 2..],
+                [Event::TaintDecided(a), Event::TaintResolved(b)]
+                    if a == b && a.keep == keep && a.transaction_id == Some(uuid(100))
+            ));
+            assert_agreement(&mut world, &format!("{target:?} {keep:?}"));
+            // The new generation stays a confirmed one when it is not the LKG any more.
+            let history = world.store().history().unwrap();
+            let kept = history
+                .generations
+                .iter()
+                .find(|g| g.generation == generation(lkg));
+            assert_eq!(kept.unwrap().state, TransactionState::Confirmed);
+        }
+    }
+}
+
+/// A process that ends at one of its changes, on disk or on tmpfs.
+struct Dying {
+    host: SimulatedHost,
+    left: usize,
+    /// Whether the last change still happens.
+    after: bool,
+}
+
+impl Dying {
+    fn change(
+        &mut self,
+        change: impl FnOnce(&mut SimulatedHost) -> Result<(), StoreFault>,
+    ) -> Result<(), StoreFault> {
+        self.left = self.left.saturating_sub(1);
+        if self.left > 0 {
+            return change(&mut self.host);
+        }
+        if self.after {
+            change(&mut self.host)?;
+        }
+        self.host.kill();
+        Err(StoreFault::Dead)
+    }
+}
+
+impl Host for Dying {
+    fn target(&self) -> Target {
+        self.host.target()
+    }
+    fn read(&self, file: File) -> Result<Option<String>, StoreFault> {
+        self.host.read(file)
+    }
+    fn replace(&mut self, file: File, content: &str) -> Result<(), StoreFault> {
+        self.change(|host| host.replace(file, content))
+    }
+    fn append(&mut self, file: File, text: &str) -> Result<(), StoreFault> {
+        self.change(|host| host.append(file, text))
+    }
+    fn remove(&mut self, file: File) -> Result<(), StoreFault> {
+        self.change(|host| host.remove(file))
+    }
+    fn list(&self) -> Result<Vec<File>, StoreFault> {
+        self.host.list()
+    }
+    fn try_lock(&mut self) -> bool {
+        self.host.try_lock()
+    }
+    fn unlock(&mut self) {
+        self.host.unlock();
+    }
+    fn holds_lock(&self) -> bool {
+        self.host.holds_lock()
+    }
+    fn kill_routerd(&mut self) {
+        self.host.kill_routerd();
+    }
+    fn boot_id(&self) -> Uuid {
+        self.host.boot_id()
+    }
+    fn boottime(&self) -> Option<Duration> {
+        self.host.boottime()
+    }
+    fn wall_clock(&self) -> Option<i64> {
+        self.host.wall_clock()
+    }
+}
+
+/// End the process of a decision at the change with this number. `false` if it needed fewer.
+fn die_at(world: &World, keep: Keep, number: usize, after: bool) -> bool {
+    let host = world.host.start_process();
+    let dying = Dying {
+        host: host.clone(),
+        left: number,
+        after,
+    };
+    let _ = resolve(world.live.clone(), Box::new(dying), keep);
+    let died = !host.is_running();
+    host.kill();
+    died
+}
+
+/// The process of the decision ends at every change that it makes. The guard goes on, and
+/// the operator can repeat the decision or make the other one.
+#[test]
+fn a_decision_survives_a_crash_at_every_change() {
+    for target in TARGETS {
+        for keep in SIDES {
+            for after in [false, true] {
+                for again in SIDES {
+                    let mut finished_by_guard = 0;
+                    let mut changes = 0;
+                    for number in 1.. {
+                        let what = format!("{target:?} {keep:?} {after} {again:?} {number}");
+                        let mut world = landed(target);
+                        if !die_at(&world, keep, number, after) {
+                            break;
+                        }
+                        changes += 1;
+                        for _ in 0..5 {
+                            world.tick(secs(1));
+                        }
+                        if world.host.peek(File::Taint).is_some() {
+                            // Nothing changed on the device that nobody asked for.
+                            assert!(world.runs(&base_doc(target)), "{what}");
+                            let resolved = choose(&world, again);
+                            assert!(resolved.is_ok_and(|r| r.finished), "{what}");
+                        } else {
+                            finished_by_guard += 1;
+                        }
+                        if keep == again {
+                            let doc = match keep {
+                                Keep::Lkg => candidate(target, 1),
+                                Keep::Running => base_doc(target),
+                            };
+                            assert!(world.runs(&doc), "{what}");
+                        }
+                        assert_agreement(&mut world, &what);
+                    }
+                    assert!(changes >= 5, "{changes} changes");
+                    assert!(finished_by_guard >= 2, "{finished_by_guard}");
+                }
+            }
+        }
+    }
+}
+
+/// The power goes in every write to the disk. The boot follows the slot, as always.
+#[test]
+fn a_decision_survives_a_power_cut_in_every_write() {
+    for target in TARGETS {
+        for keep in SIDES {
+            for torn in [Landed::Old, Landed::New, Landed::Torn] {
+                let mut slots = Vec::new();
+                for number in 1.. {
+                    let what = format!("{target:?} {keep:?} {torn:?} {number}");
+                    let mut world = landed(target);
+                    world.host.cut_at_write(number, torn);
+                    let _ = choose(&world, keep);
+                    if world.host.is_powered() {
+                        break;
+                    }
+                    world.converge();
+                    world.assert_at_rest();
+                    let lkg = world.lkg();
+                    let doc = match lkg {
+                        2 => candidate(target, 1),
+                        3 => base_doc(target),
+                        other => panic!("{what}: generation {other}"),
+                    };
+                    assert!(world.runs(&doc), "{what}");
+                    slots.push(lkg);
+                    assert_agreement(&mut world, &what);
+                }
+                assert!(slots.is_sorted() && slots.contains(&2), "{slots:?}");
+                assert_eq!(slots.contains(&3), keep == Keep::Running, "{slots:?}");
+            }
+        }
+    }
+}
+
+/// The process ends in the middle of loading the LKG. What runs then is neither side.
+#[test]
+fn a_half_loaded_configuration_is_finished_by_the_guard() {
+    for target in TARGETS {
+        let mut world = landed(target);
+        world.kill_guard();
+        world.live.lock().faults_mut().ignore = Some(ResourceKind::FirewallNat);
+        let resolved = choose(&world, Keep::Lkg).unwrap();
+        assert!(!resolved.finished);
+        assert!(!world.runs(&base_doc(target)) && !world.runs(&candidate(target, 1)));
+        let found = look(&world);
+        assert_eq!(found.running.unwrap().generation, None);
+        assert_eq!(found.write_block.unwrap().code, WriteBlock::RestoreFailed);
+        assert_eq!(choose(&world, Keep::Running), Err(Refusal::Unfinished));
+        world.live.lock().faults_mut().ignore = None;
+        world.start_guard();
+        world.poll_guard();
+        assert!(world.runs(&candidate(target, 1)));
+        assert_eq!(world.lkg(), 2);
+        assert_agreement(&mut world, &format!("{target:?}"));
+    }
+}
+
+/// A refusal changes nothing.
+#[test]
+fn a_decision_is_refused_while_it_makes_no_sense() {
+    for target in TARGETS {
+        for keep in SIDES {
+            let refused = |world: &World, why: Refusal| {
+                let before = files(world);
+                assert_eq!(choose(world, keep), Err(why), "{target:?} {keep:?}");
+                assert_eq!(files(world), before, "{target:?} {keep:?} {why:?}");
+            };
+            // routerd is in `D` state with the lock.
+            refused(&hang_in_confirm(target), Refusal::Busy);
+            // The store hangs again, and nobody has the lock.
+            let world = landed(target);
+            for (fault, why) in [
+                (DiskFault::Hung, StoreFault::Hung),
+                (DiskFault::ReadOnly, StoreFault::ReadOnly),
+                (DiskFault::Full, StoreFault::Full),
+            ] {
+                world.host.set_fault(Some(fault));
+                refused(&world, Refusal::Store(why));
+                world.host.set_fault(None);
+            }
+            let mut other = world.host.start_process();
+            assert!(other.try_lock());
+            refused(&world, Refusal::Busy);
+            other.kill();
+            world.host.start_process().remove(File::BootOk).unwrap();
+            refused(&world, Refusal::NotBooted);
+
+            let mut world = World::new(target);
+            refused(&world, Refusal::NotTainted);
+            // Also with a marker that nobody can read.
+            world.pending(100, &candidate(target, 1));
+            world
+                .host
+                .start_process()
+                .replace(File::Taint, "{}")
+                .unwrap();
+            refused(&world, Refusal::Open);
+            world.host.corrupt(File::Tx);
+            refused(&world, Refusal::Open);
+        }
+    }
+}
+
+/// Somebody has changed the device in the meantime. No stored generation describes it.
+#[test]
+fn an_unknown_configuration_cannot_be_kept() {
+    let target = Target::Linux;
+    let mut world = landed(target);
+    let edited = document(&low_risk(target, 7)).resources.dns_resolver;
+    world.live.lock().running_mut().dns_resolver = edited;
+    let running = look(&world).running.unwrap();
+    assert_eq!((running.generation, running.is_lkg), (None, false));
+    let before = files(&world);
+    assert_eq!(choose(&world, Keep::Running), Err(Refusal::UnknownRunning));
+    assert_eq!(files(&world), before);
+    assert!(choose(&world, Keep::Lkg).unwrap().finished);
+    assert!(world.runs(&candidate(target, 1)));
+    assert_agreement(&mut world, "edited");
+}
+
+/// Both copies of the LKG are damaged, so only the other side is left.
+#[test]
+fn a_damaged_lkg_cannot_be_kept() {
+    let target = Target::Linux;
+    let mut world = landed(target);
+    world.host.corrupt(File::Artifact(generation(2)));
+    world.host.corrupt(File::LkgCopy);
+    let before = files(&world);
+    let damaged = Refusal::Store(StoreFault::Corrupt);
+    assert_eq!(choose(&world, Keep::Lkg), Err(damaged));
+    assert_eq!(files(&world), before);
+    assert!(choose(&world, Keep::Running).unwrap().finished);
+    assert!(world.runs(&base_doc(target)));
+    assert_agreement(&mut world, "damaged");
+}
+
+/// Before the first change everything belonged to the platform, and it does again.
+#[test]
+fn the_configuration_of_the_platform_can_be_kept() {
+    for target in TARGETS {
+        let mut world = first_change(target);
+        confirm_at_the_console(&mut world).unwrap();
+        world.converge();
+        world.kill_routerd();
+        assert_eq!(world.lkg(), 1);
+        // As the guard leaves it after a hang.
+        *world.live.lock().running_mut() = document(&base_doc(target)).resources;
+        world
+            .host
+            .start_process()
+            .replace(File::Taint, "{}")
+            .unwrap();
+        assert_eq!(
+            look(&world).running.unwrap().generation,
+            Some(generation(0))
+        );
+        if target == Target::OpenWrt {
+            let before = files(&world);
+            assert_eq!(
+                choose(&world, Keep::Running),
+                Err(Refusal::PlatformSections)
+            );
+            assert_eq!(files(&world), before);
+            assert!(choose(&world, Keep::Lkg).unwrap().finished);
+            assert!(world.runs(&candidate(target, 1)));
+        } else {
+            assert!(choose(&world, Keep::Running).unwrap().finished);
+            assert!(world.runs(&base_doc(target)));
+            assert_eq!(world.lkg(), 2);
+        }
+        world.converge();
+        world.assert_at_rest();
+    }
+}
+
+#[test]
+fn an_inspection_shows_the_taint_and_what_it_cannot_tell() {
+    for target in TARGETS {
+        let world = landed(target);
+        let before = files(&world);
+        let found = look(&world);
+        assert_eq!(unknown(&found), [""; 0]);
+        assert_eq!(found.lkg.as_ref().unwrap().generation, generation(2));
+        let running = found.running.unwrap();
+        assert_eq!(running.generation, Some(generation(1)));
+        assert!(!running.is_lkg);
+        assert_eq!(found.open_transaction, None);
+        let taint = found.taint.unwrap();
+        assert_eq!(taint.transaction_id, Some(uuid(100)));
+        let block = found.write_block.unwrap();
+        assert_eq!(block.code, WriteBlock::StoreUnavailable);
+        assert!(matches!(
+            &found.outcomes.last().unwrap().event,
+            Event::Decided(decision) if decision.state == TransactionState::Confirmed
+        ));
+
+        world.host.set_fault(Some(DiskFault::Hung));
+        let found = look(&world);
+        assert_eq!(
+            unknown(&found),
+            ["lkg", "open_transaction", "outcomes", "running"]
+        );
+        assert!(found.taint.is_some() && found.lkg.is_none());
+        world.host.set_fault(None);
+        assert_eq!(files(&world), before);
+    }
+}
+
+#[test]
+fn an_inspection_shows_an_open_change() {
+    let target = Target::Linux;
+    let mut world = two_confirmed(target);
+    assert!(look(&world).running.unwrap().is_lkg);
+    let transaction = world.stage(101, &candidate(target, 2));
+    let open = look(&world).open_transaction.unwrap();
+    assert_eq!(open.state, TransactionState::Validated);
+    assert_eq!((open.phase, open.remaining_ms), (None, None));
+    world.start_apply(&transaction);
+    assert!(world.host.reached().contains(&CrashPoint::K7));
+    let found = look(&world);
+    let open = found.open_transaction.unwrap();
+    assert_eq!(open.transaction_id, uuid(101));
+    assert_eq!(open.phase, Some(Phase::Applied));
+    assert!(open.remaining_ms.is_some_and(|left| left > 0));
+    assert_eq!(found.running.unwrap().generation, Some(generation(3)));
+    assert_eq!(found.write_block, None, "an open change is no fault");
+    world.host.set_clock_readable(false);
+    assert_eq!(look(&world).open_transaction.unwrap().remaining_ms, None);
+    world.host.set_clock_readable(true);
+    world.host.corrupt(File::Tx);
+    let found = look(&world);
+    assert!(unknown(&found).contains(&"open_transaction"));
+    assert_eq!(
+        found.write_block.unwrap().code,
+        WriteBlock::StoreUnavailable
+    );
+}
+
+/// A device that was just adopted runs generation 0, which manages nothing.
+#[test]
+fn an_inspection_of_a_new_device() {
+    let own = document(&base_doc(Target::Linux)).resources;
+    let world = World::with(Target::Linux, History::adopted(), own);
+    let found = look(&world);
+    assert_eq!(unknown(&found), [""; 0]);
+    assert_eq!(found.outcomes, []);
+    assert!(found.running.unwrap().is_lkg);
+    assert_eq!(found.write_block, None);
+}

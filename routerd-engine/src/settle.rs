@@ -121,6 +121,13 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
             Err(_) => {}
         }
     }
+    if image.is_ok() {
+        // The machine was reset while an operator's decision was carried out.
+        match store.finish_decision(&lkg) {
+            Err(fault) if edge => return Err(failed(fault)),
+            _ => {}
+        }
+    }
     let image = image.map_err(|fault| match fault {
         StoreFault::Corrupt => RecoveryReason::ArtifactDamaged,
         fault => failed(fault),

@@ -97,12 +97,18 @@ impl ProcessHost {
         Self::new(Role::Guard, Access::Patient(io), runtime)
     }
 
-    /// The view of a guard that looks once. It can revert and it acknowledges nothing.
+    /// The view of a guard that looks once, and of `ctl`. It can revert and it acknowledges
+    /// nothing.
     pub fn check(open: OpenStore, budget: Budget, runtime: &Path) -> Result<Self> {
         Ok(Self {
             role: Role::Check,
             ..Self::guard(open, budget, runtime)?
         })
+    }
+
+    /// Whether the routerd that uses the runtime directory has not ended.
+    pub fn routerd_is_running(&self) -> bool {
+        self.recorded_routerd().is_some_and(Identity::is_running)
     }
 
     /// Try to get the engine lock for some time.

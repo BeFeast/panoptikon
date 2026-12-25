@@ -22,6 +22,9 @@
 //!   deadline, on request, and when routerd dies or hangs.
 //! * [`settle`] selects the configuration at every boot and closes an open transaction.
 //!
+//! Two more are for a person at the device and need no routerd: [`inspect`] only reads, and
+//! [`taint`] records which side is right when the store and the live state came apart.
+//!
 //! All of it runs on simulated devices so far: the [simulated host](simulated_host) of the
 //! tests, and the simulator mode of the daemon. Neither says anything about a real kernel.
 //!
@@ -47,6 +50,7 @@ pub mod engine;
 pub mod guard;
 pub mod history;
 pub mod host;
+pub mod inspect;
 mod net;
 pub mod policy;
 mod sections;
@@ -54,6 +58,7 @@ pub mod settle;
 pub mod simulated_host;
 pub mod simulator;
 pub mod store;
+pub mod taint;
 pub mod telemetry;
 
 pub use adapter::{Adapter, Context, Probe, Shared, WriteAdapter};

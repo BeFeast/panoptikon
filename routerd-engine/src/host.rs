@@ -90,7 +90,7 @@ impl fmt::Display for StoreFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Full => "the store is full",
-            Self::ReadOnly => "the store is read-only",
+            Self::ReadOnly => "the store refuses access",
             Self::Hung => "the store does not answer",
             Self::Corrupt => "a stored record is damaged",
             Self::Dead => "the process has ended",
