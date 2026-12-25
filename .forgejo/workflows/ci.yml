@@ -328,7 +328,7 @@ jobs:
           CLOUDFLARE_API_TOKEN=ci0dummy0token0for0panoptikon0ci0000000 \
             nohup "$CADDY" run --config /tmp/caddy-test.json \
             > /tmp/caddy.log 2>&1 < /dev/null &
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:2019/config/ > /dev/null 2>&1; then
               echo "Caddy admin API ready after ${i}s"
               break
@@ -600,7 +600,7 @@ jobs:
             fi
             sleep 1
           done
-          echo "Server failed to respond within 30 seconds"
+          echo "Server failed to respond within 60 seconds"
           cat /tmp/panoptikon-e2e.log
           exit 1
 
