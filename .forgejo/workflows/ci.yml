@@ -328,7 +328,7 @@ jobs:
           CLOUDFLARE_API_TOKEN=ci0dummy0token0for0panoptikon0ci0000000 \
             nohup "$CADDY" run --config /tmp/caddy-test.json \
             > /tmp/caddy.log 2>&1 < /dev/null &
-          for i in $(seq 1 60); do
+          for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:2019/config/ > /dev/null 2>&1; then
               echo "Caddy admin API ready after ${i}s"
               break
@@ -583,7 +583,7 @@ jobs:
           SERVER_PID=$!
           echo "Server PID: $SERVER_PID"
           echo "Waiting for server to be ready..."
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             if curl -sf http://localhost:8080/login > /dev/null 2>&1; then
               echo "Server is up after ${i}s!"
               grep -E '^(Uid|Cap[A-Z][a-z]+|NoNewPrivs):' "/proc/$SERVER_PID/status"
