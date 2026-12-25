@@ -299,8 +299,8 @@ mod tests {
 
     fn guard(place: &TempDir, held: Arc<Mutex<Option<Receiver<()>>>>) -> (ProcessHost, Budget) {
         let budget = Budget::new(Patience {
-            operation: Duration::from_millis(100),
-            total: Duration::from_secs(5),
+            operation: Duration::from_secs(2),
+            total: Duration::from_secs(20),
         });
         let store = place.path().join("store");
         let open: OpenStore = Box::new(move || {

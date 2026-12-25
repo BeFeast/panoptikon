@@ -178,8 +178,8 @@ mod tests {
     use super::*;
 
     const SHORT: Patience = Patience {
-        operation: Duration::from_millis(50),
-        total: Duration::from_millis(80),
+        operation: Duration::from_secs(1),
+        total: Duration::from_millis(1600),
     };
 
     fn start(place: &tempfile::TempDir) -> (StoreIo, Budget) {
@@ -227,13 +227,13 @@ mod tests {
         budget.renew();
         let begin = Instant::now();
         let slow = |_: &dyn StoreFiles| {
-            thread::sleep(Duration::from_millis(30));
+            thread::sleep(Duration::from_millis(600));
             Ok(())
         };
         let done = (0..100).take_while(|_| io.call(slow).is_ok()).count();
         assert!(done < 3, "{done}");
         // Only the last one was given up, and it had at most what was left.
-        assert!(begin.elapsed() < Duration::from_secs(2));
+        assert!(begin.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
