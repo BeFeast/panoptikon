@@ -3,10 +3,12 @@
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Child;
+use std::time::{Duration, Instant};
 
 use routerd_core_client::manager::Answer;
 use routerd_protocol::transaction::{EndReason, TransactionState};
 use serde_json::json;
+use tokio::time::sleep;
 
 use crate::base::{document, linux_json, variant};
 use crate::core::{Core, RawCore};
@@ -45,6 +47,18 @@ async fn a_separate_guard_reverts_and_a_restart_is_no_reboot() {
         assert!(place.guard(step).status().unwrap().success(), "{step}");
     }
     let _guard = Guard(place.guard("run").spawn().unwrap());
+    // Changes are blocked until the guard has seen the LKG running. Core reads the status of
+    // an idle device only now and then, so a session from before that would stay blocked.
+    let start = Instant::now();
+    while !std::fs::read_to_string(place.path("runtime").join("boot-ok"))
+        .is_ok_and(|boot| boot.contains("\"verify\":false"))
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no verified boot"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
     let mut daemon = place.start(&mut command());
     let mut core = Core::new(place.socket());
 
