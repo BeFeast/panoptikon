@@ -50,6 +50,8 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { PageTransition } from "@/components/PageTransition";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
 import {
   fetchUnboundDnsRecords,
   createUnboundDnsRecord,
@@ -531,37 +533,6 @@ function UnboundConfigDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const [controlPath, setControlPath] = useState("/var/run/unbound.ctl");
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (open) {
-      setLoading(true);
-      fetchSettings()
-        .then((s) => {
-          setControlPath(s.unbound_control_path || "/var/run/unbound.ctl");
-        })
-        .catch(() => {
-          toast.error("Failed to load settings");
-        })
-        .finally(() => setLoading(false));
-    }
-  }, [open]);
-
-  async function handleSave() {
-    setSaving(true);
-    try {
-      await updateSettings({ unbound_control_path: controlPath.trim() });
-      toast.success("Unbound settings saved");
-      onOpenChange(false);
-    } catch {
-      toast.error("Failed to save settings");
-    } finally {
-      setSaving(false);
-    }
-  }
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="border-mesh-border bg-mesh-surface-1/95 sm:max-w-md">
@@ -570,49 +541,77 @@ function UnboundConfigDialog({
             Unbound Configuration
           </DialogTitle>
         </DialogHeader>
-        <div className="space-y-4">
-          <div className="space-y-1.5">
-            <Label
-              htmlFor="control-path"
-              className="text-xs text-mesh-text-dim"
-            >
-              Socket Path
-            </Label>
-            <Input
-              id="control-path"
-              value={controlPath}
-              onChange={(e) => setControlPath(e.target.value)}
-              className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-              placeholder="/var/run/unbound.ctl"
-              disabled={loading}
-            />
-            <p className="text-xs text-mesh-text-mute">
-              Path to the Unbound control socket. Used by unbound-control
-              to communicate with the Unbound daemon.
-            </p>
-          </div>
-
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-              className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55"
-            >
-              Cancel
-            </Button>
-            <Button
-              onClick={handleSave}
-              disabled={saving || loading}
-              className="bg-mesh-primary text-white hover:bg-mesh-primary"
-            >
-              {saving && (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              )}
-              Save
-            </Button>
-          </div>
-        </div>
+        <UnboundConfigForm onClose={() => onOpenChange(false)} />
       </DialogContent>
     </Dialog>
+  );
+}
+
+// Mounted with the dialog content, so every opening loads the stored settings.
+function UnboundConfigForm({ onClose }: { onClose: () => void }) {
+  const [controlPath, setControlPath] = useState("/var/run/unbound.ctl");
+  const [saving, setSaving] = useState(false);
+
+  const stored = useStoredSettings(fetchSettings, (data) => {
+    setControlPath(data.unbound_control_path || "/var/run/unbound.ctl");
+  });
+
+  async function handleSave() {
+    setSaving(true);
+    try {
+      await updateSettings({ unbound_control_path: controlPath.trim() });
+      toast.success("Unbound settings saved");
+      onClose();
+    } catch {
+      toast.error("Failed to save settings");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={1}>
+        <div className="space-y-1.5">
+          <Label
+            htmlFor="control-path"
+            className="text-xs text-mesh-text-dim"
+          >
+            Socket Path
+          </Label>
+          <Input
+            id="control-path"
+            value={controlPath}
+            onChange={(e) => setControlPath(e.target.value)}
+            className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+            placeholder="/var/run/unbound.ctl"
+          />
+          <p className="text-xs text-mesh-text-mute">
+            Path to the Unbound control socket. Used by unbound-control
+            to communicate with the Unbound daemon.
+          </p>
+        </div>
+      </StoredSettingsGate>
+
+      <div className="flex justify-end gap-2">
+        <Button
+          variant="outline"
+          onClick={onClose}
+          className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55"
+        >
+          Cancel
+        </Button>
+        <Button
+          onClick={handleSave}
+          disabled={saving || stored.status !== "ready"}
+          className="bg-mesh-primary text-white hover:bg-mesh-primary"
+        >
+          {saving && (
+            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+          )}
+          Save
+        </Button>
+      </div>
+    </div>
   );
 }

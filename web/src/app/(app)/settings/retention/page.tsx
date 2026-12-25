@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Database,
   Trash2,
@@ -17,6 +17,9 @@ import { Label } from "@/components/ui/label";
 import { PageTransition } from "@/components/PageTransition";
 import { SettingsSection } from "@/components/settings/SettingsSection";
 import { SaveButton } from "@/components/settings/SaveButton";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
+import { fetchSettings } from "@/lib/api";
 import Link from "next/link";
 
 type Status = "idle" | "loading" | "success" | "error";
@@ -40,32 +43,19 @@ export default function RetentionSettingsPage() {
   const [vacuumStatus, setVacuumStatus] = useState<Status>("idle");
   const [vacuumMsg, setVacuumMsg] = useState("");
 
-  const settingsLoadTokenRef = useRef(0);
+  const stored = useStoredSettings(fetchSettings, (data) => {
+    const trafficH = String(data.retention_traffic_hours ?? 48);
+    setRetTrafficHours(trafficH);
+    setSavedRetTrafficHours(trafficH);
+    const alertsD = String(data.retention_alerts_days ?? 90);
+    setRetAlertsDays(alertsD);
+    setSavedRetAlertsDays(alertsD);
+    const agentD = String(data.retention_agent_reports_days ?? 7);
+    setRetAgentDays(agentD);
+    setSavedRetAgentDays(agentD);
+  });
 
   useEffect(() => {
-    const loadToken = ++settingsLoadTokenRef.current;
-    fetch("/api/v1/settings", { credentials: "include" })
-      .then((res) => res.json())
-      .then(
-        (data: {
-          retention_traffic_hours: number | null;
-          retention_alerts_days: number | null;
-          retention_agent_reports_days: number | null;
-        }) => {
-          if (loadToken !== settingsLoadTokenRef.current) return;
-          const trafficH = String(data.retention_traffic_hours ?? 48);
-          setRetTrafficHours(trafficH);
-          setSavedRetTrafficHours(trafficH);
-          const alertsD = String(data.retention_alerts_days ?? 90);
-          setRetAlertsDays(alertsD);
-          setSavedRetAlertsDays(alertsD);
-          const agentD = String(data.retention_agent_reports_days ?? 7);
-          setRetAgentDays(agentD);
-          setSavedRetAgentDays(agentD);
-        }
-      )
-      .catch(() => {});
-
     fetch("/api/v1/settings/db-size", { credentials: "include" })
       .then((res) => res.json())
       .then((data: { size_bytes: number }) => {
@@ -100,7 +90,6 @@ export default function RetentionSettingsPage() {
         : "error";
 
   async function handleRetentionSave() {
-    settingsLoadTokenRef.current++;
     setRetentionStatus("loading");
     setRetentionMsg("");
     try {
@@ -204,117 +193,119 @@ export default function RetentionSettingsPage() {
           title="Retention Policies"
           description="Configure how long different types of data are kept."
         >
-          <div className="space-y-1.5">
-            <Label htmlFor="ret-traffic" className="text-xs text-mesh-text-dim">
-              Traffic samples retention (hours)
-            </Label>
-            <div className="relative">
-              <Input
-                id="ret-traffic"
-                type="number"
-                min={1}
-                value={retTrafficHours}
-                onChange={(e) => setRetTrafficHours(e.target.value)}
-                className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                  trafficValid === "valid"
-                    ? "border-[#4ade80]/40"
-                    : trafficValid === "error"
-                      ? "border-[#fb7185]/40"
-                      : ""
-                }`}
-                placeholder="48"
-              />
-              {trafficValid === "valid" && (
-                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                  <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                </div>
+          <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={3}>
+            <div className="space-y-1.5">
+              <Label htmlFor="ret-traffic" className="text-xs text-mesh-text-dim">
+                Traffic samples retention (hours)
+              </Label>
+              <div className="relative">
+                <Input
+                  id="ret-traffic"
+                  type="number"
+                  min={1}
+                  value={retTrafficHours}
+                  onChange={(e) => setRetTrafficHours(e.target.value)}
+                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                    trafficValid === "valid"
+                      ? "border-[#4ade80]/40"
+                      : trafficValid === "error"
+                        ? "border-[#fb7185]/40"
+                        : ""
+                  }`}
+                  placeholder="48"
+                />
+                {trafficValid === "valid" && (
+                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                  </div>
+                )}
+              </div>
+              {trafficValid === "error" && (
+                <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 hour.</p>
               )}
             </div>
-            {trafficValid === "error" && (
-              <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 hour.</p>
-            )}
-          </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="ret-alerts" className="text-xs text-mesh-text-dim">
-              Acknowledged alerts retention (days)
-            </Label>
-            <div className="relative">
-              <Input
-                id="ret-alerts"
-                type="number"
-                min={1}
-                value={retAlertsDays}
-                onChange={(e) => setRetAlertsDays(e.target.value)}
-                className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                  alertsValid === "valid"
-                    ? "border-[#4ade80]/40"
-                    : alertsValid === "error"
-                      ? "border-[#fb7185]/40"
-                      : ""
-                }`}
-                placeholder="90"
-              />
-              {alertsValid === "valid" && (
-                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                  <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="ret-alerts" className="text-xs text-mesh-text-dim">
+                Acknowledged alerts retention (days)
+              </Label>
+              <div className="relative">
+                <Input
+                  id="ret-alerts"
+                  type="number"
+                  min={1}
+                  value={retAlertsDays}
+                  onChange={(e) => setRetAlertsDays(e.target.value)}
+                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                    alertsValid === "valid"
+                      ? "border-[#4ade80]/40"
+                      : alertsValid === "error"
+                        ? "border-[#fb7185]/40"
+                        : ""
+                  }`}
+                  placeholder="90"
+                />
+                {alertsValid === "valid" && (
+                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                  </div>
+                )}
+              </div>
+              {alertsValid === "error" && (
+                <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 day.</p>
               )}
             </div>
-            {alertsValid === "error" && (
-              <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 day.</p>
-            )}
-          </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="ret-agent" className="text-xs text-mesh-text-dim">
-              Agent reports retention (days)
-            </Label>
-            <div className="relative">
-              <Input
-                id="ret-agent"
-                type="number"
-                min={1}
-                value={retAgentDays}
-                onChange={(e) => setRetAgentDays(e.target.value)}
-                className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                  agentValid === "valid"
-                    ? "border-[#4ade80]/40"
-                    : agentValid === "error"
-                      ? "border-[#fb7185]/40"
-                      : ""
-                }`}
-                placeholder="7"
-              />
-              {agentValid === "valid" && (
-                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                  <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="ret-agent" className="text-xs text-mesh-text-dim">
+                Agent reports retention (days)
+              </Label>
+              <div className="relative">
+                <Input
+                  id="ret-agent"
+                  type="number"
+                  min={1}
+                  value={retAgentDays}
+                  onChange={(e) => setRetAgentDays(e.target.value)}
+                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                    agentValid === "valid"
+                      ? "border-[#4ade80]/40"
+                      : agentValid === "error"
+                        ? "border-[#fb7185]/40"
+                        : ""
+                  }`}
+                  placeholder="7"
+                />
+                {agentValid === "valid" && (
+                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                  </div>
+                )}
+              </div>
+              {agentValid === "error" && (
+                <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 day.</p>
               )}
             </div>
-            {agentValid === "error" && (
-              <p className="animate-fade-in text-xs text-[#fb7185]">Must be at least 1 day.</p>
+
+            {retentionStatus === "success" && retentionMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
+                <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
+                <p className="text-xs text-[#4ade80]">{retentionMsg}</p>
+              </div>
             )}
-          </div>
+            {retentionStatus === "error" && retentionMsg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
+                <p className="text-xs text-[#fb7185]">{retentionMsg}</p>
+              </div>
+            )}
 
-          {retentionStatus === "success" && retentionMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
-              <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
-              <p className="text-xs text-[#4ade80]">{retentionMsg}</p>
-            </div>
-          )}
-          {retentionStatus === "error" && retentionMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
-              <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
-              <p className="text-xs text-[#fb7185]">{retentionMsg}</p>
-            </div>
-          )}
-
-          <SaveButton
-            status={retentionStatus}
-            disabled={!retentionDirty}
-            onClick={handleRetentionSave}
-          />
+            <SaveButton
+              status={retentionStatus}
+              disabled={!retentionDirty}
+              onClick={handleRetentionSave}
+            />
+          </StoredSettingsGate>
         </SettingsSection>
 
         {/* Database Maintenance Section */}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   Router,
   Plug,
@@ -13,12 +13,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import {
-  testMikrotikConnection,
-} from "@/lib/api";
+import { fetchSettings, testMikrotikConnection } from "@/lib/api";
 import { PageTransition } from "@/components/PageTransition";
 import { SettingsSection } from "@/components/settings/SettingsSection";
 import { SaveButton } from "@/components/settings/SaveButton";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
 import Link from "next/link";
 
 type Status = "idle" | "loading" | "success" | "error";
@@ -38,31 +38,16 @@ function MikrotikPanel() {
   const [saveMsg, setSaveMsg] = useState("");
   const [testStatus, setTestStatus] = useState<Status>("idle");
   const [testMsg, setTestMsg] = useState("");
-  const loadTokenRef = useRef(0);
 
-  useEffect(() => {
-    const loadToken = ++loadTokenRef.current;
-    fetch("/api/v1/settings", { credentials: "include" })
-      .then((res) => res.json())
-      .then(
-        (data: {
-          mikrotik_url: string | null;
-          mikrotik_user: string | null;
-          mikrotik_password_set: boolean;
-          mikrotik_enabled: boolean;
-        }) => {
-          if (loadToken !== loadTokenRef.current) return;
-          setUrl(data.mikrotik_url ?? "");
-          setSavedUrl(data.mikrotik_url ?? null);
-          setUser(data.mikrotik_user ?? "");
-          setSavedUser(data.mikrotik_user ?? null);
-          setPasswordSet(data.mikrotik_password_set);
-          setEnabled(data.mikrotik_enabled);
-          setSavedEnabled(data.mikrotik_enabled);
-        }
-      )
-      .catch(() => {});
-  }, []);
+  const stored = useStoredSettings(fetchSettings, (data) => {
+    setUrl(data.mikrotik_url ?? "");
+    setSavedUrl(data.mikrotik_url ?? null);
+    setUser(data.mikrotik_user ?? "");
+    setSavedUser(data.mikrotik_user ?? null);
+    setPasswordSet(data.mikrotik_password_set);
+    setEnabled(data.mikrotik_enabled);
+    setSavedEnabled(data.mikrotik_enabled);
+  });
 
   const dirty =
     url !== (savedUrl ?? "") ||
@@ -74,7 +59,6 @@ function MikrotikPanel() {
   const urlValid = url.length === 0 ? "idle" : /^https?:\/\/.+/.test(url) ? "valid" : "error";
 
   async function handleSave() {
-    loadTokenRef.current++;
     setSaveStatus("loading");
     setSaveMsg("");
     try {
@@ -149,109 +133,111 @@ function MikrotikPanel() {
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <Label htmlFor="mt-enabled" className="text-xs text-mesh-text-dim">
-          Enable MikroTik integration
-        </Label>
-        <Switch
-          id="mt-enabled"
-          checked={enabled}
-          onCheckedChange={setEnabled}
-        />
-      </div>
-
-      <div className="space-y-1.5">
-        <Label htmlFor="mt-url" className="text-xs text-mesh-text-dim">
-          Router URL
-        </Label>
-        <div className="relative">
-          <Input
-            id="mt-url"
-            type="url"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-              urlValid === "valid"
-                ? "border-[#4ade80]/40"
-                : urlValid === "error"
-                  ? "border-[#fb7185]/40"
-                  : ""
-            }`}
-            placeholder="http://10.10.0.125"
+    <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={4}>
+      <div className="space-y-4">
+        <div className="flex items-center justify-between">
+          <Label htmlFor="mt-enabled" className="text-xs text-mesh-text-dim">
+            Enable MikroTik integration
+          </Label>
+          <Switch
+            id="mt-enabled"
+            checked={enabled}
+            onCheckedChange={setEnabled}
           />
-          {urlValid === "valid" && (
-            <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-              <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-            </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="mt-url" className="text-xs text-mesh-text-dim">
+            Router URL
+          </Label>
+          <div className="relative">
+            <Input
+              id="mt-url"
+              type="url"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                urlValid === "valid"
+                  ? "border-[#4ade80]/40"
+                  : urlValid === "error"
+                    ? "border-[#fb7185]/40"
+                    : ""
+              }`}
+              placeholder="http://10.10.0.125"
+            />
+            {urlValid === "valid" && (
+              <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+              </div>
+            )}
+          </div>
+          {urlValid === "error" && (
+            <p className="animate-fade-in text-xs text-[#fb7185]">Enter a valid URL (http:// or https://).</p>
           )}
         </div>
-        {urlValid === "error" && (
-          <p className="animate-fade-in text-xs text-[#fb7185]">Enter a valid URL (http:// or https://).</p>
-        )}
-      </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="mt-user" className="text-xs text-mesh-text-dim">
-          Username
-        </Label>
-        <Input
-          id="mt-user"
-          type="text"
-          value={user}
-          onChange={(e) => setUser(e.target.value)}
-          className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-          placeholder="admin"
+        <div className="space-y-1.5">
+          <Label htmlFor="mt-user" className="text-xs text-mesh-text-dim">
+            Username
+          </Label>
+          <Input
+            id="mt-user"
+            type="text"
+            value={user}
+            onChange={(e) => setUser(e.target.value)}
+            className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+            placeholder="admin"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="mt-password" className="text-xs text-mesh-text-dim">
+            Password{" "}
+            {passwordSet && <span className="text-[#4ade80]">(saved)</span>}
+          </Label>
+          <Input
+            id="mt-password"
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+            placeholder={
+              passwordSet
+                ? "••••••••  (leave blank to keep current)"
+                : "Enter password"
+            }
+          />
+        </div>
+
+        <StatusMessages
+          saveStatus={saveStatus}
+          saveMsg={saveMsg}
+          testStatus={testStatus}
+          testMsg={testMsg}
         />
-      </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="mt-password" className="text-xs text-mesh-text-dim">
-          Password{" "}
-          {passwordSet && <span className="text-[#4ade80]">(saved)</span>}
-        </Label>
-        <Input
-          id="mt-password"
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-          placeholder={
-            passwordSet
-              ? "••••••••  (leave blank to keep current)"
-              : "Enter password"
-          }
-        />
+        <div className="flex gap-2">
+          <SaveButton
+            status={saveStatus}
+            disabled={!dirty}
+            onClick={handleSave}
+          />
+          <Button
+            variant="outline"
+            onClick={handleTest}
+            disabled={!url || testStatus === "loading"}
+            className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55 disabled:opacity-40"
+          >
+            {testStatus === "loading" ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plug className="mr-1.5 h-3.5 w-3.5" />
+            )}
+            Test Connection
+          </Button>
+        </div>
       </div>
-
-      <StatusMessages
-        saveStatus={saveStatus}
-        saveMsg={saveMsg}
-        testStatus={testStatus}
-        testMsg={testMsg}
-      />
-
-      <div className="flex gap-2">
-        <SaveButton
-          status={saveStatus}
-          disabled={!dirty}
-          onClick={handleSave}
-        />
-        <Button
-          variant="outline"
-          onClick={handleTest}
-          disabled={!url || testStatus === "loading"}
-          className="border-mesh-border text-mesh-text hover:bg-mesh-surface-2/55 disabled:opacity-40"
-        >
-          {testStatus === "loading" ? (
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Plug className="mr-1.5 h-3.5 w-3.5" />
-          )}
-          Test Connection
-        </Button>
-      </div>
-    </div>
+    </StoredSettingsGate>
   );
 }
 

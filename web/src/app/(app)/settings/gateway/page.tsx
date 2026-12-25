@@ -1,15 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Lock } from "lucide-react";
 import { PageTransition } from "@/components/PageTransition";
 import { SettingsSection } from "@/components/settings/SettingsSection";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
 import { fetchSettings, updateSettings } from "@/lib/api";
 import type { GatewayConnectionSettings } from "@/lib/types";
 
@@ -30,9 +31,7 @@ export default function GatewaySettingsPage() {
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
 
-  useEffect(() => {
-    fetchSettings().then(setSaved).catch(() => setError("Could not load Gateway API settings."));
-  }, []);
+  const stored = useStoredSettings<GatewayConnectionSettings>(fetchSettings, setSaved);
 
   function edit(key: Field, value: string) {
     setEdits((previous) => ({ ...previous, [key]: value }));
@@ -68,12 +67,12 @@ export default function GatewaySettingsPage() {
           title="Connection"
           description="Certificate and key paths are on the Controller host."
         >
-          {saved ? (
+          <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={5}>
             <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void save(); }}>
               {fields.map(({ key, label }) => {
                 const props = {
                   id: key,
-                  value: edits[key] ?? saved[key] ?? "",
+                  value: edits[key] ?? saved?.[key] ?? "",
                   onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
                     edit(key, event.target.value),
                   disabled: saving,
@@ -100,7 +99,7 @@ export default function GatewaySettingsPage() {
                 {saving ? "Saving…" : "Save"}
               </Button>
             </form>
-          ) : !error && <Skeleton className="h-64" />}
+          </StoredSettingsGate>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           {status && <p role="status" className="text-sm text-mesh-text-dim">{status}</p>}
         </SettingsSection>

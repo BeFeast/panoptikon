@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   Cloud,
   CheckCircle,
@@ -12,6 +12,9 @@ import { Label } from "@/components/ui/label";
 import { PageTransition } from "@/components/PageTransition";
 import { SettingsSection } from "@/components/settings/SettingsSection";
 import { SaveButton } from "@/components/settings/SaveButton";
+import { StoredSettingsGate } from "@/components/settings/StoredSettingsGate";
+import { useStoredSettings } from "@/hooks/useStoredSettings";
+import { fetchSettings } from "@/lib/api";
 import Link from "next/link";
 
 type Status = "idle" | "loading" | "success" | "error";
@@ -26,28 +29,13 @@ export default function CloudflareTunnelSettingsPage() {
   const [status, setStatus] = useState<Status>("idle");
   const [msg, setMsg] = useState("");
 
-  const settingsLoadTokenRef = useRef(0);
-
-  useEffect(() => {
-    const loadToken = ++settingsLoadTokenRef.current;
-    fetch("/api/v1/settings", { credentials: "include" })
-      .then((res) => res.json())
-      .then(
-        (data: {
-          cloudflare_api_token_set: boolean;
-          cloudflare_account_id: string | null;
-          cloudflare_tunnel_id: string | null;
-        }) => {
-          if (loadToken !== settingsLoadTokenRef.current) return;
-          setApiTokenSet(data.cloudflare_api_token_set);
-          setAccountId(data.cloudflare_account_id ?? "");
-          setSavedAccountId(data.cloudflare_account_id ?? null);
-          setTunnelId(data.cloudflare_tunnel_id ?? "");
-          setSavedTunnelId(data.cloudflare_tunnel_id ?? null);
-        },
-      )
-      .catch(() => {});
-  }, []);
+  const stored = useStoredSettings(fetchSettings, (data) => {
+    setApiTokenSet(data.cloudflare_api_token_set);
+    setAccountId(data.cloudflare_account_id ?? "");
+    setSavedAccountId(data.cloudflare_account_id ?? null);
+    setTunnelId(data.cloudflare_tunnel_id ?? "");
+    setSavedTunnelId(data.cloudflare_tunnel_id ?? null);
+  });
 
   const dirty =
     apiToken.length > 0 ||
@@ -70,7 +58,6 @@ export default function CloudflareTunnelSettingsPage() {
         : "error";
 
   async function handleSave() {
-    settingsLoadTokenRef.current++;
     setStatus("loading");
     setMsg("");
     try {
@@ -129,126 +116,128 @@ export default function CloudflareTunnelSettingsPage() {
           title="Tunnel Configuration"
           description="Connect to your Cloudflare Tunnel to expose services securely."
         >
-          <div className="space-y-1.5">
-            <Label htmlFor="cf-api-token" className="text-xs text-mesh-text-dim">
-              API Token{" "}
-              {apiTokenSet && (
-                <span className="text-[#4ade80]">(saved)</span>
+          <StoredSettingsGate status={stored.status} onRetry={stored.retry} rows={3}>
+            <div className="space-y-1.5">
+              <Label htmlFor="cf-api-token" className="text-xs text-mesh-text-dim">
+                API Token{" "}
+                {apiTokenSet && (
+                  <span className="text-[#4ade80]">(saved)</span>
+                )}
+              </Label>
+              <Input
+                id="cf-api-token"
+                type="password"
+                value={apiToken}
+                onChange={(e) => setApiToken(e.target.value)}
+                className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
+                placeholder={
+                  apiTokenSet
+                    ? "••••••••  (leave blank to keep current)"
+                    : "Enter Cloudflare API token"
+                }
+              />
+              <p className="text-[10px] text-mesh-text-mute">
+                Create at: dash.cloudflare.com → My Profile → API Tokens →
+                Create Token. Required permissions:{" "}
+                <code className="text-mesh-text-mute">
+                  Account:Cloudflare Tunnel:Edit
+                </code>
+                ,{" "}
+                <code className="text-mesh-text-mute">Zone:DNS:Edit</code>
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="cf-account-id" className="text-xs text-mesh-text-dim">
+                Account ID
+              </Label>
+              <div className="relative">
+                <Input
+                  id="cf-account-id"
+                  type="text"
+                  value={accountId}
+                  onChange={(e) => setAccountId(e.target.value)}
+                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                    accountValid === "valid"
+                      ? "border-[#4ade80]/40"
+                      : accountValid === "error"
+                        ? "border-[#fb7185]/40"
+                        : ""
+                  }`}
+                  placeholder="e.g. 1a2b3c4d5e6f..."
+                />
+                {accountValid === "valid" && (
+                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                  </div>
+                )}
+              </div>
+              <p className="text-[10px] text-mesh-text-mute">
+                Found at: dash.cloudflare.com → any domain → right sidebar →
+                Account ID. Format: 32-character hex string.
+              </p>
+              {accountValid === "error" && (
+                <p className="animate-fade-in text-xs text-[#fb7185]">
+                  Must be a 32-character hex string.
+                </p>
               )}
-            </Label>
-            <Input
-              id="cf-api-token"
-              type="password"
-              value={apiToken}
-              onChange={(e) => setApiToken(e.target.value)}
-              className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-              placeholder={
-                apiTokenSet
-                  ? "••••••••  (leave blank to keep current)"
-                  : "Enter Cloudflare API token"
-              }
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="cf-tunnel-id" className="text-xs text-mesh-text-dim">
+                Tunnel ID
+              </Label>
+              <div className="relative">
+                <Input
+                  id="cf-tunnel-id"
+                  type="text"
+                  value={tunnelId}
+                  onChange={(e) => setTunnelId(e.target.value)}
+                  className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
+                    tunnelValid === "valid"
+                      ? "border-[#4ade80]/40"
+                      : tunnelValid === "error"
+                        ? "border-[#fb7185]/40"
+                        : ""
+                  }`}
+                  placeholder="e.g. a1b2c3d4-e5f6-..."
+                />
+                {tunnelValid === "valid" && (
+                  <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
+                    <CheckCircle className="h-4 w-4 text-[#4ade80]" />
+                  </div>
+                )}
+              </div>
+              <p className="text-[10px] text-mesh-text-mute">
+                Found at: dash.cloudflare.com → Zero Trust → Networks →
+                Tunnels → your tunnel → Overview. Format: UUID.
+              </p>
+              {tunnelValid === "error" && (
+                <p className="animate-fade-in text-xs text-[#fb7185]">
+                  Must be a valid UUID format.
+                </p>
+              )}
+            </div>
+
+            {status === "success" && msg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
+                <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
+                <p className="text-xs text-[#4ade80]">{msg}</p>
+              </div>
+            )}
+            {status === "error" && msg && (
+              <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
+                <p className="text-xs text-[#fb7185]">{msg}</p>
+              </div>
+            )}
+
+            <SaveButton
+              status={status}
+              disabled={!dirty}
+              onClick={handleSave}
             />
-            <p className="text-[10px] text-mesh-text-mute">
-              Create at: dash.cloudflare.com → My Profile → API Tokens →
-              Create Token. Required permissions:{" "}
-              <code className="text-mesh-text-mute">
-                Account:Cloudflare Tunnel:Edit
-              </code>
-              ,{" "}
-              <code className="text-mesh-text-mute">Zone:DNS:Edit</code>
-            </p>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="cf-account-id" className="text-xs text-mesh-text-dim">
-              Account ID
-            </Label>
-            <div className="relative">
-              <Input
-                id="cf-account-id"
-                type="text"
-                value={accountId}
-                onChange={(e) => setAccountId(e.target.value)}
-                className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                  accountValid === "valid"
-                    ? "border-[#4ade80]/40"
-                    : accountValid === "error"
-                      ? "border-[#fb7185]/40"
-                      : ""
-                }`}
-                placeholder="e.g. 1a2b3c4d5e6f..."
-              />
-              {accountValid === "valid" && (
-                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                  <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                </div>
-              )}
-            </div>
-            <p className="text-[10px] text-mesh-text-mute">
-              Found at: dash.cloudflare.com → any domain → right sidebar →
-              Account ID. Format: 32-character hex string.
-            </p>
-            {accountValid === "error" && (
-              <p className="animate-fade-in text-xs text-[#fb7185]">
-                Must be a 32-character hex string.
-              </p>
-            )}
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="cf-tunnel-id" className="text-xs text-mesh-text-dim">
-              Tunnel ID
-            </Label>
-            <div className="relative">
-              <Input
-                id="cf-tunnel-id"
-                type="text"
-                value={tunnelId}
-                onChange={(e) => setTunnelId(e.target.value)}
-                className={`border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute ${
-                  tunnelValid === "valid"
-                    ? "border-[#4ade80]/40"
-                    : tunnelValid === "error"
-                      ? "border-[#fb7185]/40"
-                      : ""
-                }`}
-                placeholder="e.g. a1b2c3d4-e5f6-..."
-              />
-              {tunnelValid === "valid" && (
-                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
-                  <CheckCircle className="h-4 w-4 text-[#4ade80]" />
-                </div>
-              )}
-            </div>
-            <p className="text-[10px] text-mesh-text-mute">
-              Found at: dash.cloudflare.com → Zero Trust → Networks →
-              Tunnels → your tunnel → Overview. Format: UUID.
-            </p>
-            {tunnelValid === "error" && (
-              <p className="animate-fade-in text-xs text-[#fb7185]">
-                Must be a valid UUID format.
-              </p>
-            )}
-          </div>
-
-          {status === "success" && msg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#4ade80]/30 bg-[#4ade80]/10 px-3 py-2">
-              <CheckCircle className="h-4 w-4 shrink-0 text-[#4ade80]" />
-              <p className="text-xs text-[#4ade80]">{msg}</p>
-            </div>
-          )}
-          {status === "error" && msg && (
-            <div className="flex items-center gap-2 rounded-md border border-[#fb7185]/30 bg-[#fb7185]/10 px-3 py-2">
-              <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185]" />
-              <p className="text-xs text-[#fb7185]">{msg}</p>
-            </div>
-          )}
-
-          <SaveButton
-            status={status}
-            disabled={!dirty}
-            onClick={handleSave}
-          />
+          </StoredSettingsGate>
         </SettingsSection>
       </div>
     </PageTransition>

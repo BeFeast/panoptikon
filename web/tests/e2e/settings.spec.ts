@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { holdLoad, failLoad, enabledSave, SKELETON, LOAD_ERROR } from "../../e2e/stored-settings";
 
 const DEFAULT_MIKROTIK_URL = "http://10.10.0.125";
 const DEFAULT_XIAOMI_IP = "10.10.0.199";
@@ -83,12 +84,9 @@ test.describe("Settings save/load — MikroTik and Xiaomi", () => {
 
   test("Xiaomi settings save non-default IP", async ({ page }) => {
     await page.goto("/settings/xiaomi-mesh");
-    // Wait for settings API fetch to complete before interacting, to avoid
-    // the useEffect overwriting values we fill before the response arrives.
     await expect(
       page.getByRole("heading", { name: "Xiaomi Mesh", level: 1 }),
     ).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState("networkidle");
 
     const enableSwitch = page.locator("#xiaomi-enabled");
     const ipInput = page.locator("#xiaomi-ip");
@@ -119,8 +117,7 @@ test.describe("Settings save/load — MikroTik and Xiaomi", () => {
 
     await page.goto("/settings/router");
 
-    // Wait for the persisted settings load before testing unsaved edits.
-    // Otherwise its response can overwrite an early fill with the saved URL.
+    // The form opens with the persisted settings; edit them without saving.
     await expect(page.locator("#mt-url")).toHaveValue("http://10.10.0.250");
     await expect(page.locator("#mt-user")).toHaveValue("saved-user");
     await page.locator("#mt-url").fill(DEFAULT_MIKROTIK_URL);
@@ -154,4 +151,80 @@ test.describe("Settings save/load — MikroTik and Xiaomi", () => {
 
     await expect(page.getByText("Save URL and API key first.")).toHaveCount(0);
   });
+
+  const forms = [
+    {
+      name: "Xiaomi",
+      path: "/settings/xiaomi-mesh",
+      heading: "Xiaomi Mesh",
+      field: "#xiaomi-ip",
+      toggle: "#xiaomi-enabled",
+      stored: DEFAULT_XIAOMI_IP,
+      typed: "10.10.0.1",
+      saved: "Xiaomi Mesh settings saved.",
+    },
+    {
+      name: "MikroTik",
+      path: "/settings/router",
+      heading: "Router Settings",
+      field: "#mt-url",
+      toggle: "#mt-enabled",
+      stored: DEFAULT_MIKROTIK_URL,
+      typed: "http://10.10.0.250",
+      saved: "MikroTik settings saved.",
+    },
+  ];
+
+  for (const form of forms) {
+    const saveAndReload = async (page: Page) => {
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText(form.saved)).toBeVisible({ timeout: 10000 });
+      await page.reload();
+      await expect(page.locator(form.field)).toHaveValue(form.typed);
+    };
+
+    test(`${form.name} input survives a slow settings load, save and reload`, async ({ page }, testInfo) => {
+      const load = await holdLoad(page, "**/api/v1/settings");
+      await page.goto(form.path);
+      await expect(page.getByRole("heading", { name: form.heading, level: 1 })).toBeVisible({ timeout: 15000 });
+
+      // The operator types as soon as the field accepts input.
+      const field = page.locator(form.field);
+      const typed = field.fill(form.typed);
+      // Soft, so that a form that opens too early also shows what it does to the input.
+      await expect.soft(page.getByTestId(SKELETON)).toBeVisible();
+      await expect.soft(field).toHaveCount(0);
+      await expect.soft(page.locator(form.toggle)).toHaveCount(0);
+      await expect.soft(enabledSave(page)).toHaveCount(0);
+      await page.screenshot({ path: testInfo.outputPath("loading.png") });
+
+      await load.release();
+      await typed;
+      await expect(page.locator(form.toggle)).toHaveAttribute("aria-checked", "false");
+      await expect(field).toHaveValue(form.typed);
+      await page.screenshot({ path: testInfo.outputPath("typed.png") });
+
+      await saveAndReload(page);
+      await page.screenshot({ path: testInfo.outputPath("reloaded.png") });
+    });
+
+    test(`${form.name} failed settings load is shown and can be retried`, async ({ page }, testInfo) => {
+      const load = await failLoad(page, "**/api/v1/settings");
+      await page.goto(form.path);
+      await expect(page.getByTestId(LOAD_ERROR)).toBeVisible({ timeout: 15000 });
+      await expect(page.locator(form.field)).toHaveCount(0);
+      await expect(page.locator(form.toggle)).toHaveCount(0);
+      await expect(enabledSave(page)).toHaveCount(0);
+      await page.screenshot({ path: testInfo.outputPath("load-failed.png") });
+
+      load.recover();
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(page.locator(form.field)).toHaveValue(form.stored);
+      await expect(page.getByTestId(LOAD_ERROR)).toHaveCount(0);
+
+      await page.locator(form.field).fill(form.typed);
+      await saveAndReload(page);
+      await page.screenshot({ path: testInfo.outputPath("reloaded.png") });
+    });
+  }
 });
