@@ -313,6 +313,19 @@ impl<A: WriteAdapter> Guard<A> {
         if !self.store.host_mut().try_lock() {
             return report(GuardState::Restoring, LOCK_RETRY);
         }
+        // This process may have waited a long time since it read that. Another guard or an
+        // operator can have finished the comparison, and routerd can be in a change.
+        let boot = match (self.store.read::<BootOk>(File::BootOk), self.store.tx()) {
+            (Ok(Some(boot)), Ok(None)) if boot.verify => boot,
+            (Ok(Some(boot)), Err(fault)) if boot.verify && fault != StoreFault::Corrupt => {
+                self.store.host_mut().unlock();
+                return report(GuardState::Restoring, self.back_off());
+            }
+            _ => {
+                self.store.host_mut().unlock();
+                return report(GuardState::Idle, Duration::ZERO);
+            }
+        };
         let found = match self.store.lkg() {
             Ok(Some(lkg)) => self
                 .store
@@ -344,9 +357,22 @@ impl<A: WriteAdapter> Guard<A> {
         }
     }
 
+    /// [`idle`](Self::idle) once, for an operator who waits for the result. `true` only if
+    /// the comparison is recorded and no marker is left.
+    pub(crate) fn finish(&mut self) -> bool {
+        self.idle();
+        let verified = matches!(
+            self.store.read::<BootOk>(File::BootOk),
+            Ok(Some(BootOk { verify: false, .. }))
+        );
+        verified && !self.store.exists(File::Taint)
+    }
+
     /// The live state is the LKG, so the marker has no meaning any more.
     fn clear_taint(&mut self, lkg: &Lkg) -> Result<(), StoreFault> {
         if self.store.exists(File::Taint) {
+            let active = Active::Generation(lkg.record.generation);
+            self.store.replace(File::Active, &active)?;
             self.store.finish_decision(lkg)?;
             self.store.remove(File::Taint)?;
         }

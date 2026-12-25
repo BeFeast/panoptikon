@@ -11,7 +11,7 @@ use routerd_engine::guard::{FENCE_GRACE, LOCK_PATIENCE};
 use serde_json::Value;
 
 use crate::place::{is_alive, kill, wait, Place, Process, Routerd};
-use crate::worker::make_gate;
+use crate::worker::{make_gate, CTL_GATE};
 
 /// Time that this machine may need on top of a limit of the design, also when it is busy.
 const SLACK: Duration = Duration::from_millis(1500);
@@ -253,6 +253,19 @@ fn landed() -> (Place, Process, fs::File) {
     assert!(text.contains("generation 1, which is NOT"), "{text}");
     assert!(text.contains("--keep running"), "{text}");
 
+    // The boot selected another generation. A network step does not touch the device.
+    assert!(!place.step("net").success());
+    // Nobody can tell whether routerd runs.
+    fs::write(place.path("run/routerd.pid"), "damaged").unwrap();
+    let (code, text) = place.ctl(&["status", "--json"]);
+    let status = json(&text);
+    assert_eq!(code, 3, "{status}");
+    assert!(status["routerd_running"].is_null(), "{status}");
+    assert_eq!(status["unknown"][0]["what"], "routerd", "{status}");
+    let (code, text) = place.ctl(&["resolve", "--keep", "running"]);
+    assert_eq!(code, 1);
+    assert!(text.contains("cannot tell whether routerd"), "{text}");
+
     // Its generations are in memory.
     let mut routerd = place.routerd();
     let (code, text) = place.ctl(&["resolve", "--keep", "running"]);
@@ -271,6 +284,8 @@ fn assert_resolved(place: &Place, guard: &mut Process, runs: u64, generation: u6
     // Long enough for a guard that would still do something.
     sleep(Duration::from_secs(3));
     assert!(place.runs(runs) && guard.is_running());
+    assert!(place.step("net").success(), "it selects the LKG");
+    assert!(place.runs(runs));
     let (code, text) = place.ctl(&["status", "--json"]);
     let status = json(&text);
     assert_eq!(code, 0, "{status}");
@@ -314,6 +329,61 @@ fn an_operator_can_keep_the_configuration_that_runs() {
     let (code, text) = place.ctl(&["resolve", "--keep", "running"]);
     assert_eq!(code, 0, "{text}");
     assert_resolved(&place, &mut guard, 1, 3);
+}
+
+/// A routerd with its guard inside does not know the engine lock. It would settle the store
+/// and take the same generation number.
+#[test]
+fn no_routerd_starts_during_a_decision() {
+    let (place, _guard, _gate) = landed();
+    make_gate(&place.path(CTL_GATE));
+    let ctl = place.start_gated_ctl("running-alone");
+    let reached = place.path(CTL_GATE).with_extension("reached");
+    wait("first write of the decision", || {
+        reached.exists().then_some(())
+    });
+    let before = place.files();
+    let mut embedded = place.embedded("messages");
+    assert!(!embedded.wait().success());
+    let messages = fs::read_to_string(place.path("messages")).unwrap();
+    assert!(messages.contains("another process uses"), "{messages}");
+    assert_eq!(place.files(), before);
+
+    let _open = place.open_gate_named(CTL_GATE);
+    let (first, text) = place.answer_of(ctl);
+    if first != "0" {
+        // This machine was so busy that the store counted as hung. Then it is repeated.
+        assert!(text.contains("does not answer"), "{text}");
+        assert_eq!(place.ctl(&["resolve", "--keep", "running"]).0, 0);
+    }
+    assert!(place.runs(1) && !place.is_tainted() && place.lkg() >= 3);
+    assert_at_rest(&mut place.routerd());
+}
+
+/// Whoever interrupts `ctl` also ends the process that does its work.
+#[test]
+fn a_worker_ends_with_the_process_that_waits_for_it() {
+    let place = Place::new();
+    let mut parent = place.parent();
+    let follower = wait("follower", || {
+        fs::read_to_string(place.path("follower")).ok()
+    });
+    assert!(is_alive(&follower));
+    parent.kill();
+    wait("end of the follower", || {
+        (!is_alive(&follower)).then_some(())
+    });
+}
+
+/// A confirm does not change what the boot selected.
+#[test]
+fn a_network_step_leaves_a_running_device_alone() {
+    let place = Place::new();
+    let _guard = place.guard();
+    let mut routerd = place.routerd_with_lkg();
+    assert!(!place.step("net").success());
+    assert!(place.runs(1));
+    assert_at_rest(&mut routerd);
 }
 
 #[test]

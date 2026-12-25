@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::adapter::Adapter;
 use crate::confirm::ConfirmRules;
 use crate::host::{File, StoreFault};
-use crate::store::{millis, Event, Image, Lkg, Store, Taint, TxRecord};
+use crate::store::{millis, BootOk, Event, Image, Lkg, Store, Taint, TxRecord};
 
 /// Version of the JSON form. A new field does not change it.
 const FORMAT: u32 = 1;
@@ -138,6 +138,13 @@ fn read<A: Adapter>(adapter: &A, store: &Store, rules: &ConfirmRules) -> Inspect
             None
         }
     };
+    if let Err(fault) = store.read::<BootOk>(File::BootOk) {
+        cannot_tell("boot", fault.to_string());
+    }
+    // The device boots without it, and no change can be made.
+    if let Err(fault) = store.epoch() {
+        cannot_tell("head", fault.to_string());
+    }
     let lkg = match store.lkg() {
         Ok(Some(lkg)) => Some(lkg),
         Ok(None) => {
@@ -192,7 +199,14 @@ fn read<A: Adapter>(adapter: &A, store: &Store, rules: &ConfirmRules) -> Inspect
     let running = match adapter.observe() {
         Ok(live) => match &lkg {
             Some(lkg) => match running(store, tx.as_ref(), lkg, &live) {
-                Ok(running) => Some(running),
+                Ok((running, None)) => Some(running),
+                Ok((running, Some(fault))) => {
+                    cannot_tell(
+                        "running",
+                        format!("the generation before the last-known-good one: {fault}"),
+                    );
+                    Some(running)
+                }
                 Err(fault) => {
                     cannot_tell("running", fault.to_string());
                     None
@@ -250,36 +264,35 @@ fn open(store: &Store, tx: &TxRecord) -> OpenTransaction {
     }
 }
 
-/// Which stored generation runs.
+/// Which stored generation runs. The fault says why the one before the LKG was not compared.
 fn running(
     store: &Store,
     tx: Option<&TxRecord>,
     lkg: &Lkg,
     live: &Resources,
-) -> Result<Running, StoreFault> {
+) -> Result<(Running, Option<StoreFault>), StoreFault> {
     let runs = |image: &Image| image.differences(live).is_ok_and(|d| d.is_empty());
     let own = lkg.record.generation;
     let is_lkg = runs(&store.artifact(lkg)?);
     if let Some(tx) = tx.filter(|tx| tx.generation != own) {
         let candidate = Image::managed(&store.document(tx.generation)?.resources);
         if runs(&candidate) {
-            return Ok(Running {
-                generation: Some(tx.generation),
-                is_lkg,
-            });
+            let generation = Some(tx.generation);
+            return Ok((Running { generation, is_lkg }, None));
         }
     }
-    let generation = if is_lkg {
-        Some(own)
+    let (generation, fault) = if is_lkg {
+        (Some(own), None)
     } else {
         match store.before(own) {
-            Ok((before, document)) => runs(&Image::managed(&document.resources)).then_some(before),
-            // It is not needed for anything else.
-            Err(StoreFault::Corrupt) => None,
-            Err(fault) => return Err(fault),
+            Ok((before, document)) => {
+                let image = Image::managed(&document.resources);
+                (runs(&image).then_some(before), None)
+            }
+            Err(fault) => (None, Some(fault)),
         }
     };
-    Ok(Running { generation, is_lkg })
+    Ok((Running { generation, is_lkg }, fault))
 }
 
 fn why(code: WriteBlock, tainted: bool, tx: Option<StoreFault>) -> String {

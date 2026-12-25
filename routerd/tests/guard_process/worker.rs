@@ -61,14 +61,19 @@ fn place() -> Option<PathBuf> {
 /// A store that blocks while there is a FIFO with this name. To open a FIFO without a
 /// writer is a system call that does not return.
 struct Gated {
-    files: Directory,
+    files: Box<dyn StoreFiles>,
     gate: PathBuf,
     /// Whether reading blocks too.
     reads: bool,
 }
 
+/// The gate of a decision that stops at its first write.
+pub const CTL_GATE: &str = "ctl-gate";
+
 fn wait_at(gate: &Path) {
     while gate.exists() {
+        // For a test that has to know that somebody is here.
+        let _ = std::fs::write(gate.with_extension("reached"), "");
         let _ = OsFile::open(gate);
     }
 }
@@ -332,7 +337,7 @@ fn routerd() {
     let state = StateDir::open(&place.join("state")).unwrap();
     let runtime = place.join("run");
     let files = Gated {
-        files: state.existing_store().unwrap(),
+        files: Box::new(state.existing_store().unwrap()),
         gate: place.join("gate"),
         reads: false,
     };
@@ -388,7 +393,7 @@ fn gated(place: &Path) -> OpenStore {
     let (store, gate) = (place.join("state/store"), place.join("gate"));
     Box::new(move || {
         Ok(Box::new(Gated {
-            files: Directory::open(&store)?,
+            files: Box::new(Directory::open(&store)?),
             gate: gate.clone(),
             reads: true,
         }) as Box<dyn StoreFiles>)
@@ -408,6 +413,19 @@ fn ctl() {
         "status" => ctl::status(open, &runtime, true),
         "lkg" => ctl::resolve(open, &runtime, Keep::Lkg),
         "running" => ctl::resolve(open, &runtime, Keep::Running),
+        // The way the program opens the store.
+        "running-alone" => {
+            let state = place.join("state");
+            let gate = place.join(CTL_GATE);
+            let open: OpenStore = Box::new(move || {
+                Ok(Box::new(Gated {
+                    files: ctl::open_alone(&state).map_err(io::Error::other)?,
+                    gate: gate.clone(),
+                    reads: false,
+                }) as Box<dyn StoreFiles>)
+            });
+            ctl::resolve(open, &runtime, Keep::Running)
+        }
         other => panic!("unknown command {other:?}"),
     };
     let text = match answer {
@@ -415,4 +433,33 @@ fn ctl() {
         Err(error) => format!("refused\n{error:#}"),
     };
     std::fs::write(place.join(ANSWER), text).unwrap();
+}
+
+/// A process that waits for another one, as `ctl` does.
+#[test]
+#[ignore = "a process of the other tests"]
+fn parent() {
+    if place().is_none() {
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "worker::follower", "--ignored"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+#[ignore = "a process of the other tests"]
+fn follower() {
+    let Some(place) = place() else { return };
+    let parent = std::os::unix::process::parent_id();
+    ctl::end_with(i32::try_from(parent).unwrap()).unwrap();
+    assert!(ctl::end_with(1).is_err() || parent == 1);
+    Directory::open(&place)
+        .unwrap()
+        .replace("follower", std::process::id().to_string().as_bytes())
+        .unwrap();
+    sleep(Duration::from_secs(600));
 }

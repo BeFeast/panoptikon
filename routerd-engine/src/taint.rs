@@ -17,7 +17,7 @@ use routerd_protocol::common::Generation;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::WriteAdapter;
-use crate::guard::{Guard, GuardState};
+use crate::guard::Guard;
 use crate::host::{File, Host, StoreFault, Target};
 use crate::store::{Active, BootOk, Event, Image, Store, Taint, TaintDecision};
 
@@ -113,10 +113,10 @@ pub fn resolve<A: WriteAdapter>(
     }
     let generation = decided?;
     // This process still has the lock. The guard gives it back.
-    let report = Guard::new(adapter, store.into_host()).idle();
+    let finished = Guard::new(adapter, store.into_host()).finish();
     Ok(Resolved {
         generation,
-        finished: report.state == GuardState::Idle,
+        finished,
     })
 }
 

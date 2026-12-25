@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Result};
 use routerd_engine::guard::{GuardState, Report, FENCE_GRACE, IDLE_POLL, LOCK_RETRY};
-use routerd_engine::settle::{load, selected, SafeState, Settled};
+use routerd_engine::settle::{load, selected, RecoveryReason, SafeState, Settled};
 use routerd_engine::Guard;
 use rustix::mm::{mlockall, MlockAllFlags};
 
@@ -217,6 +217,11 @@ pub fn net(open: OpenStore, runtime: &Path) -> Result<()> {
     // end of this.
     let _lock = host.lock_handle()?;
     let state = selected(Box::new(host));
+    ensure!(
+        state != SafeState::Recovery(RecoveryReason::StaleSelection),
+        "the last-known-good configuration has changed since the boot, so the device is left \
+         as it is"
+    );
     if let SafeState::Recovery(reason) = &state {
         tracing::error!(?reason, "starting the recovery profile");
     }

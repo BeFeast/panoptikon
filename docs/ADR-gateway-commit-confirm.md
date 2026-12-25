@@ -919,7 +919,14 @@ commands are not implemented.
 
 `ctl --offline status` only reads. It takes no lock, so it also works next to
 routerd and the guard, and it gives up on storage that hangs. It names what it could
-not read and then ends with exit code 3. `--json` prints the same in a stable form.
+not read and then ends with exit code 3. `--json` prints the same in a stable form. A
+damaged record is reported as unknown and not as a negative answer. This includes
+the record that tells whether routerd runs.
+
+A child process does the work of each command, because a thread in `D` state would
+keep the command itself from ending. The command waits for a limited time and then
+kills the child, and the child also ends with the command. A write that is stuck
+keeps the engine lock until it has ended.
 
 The offline commands run as the user of routerd, because the store accepts only
 files of one user. Whether `ctl` started by root changes to that user by itself
@@ -950,8 +957,9 @@ disagree, the taint marker is set and every change is refused.
   OpenWrt `running` is also refused if the confirmed change took over sections of
   the platform, because `/etc/config` has lost those.
 - **No confirm window.** T6 forbids an unguarded apply. `running` applies nothing, and
-  `lkg` loads a generation that was already confirmed. An operator who may lose
-  access with it needs the console, as for a reset.
+  `lkg` loads a generation that was already confirmed. It has no automatic way back.
+  An operator who may lose access with it needs the console, as for a reset. The help
+  and the status say so.
 - **T2 for `running`.** The slot is written once, by this command and nothing else.
   It is the second write that can name a new LKG, next to K8.
 
@@ -963,17 +971,30 @@ Order of writes, under the engine lock:
 | 2 | Journal: `taint_decided` | Still tainted. The operator repeats the command, with either side. |
 | 3 | Only `running`: LKG slot | Store and device agree. The marker is left, and repeating the command removes it. |
 | 4 | `boot-ok` with the request to verify | The guard finishes: it compares the live state with the LKG, restores it if it differs, and does the rest |
-| 5 | LKG copy, journal `taint_resolved`, marker removed | Same |
+| 5 | `active`, on Edge `/etc/config`, LKG copy, journal `taint_resolved`, marker removed | Same |
 | 6 | `boot-ok` verified | Done |
 
 The command does steps 4 to 6 with the code of the guard, so there is still one
-restore path. A reboot at any point follows the slot, and the settle step closes the
-decision in the journal.
+restore path. The guard reads `boot-ok` and `tx.json` again under the lock, so one
+that was delayed does not act on an old request. It removes the marker only after it
+could read the journal and record the end of the decision. The command reports success
+only after it has read that the live state is verified and the marker is gone.
+
+A reboot at any point follows the slot, and the settle step closes the decision in the
+journal. If the journal cannot be read, Edge boots the LKG only if `lkg-copy/` names it.
+That copy is written after `/etc/config`. Otherwise the platform could load the side
+that was not chosen, so the recovery profile starts.
+
+`active` names what the boot selected, and a confirm does not change it. The network step
+therefore refuses a selection that is not the LKG any more and leaves the device as it is.
+Before this proposal it loaded the recovery profile.
 
 It is refused, and changes nothing, without a taint marker, with an open transaction,
 while the store does not answer, while another process has the engine lock, and
-while routerd runs, because routerd has the generations in memory. A running guard
-is no obstacle. With `admin.sock` (planned) routerd could make the same decision
+while routerd runs, because routerd has the generations in memory, or while nobody can
+tell whether it runs. The command also holds the lock of the state directory, so no
+routerd starts until it has ended. One that tries fails at once and has to be started
+again. A running guard is no obstacle. With `admin.sock` (planned) routerd could make the same decision
 itself.
 
 ### 11.2 Recovery profile

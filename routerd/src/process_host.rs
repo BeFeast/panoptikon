@@ -106,9 +106,16 @@ impl ProcessHost {
         })
     }
 
-    /// Whether the routerd that uses the runtime directory has not ended.
-    pub fn routerd_is_running(&self) -> bool {
-        self.recorded_routerd().is_some_and(Identity::is_running)
+    /// Whether the routerd that uses the runtime directory has not ended. An error means
+    /// that nobody can tell.
+    pub fn routerd_is_running(&self) -> io::Result<bool> {
+        let Some(record) = self.runtime.read(ROUTERD)? else {
+            return Ok(false);
+        };
+        let damaged = || io::Error::new(ErrorKind::InvalidData, "the record of it is damaged");
+        let (boot_id, identity) = record.split_once('\n').ok_or_else(damaged)?;
+        let identity = Identity::from_text(identity).ok_or_else(damaged)?;
+        Ok(boot_id == self.boot_id.as_str() && identity.is_running())
     }
 
     /// Try to get the engine lock for some time.

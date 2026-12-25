@@ -1054,18 +1054,24 @@ impl Store {
         Ok(decision)
     }
 
+    /// Whether `lkg-copy/` names the LKG. It is written after `/etc/config`, by a confirm and
+    /// by an operator's decision, so then that has the LKG too or a later edit.
+    pub(crate) fn has_copy(&self, lkg: &Lkg) -> Result<bool, StoreFault> {
+        Ok(self.copy(lkg)?.is_some())
+    }
+
     /// Carry out what is left on the disk of a decision about the store and the live state.
     /// Like for a transaction, only the slot tells how it ended. It can be repeated after a
     /// crash at any point, because the journal goes last.
     pub(crate) fn finish_decision(&mut self, lkg: &Lkg) -> Result<(), StoreFault> {
-        let journal = match self.journal() {
-            Err(fault) if fault.is_fatal() => return Err(fault),
-            // Nobody can tell whether there is one, and the device does not depend on it.
-            Err(_) => return Ok(()),
-            Ok(journal) => journal,
-        };
+        let journal = self.journal()?;
         let Some(decision) = journal.unfinished_decision().cloned() else {
-            return Ok(());
+            // It can be the entry that is missing.
+            return if journal.intact || self.has_copy(lkg)? {
+                Ok(())
+            } else {
+                Err(StoreFault::Corrupt)
+            };
         };
         if self.host.target() == Target::OpenWrt {
             let image = self.artifact(lkg)?;

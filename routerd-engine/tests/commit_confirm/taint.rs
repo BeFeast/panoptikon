@@ -1,15 +1,19 @@
 //! A person decides which configuration is right after a store that hung.
 
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
 use std::time::Duration;
 
 use routerd_engine::confirm::ConfirmRules;
 use routerd_engine::host::{CrashPoint, File, Host, Slot, StoreFault, Target};
 use routerd_engine::inspect::{inspect, Inspection};
+use routerd_engine::settle::{selected, settle, RecoveryReason, SafeState};
 use routerd_engine::simulated_host::{DiskFault, Landed};
 use routerd_engine::store::Event;
 use routerd_engine::taint::{resolve, Keep, Refusal, Resolved};
-use routerd_engine::{History, SimulatedHost, Store};
+use routerd_engine::{Guard, History, SimulatedHost, Store};
 use routerd_protocol::common::{ResourceKind, Uuid};
+use routerd_protocol::desired_state::Resources;
 use routerd_protocol::telemetry::WriteBlock;
 use routerd_protocol::transaction::{Phase, TransactionState};
 
@@ -83,9 +87,27 @@ fn files(world: &World) -> Vec<Option<String>> {
         .collect()
 }
 
+/// What a network step would do now. `None` if it leaves the device alone.
+fn selection(world: &World) -> Option<SafeState> {
+    let host = world.host.start_process();
+    let state = selected(Box::new(host.clone()));
+    host.kill();
+    (state != SafeState::Recovery(RecoveryReason::StaleSelection)).then_some(state)
+}
+
+/// A network step loads the LKG or nothing.
+fn assert_selection(world: &World, what: &str) {
+    let state = selection(world);
+    assert!(matches!(state, None | Some(SafeState::Lkg(_))), "{what}");
+}
+
 /// Store, live state and marker agree, also after a boot, and the next change works.
 fn assert_agreement(world: &mut World, what: &str) {
     assert_eq!(world.host.peek(File::Taint), None, "{what}");
+    assert!(
+        matches!(selection(world), Some(SafeState::Lkg(_))),
+        "{what}: a network step loads the LKG"
+    );
     assert!(world.journal().intact, "{what}");
     world.converge();
     world.assert_at_rest();
@@ -143,21 +165,39 @@ fn both_decisions_end_the_disagreement() {
     }
 }
 
-/// A process that ends at one of its changes, on disk or on tmpfs.
+/// A process with one fault.
 struct Dying {
     host: SimulatedHost,
-    left: usize,
+    /// It ends at the change with this number, on disk or on tmpfs.
+    left: Option<usize>,
     /// Whether the last change still happens.
     after: bool,
+    /// This file cannot be read once `since` was written, or from the start.
+    unreadable: Option<(File, Option<File>)>,
+    /// Stop before the first try to get the lock: say so, and wait.
+    pause: Option<(Sender<()>, Receiver<()>)>,
 }
 
 impl Dying {
+    fn new(host: SimulatedHost) -> Self {
+        Self {
+            host,
+            left: None,
+            after: false,
+            unreadable: None,
+            pause: None,
+        }
+    }
+
     fn change(
         &mut self,
         change: impl FnOnce(&mut SimulatedHost) -> Result<(), StoreFault>,
     ) -> Result<(), StoreFault> {
-        self.left = self.left.saturating_sub(1);
-        if self.left > 0 {
+        let Some(left) = &mut self.left else {
+            return change(&mut self.host);
+        };
+        *left = left.saturating_sub(1);
+        if *left > 0 {
             return change(&mut self.host);
         }
         if self.after {
@@ -173,10 +213,19 @@ impl Host for Dying {
         self.host.target()
     }
     fn read(&self, file: File) -> Result<Option<String>, StoreFault> {
+        if self.unreadable == Some((file, None)) {
+            return Err(StoreFault::ReadOnly);
+        }
         self.host.read(file)
     }
     fn replace(&mut self, file: File, content: &str) -> Result<(), StoreFault> {
-        self.change(|host| host.replace(file, content))
+        self.change(|host| host.replace(file, content))?;
+        if let Some((_, since)) = &mut self.unreadable {
+            if *since == Some(file) {
+                *since = None;
+            }
+        }
+        Ok(())
     }
     fn append(&mut self, file: File, text: &str) -> Result<(), StoreFault> {
         self.change(|host| host.append(file, text))
@@ -188,6 +237,10 @@ impl Host for Dying {
         self.host.list()
     }
     fn try_lock(&mut self) -> bool {
+        if let Some((paused, go)) = self.pause.take() {
+            paused.send(()).unwrap();
+            go.recv().unwrap();
+        }
         self.host.try_lock()
     }
     fn unlock(&mut self) {
@@ -214,9 +267,9 @@ impl Host for Dying {
 fn die_at(world: &World, keep: Keep, number: usize, after: bool) -> bool {
     let host = world.host.start_process();
     let dying = Dying {
-        host: host.clone(),
-        left: number,
+        left: Some(number),
         after,
+        ..Dying::new(host.clone())
     };
     let _ = resolve(world.live.clone(), Box::new(dying), keep);
     let died = !host.is_running();
@@ -241,6 +294,7 @@ fn a_decision_survives_a_crash_at_every_change() {
                             break;
                         }
                         changes += 1;
+                        assert_selection(&world, &what);
                         for _ in 0..5 {
                             world.tick(secs(1));
                         }
@@ -469,7 +523,7 @@ fn an_inspection_shows_the_taint_and_what_it_cannot_tell() {
         let found = look(&world);
         assert_eq!(
             unknown(&found),
-            ["lkg", "open_transaction", "outcomes", "running"]
+            ["head", "lkg", "open_transaction", "outcomes", "running"]
         );
         assert!(found.taint.is_some() && found.lkg.is_none());
         world.host.set_fault(None);
@@ -517,4 +571,192 @@ fn an_inspection_of_a_new_device() {
     assert_eq!(found.outcomes, []);
     assert!(found.running.unwrap().is_lkg);
     assert_eq!(found.write_block, None);
+}
+
+/// A guard that stands still between its look at `boot-ok` and the lock. Meanwhile somebody
+/// else does its work and routerd starts a change, which it must leave alone.
+#[test]
+fn a_delayed_guard_does_not_touch_a_later_change() {
+    for target in TARGETS {
+        for operator in [false, true] {
+            let what = format!("{target:?} {operator}");
+            let mut world = if operator {
+                // The operator's process ended when the guard had to go on.
+                (1..)
+                    .map(|number| {
+                        let world = landed(target);
+                        assert!(die_at(&world, Keep::Lkg, number, true), "{what}");
+                        world
+                    })
+                    .find(|world| {
+                        let block = look(world).write_block;
+                        block.is_some_and(|block| block.code == WriteBlock::RestoreFailed)
+                    })
+                    .unwrap()
+            } else {
+                // An ordinary boot, and a second guard that was started next to this one.
+                let mut world = World::new(target);
+                world.pending(99, &candidate(target, 3));
+                world.host.cut_power();
+                world.boot();
+                world
+            };
+            let (say, paused) = channel();
+            let (go, wait) = channel();
+            let host = Dying {
+                pause: Some((say, wait)),
+                ..Dying::new(world.host.start_process())
+            };
+            let live = world.live.clone();
+            let delayed = thread::spawn(move || Guard::new(live, Box::new(host)).poll());
+            paused.recv().unwrap();
+            if operator {
+                assert!(choose(&world, Keep::Lkg).unwrap().finished, "{what}");
+            } else {
+                world.poll_guard();
+            }
+            world.start_routerd().unwrap();
+            let transaction = world.pending(110, &candidate(target, 2));
+            let before = files(&world);
+            go.send(()).unwrap();
+            let report = delayed.join().unwrap();
+            assert_eq!(report.decided, None, "{what}");
+            assert!(world.runs(&candidate(target, 2)), "{what}");
+            assert_eq!(files(&world), before, "{what}");
+            world.confirm(&transaction).unwrap();
+            world.converge();
+            world.assert_at_rest();
+            assert!(world.runs(&candidate(target, 2)), "{what}");
+        }
+    }
+}
+
+/// The journal cannot be read after the slot was written. Nobody can tell what was decided,
+/// so the marker stays until it can be read again.
+#[test]
+fn an_unreadable_journal_does_not_end_a_live_decision() {
+    for target in TARGETS {
+        for keep in SIDES {
+            let what = format!("{target:?} {keep:?}");
+            let mut world = landed(target);
+            let host = world.host.start_process();
+            let faulty = Dying {
+                unreadable: Some((File::Journal, Some(File::BootOk))),
+                ..Dying::new(host.clone())
+            };
+            let resolved = resolve(world.live.clone(), Box::new(faulty), keep).unwrap();
+            host.kill();
+            assert!(!resolved.finished, "{what}");
+            assert!(world.host.peek(File::Taint).is_some(), "{what}");
+            let block = look(&world).write_block.unwrap();
+            assert_eq!(block.code, WriteBlock::RestoreFailed, "{what}");
+            for _ in 0..5 {
+                world.tick(secs(1));
+            }
+            assert_agreement(&mut world, &what);
+        }
+    }
+}
+
+/// The same at a boot. On OpenWrt the platform would load the side that was not chosen.
+#[test]
+fn an_unreadable_journal_at_boot_starts_nothing_that_was_not_chosen() {
+    for target in TARGETS {
+        let mut interrupted = 0;
+        for number in 1.. {
+            let what = format!("{target:?} {number}");
+            let mut world = landed(target);
+            world.host.cut_at_write(number, Landed::New);
+            let _ = choose(&world, Keep::Running);
+            if world.host.is_powered() {
+                break;
+            }
+            world.host.power_on();
+            world.live.lock().reboot(Resources::default());
+            let host = Dying {
+                unreadable: Some((File::Journal, None)),
+                ..Dying::new(world.host.start_process())
+            };
+            let settled = settle(Box::new(host), true);
+            match settled.state {
+                SafeState::Lkg(image) => {
+                    let doc = if world.lkg() == 3 {
+                        base_doc(target)
+                    } else {
+                        candidate(target, 1)
+                    };
+                    let resources = document(&doc).resources;
+                    assert_eq!(image.differences(&resources).unwrap(), [], "{what}");
+                }
+                SafeState::Recovery(reason) => {
+                    assert_eq!(target, Target::OpenWrt, "{what}");
+                    assert_eq!(reason, RecoveryReason::Store(StoreFault::ReadOnly));
+                    assert_eq!(world.lkg(), 3, "{what}");
+                    interrupted += 1;
+                }
+            }
+            // With a journal that can be read again the slot decides.
+            world.host.cut_power();
+            world.converge();
+            world.assert_at_rest();
+            assert_agreement(&mut world, &what);
+        }
+        assert_eq!(interrupted > 0, target == Target::OpenWrt, "{interrupted}");
+    }
+}
+
+/// Without a decision nobody needs the journal to boot.
+#[test]
+fn an_unreadable_journal_does_not_stop_an_ordinary_boot() {
+    for target in TARGETS {
+        let mut world = two_confirmed(target);
+        world.host.power_on();
+        let host = Dying {
+            unreadable: Some((File::Journal, None)),
+            ..Dying::new(world.host.start_process())
+        };
+        let settled = settle(Box::new(host), true);
+        assert!(matches!(settled.state, SafeState::Lkg(_)), "{settled:?}");
+    }
+}
+
+/// Success means that somebody has read it.
+#[test]
+fn a_decision_without_a_readable_result_is_not_finished() {
+    for file in [File::BootOk, File::Taint] {
+        let world = landed(Target::Linux);
+        let host = world.host.start_process();
+        let faulty = Dying {
+            unreadable: Some((file, Some(File::BootOk))),
+            ..Dying::new(host.clone())
+        };
+        let resolved = resolve(world.live.clone(), Box::new(faulty), Keep::Lkg).unwrap();
+        host.kill();
+        assert!(!resolved.finished, "{file:?}");
+    }
+}
+
+/// Every confirm makes the selection of the boot an old one. That is no reason to load the
+/// recovery profile on a device that runs.
+#[test]
+fn a_selection_is_stale_after_a_confirm() {
+    for target in TARGETS {
+        let world = two_confirmed(target);
+        assert_eq!(selection(&world), None);
+    }
+}
+
+#[test]
+fn an_inspection_does_not_take_damage_for_an_answer() {
+    let target = Target::Linux;
+    let world = landed(target);
+    world.host.corrupt(File::Document(generation(1)));
+    let found = look(&world);
+    assert_eq!(unknown(&found), ["running"]);
+    let running = found.running.unwrap();
+    assert_eq!((running.generation, running.is_lkg), (None, false));
+    world.host.corrupt(File::Head);
+    assert_eq!(unknown(&look(&world)), ["head", "running"]);
+    world.host.edit(File::Head, None);
+    assert_eq!(unknown(&look(&world)), ["head", "running"]);
 }
