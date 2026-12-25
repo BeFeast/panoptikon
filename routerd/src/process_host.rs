@@ -7,7 +7,7 @@
 //! ```text
 //! <state>/store/       persistent, see `state`
 //! <runtime>/           tmpfs in production, gone after a reboot
-//!   active, boot-ok, guard.ack, revert-request, taint, reset-request
+//!   active, boot-ok, guard.ack, revert-request, taint, reset-request, running
 //!   engine.lock        whoever decides or changes the packet path
 //!   guard.lock         the one guard
 //!   routerd.pid        boot ID, PID and start time of routerd

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Result};
 use routerd_engine::guard::{GuardState, Report, FENCE_GRACE, IDLE_POLL, LOCK_RETRY};
-use routerd_engine::settle::{load, selected, RecoveryReason, SafeState, Settled};
+use routerd_engine::settle::{network_step, RecoveryReason, SafeState};
 use routerd_engine::Guard;
 use rustix::mm::{mlockall, MlockAllFlags};
 
@@ -216,6 +216,8 @@ pub enum Refused {
     ChangeOpen,
     /// The last-known-good configuration is not the one that the boot selected.
     StaleSelection,
+    /// What the boot selected cannot be read any more.
+    InDoubt,
 }
 
 impl fmt::Display for Refused {
@@ -229,6 +231,10 @@ impl fmt::Display for Refused {
             Self::StaleSelection => {
                 "refused: the last-known-good configuration has changed since the boot, so the \
                  device is left as it is"
+            }
+            Self::InDoubt => {
+                "refused: the device runs and the configuration that the boot selected cannot \
+                 be read, so the device is left as it is"
             }
         })
     }
@@ -244,21 +250,15 @@ pub fn net(open: OpenStore, runtime: &Path) -> Result<()> {
     // The host goes away with the store, and nobody else may work on the device before the
     // end of this.
     let _lock = host.lock_handle()?;
-    let state = selected(Box::new(host));
-    match &state {
+    match network_step(Box::new(host), &mut device) {
         SafeState::Lkg(_) => {}
         SafeState::Recovery(RecoveryReason::ChangeOpen) => bail!(Refused::ChangeOpen),
         SafeState::Recovery(RecoveryReason::StaleSelection) => bail!(Refused::StaleSelection),
+        SafeState::Recovery(RecoveryReason::RunningInDoubt) => bail!(Refused::InDoubt),
         SafeState::Recovery(reason) => {
-            tracing::error!(?reason, "starting the recovery profile");
+            tracing::error!(?reason, "started the recovery profile");
         }
     }
-    let settled = Settled {
-        state,
-        decided: None,
-        slot_damaged: false,
-    };
-    load(&settled, &mut device);
     Ok(())
 }
 

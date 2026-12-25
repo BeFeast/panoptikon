@@ -361,6 +361,8 @@ fn a_store_that_cannot_be_read_does_not_stop_the_restore_from_memory() {
         let window = until_deadline(&world);
         world.host.set_fault(Some(DiskFault::Unreadable));
         world.host.advance(window);
+        // An error is tried again first. The limit is in the tests of `read_errors`.
+        never_asks(&mut world, FENCE_GRACE, "trying");
         let report = world.poll_guard().unwrap();
         assert_eq!(report.state, GuardState::RestoredLive, "{target:?}");
         assert!(world.runs(&base_doc(target)));

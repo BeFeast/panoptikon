@@ -247,6 +247,7 @@ pub(crate) fn file_name(file: File) -> String {
         File::RevertRequest => "revert-request".into(),
         File::Taint => "taint".into(),
         File::ResetRequest => "reset-request".into(),
+        File::Running => "running".into(),
     }
 }
 

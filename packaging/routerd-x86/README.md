@@ -83,8 +83,9 @@ B2 is not accepted by these files. Its machine-checkable result still needs:
 - The binaries. The `ExecStart=` paths and subcommands are placeholders until then.
 
 `panoptikon-guard` has the four steps that the units name (`settle`, `net`, `run` and
-`check`). `net` is for a boot: on a running device with an open change, or with a newer
-last-known-good configuration, it changes nothing and ends with exit code 4. What is still missing there:
+`check`). `net` is for a boot: on a running device with an open change, with a newer
+last-known-good configuration, or with a store that cannot be read, it changes nothing and
+ends with exit code 4. What is still missing there:
 
 - P-35 of #836 with storage that really hangs.
   [`p35_stalled_store.sh`](../../routerd/tests/lab/p35_stalled_store.sh) is written for a

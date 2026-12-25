@@ -94,7 +94,7 @@ fn selection(world: &World) -> Option<SafeState> {
     let host = world.host.start_process();
     let state = selected(Box::new(host.clone()));
     host.kill();
-    (state != SafeState::Recovery(RecoveryReason::StaleSelection)).then_some(state)
+    (!state.is_refusal()).then_some(state)
 }
 
 /// A network step loads the LKG or nothing.
@@ -168,7 +168,7 @@ fn both_decisions_end_the_disagreement() {
 }
 
 /// A process with one fault.
-struct Dying {
+pub struct Dying {
     host: SimulatedHost,
     /// It ends at the change with this number, on disk or on tmpfs.
     left: Option<usize>,
@@ -183,6 +183,14 @@ struct Dying {
 }
 
 impl Dying {
+    /// It ends right before the change with this number.
+    pub fn before(number: usize, host: SimulatedHost) -> Self {
+        Self {
+            left: Some(number),
+            ..Self::new(host)
+        }
+    }
+
     fn new(host: SimulatedHost) -> Self {
         Self {
             host,
@@ -879,7 +887,8 @@ fn a_damaged_decision_and_copy_start_the_recovery_profile() {
 #[test]
 fn a_selection_that_cannot_be_read_is_not_a_stale_one() {
     let mut world = two_confirmed(Target::Linux);
-    world.boot();
+    world.host.power_on();
+    settle(Box::new(world.host.start_process()), true);
     assert!(matches!(selection(&world), Some(SafeState::Lkg(_))));
     world.host.corrupt(File::Lkg(Slot::B));
     assert_eq!(world.lkg(), 1);

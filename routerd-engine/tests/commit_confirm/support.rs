@@ -12,7 +12,7 @@ use routerd_engine::diff::ResourcePlan;
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::guard::Report;
 use routerd_engine::host::{File, Target};
-use routerd_engine::settle::{load, settle, SafeState, Settled};
+use routerd_engine::settle::{network_step, settle, SafeState, Settled};
 use routerd_engine::store::{Image, Journal};
 use routerd_engine::{
     EngineConfig, Guard, Host, Profile, ReplayLimits, RouterdEngine, Session, Shared,
@@ -151,6 +151,25 @@ impl ApprovalVerifier for SlowApprovers {
 pub struct SlowDevice {
     live: Live,
     delay: Delay,
+    /// A file that must not exist when the device is changed.
+    not_yet: Option<File>,
+}
+
+impl SlowDevice {
+    /// A device that is changed only before this file is written.
+    pub fn before(file: File, world: &World) -> Self {
+        Self {
+            live: world.live.clone(),
+            delay: Delay::new(&world.host),
+            not_yet: Some(file),
+        }
+    }
+
+    fn check(&self) {
+        if let Some(file) = self.not_yet {
+            assert_eq!(self.delay.host.peek(file), None, "it is changed too late");
+        }
+    }
 }
 
 impl Adapter for SlowDevice {
@@ -184,10 +203,12 @@ impl WriteAdapter for SlowDevice {
         kind: ResourceKind,
         limit: Duration,
     ) -> Result<(), ProtocolError> {
+        self.check();
         self.live.apply_step(image, kind, limit)
     }
 
     fn enter_recovery(&mut self) {
+        self.check();
         self.live.enter_recovery();
     }
 }
@@ -281,7 +302,7 @@ impl World {
             if self.target == Target::OpenWrt {
                 self.live.lock().faults_mut().ignore = None;
             }
-            load(&settled, &mut self.live);
+            network_step(Box::new(self.host.start_process()), &mut self.live);
             self.live.lock().faults_mut().ignore = ignored;
             self.start_guard();
         }
@@ -325,6 +346,7 @@ impl World {
         let device = SlowDevice {
             live: self.live.clone(),
             delay: self.slow_observation.clone(),
+            not_yet: None,
         };
         let started = Engine::with_commit_confirm(device, config, commit);
         if started.is_err() {

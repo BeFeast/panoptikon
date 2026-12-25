@@ -71,6 +71,10 @@ struct Device {
     hang: Option<usize>,
     /// Reads of persistent files until the disk hangs.
     hang_read: Option<usize>,
+    /// Reads that still work, and then reads that fail with an error.
+    failing_reads: Option<(usize, usize)>,
+    /// A file that cannot be read.
+    broken: Option<File>,
     crash: Option<(CrashPoint, Crash)>,
     reached: BTreeSet<CrashPoint>,
 }
@@ -130,6 +134,8 @@ impl SimulatedHost {
             cut: None,
             hang: None,
             hang_read: None,
+            failing_reads: None,
+            broken: None,
             crash: None,
             reached: BTreeSet::new(),
         };
@@ -301,6 +307,22 @@ impl SimulatedHost {
         self.device().hang_read = Some(number);
     }
 
+    /// Let `count` reads of persistent files fail, from the one with this number on, counted
+    /// from now.
+    pub fn fail_reads(&self, number: usize, count: usize) {
+        self.device().failing_reads = Some((number - 1, count));
+    }
+
+    /// Whether reads of [`fail_reads`](Self::fail_reads) are left.
+    pub fn has_failing_reads(&self) -> bool {
+        self.device().failing_reads.is_some()
+    }
+
+    /// Let every read of one file fail with an error, until it is another one or none.
+    pub fn break_file(&self, file: Option<File>) {
+        self.device().broken = file;
+    }
+
     /// Persistent writes so far.
     pub fn writes(&self) -> usize {
         self.device().writes
@@ -376,7 +398,21 @@ impl SimulatedHost {
                 self.block(&mut device, None);
                 return Err(StoreFault::Hung);
             }
-            if device.fault == Some(DiskFault::Unreadable) {
+            let fails = match &mut device.failing_reads {
+                Some((0, left)) => {
+                    *left -= 1;
+                    if *left == 0 {
+                        device.failing_reads = None;
+                    }
+                    true
+                }
+                Some((working, _)) => {
+                    *working -= 1;
+                    false
+                }
+                None => false,
+            };
+            if fails || device.broken == Some(file) || device.fault == Some(DiskFault::Unreadable) {
                 return Err(StoreFault::ReadOnly);
             }
             return Ok(());

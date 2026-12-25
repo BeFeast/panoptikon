@@ -236,6 +236,7 @@ directory ([section 5.5](#55-openwrt-edge)).
 | `/run/panoptikon-routerd/boot-ok` | Settle step finished in this boot | No |
 | `/run/panoptikon-routerd/guard.ack` | Transaction and deadline the guard has loaded | No |
 | `/run/panoptikon-routerd/reset-request` | Proposed. The guard asks for a reset of the machine ([section 5.3.1](#531-proposal-asking-for-a-reset)) | No |
+| `/run/panoptikon-routerd/running` | The network step of this boot has loaded something, or a change was acknowledged ([section 5.4](#54-boot-sequence)) | No |
 | `/run/panoptikon-routerd/engine.lock` | `flock` for every decision and every packet-path write | No |
 
 `active` on tmpfs is what makes item 2 of the decision work. If the settle step
@@ -412,6 +413,21 @@ the store has not given the way back, or the live state has not verified with th
 memory while the store does not answer. A disk command that times out after 30 s and the
 recovery after it fit into that time. Less would turn a stall into an outage.
 
+The attempts wait 1, 2, 4, 8, 16 and 32 s for each other. The wait starts again at 1 s when
+the store fails, also if the device has refused restores before and the wait had grown to
+60 s. So the request comes 60 to 65 s after the guard has noticed the failure. It notices at
+once if `tx.json` cannot be read. If only another part of the store fails, it notices at its
+next attempt, which can be another 60 s away.
+
+**An error is not a hang.** A read that hangs has used up its second. An error comes back at
+once, and the next read can work. Between K8 and K9 it would be wrong to go back to the copy
+in memory because of it. The guard repeats reads that fail every 50 ms, and gives the store
+up after at least three looks in 1 s (proposed). It also looks at the deadline itself and not
+up to a second later. The live restore then comes about 1 s after the deadline, or after
+routerd was killed, and so within the 2 s and 2 s of section 5.3. If the lock becomes free at
+the very end of that time and the errors have begun only then, three looks can take 100 ms
+more.
+
 | Case | Request |
 |---|---|
 | Revert due, store hangs or returns only errors, no copy in memory because the guard was restarted | **Yes** |
@@ -478,12 +494,23 @@ The verify step at the end covers a user-space restart that kept the candidate's
 kernel state. After a normal boot it finds nothing to do.
 
 The network step is for a boot. Started by hand on a running device, it could load the LKG
-over an open candidate. It therefore looks for an open change under the engine lock, and
-refuses with exit code 4 and changes nothing if there is one. The acknowledgement of the
-guard shows it, and so does a `tx.json` after the guard has verified this boot. An
-unreadable `tx.json` counts as open there. Before that verification no change can start, so
-a `tx.json` that the settle step could not remove does not stop a boot.
-**Current** on the simulated device only.
+over an open candidate. In doubt the two need opposite answers: at a boot the recovery
+profile, and on a running device no change. The file `running` and the acknowledgement of the
+guard, both on tmpfs, tell which one it is. If neither is there, it is a boot. The order:
+
+| # | Change on tmpfs | Crash right after it leads to |
+|---|---|---|
+| 1 | Settle removes `running` and `guard.ack`, before anything else | A boot. Settle has to run again. |
+| 2 | Settle writes `active`, then `boot-ok` | A boot. The network step loads the LKG, or the recovery profile if it cannot read it. |
+| 3 | The network step loads the configuration, and then writes `running` | Before the write it still is a boot, so the step can be repeated |
+| 4 | The guard writes `running` again, and then `guard.ack`, before the first change | A running device |
+
+On a running device the step refuses with exit code 4 and changes nothing if a change is open,
+if the LKG is a newer generation than the selected one, or if the store or a record cannot be
+read. If the step of the boot ended between the load and `running`, one started by hand still
+takes the device for a boot until the first change. It then loads the LKG once more, or the
+recovery profile if the store fails. A `tx.json` that the settle step could not remove does
+not stop a boot. **Current** on the simulated device only.
 
 ### 5.5 OpenWrt Edge
 

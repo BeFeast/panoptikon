@@ -52,6 +52,9 @@ pub enum File {
     Taint,
     /// The guard asks for a reset of the machine. See [`guard`](crate::guard).
     ResetRequest,
+    /// The device runs: the network step of this boot has loaded something, or a change was
+    /// acknowledged since. The settle step removes it. See [`settle`](crate::settle).
+    Running,
 }
 
 impl File {
@@ -65,6 +68,7 @@ impl File {
                 | Self::RevertRequest
                 | Self::Taint
                 | Self::ResetRequest
+                | Self::Running
         )
     }
 }

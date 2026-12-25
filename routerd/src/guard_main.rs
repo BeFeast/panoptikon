@@ -12,7 +12,7 @@ enum Step {
     /// Boot, first: select the last-known-good configuration and close an open change
     Settle,
     /// Boot, second: load what was selected. Refused with exit code 4 on a running device
-    /// with an open change or a newer last-known-good configuration
+    /// with an open change, a newer last-known-good configuration or a store in doubt
     Net,
     /// Watch the open change and revert it when it is due. Does not end
     Run,

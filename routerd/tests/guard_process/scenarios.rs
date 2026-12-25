@@ -11,7 +11,7 @@ use routerd_engine::guard::{FENCE_GRACE, LOCK_PATIENCE, RESET_PATIENCE};
 use serde_json::Value;
 
 use crate::place::{is_alive, kill, wait, Place, Process, Routerd};
-use crate::worker::{make_gate, CTL_GATE, SLOW};
+use crate::worker::{make_gate, CTL_GATE, ERRORS, SLOW};
 
 /// Time that this machine may need on top of a limit of the design, also when it is busy.
 const SLACK: Duration = Duration::from_millis(1500);
@@ -56,7 +56,7 @@ fn an_unconfirmed_change_goes_back_at_the_deadline() {
 
     let restored = place.wait_for(1);
     assert!(restored >= deadline);
-    // The guard looks once in a second.
+    // The guard looks at the deadline, and once in a second before.
     assert!(restored < deadline + Duration::from_secs(1) + SLACK);
     place.wait_until_closed();
     let ended = decided("reverted", Some("deadline"));
@@ -621,4 +621,87 @@ fn a_network_step_leaves_an_open_change_alone() {
     assert!(place.runs(2) && !place.is_open());
     let _guard = place.guard();
     assert_at_rest(&mut place.routerd());
+}
+
+/// The store of the guard returns errors for the slots. Two are too few to give up, and the
+/// slot names the candidate. If they do not end, the limit is that of a store that hangs.
+#[test]
+fn a_read_error_is_repeated_and_a_broken_store_is_given_up_in_time() {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let place = Place::new();
+            let _guard = place.gated_guard();
+            let mut routerd = place.routerd_with_lkg();
+            assert_eq!(routerd.ask("change 2 10"), "pending");
+            routerd.ask("at K8 kill");
+            routerd.send("confirm");
+            assert!(!routerd.process.wait().success());
+            assert!(place.lkg() == 2 && place.is_open());
+            // The guard has its copy and reads no slot before the deadline.
+            fs::write(place.path(ERRORS), "2").unwrap();
+            place.wait_until_closed();
+            assert_eq!(fs::read_to_string(place.path(ERRORS)).unwrap(), "0");
+            assert_eq!(place.decisions(), vec![decided("confirmed", None); 2]);
+            sleep(Duration::from_secs(2));
+            assert!(place.runs(2) && !place.is_tainted());
+        });
+        scope.spawn(|| {
+            let place = Place::new();
+            let _guard = place.gated_guard();
+            let mut routerd = place.routerd_with_lkg();
+            assert_eq!(routerd.ask("change 2 10"), "pending");
+            let deadline = place.deadline();
+            fs::write(place.path(ERRORS), "1000000").unwrap();
+            let restored = place.wait_for(1);
+            assert!(restored >= deadline);
+            let limit = deadline + LOCK_PATIENCE + FENCE_GRACE + SLACK;
+            assert!(restored < limit, "{restored:?} {limit:?}");
+            assert!(place.is_tainted() && place.is_open());
+            fs::remove_file(place.path(ERRORS)).unwrap();
+            place.wait_until_closed();
+            wait("clean marker", || (!place.is_tainted()).then_some(()));
+            let ended = decided("reverted", Some("deadline"));
+            assert_eq!(place.decisions().last(), Some(&ended));
+        });
+    });
+}
+
+/// Both slots are damaged, and nothing else is wrong. The same store means the recovery profile
+/// at a boot.
+#[test]
+fn a_network_step_leaves_a_running_device_alone_if_the_store_is_in_doubt() {
+    let place = Place::new();
+    let mut guard = place.guard();
+    let mut routerd = place.routerd_with_lkg();
+    routerd.process.kill();
+    guard.kill();
+    let slots = ["state/store/lkg.a", "state/store/lkg.b"].map(|name| {
+        let path = place.path(name);
+        (path.clone(), fs::read(path).unwrap())
+    });
+    let damage = || {
+        for (path, _) in &slots {
+            fs::write(path, "damaged").unwrap();
+        }
+    };
+    place.forget_runtime();
+    assert!(place.step("settle").success());
+    assert!(place.step("net").success() && place.runs(1));
+    damage();
+    let files = place.files();
+    let (code, text) = place.net();
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("cannot be read"), "{text}");
+    assert!(place.files() == files && place.runs(1));
+
+    for (path, content) in &slots {
+        fs::write(path, content).unwrap();
+    }
+    place.forget_runtime();
+    assert!(place.step("settle").success());
+    damage();
+    let (code, text) = place.net();
+    assert_eq!(code, 0, "{text}");
+    let live = fs::read_to_string(place.path("run/simulated-device")).unwrap();
+    assert_eq!(json(&live)["recovery"], true, "{live}");
 }
