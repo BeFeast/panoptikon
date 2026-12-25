@@ -37,7 +37,7 @@ Rust builds and tests run in CI or on a build host, not on the shared agent host
 
 ## Merge gate
 
-- Checks on the PR head: `CI / Rust build, lint & test`, `CI / Frontend lint & build`, `CI / E2E tests (Playwright)`. Branch protection does not enforce them; do not merge red.
+- Checks on the PR head: `CI / Rust build, lint & test`, `CI / Rust server tests`, `CI / Rust gateway & routerd tests`, `CI / Frontend lint & build`, `CI / E2E tests (Playwright)`. Branch protection does not enforce them; do not merge red.
 - Feature and bug-fix PRs carry the Playwright E2E test below, or a `## Why No E2E Test` section.
 - PR bodies use non-closing references (`Refs #123`) unless every acceptance criterion, live verification included, is proven.
 

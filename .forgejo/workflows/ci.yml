@@ -2,13 +2,18 @@
 #
 # Replaces .github/workflows/ci.yml. Same coverage, Forgejo-native mechanics:
 #
-#   rust      fmt, clippy, release build, unit + integration tests, and the Caddy
-#             integration suite (C-01..C-40) against a real Caddy 2.11.x with the
-#             cloudflare DNS module; gateway renderer tests plus the rendered
-#             golden config checked by unbound-checkconf, nft -c and dnsmasq
-#             --test. Publishes the release binary as an artifact.
+#   rust      fmt, clippy, release build, and the rendered golden gateway config
+#             checked by unbound-checkconf, nft -c and dnsmasq --test. Publishes
+#             the release binary as an artifact.
+#   rust-server-tests
+#             unit + integration tests of the server and agent, and the Caddy
+#             integration suite (C-01..C-40) against a real Caddy 2.11.x with
+#             the cloudflare DNS module.
+#   rust-gateway-tests
+#             gateway renderer and API tests, and the routerd* tests.
 #   frontend  design-token guard, eslint, native TypeScript check, static export.
-#   e2e       mandatory Playwright gate against the binary built by `rust`.
+#   e2e       mandatory Playwright gate against the binary built by `rust`,
+#             after all Rust jobs.
 #
 # Forgejo-specific choices (each explained again where it applies):
 #   * runs-on: ubuntu-latest -> ghcr.io/catthehacker/ubuntu:act-24.04 on the
@@ -81,9 +86,27 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
   # Incremental compilation only helps an editor loop; on CI it inflates the
-  # cached target/ (every Cargo.lock change writes a fresh multi-GB entry to
-  # baldr's cache server) and gives nothing back.
+  # cached target/ and gives nothing back.
   CARGO_INCREMENTAL: "0"
+  # No debuginfo in dev and test builds: rustc needs less memory (#1000), the
+  # cache is smaller, and one entry serves every runner. A panic still names its
+  # file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # What the Rust jobs cache: compiled third-party crates. The crates of this
+  # repository are left out, because a fresh checkout always rebuilds them, and
+  # their test binaries are the largest files in target/. `restore` and `save`
+  # must get the same list, because the action hashes it into the entry.
+  CARGO_CACHE_PATHS: |
+    ~/.cargo/registry/index/
+    ~/.cargo/registry/cache/
+    ~/.cargo/git/db/
+    target/*/.fingerprint/*
+    target/*/build/*
+    target/*/deps/*
+    !target/*/*/*panoptikon*
+    !target/*/*/*routerd*
+    !target/*/deps/*integration-*
   # Pinned toolchain (was floating `stable` via dtolnay/rust-toolchain@stable).
   # 1.98.1 = stable on 2026-09-06. Bump deliberately; `-Dwarnings` + a moving
   # clippy is a classic source of surprise CI breakage.
@@ -98,75 +121,22 @@ env:
 
 jobs:
   # ───────────────────────────────────────────────────────────────────────────
+  # The Rust work is three jobs, because the smallest `ubuntu-latest` runner has
+  # 5 GiB, compiles tests with one job at a time and stops a job after about 60
+  # minutes (#1058). The cut follows what cargo compiles: this job uses the
+  # release profile and check metadata, `rust-server-tests` the dev profile of
+  # the server, `rust-gateway-tests` the dev profile of the small crates.
   rust:
     name: Rust build, lint & test
     runs-on: ubuntu-latest
-    # Untested cold-run budget on baldr (apt + rustup + web build + clippy +
-    # release build + two test compilations, sharing the box with `frontend`).
-    # Tighten once the first cold run has been measured.
-    timeout-minutes: 90
+    timeout-minutes: 55
     steps:
-      - name: Report runner memory
-        id: runner-memory
-        run: |
-          set -euo pipefail
-          free -m
-          for metric in memory.max memory.current; do
-            if [[ -r "/sys/fs/cgroup/$metric" ]]; then
-              printf 'cgroup %s (bytes): %s\n' "$metric" "$(cat "/sys/fs/cgroup/$metric")"
-            fi
-          done
-          mem_max=""
-          if [[ -r /sys/fs/cgroup/memory.max ]]; then
-            mem_max="$(tr -d '[:space:]' < /sys/fs/cgroup/memory.max)"
-          fi
-          # 8 GiB in bytes (8 * 1024^3). Runners with cgroup memory.max < 8 GiB
-          # (e.g. 5 GiB) SIGKILL rustc while compiling panoptikon_server tests
-          # with --jobs 2 and debuginfo (#1000).
-          if [[ "$mem_max" =~ ^[0-9]+$ ]] && (( mem_max < 8589934592 )); then
-            echo "low_memory=true" >> "$GITHUB_OUTPUT"
-            echo "test_jobs=1" >> "$GITHUB_OUTPUT"
-            echo "Runner cgroup memory.max (${mem_max} bytes) < 8 GiB: using --jobs 1 and debuginfo=0 for test builds"
-          else
-            echo "low_memory=false" >> "$GITHUB_OUTPUT"
-            echo "test_jobs=2" >> "$GITHUB_OUTPUT"
-            echo "Runner cgroup memory.max (${mem_max:-unknown}) >= 8 GiB or unbounded: using --jobs 2 and default test debuginfo"
-          fi
-
       - name: Check out repository
         uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # act-24.04 already carries all of this: buildpack-deps:24.04 brings
-      # gcc/g++/make/libssl-dev/libsqlite3-dev and pkgconf (a dependency of
-      # libglib2.0-dev), the act layer adds jq/curl. The workspace needs it:
-      # openssl-sys is not vendored (no openssl-src in Cargo.lock) and locates
-      # libssl through pkg-config; libssh2-sys and libsqlite3-sys compile C.
-      # So this step is a cheap, idempotent guard against image drift.
-      - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
-          export DEBIAN_FRONTEND=noninteractive
-          $SUDO apt-get update -qq
-          $SUDO apt-get install -y -qq --no-install-recommends \
-            build-essential pkg-config libssl-dev ca-certificates curl jq
-
-      # Plain rustup instead of dtolnay/rust-toolchain: no dependency on a
-      # GitHub-hosted action working here, and the toolchain download from
-      # static.rust-lang.org is ~40 s on the runner.
-      - name: Install Rust toolchain
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --no-modify-path --profile minimal \
-                --default-toolchain "$RUST_TOOLCHAIN" -c clippy -c rustfmt
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustc" --version --verbose | tee /tmp/rustc-version.txt
-          "$HOME/.cargo/bin/cargo" --version --verbose | tee /tmp/cargo-version.txt
-          grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/rustc-version.txt \
-            || { echo "expected rustc $RUST_TOOLCHAIN" >&2; exit 1; }
-          grep -Fqx "release: $RUST_TOOLCHAIN" /tmp/cargo-version.txt \
-            || { echo "expected cargo $RUST_TOOLCHAIN" >&2; exit 1; }
+      - name: Set up Rust
+        id: setup
+        uses: ./.forgejo/actions/rust-setup
 
       - name: Check Docker Rust toolchain pin
         run: |
@@ -183,19 +153,15 @@ jobs:
             || { echo "Dockerfile uses Rust $docker_toolchain; CI uses $RUST_TOOLCHAIN" >&2; exit 1; }
 
       # ~/.cargo/bin is intentionally NOT cached: rustup just installed the
-      # proxies there and a restored copy would clobber them. The cache is
-      # saved by the action's post step only when the job succeeds.
-      - name: Cache cargo registry and target
-        uses: https://code.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      # proxies there and a restored copy would clobber them. There are no
+      # restore-keys: an entry of other dependencies would carry its old crates
+      # into every later entry, and the jobs fit without a cache.
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          path: ${{ env.CARGO_CACHE_PATHS }}
+          key: ${{ runner.os }}-rust-build-${{ steps.setup.outputs.deps-hash }}
 
       - name: Install Bun
         run: |
@@ -235,6 +201,162 @@ jobs:
       # by the `cargo test` steps below, exactly as before.
       - name: Build (release)
         run: cargo build --release --workspace --bins
+
+      # Saved here and not in a post step, so that a run that is cancelled or
+      # fails later still leaves an entry. A failed build never gets here, so an
+      # entry is always complete. Entries are never replaced: a key is saved once.
+      - name: Save cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.CARGO_CACHE_PATHS }}
+          key: ${{ runner.os }}-rust-build-${{ steps.setup.outputs.deps-hash }}
+
+      # The rendered golden tree must be accepted by the real daemons' own
+      # checkers. Packages are only used for their check tools: policy-rc.d
+      # keeps their postinst from starting services in the job container.
+      - name: Validate rendered gateway config (unbound, nftables, dnsmasq)
+        run: |
+          set -euo pipefail
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+          export DEBIAN_FRONTEND=noninteractive
+          printf '#!/bin/sh\nexit 101\n' | $SUDO tee /usr/sbin/policy-rc.d > /dev/null
+          $SUDO chmod 0755 /usr/sbin/policy-rc.d
+          $SUDO apt-get install -y -qq --no-install-recommends unbound nftables dnsmasq-base
+          target/release/panoptikon-gw validate --rendered gateway/tests/golden/render \
+            --require manifest --require sh --require unbound --require dnsmasq --require nftables
+
+      # ── Deploy artifact ────────────────────────────────────────────────────
+      # Staged in dist/ so the zip is flat (upload-artifact roots the archive at
+      # the single directory given): panoptikon-server, panoptikon-server.sha256,
+      # deploy-metadata.json. Uploaded on every run because the e2e job below
+      # runs against exactly this binary; the deploy worker filters on
+      # branch=main + event=push + success.
+      # Context values reach the shell through `env:` and the JSON is built
+      # with `jq -n --arg`, so nothing is interpolated into the script text.
+      - name: Stage deploy artifact
+        env:
+          SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          # Forgejo web run pages are addressed by the per-repo index
+          # (github.run_number), not the global id; server_url ends with "/".
+          RUN_URL="${SERVER_URL%/}/${REPO}/actions/runs/${RUN_NUMBER}"
+          mkdir -p dist
+          cp target/release/panoptikon-server dist/panoptikon-server
+          (cd dist && sha256sum panoptikon-server > panoptikon-server.sha256)
+          jq -n \
+            --arg commit "$SHA" \
+            --arg version "$VERSION" \
+            --arg branch "$REF_NAME" \
+            --arg event "$EVENT" \
+            --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg run_id "$RUN_ID" \
+            --arg run_number "$RUN_NUMBER" \
+            --arg run_url "$RUN_URL" \
+            --arg artifact "$ARTIFACT_NAME" \
+            '{commit: $commit, version: $version, branch: $branch, event: $event,
+              built_at: $built_at, run_id: $run_id, run_number: $run_number,
+              run_url: $run_url, artifact: $artifact}' \
+            > dist/deploy-metadata.json
+          cat dist/deploy-metadata.json
+          ls -l dist/
+
+      - name: Upload deploy artifact
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name != 'pull_request' && 30 || 3 }}
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Unit and integration tests of the server, and of every crate that
+  # `rust-gateway-tests` does not select, so a new crate is tested here.
+  rust-server-tests:
+    name: Rust server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      # With `=`, so that the shell finds no file that matches `routerd*`.
+      SERVER_TEST_PACKAGES: --workspace --exclude=panoptikon-gw --exclude=routerd*
+    steps:
+      - name: Check out repository
+        uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Rust
+        id: setup
+        uses: ./.forgejo/actions/rust-setup
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.CARGO_CACHE_PATHS }}
+          key: ${{ runner.os }}-rust-tests-${{ steps.setup.outputs.deps-hash }}
+
+      - name: Install Bun
+        run: |
+          set -euo pipefail
+          curl -fsSL https://bun.sh/install | bash -s "bun-v$BUN_VERSION"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          test "$("$HOME/.bun/bin/bun" --version)" = "$BUN_VERSION" \
+            || { echo "expected bun $BUN_VERSION, got $("$HOME/.bun/bin/bun" --version)" >&2; exit 1; }
+
+      - name: Cache Bun install cache
+        uses: https://code.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      # rust-embed packages web/out/ into the binary (server/src/static_files.rs),
+      # so the static export must exist before clippy/build/test.
+      - name: Build frontend assets (required by rust-embed)
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run build
+          test -f out/index.html
+
+      # Everything is compiled before the first test runs, so that the cache can be
+      # saved early. The number of rustc processes is limited while the server lib
+      # test is compiled (#993, #1000).
+      - name: Build tests
+        env:
+          CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+        run: cargo test $SERVER_TEST_PACKAGES --lib --bins --test integration --test caddy_integration --no-run
+
+      - name: Package Controller fixture for Gateway Playwright tests
+        env:
+          CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+        run: |
+          set -euo pipefail
+          controller=$(cargo test -p panoptikon-server --test integration --no-run \
+            --features rust-embed/debug-embed --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "integration" and .executable) | .executable')
+          install -D "$controller" gateway-e2e/controller-test
+
+      # Early for the same reason as in the `rust` job.
+      - name: Save cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.CARGO_CACHE_PATHS }}
+          key: ${{ runner.os }}-rust-tests-${{ steps.setup.outputs.deps-hash }}
 
       # ── Caddy for server/tests/caddy_integration.rs ────────────────────────
       # No docker socket on ubuntu-latest, so the same image the GitHub job ran
@@ -344,54 +466,52 @@ jobs:
       # Canonical test split: the Caddy suite mutates shared Caddy state and
       # must run separately and sequentially.
       - name: Test (unit + other integration)
-        # Limit concurrent rustc processes while compiling the server lib test
-        # (#993); on runners with cgroup memory.max < 8 GiB, drop to --jobs 1
-        # and disable dev/test debuginfo to avoid rustc OOM (#1000).
         env:
-          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
-          TEST_JOBS: ${{ steps.runner-memory.outputs.test_jobs }}
-        run: |
-          set -euo pipefail
-          if [[ "$LOW_MEMORY" == "true" ]]; then
-            export CARGO_PROFILE_DEV_DEBUG=0
-            export CARGO_PROFILE_TEST_DEBUG=0
-          fi
-          cargo test --jobs "$TEST_JOBS" --lib --bins --test integration
+          CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+        run: cargo test $SERVER_TEST_PACKAGES --lib --bins --test integration
 
       - name: Test (Caddy integration, sequential — shared Caddy state)
         env:
-          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
-        run: |
-          set -euo pipefail
-          if [[ "$LOW_MEMORY" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
-            export CARGO_PROFILE_DEV_DEBUG=0
-            export CARGO_PROFILE_TEST_DEBUG=0
-          fi
-          cargo test --test caddy_integration -- --test-threads=1
+          CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+        run: cargo test $SERVER_TEST_PACKAGES --test caddy_integration -- --test-threads=1
 
       - name: Show Caddy log on failure
         if: failure()
         run: cat /tmp/caddy.log || true
 
-      # ── Gateway renderer (gateway/, panoptikon-gw) ─────────────────────────
-      # Golden, semantic and CLI tests. The unit tests already ran above with
-      # --lib --bins; this adds gateway/tests/gateway.rs.
+      - name: Upload Controller test fixture
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: controller-e2e-fixture
+          path: gateway-e2e/
+          if-no-files-found: error
+          retention-days: 3
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # The crates that need neither the web export nor Caddy. This job always
+  # compiles its few dependencies again, which costs less than a third large
+  # entry in the shared cache store.
+  rust-gateway-tests:
+    name: Rust gateway & routerd tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Check out repository
+        uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Rust
+        id: setup
+        uses: ./.forgejo/actions/rust-setup
+
+      # Unit, golden, semantic, API and CLI tests of gateway/ (panoptikon-gw).
+      # Limited concurrency: gateway/tests/api.rs spawns TLS servers and
+      # subprocesses with tight timeouts that flake under full-core load.
       - name: Test gateway renderer (panoptikon-gw)
         env:
-          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
-        run: |
-          set -euo pipefail
-          if [[ "$LOW_MEMORY" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
-            export CARGO_PROFILE_DEV_DEBUG=0
-            export CARGO_PROFILE_TEST_DEBUG=0
-          fi
-          # Limit concurrency: gateway/tests/api.rs spawns TLS servers and
-          # subprocesses with tight timeouts that flake under full-core load.
-          cargo test -p panoptikon-gw -- --test-threads=2
+          CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+        run: cargo test -p panoptikon-gw -- --test-threads=2
 
-      # Adds the wire fixtures in routerd-protocol/tests to the unit tests above, and
+      # The unit tests, the wire fixtures in routerd-protocol/tests, and
       # the engine, Core session and transport tests (Unix socket, and mutual TLS on the
       # loopback interface), which run on a simulated device without privileges. As root, the socket tests start themselves again as an
       # ordinary user, because the socket refuses UID 0. The Linux adapter is tested with
@@ -401,33 +521,17 @@ jobs:
       # kills a routerd that is stuck. The lab script in routerd/tests/lab does not run here.
       - name: Test Core-routerd contract, engine, Core session, transport, adapters and daemon (routerd*)
         env:
-          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
-        run: |
-          set -euo pipefail
-          if [[ "$LOW_MEMORY" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
-            export CARGO_PROFILE_DEV_DEBUG=0
-            export CARGO_PROFILE_TEST_DEBUG=0
-          fi
-          cargo test -p routerd-protocol -p routerd-engine -p routerd-core-client -p routerd-transport -p routerd-linux -p routerd-openwrt -p routerd
+          CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+        run: cargo test -p 'routerd*'
 
-      - name: Package isolated fixtures for Gateway Playwright tests
+      - name: Package Gateway fixture for Gateway Playwright tests
         env:
-          LOW_MEMORY: ${{ steps.runner-memory.outputs.low_memory }}
+          CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
         run: |
           set -euo pipefail
-          if [[ "$LOW_MEMORY" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
-            export CARGO_PROFILE_DEV_DEBUG=0
-            export CARGO_PROFILE_TEST_DEBUG=0
-          fi
           fixture=$(cargo test -p panoptikon-gw --test api --no-run --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "api" and .executable) | .executable')
           install -D "$fixture" gateway-e2e/gateway-api-test
-          controller=$(cargo test -p panoptikon-server --test integration --no-run \
-            --features rust-embed/debug-embed --message-format=json-render-diagnostics \
-            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "integration" and .executable) | .executable')
-          install -D "$controller" gateway-e2e/controller-test
 
       - name: Upload Gateway test fixture
         uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -436,71 +540,6 @@ jobs:
           path: gateway-e2e/
           if-no-files-found: error
           retention-days: 3
-
-      # The rendered golden tree must be accepted by the real daemons' own
-      # checkers. Packages are only used for their check tools: policy-rc.d
-      # keeps their postinst from starting services in the job container.
-      - name: Validate rendered gateway config (unbound, nftables, dnsmasq)
-        run: |
-          set -euo pipefail
-          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
-          export DEBIAN_FRONTEND=noninteractive
-          printf '#!/bin/sh\nexit 101\n' | $SUDO tee /usr/sbin/policy-rc.d > /dev/null
-          $SUDO chmod 0755 /usr/sbin/policy-rc.d
-          $SUDO apt-get install -y -qq --no-install-recommends unbound nftables dnsmasq-base
-          target/release/panoptikon-gw validate --rendered gateway/tests/golden/render \
-            --require manifest --require sh --require unbound --require dnsmasq --require nftables
-
-      # ── Deploy artifact ────────────────────────────────────────────────────
-      # Staged in dist/ so the zip is flat (upload-artifact roots the archive at
-      # the single directory given): panoptikon-server, panoptikon-server.sha256,
-      # deploy-metadata.json. Uploaded on every run because the e2e job below
-      # runs against exactly this binary; the deploy worker filters on
-      # branch=main + event=push + success.
-      # Context values reach the shell through `env:` and the JSON is built
-      # with `jq -n --arg`, so nothing is interpolated into the script text.
-      - name: Stage deploy artifact
-        env:
-          SHA: ${{ github.sha }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT: ${{ github.event_name }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_NUMBER: ${{ github.run_number }}
-          REPO: ${{ github.repository }}
-          SERVER_URL: ${{ github.server_url }}
-        run: |
-          set -euo pipefail
-          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
-          # Forgejo web run pages are addressed by the per-repo index
-          # (github.run_number), not the global id; server_url ends with "/".
-          RUN_URL="${SERVER_URL%/}/${REPO}/actions/runs/${RUN_NUMBER}"
-          mkdir -p dist
-          cp target/release/panoptikon-server dist/panoptikon-server
-          (cd dist && sha256sum panoptikon-server > panoptikon-server.sha256)
-          jq -n \
-            --arg commit "$SHA" \
-            --arg version "$VERSION" \
-            --arg branch "$REF_NAME" \
-            --arg event "$EVENT" \
-            --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg run_id "$RUN_ID" \
-            --arg run_number "$RUN_NUMBER" \
-            --arg run_url "$RUN_URL" \
-            --arg artifact "$ARTIFACT_NAME" \
-            '{commit: $commit, version: $version, branch: $branch, event: $event,
-              built_at: $built_at, run_id: $run_id, run_number: $run_number,
-              run_url: $run_url, artifact: $artifact}' \
-            > dist/deploy-metadata.json
-          cat dist/deploy-metadata.json
-          ls -l dist/
-
-      - name: Upload deploy artifact
-        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: ${{ github.event_name != 'pull_request' && 30 || 3 }}
 
   # ───────────────────────────────────────────────────────────────────────────
   frontend:
@@ -550,7 +589,7 @@ jobs:
   e2e:
     name: E2E tests (Playwright)
     runs-on: ubuntu-latest
-    needs: [rust]
+    needs: [rust, rust-server-tests, rust-gateway-tests]
     timeout-minutes: 45
     steps:
       - name: Check out repository
@@ -575,7 +614,7 @@ jobs:
           printf '[scanner]\nsubnets = ["127.0.0.1/32"]\n' > "$RUN_DIR/panoptikon.toml"
           chown -R 65534:65534 "$RUN_DIR"
           # Backgrounded with every fd redirected for the same docker-exec
-          # reason as Caddy in the rust job (nohup and setpriv both exec, so $!
+          # reason as Caddy in rust-server-tests (nohup and setpriv both exec, so $!
           # is the server).
           nohup setpriv --reuid=65534 --regid=65534 --clear-groups \
             --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
@@ -664,6 +703,12 @@ jobs:
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: gateway-e2e-fixture
+          path: gateway-e2e
+
+      - name: Download isolated Controller test fixture
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: controller-e2e-fixture
           path: gateway-e2e
 
       - name: Test Gateway slice against Controller and Gateway
