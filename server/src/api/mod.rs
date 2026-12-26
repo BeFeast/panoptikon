@@ -798,8 +798,9 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Middleware that clears the MikroTik response cache after any
-/// successful mutating request (POST / PUT / PATCH / DELETE).
+/// Middleware that clears the router response cache after a mutating request
+/// (POST / PUT / PATCH / DELETE). A MikroTik write that ends in an error can
+/// have changed a part of the entry, so its cache is always cleared.
 async fn cache_invalidation(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -808,13 +809,11 @@ async fn cache_invalidation(
     let path = request.uri().path().to_string();
     let is_mutating = !matches!(*request.method(), Method::GET);
     let response = next.run(request).await;
-    if is_mutating && response.status().is_success() {
-        if path.contains("/mikrotik/") {
-            state.mikrotik_cache.clear();
-        }
-        if path.contains("/pfsense/") {
-            state.pfsense_cache.clear();
-        }
+    if is_mutating && path.contains("/mikrotik/") {
+        state.mikrotik_cache.clear();
+    }
+    if is_mutating && response.status().is_success() && path.contains("/pfsense/") {
+        state.pfsense_cache.clear();
     }
     response
 }

@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::mikrotik::{require, write_error};
 use super::AppError;
 use super::AppState;
 use crate::mikrotik::client::MikrotikClient;
@@ -80,11 +81,12 @@ pub struct MikrotikSimpleQueueResponse {
     pub dynamic: bool,
 }
 
+/// An update keeps every field that is left out. A new entry needs `name`, `target`, `max_limit`.
 #[derive(Debug, Deserialize)]
 pub struct MikrotikSimpleQueueUpsertRequest {
-    pub name: String,
-    pub target: String,
-    pub max_limit: String,
+    pub name: Option<String>,
+    pub target: Option<String>,
+    pub max_limit: Option<String>,
     pub burst_limit: Option<String>,
     pub burst_threshold: Option<String>,
     pub burst_time: Option<String>,
@@ -181,9 +183,11 @@ pub async fn create_mikrotik_simple_queue(
     State(state): State<AppState>,
     Json(body): Json<MikrotikSimpleQueueUpsertRequest>,
 ) -> Result<StatusCode, AppError> {
-    if body.name.trim().is_empty() || body.target.trim().is_empty() {
-        return Err(AppError::Validation("name and target are required".into()));
-    }
+    require(&[
+        ("Name", body.name.as_deref()),
+        ("Target", body.target.as_deref()),
+        ("Max limit", body.max_limit.as_deref()),
+    ])?;
 
     let client = mikrotik_client(&state)
         .await
@@ -192,23 +196,23 @@ pub async fn create_mikrotik_simple_queue(
         ))?;
 
     let req = SimpleQueueWriteRequest {
-        name: body.name.trim().to_string(),
-        target: body.target.trim().to_string(),
-        max_limit: body.max_limit.trim().to_string(),
-        burst_limit: body.burst_limit.map(|s| s.trim().to_string()),
-        burst_threshold: body.burst_threshold.map(|s| s.trim().to_string()),
-        burst_time: body.burst_time.map(|s| s.trim().to_string()),
-        priority: body.priority.map(|s| s.trim().to_string()),
-        comment: body.comment.map(|s| s.trim().to_string()),
+        name: body.name,
+        target: body.target,
+        max_limit: body.max_limit,
+        burst_limit: body.burst_limit,
+        burst_threshold: body.burst_threshold,
+        burst_time: body.burst_time,
+        priority: body.priority,
+        comment: body.comment,
         disabled: body
             .disabled
             .map(|d| if d { "true" } else { "false" }.to_string()),
-        parent: body.parent.map(|s| s.trim().to_string()),
+        parent: body.parent,
     };
 
     client.create_simple_queue(&req).await.map_err(|e| {
         tracing::error!("MikroTik simple queue create error: {e}");
-        AppError::BadGateway(e.to_string())
+        write_error(e)
     })?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -232,23 +236,23 @@ pub async fn update_mikrotik_simple_queue(
         ))?;
 
     let req = SimpleQueueWriteRequest {
-        name: body.name.trim().to_string(),
-        target: body.target.trim().to_string(),
-        max_limit: body.max_limit.trim().to_string(),
-        burst_limit: body.burst_limit.map(|s| s.trim().to_string()),
-        burst_threshold: body.burst_threshold.map(|s| s.trim().to_string()),
-        burst_time: body.burst_time.map(|s| s.trim().to_string()),
-        priority: body.priority.map(|s| s.trim().to_string()),
-        comment: body.comment.map(|s| s.trim().to_string()),
+        name: body.name,
+        target: body.target,
+        max_limit: body.max_limit,
+        burst_limit: body.burst_limit,
+        burst_threshold: body.burst_threshold,
+        burst_time: body.burst_time,
+        priority: body.priority,
+        comment: body.comment,
         disabled: body
             .disabled
             .map(|d| if d { "true" } else { "false" }.to_string()),
-        parent: body.parent.map(|s| s.trim().to_string()),
+        parent: body.parent,
     };
 
     client.update_simple_queue(id, &req).await.map_err(|e| {
         tracing::error!("MikroTik simple queue update error: {e}");
-        AppError::BadGateway(e.to_string())
+        write_error(e)
     })?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -329,10 +333,11 @@ pub async fn mikrotik_queue_tree(
 
 // ── Queue Tree CRUD ────────────────────────────────────────
 
+/// An update keeps every field that is left out. A new entry needs `name`, `parent`.
 #[derive(Debug, Deserialize)]
 pub struct MikrotikQueueTreeUpsertRequest {
-    pub name: String,
-    pub parent: String,
+    pub name: Option<String>,
+    pub parent: Option<String>,
     pub packet_mark: Option<String>,
     pub priority: Option<String>,
     pub max_limit: Option<String>,
@@ -348,9 +353,10 @@ pub async fn create_mikrotik_queue_tree(
     State(state): State<AppState>,
     Json(body): Json<MikrotikQueueTreeUpsertRequest>,
 ) -> Result<StatusCode, AppError> {
-    if body.name.trim().is_empty() || body.parent.trim().is_empty() {
-        return Err(AppError::Validation("name and parent are required".into()));
-    }
+    require(&[
+        ("Name", body.name.as_deref()),
+        ("Parent", body.parent.as_deref()),
+    ])?;
 
     let client = mikrotik_client(&state)
         .await
@@ -359,15 +365,15 @@ pub async fn create_mikrotik_queue_tree(
         ))?;
 
     let req = QueueTreeWriteRequest {
-        name: body.name.trim().to_string(),
-        parent: body.parent.trim().to_string(),
-        packet_mark: body.packet_mark.map(|s| s.trim().to_string()),
-        priority: body.priority.map(|s| s.trim().to_string()),
-        max_limit: body.max_limit.map(|s| s.trim().to_string()),
-        burst_limit: body.burst_limit.map(|s| s.trim().to_string()),
-        burst_threshold: body.burst_threshold.map(|s| s.trim().to_string()),
-        burst_time: body.burst_time.map(|s| s.trim().to_string()),
-        comment: body.comment.map(|s| s.trim().to_string()),
+        name: body.name,
+        parent: body.parent,
+        packet_mark: body.packet_mark,
+        priority: body.priority,
+        max_limit: body.max_limit,
+        burst_limit: body.burst_limit,
+        burst_threshold: body.burst_threshold,
+        burst_time: body.burst_time,
+        comment: body.comment,
         disabled: body
             .disabled
             .map(|d| if d { "true" } else { "false" }.to_string()),
@@ -375,7 +381,7 @@ pub async fn create_mikrotik_queue_tree(
 
     client.create_queue_tree(&req).await.map_err(|e| {
         tracing::error!("MikroTik queue tree create error: {e}");
-        AppError::BadGateway(e.to_string())
+        write_error(e)
     })?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -399,15 +405,15 @@ pub async fn update_mikrotik_queue_tree(
         ))?;
 
     let req = QueueTreeWriteRequest {
-        name: body.name.trim().to_string(),
-        parent: body.parent.trim().to_string(),
-        packet_mark: body.packet_mark.map(|s| s.trim().to_string()),
-        priority: body.priority.map(|s| s.trim().to_string()),
-        max_limit: body.max_limit.map(|s| s.trim().to_string()),
-        burst_limit: body.burst_limit.map(|s| s.trim().to_string()),
-        burst_threshold: body.burst_threshold.map(|s| s.trim().to_string()),
-        burst_time: body.burst_time.map(|s| s.trim().to_string()),
-        comment: body.comment.map(|s| s.trim().to_string()),
+        name: body.name,
+        parent: body.parent,
+        packet_mark: body.packet_mark,
+        priority: body.priority,
+        max_limit: body.max_limit,
+        burst_limit: body.burst_limit,
+        burst_threshold: body.burst_threshold,
+        burst_time: body.burst_time,
+        comment: body.comment,
         disabled: body
             .disabled
             .map(|d| if d { "true" } else { "false" }.to_string()),
@@ -415,7 +421,7 @@ pub async fn update_mikrotik_queue_tree(
 
     client.update_queue_tree(id, &req).await.map_err(|e| {
         tracing::error!("MikroTik queue tree update error: {e}");
-        AppError::BadGateway(e.to_string())
+        write_error(e)
     })?;
 
     Ok(StatusCode::NO_CONTENT)
