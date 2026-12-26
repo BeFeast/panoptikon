@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::{audit, AppError, AppState};
-use crate::mikrotik::client::MikrotikClient;
+use crate::mikrotik::client::{FieldCannotBeEmpty, MikrotikClient};
 use crate::mikrotik::types::{
     DhcpNetworkWriteRequest, DhcpServerWriteRequest, DhcpStaticLeaseWriteRequest,
     FirewallAddressListWriteRequest, FirewallFilterWriteRequest, FirewallMangleWriteRequest,
@@ -356,6 +356,24 @@ pub struct MikrotikWgPeer {
 
 fn is_true(val: &Option<String>) -> bool {
     val.as_deref() == Some("true")
+}
+
+/// Reject a required field that was sent empty, before anything is written.
+pub(super) fn require(fields: &[(&str, &str)]) -> Result<(), AppError> {
+    match fields.iter().find(|(_, value)| value.trim().is_empty()) {
+        Some((name, _)) => Err(AppError::Validation(format!("{name} is required"))),
+        None => Ok(()),
+    }
+}
+
+/// A refusal by our own client is a validation error, anything else came from
+/// the router.
+pub(super) fn write_error(e: anyhow::Error) -> AppError {
+    if e.is::<FieldCannotBeEmpty>() {
+        AppError::Validation(e.to_string())
+    } else {
+        AppError::BadGateway(e.to_string())
+    }
 }
 
 fn validate_vlan_upsert(body: &MikrotikVlanUpsertRequest) -> Result<(), AppError> {
@@ -996,6 +1014,7 @@ pub async fn create_firewall_filter(
     State(state): State<AppState>,
     Json(body): Json<MikrotikFirewallFilterRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
     let client = mikrotik_client(&state)
         .await
         .ok_or(AppError::ServiceUnavailable(
@@ -1007,7 +1026,7 @@ pub async fn create_firewall_filter(
         "Create MikroTik filter rule: chain={} action={}",
         body.chain, body.action
     );
-    let cmds = vec![format!("POST /ip/firewall/filter chain={}", body.chain)];
+    let cmds = vec![format!("PUT /ip/firewall/filter chain={}", body.chain)];
 
     match client.create_firewall_filter(&req).await {
         Ok(()) => {
@@ -1036,6 +1055,7 @@ pub async fn update_firewall_filter(
     State(state): State<AppState>,
     Json(body): Json<MikrotikFirewallFilterRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
     let id = id.trim();
     if id.is_empty() {
         return Err(AppError::Validation("Filter rule ID is required".into()));
@@ -1067,7 +1087,7 @@ pub async fn update_firewall_filter(
             )
             .await;
             tracing::error!("MikroTik firewall filter update error: {e}");
-            Err(AppError::BadGateway(msg))
+            Err(write_error(e))
         }
     }
 }
@@ -1232,6 +1252,7 @@ pub async fn create_firewall_nat(
     State(state): State<AppState>,
     Json(body): Json<MikrotikFirewallNatRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
     let client = mikrotik_client(&state)
         .await
         .ok_or(AppError::ServiceUnavailable(
@@ -1243,7 +1264,7 @@ pub async fn create_firewall_nat(
         "Create MikroTik NAT rule: chain={} action={}",
         body.chain, body.action
     );
-    let cmds = vec![format!("POST /ip/firewall/nat chain={}", body.chain)];
+    let cmds = vec![format!("PUT /ip/firewall/nat chain={}", body.chain)];
 
     match client.create_firewall_nat(&req).await {
         Ok(()) => {
@@ -1272,6 +1293,7 @@ pub async fn update_firewall_nat(
     State(state): State<AppState>,
     Json(body): Json<MikrotikFirewallNatRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
     let id = id.trim();
     if id.is_empty() {
         return Err(AppError::Validation("NAT rule ID is required".into()));
@@ -1303,7 +1325,7 @@ pub async fn update_firewall_nat(
             )
             .await;
             tracing::error!("MikroTik firewall NAT update error: {e}");
-            Err(AppError::BadGateway(msg))
+            Err(write_error(e))
         }
     }
 }
@@ -1400,6 +1422,7 @@ pub async fn create_address_list(
     State(state): State<AppState>,
     Json(body): Json<MikrotikAddressListRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("List name", &body.list), ("Address", &body.address)])?;
     let client = mikrotik_client(&state)
         .await
         .ok_or(AppError::ServiceUnavailable(
@@ -1418,7 +1441,7 @@ pub async fn create_address_list(
         body.address, body.list
     );
     let cmds = vec![format!(
-        "POST /ip/firewall/address-list list={} address={}",
+        "PUT /ip/firewall/address-list list={} address={}",
         body.list, body.address
     )];
 
@@ -1455,6 +1478,7 @@ pub async fn update_address_list(
     State(state): State<AppState>,
     Json(body): Json<MikrotikAddressListRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("List name", &body.list), ("Address", &body.address)])?;
     let id = id.trim();
     if id.is_empty() {
         return Err(AppError::Validation(
@@ -1500,7 +1524,7 @@ pub async fn update_address_list(
             )
             .await;
             tracing::error!("MikroTik address list update error: {e}");
-            Err(AppError::BadGateway(msg))
+            Err(write_error(e))
         }
     }
 }
@@ -1628,7 +1652,7 @@ pub async fn create_dhcp_static_mapping(
         body.mac_address, body.address
     );
     let cmds = vec![format!(
-        "POST /ip/dhcp-server/lease address={} mac-address={}",
+        "PUT /ip/dhcp-server/lease address={} mac-address={}",
         body.address, body.mac_address
     )];
 
@@ -1726,15 +1750,17 @@ pub async fn update_dhcp_server(
     Path(id): Path<String>,
     State(state): State<AppState>,
     Json(body): Json<MikrotikUpdateDhcpServerRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AppError> {
     let id = id.trim();
     if id.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError::Validation("Entry ID is required".into()));
     }
 
     let client = mikrotik_client(&state)
         .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or(AppError::ServiceUnavailable(
+            "MikroTik not configured".into(),
+        ))?;
 
     let req = DhcpServerWriteRequest {
         name: None,
@@ -1759,7 +1785,7 @@ pub async fn update_dhcp_server(
             let msg = e.to_string();
             audit::log_failure(&state.db, "mikrotik_dhcp_server_update", &desc, &cmds, &msg).await;
             tracing::error!("MikroTik DHCP server update error: {e}");
-            Err(StatusCode::BAD_GATEWAY)
+            Err(write_error(e))
         }
     }
 }
@@ -1807,10 +1833,13 @@ pub async fn dhcp_networks(
 pub async fn create_dhcp_network(
     State(state): State<AppState>,
     Json(body): Json<MikrotikDhcpNetworkRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AppError> {
+    require(&[("Network address", &body.address)])?;
     let client = mikrotik_client(&state)
         .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or(AppError::ServiceUnavailable(
+            "MikroTik not configured".into(),
+        ))?;
 
     let req = DhcpNetworkWriteRequest {
         address: body.address.clone(),
@@ -1823,7 +1852,7 @@ pub async fn create_dhcp_network(
 
     let desc = format!("Create MikroTik DHCP network: {}", body.address);
     let cmds = vec![format!(
-        "POST /ip/dhcp-server/network address={}",
+        "PUT /ip/dhcp-server/network address={}",
         body.address
     )];
 
@@ -1843,7 +1872,7 @@ pub async fn create_dhcp_network(
             )
             .await;
             tracing::error!("MikroTik DHCP network create error: {e}");
-            Err(StatusCode::BAD_GATEWAY)
+            Err(write_error(e))
         }
     }
 }
@@ -1853,15 +1882,18 @@ pub async fn update_dhcp_network(
     Path(id): Path<String>,
     State(state): State<AppState>,
     Json(body): Json<MikrotikDhcpNetworkRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AppError> {
+    require(&[("Network address", &body.address)])?;
     let id = id.trim();
     if id.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError::Validation("Entry ID is required".into()));
     }
 
     let client = mikrotik_client(&state)
         .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or(AppError::ServiceUnavailable(
+            "MikroTik not configured".into(),
+        ))?;
 
     let req = DhcpNetworkWriteRequest {
         address: body.address.clone(),
@@ -1891,7 +1923,7 @@ pub async fn update_dhcp_network(
             )
             .await;
             tracing::error!("MikroTik DHCP network update error: {e}");
-            Err(StatusCode::BAD_GATEWAY)
+            Err(write_error(e))
         }
     }
 }
@@ -1974,10 +2006,13 @@ pub async fn dhcp_pools(
 pub async fn create_dhcp_pool(
     State(state): State<AppState>,
     Json(body): Json<MikrotikIpPoolRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AppError> {
+    require(&[("Pool name", &body.name), ("IP ranges", &body.ranges)])?;
     let client = mikrotik_client(&state)
         .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or(AppError::ServiceUnavailable(
+            "MikroTik not configured".into(),
+        ))?;
 
     let req = IpPoolWriteRequest {
         name: body.name.clone(),
@@ -1990,7 +2025,7 @@ pub async fn create_dhcp_pool(
         body.name, body.ranges
     );
     let cmds = vec![format!(
-        "POST /ip/pool name={} ranges={}",
+        "PUT /ip/pool name={} ranges={}",
         body.name, body.ranges
     )];
 
@@ -2003,7 +2038,7 @@ pub async fn create_dhcp_pool(
             let msg = e.to_string();
             audit::log_failure(&state.db, "mikrotik_ip_pool_create", &desc, &cmds, &msg).await;
             tracing::error!("MikroTik IP pool create error: {e}");
-            Err(StatusCode::BAD_GATEWAY)
+            Err(write_error(e))
         }
     }
 }
@@ -2013,15 +2048,18 @@ pub async fn update_dhcp_pool(
     Path(id): Path<String>,
     State(state): State<AppState>,
     Json(body): Json<MikrotikIpPoolRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AppError> {
+    require(&[("Pool name", &body.name), ("IP ranges", &body.ranges)])?;
     let id = id.trim();
     if id.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError::Validation("Entry ID is required".into()));
     }
 
     let client = mikrotik_client(&state)
         .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or(AppError::ServiceUnavailable(
+            "MikroTik not configured".into(),
+        ))?;
 
     let req = IpPoolWriteRequest {
         name: body.name.clone(),
@@ -2041,7 +2079,7 @@ pub async fn update_dhcp_pool(
             let msg = e.to_string();
             audit::log_failure(&state.db, "mikrotik_ip_pool_update", &desc, &cmds, &msg).await;
             tracing::error!("MikroTik IP pool update error: {e}");
-            Err(StatusCode::BAD_GATEWAY)
+            Err(write_error(e))
         }
     }
 }

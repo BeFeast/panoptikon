@@ -11,6 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
+use super::mikrotik::{require, write_error};
 use super::{AppError, AppState};
 use crate::mikrotik::client::MikrotikClient;
 use crate::mikrotik::types::FirewallNatWriteRequest;
@@ -136,6 +137,7 @@ pub async fn mikrotik_create(
     State(state): State<AppState>,
     Json(body): Json<CreateMikrotikNatRuleRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
     let Some(client) = mikrotik_client(&state).await else {
         return Err(AppError::ServiceUnavailable(
             "MikroTik not configured".into(),
@@ -174,6 +176,7 @@ pub async fn mikrotik_update(
     Path(id): Path<String>,
     Json(body): Json<CreateMikrotikNatRuleRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
     let Some(client) = mikrotik_client(&state).await else {
         return Err(AppError::ServiceUnavailable(
             "MikroTik not configured".into(),
@@ -199,7 +202,7 @@ pub async fn mikrotik_update(
 
     client.update_firewall_nat(&id, &req).await.map_err(|e| {
         error!("Failed to update MikroTik NAT rule {id}: {e}");
-        AppError::Internal(e.to_string())
+        write_error(e)
     })?;
 
     info!("MikroTik NAT rule {id} updated");

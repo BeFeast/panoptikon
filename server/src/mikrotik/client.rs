@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use dashmap::DashMap;
 use reqwest::Method;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::time::{Duration, Instant};
 
 use super::types::*;
@@ -79,6 +79,106 @@ impl Default for MikrotikCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// How a RouterOS property is removed with `set`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// `!name`: the property is absent afterwards. An empty value is an error
+    /// for an address or a port, so matchers need this form.
+    Unset,
+    /// `name=""`: the empty string is the "not set" value of the property.
+    EmptyValue,
+}
+
+/// A required or default-only field was sent empty. Nothing was written.
+#[derive(Debug)]
+pub struct FieldCannotBeEmpty(pub String);
+
+impl std::fmt::Display for FieldCannotBeEmpty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} cannot be empty. Enter a value; nothing was changed.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for FieldCannotBeEmpty {}
+
+/// How `field` of `menu` is removed. `None` for a field that always has a
+/// value, such as `chain` or `lease-time`.
+fn removal(menu: &str, field: &str) -> Option<Removal> {
+    match (menu, field) {
+        (_, "comment") => Some(Removal::EmptyValue),
+        ("/ip/dhcp-server/network", "gateway" | "dns-server" | "domain" | "ntp-server")
+        | ("/queue/tree", "packet-mark") => Some(Removal::EmptyValue),
+        (
+            "/ip/firewall/filter" | "/ip/firewall/nat" | "/ip/firewall/mangle",
+            "protocol" | "src-address" | "dst-address" | "src-port" | "dst-port" | "in-interface"
+            | "out-interface" | "time" | "to-addresses" | "to-ports",
+        ) => Some(Removal::Unset),
+        _ => None,
+    }
+}
+
+fn is_empty(value: &Value) -> bool {
+    value.as_str().is_some_and(|v| v.trim().is_empty())
+}
+
+fn to_object<B: Serialize + ?Sized>(req: &B) -> Result<Map<String, Value>> {
+    match serde_json::to_value(req).context("failed to serialize MikroTik request")? {
+        Value::Object(map) => Ok(map),
+        _ => anyhow::bail!("MikroTik request is not a JSON object"),
+    }
+}
+
+/// The body of a `set`, and the fields that it removes.
+struct WriteBody {
+    body: Map<String, Value>,
+    removed: Vec<(String, Removal)>,
+}
+
+fn write_body<B: Serialize + ?Sized>(menu: &str, req: &B) -> Result<WriteBody> {
+    let mut body = Map::new();
+    let mut removed = Vec::new();
+    for (field, value) in to_object(req)? {
+        if !is_empty(&value) {
+            body.insert(field, value);
+            continue;
+        }
+        let how = removal(menu, &field).ok_or_else(|| FieldCannotBeEmpty(field.clone()))?;
+        let key = match how {
+            Removal::Unset => format!("!{field}"),
+            Removal::EmptyValue => field.clone(),
+        };
+        body.insert(key, Value::from(""));
+        removed.push((field, how));
+    }
+    Ok(WriteBody { body, removed })
+}
+
+/// The fields of `removed` that `entry` still has, as `name=value`.
+fn kept_values(entry: &Value, removed: &[(String, Removal)]) -> Result<Vec<String>> {
+    let entry = entry
+        .as_object()
+        .context("MikroTik did not return the changed entry, so the update could not be checked")?;
+    Ok(removed
+        .iter()
+        .filter_map(|(field, how)| {
+            let value = entry.get(field)?;
+            // An unset matcher is absent. RouterOS shows an empty matcher when
+            // it kept the property, so that is not a removal.
+            if *how == Removal::EmptyValue && is_empty(value) {
+                return None;
+            }
+            let shown = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string);
+            Some(format!("{field}={shown}"))
+        })
+        .collect())
 }
 
 /// A lightweight client for the MikroTik RouterOS REST API.
@@ -181,6 +281,45 @@ impl MikrotikClient {
             anyhow::bail!("MikroTik API returned HTTP {status}: {text}");
         }
 
+        Ok(())
+    }
+
+    /// Create an entry: `PUT` on the menu is the console command `add`.
+    /// Empty optional values are left out, so the router uses its defaults.
+    async fn create<B: Serialize + ?Sized>(&self, menu: &str, req: &B) -> Result<()> {
+        let mut body = to_object(req)?;
+        body.retain(|_, value| !is_empty(value));
+        self.send_json(Method::PUT, menu, &body).await
+    }
+
+    /// Change an entry: `PATCH` on the entry is the console command `set`.
+    ///
+    /// A field that `req` leaves out keeps its value. A field that is sent
+    /// empty is removed from the entry, and the entry is then read back,
+    /// because the router can answer `200` and keep the old value.
+    async fn update<B: Serialize + ?Sized>(&self, menu: &str, id: &str, req: &B) -> Result<()> {
+        let WriteBody { body, removed } = write_body(menu, req)?;
+        let path = format!("{menu}/{id}");
+        self.send_json(Method::PATCH, &path, &body).await?;
+        if removed.is_empty() {
+            return Ok(());
+        }
+
+        let names: Vec<&str> = removed.iter().map(|(field, _)| field.as_str()).collect();
+        let entry = self.get(&path).await.with_context(|| {
+            format!(
+                "MikroTik accepted the update, but it could not be checked that these values \
+                 were removed: {}",
+                names.join(", ")
+            )
+        })?;
+        let kept = kept_values(&entry, &removed)?;
+        if !kept.is_empty() {
+            anyhow::bail!(
+                "MikroTik did not remove these values: {}. Other changes in this update were saved.",
+                kept.join(", ")
+            );
+        }
         Ok(())
     }
 
@@ -306,8 +445,7 @@ impl MikrotikClient {
 
     /// Create a static DHCP lease (reservation).
     pub async fn create_dhcp_static_lease(&self, req: &DhcpStaticLeaseWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/ip/dhcp-server/lease", req)
-            .await
+        self.create("/ip/dhcp-server/lease", req).await
     }
 
     /// Delete a DHCP lease by RouterOS `.id`.
@@ -326,8 +464,7 @@ impl MikrotikClient {
 
     /// Update a DHCP server by RouterOS `.id`.
     pub async fn update_dhcp_server(&self, id: &str, req: &DhcpServerWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/ip/dhcp-server/{id}"), req)
-            .await
+        self.update("/ip/dhcp-server", id, req).await
     }
 
     /// Fetch DHCP networks (options sent to clients).
@@ -340,14 +477,12 @@ impl MikrotikClient {
 
     /// Create a DHCP network.
     pub async fn create_dhcp_network(&self, req: &DhcpNetworkWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/ip/dhcp-server/network", req)
-            .await
+        self.create("/ip/dhcp-server/network", req).await
     }
 
     /// Update a DHCP network by RouterOS `.id`.
     pub async fn update_dhcp_network(&self, id: &str, req: &DhcpNetworkWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/ip/dhcp-server/network/{id}"), req)
-            .await
+        self.update("/ip/dhcp-server/network", id, req).await
     }
 
     /// Delete a DHCP network by RouterOS `.id`.
@@ -365,13 +500,12 @@ impl MikrotikClient {
 
     /// Create an IP pool.
     pub async fn create_ip_pool(&self, req: &IpPoolWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/ip/pool", req).await
+        self.create("/ip/pool", req).await
     }
 
     /// Update an IP pool by RouterOS `.id`.
     pub async fn update_ip_pool(&self, id: &str, req: &IpPoolWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/ip/pool/{id}"), req)
-            .await
+        self.update("/ip/pool", id, req).await
     }
 
     /// Delete an IP pool by RouterOS `.id`.
@@ -429,7 +563,10 @@ impl MikrotikClient {
 
     /// Update OpenVPN server settings.
     pub async fn update_ovpn_server(&self, req: &OvpnServerWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, "/interface/ovpn-server/server", req)
+        // `PATCH` works only on records; a menu without records is changed by
+        // its `set` command.
+        let body = write_body("/interface/ovpn-server/server", req)?.body;
+        self.send_json(Method::POST, "/interface/ovpn-server/server/set", &body)
             .await
     }
 
@@ -498,13 +635,12 @@ impl MikrotikClient {
 
     /// Create a VLAN interface.
     pub async fn create_vlan(&self, req: &VlanWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/interface/vlan", req).await
+        self.create("/interface/vlan", req).await
     }
 
     /// Update a VLAN interface by RouterOS `.id`.
     pub async fn update_vlan(&self, id: &str, req: &VlanWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/interface/vlan/{id}"), req)
-            .await
+        self.update("/interface/vlan", id, req).await
     }
 
     /// Delete a VLAN interface by RouterOS `.id`.
@@ -523,13 +659,12 @@ impl MikrotikClient {
 
     /// Create a simple queue.
     pub async fn create_simple_queue(&self, req: &SimpleQueueWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/queue/simple", req).await
+        self.create("/queue/simple", req).await
     }
 
     /// Update a simple queue by RouterOS `.id`.
     pub async fn update_simple_queue(&self, id: &str, req: &SimpleQueueWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/queue/simple/{id}"), req)
-            .await
+        self.update("/queue/simple", id, req).await
     }
 
     /// Delete a simple queue by RouterOS `.id`.
@@ -548,8 +683,7 @@ impl MikrotikClient {
 
     /// Create a firewall filter rule.
     pub async fn create_firewall_filter(&self, req: &FirewallFilterWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/ip/firewall/filter", req)
-            .await
+        self.create("/ip/firewall/filter", req).await
     }
 
     /// Update a firewall filter rule by RouterOS `.id`.
@@ -558,8 +692,7 @@ impl MikrotikClient {
         id: &str,
         req: &FirewallFilterWriteRequest,
     ) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/ip/firewall/filter/{id}"), req)
-            .await
+        self.update("/ip/firewall/filter", id, req).await
     }
 
     /// Delete a firewall filter rule by RouterOS `.id`.
@@ -585,13 +718,12 @@ impl MikrotikClient {
 
     /// Create a firewall NAT rule.
     pub async fn create_firewall_nat(&self, req: &FirewallNatWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/ip/firewall/nat", req).await
+        self.create("/ip/firewall/nat", req).await
     }
 
     /// Update a firewall NAT rule by RouterOS `.id`.
     pub async fn update_firewall_nat(&self, id: &str, req: &FirewallNatWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/ip/firewall/nat/{id}"), req)
-            .await
+        self.update("/ip/firewall/nat", id, req).await
     }
 
     /// Delete a firewall NAT rule by RouterOS `.id`.
@@ -614,8 +746,7 @@ impl MikrotikClient {
         &self,
         req: &FirewallAddressListWriteRequest,
     ) -> Result<()> {
-        self.send_json(Method::POST, "/ip/firewall/address-list", req)
-            .await
+        self.create("/ip/firewall/address-list", req).await
     }
 
     /// Update a firewall address list entry by RouterOS `.id`.
@@ -624,12 +755,7 @@ impl MikrotikClient {
         id: &str,
         req: &FirewallAddressListWriteRequest,
     ) -> Result<()> {
-        self.send_json(
-            Method::PATCH,
-            &format!("/ip/firewall/address-list/{id}"),
-            req,
-        )
-        .await
+        self.update("/ip/firewall/address-list", id, req).await
     }
 
     /// Delete a firewall address list entry by RouterOS `.id`.
@@ -661,8 +787,7 @@ impl MikrotikClient {
 
     /// Create a firewall mangle rule.
     pub async fn create_firewall_mangle(&self, req: &FirewallMangleWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/ip/firewall/mangle", req)
-            .await
+        self.create("/ip/firewall/mangle", req).await
     }
 
     /// Update a firewall mangle rule by RouterOS `.id`.
@@ -671,8 +796,7 @@ impl MikrotikClient {
         id: &str,
         req: &FirewallMangleWriteRequest,
     ) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/ip/firewall/mangle/{id}"), req)
-            .await
+        self.update("/ip/firewall/mangle", id, req).await
     }
 
     /// Delete a firewall mangle rule by RouterOS `.id`.
@@ -691,7 +815,7 @@ impl MikrotikClient {
 
     /// Create a routing rule.
     pub async fn create_routing_rule(&self, req: &RoutingRuleWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/routing/rule", req).await
+        self.create("/routing/rule", req).await
     }
 
     /// Delete a routing rule by RouterOS `.id`.
@@ -718,7 +842,7 @@ impl MikrotikClient {
 
     /// Create a netwatch entry.
     pub async fn create_netwatch(&self, req: &NetwatchWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/tool/netwatch", req).await
+        self.create("/tool/netwatch", req).await
     }
 
     /// Delete a netwatch entry by RouterOS `.id`.
@@ -769,13 +893,12 @@ impl MikrotikClient {
 
     /// Create a queue tree entry.
     pub async fn create_queue_tree(&self, req: &QueueTreeWriteRequest) -> Result<()> {
-        self.send_json(Method::POST, "/queue/tree", req).await
+        self.create("/queue/tree", req).await
     }
 
     /// Update a queue tree entry by RouterOS `.id`.
     pub async fn update_queue_tree(&self, id: &str, req: &QueueTreeWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, &format!("/queue/tree/{id}"), req)
-            .await
+        self.update("/queue/tree", id, req).await
     }
 
     /// Delete a queue tree entry by RouterOS `.id`.

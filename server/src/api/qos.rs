@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::mikrotik::{require, write_error};
 use super::AppError;
 use super::AppState;
 use crate::mikrotik::client::MikrotikClient;
@@ -220,6 +221,11 @@ pub async fn update_mikrotik_simple_queue(
     State(state): State<AppState>,
     Json(body): Json<MikrotikSimpleQueueUpsertRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[
+        ("Name", &body.name),
+        ("Target", &body.target),
+        ("Max limit", &body.max_limit),
+    ])?;
     let id = id.trim();
     if id.is_empty() {
         return Err(AppError::Validation("id is required".into()));
@@ -248,7 +254,7 @@ pub async fn update_mikrotik_simple_queue(
 
     client.update_simple_queue(id, &req).await.map_err(|e| {
         tracing::error!("MikroTik simple queue update error: {e}");
-        AppError::BadGateway(e.to_string())
+        write_error(e)
     })?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -387,6 +393,7 @@ pub async fn update_mikrotik_queue_tree(
     State(state): State<AppState>,
     Json(body): Json<MikrotikQueueTreeUpsertRequest>,
 ) -> Result<StatusCode, AppError> {
+    require(&[("Name", &body.name), ("Parent", &body.parent)])?;
     let id = id.trim();
     if id.is_empty() {
         return Err(AppError::Validation("id is required".into()));
@@ -415,7 +422,7 @@ pub async fn update_mikrotik_queue_tree(
 
     client.update_queue_tree(id, &req).await.map_err(|e| {
         tracing::error!("MikroTik queue tree update error: {e}");
-        AppError::BadGateway(e.to_string())
+        write_error(e)
     })?;
 
     Ok(StatusCode::NO_CONTENT)

@@ -63,6 +63,7 @@ import {
   updateMikrotikQueueTree,
   updateMikrotikSimpleQueue,
 } from "@/lib/api";
+import { editedValue } from "@/lib/mikrotik-edit";
 import { cn } from "@/lib/utils";
 import type {
   MikrotikQueueTree,
@@ -798,11 +799,11 @@ function MikrotikQueueFormDialog({
         name: name.trim(),
         target: target.trim(),
         max_limit: maxLimit.trim(),
-        burst_limit: burstLimit.trim() || undefined,
-        burst_threshold: burstThreshold.trim() || undefined,
-        burst_time: burstTime.trim() || undefined,
-        priority: priority.trim() || undefined,
-        comment: comment.trim() || undefined,
+        burst_limit: editedValue(burstLimit, existing?.burst_limit),
+        burst_threshold: editedValue(burstThreshold, existing?.burst_threshold),
+        burst_time: editedValue(burstTime, existing?.burst_time),
+        priority: editedValue(priority, existing?.priority),
+        comment: editedValue(comment, existing?.comment),
       };
 
       if (isEdit && existing?.id) {
@@ -1019,13 +1020,13 @@ function QueueTreeFormDialog({
       const body = {
         name: name.trim(),
         parent: parent.trim(),
-        packet_mark: packetMark.trim() || undefined,
-        priority: priority.trim() || undefined,
-        max_limit: maxLimit.trim() || undefined,
-        burst_limit: burstLimit.trim() || undefined,
-        burst_threshold: burstThreshold.trim() || undefined,
-        burst_time: burstTime.trim() || undefined,
-        comment: comment.trim() || undefined,
+        packet_mark: editedValue(packetMark, existing?.packet_mark),
+        priority: editedValue(priority, existing?.priority),
+        max_limit: editedValue(maxLimit, existing?.max_limit),
+        burst_limit: editedValue(burstLimit, existing?.burst_limit),
+        burst_threshold: editedValue(burstThreshold, existing?.burst_threshold),
+        burst_time: editedValue(burstTime, existing?.burst_time),
+        comment: editedValue(comment, existing?.comment),
       };
 
       if (isEdit && existing?.id) {

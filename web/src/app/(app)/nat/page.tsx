@@ -68,6 +68,7 @@ import {
   fetchNatSummary,
   updateMikrotikNatRule,
 } from "@/lib/api";
+import { editedValue } from "@/lib/mikrotik-edit";
 import { cn } from "@/lib/utils";
 import type {
   CreateMikrotikNatRuleRequest,
@@ -693,15 +694,16 @@ function MikrotikNatDialog({
       await onSave({
         chain,
         action,
-        protocol: protocol || undefined,
-        src_address: srcAddress || undefined,
-        dst_address: dstAddress || undefined,
-        dst_port: dstPort || undefined,
-        to_addresses: toAddresses || undefined,
-        to_ports: toPorts || undefined,
-        in_interface: inInterface || undefined,
-        out_interface: outInterface || undefined,
-        comment: comment || undefined,
+        protocol: editedValue(protocol, existing?.protocol),
+        src_address: editedValue(srcAddress, existing?.src_address),
+        dst_address: editedValue(dstAddress, existing?.dst_address),
+        dst_port: editedValue(dstPort, existing?.dst_port),
+        to_addresses: editedValue(toAddresses, existing?.to_addresses),
+        to_ports: editedValue(toPorts, existing?.to_ports),
+        // The list does not return this field, so an empty input says nothing about it.
+        in_interface: inInterface.trim() || undefined,
+        out_interface: editedValue(outInterface, existing?.out_interface),
+        comment: editedValue(comment, existing?.comment),
         disabled,
       });
     } finally {

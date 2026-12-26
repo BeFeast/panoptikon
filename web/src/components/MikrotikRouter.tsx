@@ -138,6 +138,7 @@ import {
   fetchMikrotikDynamicRouting,
   fetchMikrotikIpv6Nd,
 } from "@/lib/api";
+import { editedValue } from "@/lib/mikrotik-edit";
 import { formatBps } from "@/lib/format";
 import { useData } from "@/hooks/useData";
 import {
@@ -491,6 +492,9 @@ function VlansPanel({
         return;
       }
       mtu = parsedMtu;
+    } else if (editing?.mtu) {
+      toast.error("MTU cannot be empty. The RouterOS default is 1500.");
+      return;
     }
 
     const payload: MikrotikVlanRequest = {
@@ -1076,9 +1080,13 @@ function DhcpServersSection({ reload: parentReload }: { reload: () => Promise<vo
 
   const handleSave = async () => {
     if (!editId) return;
+    if (!editLeaseTime.trim()) {
+      toast.error("Lease time is required.");
+      return;
+    }
     setSaving(true);
     try {
-      await updateMikrotikDhcpServer(editId, { lease_time: editLeaseTime || undefined });
+      await updateMikrotikDhcpServer(editId, { lease_time: editLeaseTime.trim() });
       toast.success("DHCP server updated");
       setEditId(null);
       await servers.reload();
@@ -1194,11 +1202,23 @@ function DhcpNetworksSection() {
   const [saving, setSaving] = useState(false);
 
   const handleSubmit = async () => {
-    if (!form.address.trim()) return;
+    if (!form.address.trim()) {
+      toast.error("Network address is required.");
+      return;
+    }
+    const original = editId ? networks.data?.find((n) => n.id === editId) : undefined;
+    const body: MikrotikDhcpNetworkRequest = {
+      address: form.address.trim(),
+      gateway: editedValue(form.gateway, original?.gateway),
+      dns_server: editedValue(form.dns_server, original?.dns_server),
+      domain: editedValue(form.domain, original?.domain),
+      ntp_server: editedValue(form.ntp_server, original?.ntp_server),
+      comment: editedValue(form.comment, original?.comment),
+    };
     setSaving(true);
     try {
       if (editId) {
-        await updateMikrotikDhcpNetwork(editId, form);
+        await updateMikrotikDhcpNetwork(editId, body);
         toast.success("DHCP network updated");
       } else {
         await createMikrotikDhcpNetwork(form);
@@ -1353,7 +1373,7 @@ function DhcpNetworksSection() {
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => { setShowAdd(false); setEditId(null); }}>Cancel</Button>
-            <Button onClick={handleSubmit} disabled={saving || !form.address.trim()}>
+            <Button onClick={handleSubmit} disabled={saving || (!editId && !form.address.trim())}>
               {saving ? "Saving\u2026" : editId ? "Update" : "Create"}
             </Button>
           </DialogFooter>
@@ -1389,11 +1409,20 @@ function DhcpPoolsSection() {
   const [saving, setSaving] = useState(false);
 
   const handleSubmit = async () => {
-    if (!form.name.trim() || !form.ranges.trim()) return;
+    if (!form.name.trim() || !form.ranges.trim()) {
+      toast.error("Pool name and IP ranges are required.");
+      return;
+    }
+    const original = editId ? pools.data?.find((p) => p.id === editId) : undefined;
+    const body: MikrotikIpPoolRequest = {
+      name: form.name.trim(),
+      ranges: form.ranges.trim(),
+      comment: editedValue(form.comment, original?.comment),
+    };
     setSaving(true);
     try {
       if (editId) {
-        await updateMikrotikDhcpPool(editId, form);
+        await updateMikrotikDhcpPool(editId, body);
         toast.success("IP pool updated");
       } else {
         await createMikrotikDhcpPool(form);
@@ -1525,7 +1554,7 @@ function DhcpPoolsSection() {
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => { setShowAdd(false); setEditId(null); }}>Cancel</Button>
-            <Button onClick={handleSubmit} disabled={saving || !form.name.trim() || !form.ranges.trim()}>
+            <Button onClick={handleSubmit} disabled={saving || (!editId && (!form.name.trim() || !form.ranges.trim()))}>
               {saving ? "Saving\u2026" : editId ? "Update" : "Create"}
             </Button>
           </DialogFooter>
@@ -1712,7 +1741,9 @@ function FirewallFilterDialog({
   const isEdit = editRule !== null;
   const [form, setForm] = useState<MikrotikFirewallFilterRequest>({ ...EMPTY_FILTER_FORM });
   const [saving, setSaving] = useState(false);
-  const showPorts = form.protocol === "tcp" || form.protocol === "udp";
+  // A port that is still set stays visible: it has to be emptied before the protocol can go.
+  const showPorts =
+    form.protocol === "tcp" || form.protocol === "udp" || Boolean(form.dst_port || form.src_port);
 
   useEffect(() => {
     if (!open) return;
@@ -1732,15 +1763,15 @@ function FirewallFilterDialog({
     try {
       const body: MikrotikFirewallFilterRequest = {
         ...form,
-        protocol: form.protocol || undefined,
-        src_address: form.src_address || undefined,
-        dst_address: form.dst_address || undefined,
-        src_port: form.src_port || undefined,
-        dst_port: form.dst_port || undefined,
-        in_interface: form.in_interface || undefined,
-        out_interface: form.out_interface || undefined,
-        comment: form.comment || undefined,
-        time: form.time || undefined,
+        protocol: editedValue(form.protocol, editRule?.protocol),
+        src_address: editedValue(form.src_address, editRule?.src_address),
+        dst_address: editedValue(form.dst_address, editRule?.dst_address),
+        src_port: editedValue(form.src_port, editRule?.src_port),
+        dst_port: editedValue(form.dst_port, editRule?.dst_port),
+        in_interface: editedValue(form.in_interface, editRule?.in_interface),
+        out_interface: editedValue(form.out_interface, editRule?.out_interface),
+        comment: editedValue(form.comment, editRule?.comment),
+        time: editedValue(form.time, editRule?.time),
       };
       if (isEdit && editRule?.id) {
         await updateMikrotikFirewallFilter(editRule.id, body);
@@ -1911,7 +1942,9 @@ function FirewallNatDialog({
   const isEdit = editRule !== null;
   const [form, setForm] = useState<MikrotikFirewallNatRequest>({ ...EMPTY_NAT_FORM });
   const [saving, setSaving] = useState(false);
-  const showPorts = form.protocol === "tcp" || form.protocol === "udp";
+  // A port that is still set stays visible: it has to be emptied before the protocol can go.
+  const showPorts =
+    form.protocol === "tcp" || form.protocol === "udp" || Boolean(form.dst_port || form.to_ports);
 
   useEffect(() => {
     if (!open) return;
@@ -1931,15 +1964,15 @@ function FirewallNatDialog({
     try {
       const body: MikrotikFirewallNatRequest = {
         ...form,
-        protocol: form.protocol || undefined,
-        src_address: form.src_address || undefined,
-        dst_address: form.dst_address || undefined,
-        dst_port: form.dst_port || undefined,
-        to_addresses: form.to_addresses || undefined,
-        to_ports: form.to_ports || undefined,
-        in_interface: form.in_interface || undefined,
-        out_interface: form.out_interface || undefined,
-        comment: form.comment || undefined,
+        protocol: editedValue(form.protocol, editRule?.protocol),
+        src_address: editedValue(form.src_address, editRule?.src_address),
+        dst_address: editedValue(form.dst_address, editRule?.dst_address),
+        dst_port: editedValue(form.dst_port, editRule?.dst_port),
+        to_addresses: editedValue(form.to_addresses, editRule?.to_addresses),
+        to_ports: editedValue(form.to_ports, editRule?.to_ports),
+        in_interface: editedValue(form.in_interface, editRule?.in_interface),
+        out_interface: editedValue(form.out_interface, editRule?.out_interface),
+        comment: editedValue(form.comment, editRule?.comment),
       };
       if (isEdit && editRule?.id) {
         await updateMikrotikFirewallNat(editRule.id, body);
@@ -2120,7 +2153,7 @@ function AddressListDialog({
       const payload = {
         list: form.list.trim(),
         address: form.address.trim(),
-        comment: form.comment?.trim() || undefined,
+        comment: editedValue(form.comment, editEntry?.comment),
       };
       if (isEdit && editEntry.id) {
         await updateMikrotikAddressList(editEntry.id, payload);
