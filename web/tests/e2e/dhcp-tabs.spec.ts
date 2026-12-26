@@ -1,158 +1,75 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
+import { PFSENSE_STATUS, field, mockRouter, openRouterTab, rowWith } from "../../e2e/router-view-mock";
 
-/**
- * Mock API responses so the pfSense router page renders in CI
- * (where no real pfSense instance is available).
- */
-async function mockPfsenseApis(page: import("@playwright/test").Page) {
-  // Mock remaining pfSense endpoints first; Playwright evaluates route
-  // handlers in reverse registration order, so specific mocks below win.
-  await page.route("**/api/v1/pfsense/**", (route) =>
-    route.fulfill({ json: [] }),
-  );
+/** Leases and static mappings of the full pfSense view. */
+test.describe("pfSense DHCP", () => {
+  const mapping = (id: string, mac: string, ip: string, hostname: string) => ({ id, mac, ip, hostname, description: null, interface: "lan" });
+  const LEASE = {
+    ip: "192.0.2.100", mac: "02:00:00:00:00:01", hostname: "laptop", start: "2026-03-22T10:00:00Z",
+    end: "2026-03-23T10:00:00Z", status: "active", interface: "lan",
+  };
 
-  // Settings: pfSense enabled
-  await page.route("**/api/v1/settings", async (route) => {
-    await route.fulfill({
-      json: {
-        mikrotik_enabled: false,
-        pfsense_enabled: true,
-        xiaomi_mesh_enabled: false,
-        default_router: "pfsense",
-      },
-    });
-  });
-
-  // pfSense status
-  await page.route("**/api/v1/pfsense/status", (route) =>
-    route.fulfill({
-      json: {
-        configured: true,
-        reachable: true,
-        hostname: "pfSense-test",
-        domain: "localdomain",
-        version: "2.7.0",
-        uptime: "1 day",
-        cpu_usage: 5,
-        memory_total: 8192,
-        memory_used: 2048,
-        platform: "pfSense",
-      },
-    }),
-  );
-
-  // DHCP leases
-  await page.route("**/api/v1/pfsense/dhcp/leases", (route) =>
-    route.fulfill({
-      json: [
-        {
-          ip: "192.168.1.100",
-          mac: "aa:bb:cc:dd:ee:01",
-          hostname: "test-device",
-          start: "2026-03-22T10:00:00Z",
-          end: "2026-03-23T10:00:00Z",
-          status: "active",
-          interface: "lan",
-        },
-      ],
-    }),
-  );
-
-  // DHCP static mappings
-  await page.route("**/api/v1/pfsense/dhcp/static_mappings", (route) =>
-    route.fulfill({
-      json: [
-        {
-          id: "test-1",
-          mac: "aa:bb:cc:dd:ee:02",
-          ip: "192.168.1.200",
-          hostname: "static-device",
-          description: "Test static mapping",
-          interface: "lan",
-        },
-      ],
-    }),
-  );
-}
-
-test.describe.skip("DHCP page — sub-tabs for Active Leases / Static Mappings", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
-    await mockPfsenseApis(page);
-    await page.goto("/router/pfsense");
-    await page.waitForLoadState("networkidle");
+    await loginViaApi(page);
   });
 
-  test("DHCP tab shows Active Leases and Static Mappings sub-tabs", async ({
-    page,
-  }) => {
-    // Click the top-level DHCP tab
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Verify both sub-tabs are visible
-    const leasesTab = page.getByRole("tab", { name: "Active Leases" });
-    const mappingsTab = page.getByRole("tab", { name: "Static Mappings" });
-    await expect(leasesTab).toBeVisible({ timeout: 10000 });
-    await expect(mappingsTab).toBeVisible();
-
-    // Active Leases should be the default selected tab
-    await expect(leasesTab).toHaveAttribute("data-state", "active");
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-active-leases-tab.png",
+  test("leases first; a mapping can be added and deleted", async ({ page }) => {
+    const mappings = [mapping("m1", "02:00:00:00:00:02", "192.0.2.200", "nas")];
+    const router = await mockRouter(page, "pfsense", {
+      status: PFSENSE_STATUS, "dhcp/leases": [LEASE], "dhcp/static-mappings": mappings,
+    }, ({ method, path, body }) => {
+      if (method === "POST") mappings.push(mapping("m2", String(body?.mac), String(body?.ip), String(body?.hostname)));
+      if (method === "DELETE") mappings.splice(mappings.findIndex((m) => path.endsWith(m.id)), 1);
     });
+    await openRouterTab(page, "pfsense", "DHCP");
+    await expect(rowWith(page, "192.0.2.100")).toContainText("laptop");
+    await expect(rowWith(page, "192.0.2.200")).toHaveCount(0);
+
+    await page.getByRole("tab", { name: "Static Mappings" }).click();
+    await expect(rowWith(page, "192.0.2.200")).toContainText("nas");
+    await expect(rowWith(page, "192.0.2.100")).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Add Mapping" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add Static Mapping" });
+    await field(dialog, "MAC Address").fill("02:00:00:00:00:03");
+    await expect(dialog.getByRole("button", { name: "Create" })).toBeDisabled();
+    await field(dialog, "IP Address").fill("192.0.2.201");
+    await field(dialog, "Hostname").fill("camera");
+    await dialog.getByRole("button", { name: "Create" }).click();
+    await expect(rowWith(page, "192.0.2.201")).toContainText("camera");
+
+    await rowWith(page, "192.0.2.201").getByRole("button").click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete Static Mapping" });
+    await expect(confirm).toContainText("192.0.2.201");
+    await confirm.getByRole("button", { name: "Delete" }).click();
+    await expect(rowWith(page, "192.0.2.201")).toHaveCount(0);
+    await expect(rowWith(page, "192.0.2.200")).toBeVisible();
+    expect(router.writes).toEqual([
+      {
+        method: "POST", path: "dhcp/static-mappings",
+        body: { mac: "02:00:00:00:00:03", ip: "192.0.2.201", hostname: "camera", description: "", interface: "lan" },
+      },
+      { method: "DELETE", path: "dhcp/static-mappings/m2", body: null },
+    ]);
   });
 
-  test("clicking Static Mappings tab shows mappings content", async ({
-    page,
-  }) => {
-    // Navigate to DHCP tab
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Click Static Mappings sub-tab
-    const mappingsTab = page.getByRole("tab", { name: "Static Mappings" });
-    await expect(mappingsTab).toBeVisible({ timeout: 10000 });
-    await mappingsTab.click();
-
-    // Verify mappings tab is now active
-    await expect(mappingsTab).toHaveAttribute("data-state", "active");
-
-    // The Add Mapping button should be visible in the Static Mappings section
-    await expect(
-      page.getByRole("button", { name: "Add Mapping" }),
-    ).toBeVisible({ timeout: 10000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-static-mappings-tab.png",
+  test("a failed load is not shown as empty and can be retried", async ({ page }) => {
+    const router = await mockRouter(page, "pfsense", {
+      status: PFSENSE_STATUS, "dhcp/leases": [LEASE], "dhcp/static-mappings": [mapping("m1", "02:00:00:00:00:02", "192.0.2.200", "nas")],
     });
-  });
+    router.failing.add("dhcp/leases").add("dhcp/static-mappings");
+    await openRouterTab(page, "pfsense", "DHCP");
+    await expect(page.getByText(/router did not answer/)).toBeVisible();
+    await expect(page.getByText("No active leases")).toHaveCount(0);
+    router.failing.delete("dhcp/leases");
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(rowWith(page, "192.0.2.100")).toBeVisible();
 
-  test("switching between tabs preserves tab state", async ({ page }) => {
-    // Navigate to DHCP tab
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    const leasesTab = page.getByRole("tab", { name: "Active Leases" });
-    const mappingsTab = page.getByRole("tab", { name: "Static Mappings" });
-    await expect(leasesTab).toBeVisible({ timeout: 10000 });
-
-    // Switch to Static Mappings
-    await mappingsTab.click();
-    await expect(mappingsTab).toHaveAttribute("data-state", "active");
-    await expect(leasesTab).toHaveAttribute("data-state", "inactive");
-
-    // Switch back to Active Leases
-    await leasesTab.click();
-    await expect(leasesTab).toHaveAttribute("data-state", "active");
-    await expect(mappingsTab).toHaveAttribute("data-state", "inactive");
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-tab-switching.png",
-    });
+    await page.getByRole("tab", { name: "Static Mappings" }).click();
+    await expect(page.getByText(/router did not answer/)).toBeVisible();
+    await expect(page.getByText("No static mappings")).toHaveCount(0);
+    router.failing.delete("dhcp/static-mappings");
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(rowWith(page, "192.0.2.200")).toBeVisible();
   });
 });

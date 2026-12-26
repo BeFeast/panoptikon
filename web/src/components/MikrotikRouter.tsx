@@ -2397,11 +2397,10 @@ function FirewallPanel({
     const ruleId = data.filter_rules[oldIndex].id;
     if (!ruleId) return;
 
-    // Destination = the rule to place before, or null for end
-    const destination =
-      newIndex < data.filter_rules.length
-        ? data.filter_rules[newIndex].id
-        : null;
+    // Destination = the rule to place before, or null for end. A rule that
+    // moves down goes behind the rule it was dropped on.
+    const before = newIndex > oldIndex ? newIndex + 1 : newIndex;
+    const destination = data.filter_rules[before]?.id ?? null;
 
     try {
       await moveMikrotikFirewallFilter(ruleId, destination);

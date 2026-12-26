@@ -1,157 +1,131 @@
-import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
+import { MIKROTIK_STATUS, field, mockRouter, openRouterTab, rowWith } from "../../e2e/router-view-mock";
 
-/**
- * E2E tests for advanced routing features (#668):
- * - Policy Routing tab (mangle rules + routing rules)
- * - Gateway Monitoring tab (netwatch)
- * - Dynamic Routing tab (BGP/OSPF + IPv6 ND)
- *
- * These tabs appear on the MikroTik router page when the router is
- * connected. In CI (no real router), we verify the tabs are present
- * in either connected or unreachable state.
- *
- * SKIPPED (PR #792 — fix/port-router-literal):
- *   The literal port of router-page.jsx ships a fixed 9-tab strip
- *   (System / Interfaces / VLANs / Routes / DHCP / Firewall / NAT /
- *   DNS / WireGuard). Policy Routing / Gateways / Dynamic Routing are
- *   not present in the design source and will be ported as part of a
- *   follow-up vendor-specific CRUD pass. The legacy CRUD UI is still
- *   reachable via `/router/mikrotik?legacy=1`.
- *
- * Follow-up tracking: re-enable once these tabs are ported into
- * <MikrotikRouterDesign /> (or move the assertions onto the legacy
- * `?legacy=1` path explicitly).
- */
-test.describe.skip("Advanced Routing — MikroTik Router Tabs (#668)", () => {
+/** Policy routing, gateway monitors and dynamic routing of the full MikroTik view (#668). */
+test.describe("MikroTik advanced routing", () => {
   test.beforeEach(async ({ page }) => {
-    test.setTimeout(90_000);
-    await login(page);
-
-    // Enable MikroTik so the tab bar renders (even if unreachable)
-    await page.goto("/settings/router/");
-    await expect(page.locator("#mt-url")).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState("load");
-
-    const toggle = page.locator("#mt-enabled");
-    await expect(toggle).toBeVisible();
-    const checked = await toggle.getAttribute("aria-checked");
-    if (checked !== "true") {
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-checked", "true");
-    }
-    await page.locator("#mt-url").fill("http://10.10.0.125");
-    await page.locator("#mt-user").fill("admin");
-    await page.locator("#mt-password").fill("admin");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(
-      page.getByText("MikroTik settings saved."),
-    ).toBeVisible({ timeout: 10000 });
+    await loginViaApi(page);
   });
 
-  test("Policy Routing tab is visible and clickable", async ({ page }) => {
-    await page.goto("/router/mikrotik/");
-
-    // Wait for the page to resolve — either tabs or unreachable fallback
-    const policyTab = page.getByRole("tab", { name: "Policy Routing" });
-    const fallback = page.getByText(
-      /Connected|Unreachable|unreachable|Not Configured|not configured/,
-    ).first();
-    await expect(policyTab.or(fallback)).toBeVisible({ timeout: 40000 });
-
-    // If tabs are visible, click Policy Routing
-    if (await policyTab.isVisible()) {
-      await policyTab.click();
-      // Verify policy routing content renders (table or empty state)
-      await expect(
-        page
-          .getByText("Mangle Rules (Policy Routing)")
-          .or(page.getByText("No mangle rules configured")),
-      ).toBeVisible({ timeout: 10000 });
-    }
-
-    await page.screenshot({
-      path: "tests/screenshots/advanced-routing-policy.png",
+  test("policy routing: tables, rules, and a mangle rule added and deleted", async ({ page }) => {
+    const mangle = (id: string, src: string, mark: string) => ({
+      id, chain: "prerouting", action: "mark-routing", src_address: src, dst_address: null, protocol: null,
+      new_routing_mark: mark, passthrough: true, disabled: false,
     });
+    const rules = [mangle("*A", "192.0.2.0/25", "wan1-mark")];
+    const router = await mockRouter(page, "mikrotik", {
+      status: MIKROTIK_STATUS,
+      "routing/tables": [{ id: "*1", name: "wan2-table", fib: true, disabled: false, comment: null }],
+      "routing/rules": [{
+        id: "*1", src_address: "192.0.2.64/26", dst_address: null, routing_mark: "voip-mark", action: "lookup",
+        table: "voip-table", disabled: true, comment: null,
+      }],
+      "routing/mangle": rules,
+    }, ({ method, path, body }) => {
+      if (method === "POST") rules.push(mangle("*B", String(body?.src_address), String(body?.new_routing_mark)));
+      if (method === "DELETE") rules.splice(rules.findIndex((r) => path.endsWith(r.id)), 1);
+    });
+    await openRouterTab(page, "mikrotik", "Policy Routing");
+
+    await expect(rowWith(page, "wan2-table")).toContainText("Active");
+    const rule = rowWith(page, "voip-mark");
+    await expect(rule).toContainText("192.0.2.64/26");
+    await expect(rule).toContainText("voip-table");
+    await expect(rule).toContainText("Disabled");
+    await expect(rowWith(page, "wan1-mark")).toContainText("192.0.2.0/25");
+
+    await page.getByRole("button", { name: "Add Rule" }).click();
+    const dialog = page.getByRole("dialog", { name: "Create Mangle Rule" });
+    await field(dialog, "Source Address").fill("198.51.100.0/24");
+    await field(dialog, "New Routing Mark").fill("wan2-mark");
+    await dialog.getByRole("button", { name: "Create" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(rowWith(page, "wan2-mark")).toContainText("198.51.100.0/24");
+
+    await rowWith(page, "wan2-mark").getByRole("button").click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete Mangle Rule?" });
+    await expect(confirm).toContainText("198.51.100.0/24");
+    expect(router.writes).toHaveLength(1); // Nothing is deleted before the operator confirms.
+    await confirm.getByRole("button", { name: "Delete" }).click();
+    await expect(rowWith(page, "wan2-mark")).toHaveCount(0);
+    await expect(rowWith(page, "wan1-mark")).toBeVisible();
+    expect(router.writes).toEqual([
+      {
+        method: "POST", path: "routing/mangle",
+        body: { chain: "prerouting", action: "mark-routing", src_address: "198.51.100.0/24", new_routing_mark: "wan2-mark" },
+      },
+      { method: "DELETE", path: "routing/mangle/*B", body: null },
+    ]);
   });
 
-  test("Gateway Monitoring tab is visible and clickable", async ({
-    page,
-  }) => {
-    await page.goto("/router/mikrotik/");
-
-    const gatewayTab = page.getByRole("tab", { name: "Gateways" });
-    const fallback = page.getByText(
-      /Connected|Unreachable|unreachable|Not Configured|not configured/,
-    ).first();
-    await expect(gatewayTab.or(fallback)).toBeVisible({ timeout: 40000 });
-
-    if (await gatewayTab.isVisible()) {
-      await gatewayTab.click();
-      // Verify gateway monitoring content renders
-      await expect(
-        page
-          .getByText("Gateway Health Monitors")
-          .or(page.getByText("No gateway monitors configured")),
-      ).toBeVisible({ timeout: 10000 });
-    }
-
-    await page.screenshot({
-      path: "tests/screenshots/advanced-routing-gateways.png",
+  test("gateways: counts by state, and a monitor added and deleted", async ({ page }) => {
+    const monitor = (id: string, host: string, status: string | null, disabled = false) => ({
+      id, host, check_type: "icmp", interval: "10s", timeout: "1000ms", status, since: null, disabled, comment: null,
     });
+    const monitors = [
+      monitor("*1", "192.0.2.1", "up"), monitor("*2", "192.0.2.2", "up"),
+      monitor("*3", "198.51.100.1", "down"), monitor("*4", "203.0.113.1", null, true),
+    ];
+    const router = await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, "routing/netwatch": monitors }, ({ method, path, body }) => {
+      if (method === "POST") monitors.push(monitor("*5", String(body?.host), "down"));
+      if (method === "DELETE") monitors.splice(monitors.findIndex((m) => path.endsWith(m.id)), 1);
+    });
+    await openRouterTab(page, "mikrotik", "Gateways");
+
+    const count = (label: string) => page.getByText(label, { exact: true }).locator("xpath=following-sibling::p");
+    await expect(count("Gateways Up")).toHaveText("2");
+    await expect(count("Gateways Down")).toHaveText("1");
+    await expect(count("Total Monitors")).toHaveText("4");
+    await expect(rowWith(page, "192.0.2.1")).toContainText("Up");
+    await expect(rowWith(page, "198.51.100.1")).toContainText("Down");
+    await expect(rowWith(page, "203.0.113.1")).toContainText("Disabled");
+
+    await page.getByRole("button", { name: "Add Monitor" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add Gateway Monitor" });
+    await expect(dialog.getByRole("button", { name: "Create" })).toBeDisabled();
+    await field(dialog, "Host / Gateway IP").fill("198.51.100.9");
+    await field(dialog, "Interval").fill("30s");
+    await dialog.getByRole("button", { name: "Create" }).click();
+    await expect(rowWith(page, "198.51.100.9")).toContainText("Down");
+    await expect(count("Gateways Down")).toHaveText("2");
+
+    await rowWith(page, "198.51.100.9").getByRole("button").click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete Gateway Monitor?" });
+    await expect(confirm).toContainText("198.51.100.9");
+    await confirm.getByRole("button", { name: "Delete" }).click();
+    await expect(rowWith(page, "198.51.100.9")).toHaveCount(0);
+    expect(router.writes).toEqual([
+      { method: "POST", path: "routing/netwatch", body: { host: "198.51.100.9", check_type: "icmp", interval: "30s", timeout: "1000ms" } },
+      { method: "DELETE", path: "routing/netwatch/*5", body: null },
+    ]);
   });
 
-  test("Dynamic Routing tab is visible and clickable", async ({ page }) => {
-    await page.goto("/router/mikrotik/");
-
-    const dynamicTab = page.getByRole("tab", { name: "Dynamic Routing" });
-    const fallback = page.getByText(
-      /Connected|Unreachable|unreachable|Not Configured|not configured/,
-    ).first();
-    await expect(dynamicTab.or(fallback)).toBeVisible({ timeout: 40000 });
-
-    if (await dynamicTab.isVisible()) {
-      await dynamicTab.click();
-      // Verify dynamic routing content renders
-      await expect(
-        page
-          .getByText("BGP Connections")
-          .or(page.getByText("No BGP connections configured")),
-      ).toBeVisible({ timeout: 10000 });
-    }
-
-    await page.screenshot({
-      path: "tests/screenshots/advanced-routing-dynamic.png",
+  test("dynamic routing: BGP, OSPF and IPv6 advertisements", async ({ page }) => {
+    await mockRouter(page, "mikrotik", {
+      status: MIKROTIK_STATUS,
+      "routing/dynamic": {
+        bgp_connections: [{
+          id: "*1", name: "transit-a", remote_address: "203.0.113.7", remote_as: "64500", local_as: "64496",
+          local_role: "ebgp", routing_table: null, disabled: false, comment: null,
+        }],
+        ospf_instances: [{ id: "*1", name: "ospf-main", router_id: "192.0.2.1", version: "2", disabled: true, comment: null }],
+        ospf_areas: [{ id: "*1", name: "backbone", area_id: "0.0.0.0", instance: "ospf-main", disabled: false, comment: null }],
+      },
+      "routing/ipv6-nd": [],
     });
+    await openRouterTab(page, "mikrotik", "Dynamic Routing");
+    const bgp = rowWith(page, "transit-a");
+    for (const text of ["203.0.113.7", "64500", "64496", "ebgp", "main", "Active"]) await expect(bgp).toContainText(text);
+    await expect(rowWith(page, "192.0.2.1")).toContainText("Disabled");
+    await expect(rowWith(page, "backbone")).toContainText("0.0.0.0");
+    await expect(page.getByText("No IPv6 ND interfaces configured")).toBeVisible();
   });
 
-  test("all three advanced routing tabs exist in tab bar", async ({
-    page,
-  }) => {
-    await page.goto("/router/mikrotik/");
-
-    // Wait for either tabs or fallback
-    const systemTab = page.getByRole("tab", { name: "System" });
-    const fallback = page.getByText(
-      /Connected|Unreachable|unreachable|Not Configured|not configured/,
-    ).first();
-    await expect(systemTab.or(fallback)).toBeVisible({ timeout: 40000 });
-
-    // If the tab bar renders (router connected or status loaded), check all tabs
-    if (await systemTab.isVisible()) {
-      await expect(
-        page.getByRole("tab", { name: "Policy Routing" }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("tab", { name: "Gateways" }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("tab", { name: "Dynamic Routing" }),
-      ).toBeVisible();
-    }
-
-    await page.screenshot({
-      path: "tests/screenshots/advanced-routing-all-tabs.png",
-      fullPage: true,
-    });
+  test("a failed load is not shown as an empty list", async ({ page }) => {
+    const router = await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS });
+    router.failing.add("routing/mangle");
+    await openRouterTab(page, "mikrotik", "Policy Routing");
+    await expect(page.getByText(/router did not answer/)).toBeVisible();
+    await expect(page.getByText("No mangle rules configured")).toHaveCount(0);
   });
 });
