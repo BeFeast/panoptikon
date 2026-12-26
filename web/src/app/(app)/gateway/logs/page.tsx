@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Pause, Play, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useApiFetch } from "@/hooks/useApiFetch";
 import { cn } from "@/lib/utils";
 import { GatewayHeader, GatewayUnavailable, GwCard, useGatewayStatus } from "@/components/gateway-ops/GatewayUi";
+import { setAddressParams } from "@/lib/address";
 import { LOG_UNITS, gatewayGet, type LogLine, type LogUnit } from "@/lib/gateway-ops";
 
 /** Shortcuts for the journals operators open most (owner brief). */
@@ -56,15 +57,6 @@ function LogsView() {
   const [live, setLive] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
 
-  // The address changes at once, and the next choice starts from it. A router
-  // navigation would end later: a reload or a second choice before that would
-  // lose this one.
-  const setParam = useCallback((key: string, value: string) => {
-    const next = new URLSearchParams(window.location.search);
-    next.set(key, value);
-    window.history.replaceState(null, "", `/gateway/logs/?${next.toString()}`);
-  }, []);
-
   const query = `/logs?unit=${encodeURIComponent(unit)}${since ? `&since=${encodeURIComponent(since)}` : ""}&lines=${lines}`;
   const { data, error, mutate, isLoading } = useApiFetch(`/api/v1/gateway${query}`, () => gatewayGet<{ unit: string; lines: LogLine[] }>(query), {
     refreshInterval: live ? TAIL_MS : 0,
@@ -109,7 +101,7 @@ function LogsView() {
             type="button"
             data-testid={`logs-quick-${x.unit}`}
             aria-pressed={unit === x.unit}
-            onClick={() => setParam("unit", x.unit)}
+            onClick={() => setAddressParams({ unit: x.unit })}
             className={cn(
               "rounded-full border px-3 py-1 text-sm transition-colors",
               unit === x.unit ? "border-mesh-accent bg-mesh-accent/15 text-mesh-text" : "border-mesh-border-strong text-mesh-text-dim hover:text-mesh-text",
@@ -126,21 +118,21 @@ function LogsView() {
         flush
       >
         <div className="flex flex-wrap items-center gap-2 border-b border-mesh-border px-4 py-2">
-          <select data-testid="logs-unit" aria-label="Unit" className={selectCls} value={unit} onChange={(e) => setParam("unit", e.target.value)}>
+          <select data-testid="logs-unit" aria-label="Unit" className={selectCls} value={unit} onChange={(e) => setAddressParams({ unit: e.target.value })}>
             {LOG_UNITS.map((u) => (
               <option key={u} value={u}>
                 {u}
               </option>
             ))}
           </select>
-          <select data-testid="logs-since" aria-label="Since" className={selectCls} value={since} onChange={(e) => setParam("since", e.target.value)}>
+          <select data-testid="logs-since" aria-label="Since" className={selectCls} value={since} onChange={(e) => setAddressParams({ since: e.target.value })}>
             {SINCE.map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
               </option>
             ))}
           </select>
-          <select aria-label="Lines" className={selectCls} value={lines} onChange={(e) => setParam("lines", e.target.value)}>
+          <select aria-label="Lines" className={selectCls} value={lines} onChange={(e) => setAddressParams({ lines: e.target.value })}>
             {LINES.map((n) => (
               <option key={n} value={n}>
                 {n} lines

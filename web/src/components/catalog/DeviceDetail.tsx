@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { Info } from "lucide-react";
 import useSWR from "swr";
 import { toast } from "sonner";
@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageTransition } from "@/components/PageTransition";
 import { GatewayApplyDialog, useChange } from "@/components/changes";
+import { setAddressParams } from "@/lib/address";
 import { apiGet, fetchDeviceEvents, type DeviceEvent } from "@/lib/api";
 import {
   catalogConflicts,
@@ -57,7 +58,6 @@ function Card({ title, right, children, testId }: { title: string; right?: React
 const dash = <span className={s.mute}>—</span>;
 
 export function DeviceDetail({ id }: { id: string }) {
-  const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
   const { catalog, loading, gateway, gatewayError, gatewayWritable, scanFreshMs, reload } = useCatalog();
@@ -67,11 +67,13 @@ export function DeviceDetail({ id }: { id: string }) {
   const [plan, setPlan] = useState<GatewayPlan | null>(null);
   const { pending } = useChange();
 
-  const setTab = (t: string) => {
-    const q = new URLSearchParams(params.toString());
-    if (t === "overview") q.delete("tab");
-    else q.set("tab", t);
-    router.replace(`${pathname}?${q.toString()}`, { scroll: false });
+  const setTab = (t: string) => setAddressParams({ tab: t === "overview" ? null : t });
+
+  // A save can give the device a new id. The save may end after another tab was
+  // chosen, which stays, or after the operator left this page.
+  const followId = (newId: string) => {
+    const here = window.location.pathname === pathname && new URLSearchParams(window.location.search).get("id") === id;
+    if (here) setAddressParams({ id: newId });
   };
 
   const alerts = useSWR(d?.deviceId ? `/api/v1/alerts?device_id=${d.deviceId}&limit=200` : null, (k: string) => apiGet<Alert[]>(k));
@@ -170,7 +172,7 @@ export function DeviceDetail({ id }: { id: string }) {
             <TabsTrigger value="history">History</TabsTrigger>
           </TabsList>
           <TabsContent value="overview" className="mt-4">
-            <OverviewTab key={`${d.owner ?? ""}|${d.tags.join(",")}`} d={d} catalog={catalog} openAlerts={openAlerts} onSaved={reload} onFollow={(newId) => newId !== d.key && router.replace(`/network/devices/detail/?id=${encodeURIComponent(newId)}`)} />
+            <OverviewTab key={`${d.owner ?? ""}|${d.tags.join(",")}`} d={d} catalog={catalog} openAlerts={openAlerts} onSaved={reload} onFollow={(newId) => newId !== d.key && followId(newId)} />
           </TabsContent>
           <TabsContent value="network" className="mt-4">
             <NetworkTab d={d} scanFreshMs={scanFreshMs} gateway={gateway} writable={gatewayWritable} gatewayError={gatewayError} catalog={catalog} pending={pending !== null} onPlan={apply} />

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { ArrowLeft, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +13,7 @@ import { PageTransition } from "@/components/PageTransition";
 import { AccessLogPanel } from "@/components/caddy/AccessLogPanel";
 import { ApplyChangeDialog, useChange } from "@/components/changes";
 import { useWriteAccess } from "@/components/gateway-ops/GatewayUi";
+import { setAddressParams } from "@/lib/address";
 import { planIngressChange, type ChangePlan, type IngressChangeRequest, type IngressOp } from "@/lib/changes";
 import {
   checkCaddyHost,
@@ -72,8 +73,6 @@ type Tab = (typeof TABS)[number];
 
 /** Host page for an existing Ingress host: Overview, Edit, Access log, History. */
 export function HostDetail({ id }: { id: string }) {
-  const router = useRouter();
-  const pathname = usePathname();
   const params = useSearchParams();
   const tabParam = params.get("tab");
   const tab: Tab = (TABS as readonly string[]).includes(tabParam ?? "") ? (tabParam as Tab) : "overview";
@@ -98,12 +97,7 @@ export function HostDetail({ id }: { id: string }) {
   // untouched draft but never discards edits in progress.
   const baseRef = useRef<string>("");
 
-  const setTab = (t: string) => {
-    const q = new URLSearchParams(params.toString());
-    if (t === "overview") q.delete("tab");
-    else q.set("tab", t);
-    router.replace(`${pathname}?${q.toString()}`, { scroll: false });
-  };
+  const setTab = (t: string) => setAddressParams({ tab: t === "overview" ? null : t });
 
   const loadHistory = useCallback(() => {
     fetchCaddyHostHistory(id).then(setHistory).catch(() => setHistory([]));

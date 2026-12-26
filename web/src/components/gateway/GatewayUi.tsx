@@ -7,13 +7,14 @@
  */
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Search, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useChange } from "@/components/changes";
 import { TabBar, useGatewayStatus } from "@/components/gateway-ops/GatewayUi";
 import { useApiFetch } from "@/hooks/useApiFetch";
+import { setAddressParams } from "@/lib/address";
 import { gatewayCall, gatewayErrorText, gatewayGet } from "@/lib/gateway-ops";
 import { gwPaths } from "@/lib/gateway/labels";
 import type { DesiredState } from "@/lib/gateway/types";
@@ -147,16 +148,7 @@ export function useTab<T extends string>(tabs: readonly T[]): T {
 
 /** Page tabs kept in `?tab=`, so a tab survives reload and back. */
 export function QueryTabs<T extends string>({ tabs, active, label }: { tabs: { id: T; label: string; count?: number | null }[]; active: T; label: string }) {
-  const router = useRouter();
-  const pathname = usePathname();
-  const params = useSearchParams();
-  const go = (id: T) => {
-    const q = new URLSearchParams(params.toString());
-    if (id === tabs[0].id) q.delete("tab");
-    else q.set("tab", id);
-    const qs = q.toString();
-    router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
-  };
+  const go = (id: T) => setAddressParams({ tab: id === tabs[0].id ? null : id });
   return <TabBar label={label} value={active} onChange={go} tabs={tabs.map((t) => ({ id: t.id, label: t.label, count: t.count ?? undefined }))} />;
 }
 
