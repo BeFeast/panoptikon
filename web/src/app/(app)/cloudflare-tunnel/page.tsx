@@ -57,6 +57,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { ErrorState } from "@/components/mesh/state/ErrorState";
 import { PageTransition } from "@/components/PageTransition";
 import {
   fetchCloudflareTunnelStatus,
@@ -137,9 +138,17 @@ function dnsBadgeLabel(status?: string): string {
   }
 }
 
+function loadErrorMessage(err: unknown): string {
+  // A request that ran into the time limit has only a technical message.
+  if (err instanceof Error && err.name !== "AbortError") return err.message;
+  return "The server did not answer in time.";
+}
+
 export default function CloudflareTunnelPage() {
   const [status, setStatus] = useState<CloudflareTunnelStatus | null>(null);
-  const [routes, setRoutes] = useState<CloudflareTunnelRoute[]>([]);
+  // Null until the routes were read once. A failed refresh keeps the last ones.
+  const [routes, setRoutes] = useState<CloudflareTunnelRoute[] | null>(null);
+  const [routesError, setRoutesError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<CloudflareTunnelRoute | null>(null);
@@ -159,20 +168,18 @@ export default function CloudflareTunnelPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const [statusData, routesData] = await Promise.all([
-        fetchCloudflareTunnelStatus(),
-        fetchCloudflareTunnelRoutes().catch(() => ({ routes: [] })),
-      ]);
-      setStatus(statusData);
-      setRoutes(routesData.routes);
-    } catch {
-      // Status may still have configured: false
-      setStatus(null);
-      setRoutes([]);
-    } finally {
-      setLoading(false);
+    const [statusResult, routesResult] = await Promise.allSettled([
+      fetchCloudflareTunnelStatus(),
+      fetchCloudflareTunnelRoutes(),
+    ]);
+    setStatus(statusResult.status === "fulfilled" ? statusResult.value : null);
+    if (routesResult.status === "fulfilled") {
+      setRoutes(routesResult.value.routes);
+      setRoutesError(null);
+    } else {
+      setRoutesError(loadErrorMessage(routesResult.reason));
     }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -417,7 +424,7 @@ export default function CloudflareTunnelPage() {
                 <div className="flex items-center gap-2">
                   <Globe className="h-5 w-5 text-[#fbbf24]" />
                   <span className="text-lg font-semibold text-mesh-text">
-                    {routes.length}
+                    {routes ? routes.length : "—"}
                   </span>
                   <span className="text-sm text-mesh-text-dim">route(s)</span>
                 </div>
@@ -494,7 +501,21 @@ export default function CloudflareTunnelPage() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              {routes.length === 0 ? (
+              {routesError && (
+                <div role="alert" className={routes ? "mb-4" : undefined}>
+                  <ErrorState
+                    title={
+                      routes
+                        ? "Could not refresh the routes. They may be out of date."
+                        : "Could not load the routes"
+                    }
+                    message={routesError}
+                    onRetry={load}
+                    inline={!!routes}
+                  />
+                </div>
+              )}
+              {!routes ? null : routes.length === 0 ? (
                 <div className="py-8 text-center text-sm text-mesh-text-mute">
                   No routes configured. Click &quot;Add Route&quot; to create
                   one.

@@ -5,9 +5,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::{collections::HashMap, sync::Arc};
 use tokio::{
-    sync::{Mutex, MutexGuard},
-    time::{timeout, Duration, Instant},
+    sync::{Mutex, MutexGuard, Semaphore},
+    task::JoinSet,
+    time::{timeout, timeout_at, Duration, Instant},
 };
 use tracing::{error, info, warn};
 
@@ -121,6 +123,7 @@ async fn get_setting(state: &AppState, key: &str) -> Option<String> {
 }
 
 /// Cloudflare config required for API calls.
+#[derive(Clone)]
 struct CfConfig {
     api_base: String,
     api_token: String,
@@ -1108,16 +1111,253 @@ fn dns_status_from_records(
     }
 }
 
-async fn route_dns_status(
+/// How long the DNS states of the route list may take in all. The routes are
+/// shown without them after that.
+#[cfg(not(test))]
+const DNS_STATUS_LIMIT: Duration = Duration::from_secs(8);
+#[cfg(test)]
+const DNS_STATUS_LIMIT: Duration = Duration::from_secs(3);
+/// How many zones are read at the same time.
+const ZONES_IN_PARALLEL: usize = 4;
+/// Largest page that Cloudflare allows for zones.
+const ZONES_PER_PAGE: usize = 50;
+const RECORDS_PER_PAGE: usize = 1000;
+
+/// One page of a Cloudflare list.
+#[derive(Debug, Deserialize)]
+struct CfPage<T> {
+    success: bool,
+    result: Option<Vec<T>>,
+    #[serde(default)]
+    errors: Vec<CfApiError>,
+    result_info: Option<CfPageInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CfPageInfo {
+    total_pages: Option<usize>,
+}
+
+/// Why a list could not be read.
+#[derive(Debug, Clone)]
+enum ListError {
+    /// Cloudflare blocks all requests for some minutes, so no other may follow.
+    RateLimited,
+    TimeLimit,
+    Refused(String),
+    NoAnswer(String),
+}
+
+impl ListError {
+    /// The reason as a sentence. `scope` is what the token has to be able to read.
+    fn reason(&self, scope: &str) -> String {
+        match self {
+            Self::RateLimited => {
+                "The rate limit of the Cloudflare API is reached. Try again in a few minutes."
+                    .to_string()
+            }
+            Self::TimeLimit => format!(
+                "Cloudflare did not answer within {} seconds.",
+                DNS_STATUS_LIMIT.as_secs()
+            ),
+            Self::Refused(message) => {
+                format!("{message}. Ensure the API token has Zone:Read permission{scope}.")
+            }
+            Self::NoAnswer(problem) => format!("{problem}."),
+        }
+    }
+}
+
+/// Read all pages of a Cloudflare list. Nothing is tried again.
+async fn fetch_all<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     config: &CfConfig,
-    hostname: &str,
-) -> TunnelRouteDns {
+    path: &str,
+    filter: &[(&str, &str)],
+    per_page: usize,
+) -> Result<Vec<T>, ListError> {
+    let no_answer = |e: reqwest::Error| ListError::NoAnswer(e.without_url().to_string());
+    let mut all = Vec::new();
+    for page in 1.. {
+        let resp = client
+            .get(format!("{}{path}", config.api_base))
+            .bearer_auth(&config.api_token)
+            .query(filter)
+            .query(&[("page", page), ("per_page", per_page)])
+            .send()
+            .await
+            .map_err(no_answer)?;
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(ListError::RateLimited);
+        }
+        let body: CfPage<T> = resp.json().await.map_err(|e| {
+            if status.is_success() {
+                no_answer(e)
+            } else {
+                ListError::Refused(status.to_string())
+            }
+        })?;
+        if !status.is_success() || !body.success {
+            return Err(ListError::Refused(cf_error_message(
+                &body.errors,
+                &status.to_string(),
+            )));
+        }
+        let Some(items) = body.result else {
+            return Err(ListError::NoAnswer("The answer has no result".into()));
+        };
+
+        let count = items.len();
+        all.extend(items);
+        let last = match body.result_info.and_then(|info| info.total_pages) {
+            Some(pages) => page >= pages,
+            None => count < per_page,
+        };
+        if last || count == 0 {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+/// A name as Cloudflare returns it, to compare names in memory: lower case and
+/// Punycode.
+fn canonical_name(name: &str) -> String {
+    let name = normalize_dns_value(name);
+    if name.is_ascii() {
+        return name;
+    }
+    reqwest::Url::parse(&format!("http://{name}"))
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or(name)
+}
+
+/// Records of one zone by canonical name, or why they could not be read.
+type ZoneRecords = Result<HashMap<String, Vec<CfDnsRecord>>, ListError>;
+
+/// Read the records of the zones, a few zones at a time. Zones that are not done
+/// at the deadline get the time limit as their result.
+async fn fetch_zone_records(
+    client: &reqwest::Client,
+    config: &CfConfig,
+    zones: Vec<CfZone>,
+    deadline: Instant,
+) -> HashMap<String, ZoneRecords> {
+    let mut results: HashMap<String, ZoneRecords> = zones
+        .iter()
+        .map(|zone| (zone.id.clone(), Err(ListError::TimeLimit)))
+        .collect();
+    let places = Arc::new(Semaphore::new(ZONES_IN_PARALLEL));
+    // Requests that still run are cancelled when the set is dropped.
+    let mut running = JoinSet::new();
+    for zone in zones {
+        let (client, config, places) = (client.clone(), config.clone(), places.clone());
+        running.spawn(async move {
+            let Ok(_place) = places.acquire().await else {
+                return (zone.id, Err(ListError::RateLimited));
+            };
+            let path = format!("/zones/{}/dns_records", zone.id);
+            let records =
+                fetch_all::<CfDnsRecord>(&client, &config, &path, &[], RECORDS_PER_PAGE).await;
+            if matches!(records, Err(ListError::RateLimited)) {
+                // The zones that still wait must not ask.
+                places.close();
+            }
+            let by_name = records.map(|records| {
+                let mut by_name: HashMap<String, Vec<CfDnsRecord>> = HashMap::new();
+                for record in records {
+                    by_name
+                        .entry(canonical_name(&record.name))
+                        .or_default()
+                        .push(record);
+                }
+                by_name
+            });
+            (zone.id, by_name)
+        });
+    }
+    while let Ok(Some(done)) = timeout_at(deadline, running.join_next()).await {
+        match done {
+            Ok((zone, records)) => {
+                results.insert(zone, records);
+            }
+            Err(e) => error!("Reading DNS records of a zone stopped: {e}"),
+        }
+    }
+    results
+}
+
+fn unknown_dns(zone_name: Option<String>, target: &str, message: String) -> TunnelRouteDns {
+    TunnelRouteDns {
+        configured: false,
+        status: "unknown".to_string(),
+        message,
+        zone_name,
+        record_type: None,
+        proxied: None,
+        target: Some(target.to_string()),
+    }
+}
+
+/// Add the DNS state to the routes. The zones of the account and the records of
+/// each zone in use are read once and compared in memory, so the number of
+/// requests does not grow with the number of routes.
+async fn annotate_dns_status(config: &CfConfig, mut routes: Vec<TunnelRoute>) -> Vec<TunnelRoute> {
+    if routes.is_empty() {
+        return routes;
+    }
+    let deadline = Instant::now() + DNS_STATUS_LIMIT;
+    let client = cf_http_client();
     let target = tunnel_dns_target(config);
-    let zone = match find_managed_zone(client, config, hostname).await {
-        Ok(Some(zone)) => zone,
-        Ok(None) => {
-            return TunnelRouteDns {
+
+    let filter = [
+        ("status", "active"),
+        ("account.id", config.account_id.as_str()),
+    ];
+    let zones = fetch_all::<CfZone>(&client, config, "/zones", &filter, ZONES_PER_PAGE);
+    let zones = match timeout_at(deadline, zones).await {
+        Ok(zones) => zones,
+        Err(_) => Err(ListError::TimeLimit),
+    };
+    let zones: HashMap<String, CfZone> = match zones {
+        Ok(zones) => zones
+            .into_iter()
+            .map(|zone| (canonical_name(&zone.name), zone))
+            .collect(),
+        Err(e) => {
+            let reason = e.reason("");
+            warn!("Cloudflare zones could not be read: {reason}");
+            for route in &mut routes {
+                let message = format!(
+                    "Cloudflare zone lookup failed for '{}': {reason}",
+                    route.hostname
+                );
+                route.dns = Some(unknown_dns(None, &target, message));
+            }
+            return routes;
+        }
+    };
+
+    // The candidates start with the longest name.
+    let zone_of = |hostname: &str| {
+        hostname_zone_candidates(&canonical_name(hostname))
+            .iter()
+            .find_map(|name| zones.get(name))
+    };
+    let used: HashMap<&str, &CfZone> = routes
+        .iter()
+        .filter_map(|route| zone_of(&route.hostname))
+        .map(|zone| (zone.id.as_str(), zone))
+        .collect();
+    let used = used.into_values().cloned().collect();
+    let records = fetch_zone_records(&client, config, used, deadline).await;
+
+    for route in &mut routes {
+        let hostname = &route.hostname;
+        let dns = match zone_of(hostname) {
+            None => TunnelRouteDns {
                 configured: false,
                 status: "zone_missing".to_string(),
                 message: format!(
@@ -1126,54 +1366,25 @@ async fn route_dns_status(
                 zone_name: None,
                 record_type: None,
                 proxied: None,
-                target: Some(target),
-            };
-        }
-        Err(err) => {
-            return TunnelRouteDns {
-                configured: false,
-                status: "unknown".to_string(),
-                message: match err {
-                    DnsEnsureError::MissingZone(message)
-                    | DnsEnsureError::Conflict(message)
-                    | DnsEnsureError::Upstream(message) => message,
-                },
-                zone_name: None,
-                record_type: None,
-                proxied: None,
-                target: Some(target),
-            };
-        }
-    };
-
-    match fetch_dns_records(client, config, &zone, hostname).await {
-        Ok(records) => dns_status_from_records(hostname, &zone, &target, &records),
-        Err(err) => TunnelRouteDns {
-            configured: false,
-            status: "unknown".to_string(),
-            message: match err {
-                DnsEnsureError::MissingZone(message)
-                | DnsEnsureError::Conflict(message)
-                | DnsEnsureError::Upstream(message) => message,
+                target: Some(target.clone()),
             },
-            zone_name: Some(zone.name),
-            record_type: None,
-            proxied: None,
-            target: Some(target),
-        },
+            Some(zone) => match &records[&zone.id] {
+                Ok(by_name) => {
+                    let of_host = by_name.get(&canonical_name(hostname));
+                    let of_host = of_host.map_or(&[][..], Vec::as_slice);
+                    dns_status_from_records(hostname, zone, &target, of_host)
+                }
+                Err(e) => {
+                    let reason = e.reason(&format!(" for '{}'", zone.name));
+                    let message =
+                        format!("Cloudflare DNS lookup failed for '{hostname}': {reason}");
+                    unknown_dns(Some(zone.name.clone()), &target, message)
+                }
+            },
+        };
+        route.dns = Some(dns);
     }
-}
-
-async fn annotate_dns_status(config: &CfConfig, routes: Vec<TunnelRoute>) -> Vec<TunnelRoute> {
-    let client = cf_http_client();
-    let mut annotated = Vec::with_capacity(routes.len());
-
-    for mut route in routes {
-        route.dns = Some(route_dns_status(&client, config, &route.hostname).await);
-        annotated.push(route);
-    }
-
-    annotated
+    routes
 }
 
 async fn create_dns_record(
@@ -1315,6 +1526,10 @@ async fn ensure_route_dns(
 #[cfg(test)]
 #[path = "cloudflare_tunnel_write_tests.rs"]
 mod write_tests;
+
+#[cfg(test)]
+#[path = "cloudflare_tunnel_list_tests.rs"]
+mod list_tests;
 
 #[cfg(test)]
 mod tests {
