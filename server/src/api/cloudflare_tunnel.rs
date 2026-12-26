@@ -440,6 +440,11 @@ fn host_covers(rule_host: Option<&str>, host: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.') && host.ends_with(suffix))
 }
 
+/// Whether some requests for `host` can also be for the host of a rule.
+fn hosts_overlap(rule_host: Option<&str>, host: &str) -> bool {
+    host_covers(rule_host, host) || rule_host.is_some_and(|other| host_covers(Some(host), other))
+}
+
 /// Where a rule for `host` has to stand: in front of the first rule that takes
 /// all requests of the host. The first match wins, so behind it
 /// the rule would never match.
@@ -516,6 +521,33 @@ fn refuse_duplicate(rules: &[Value], hostname: &str, path: Option<&str>) -> Resu
     Ok(())
 }
 
+/// Whether the connector checks the Access token for this rule.
+fn needs_access(rule: &Value) -> bool {
+    rule["originRequest"]["access"]["required"] == json!(true)
+}
+
+/// A rule must not take requests that a later rule lets through only with
+/// Access. Two regular expressions cannot be compared reliably, so the paths do
+/// not count here.
+fn refuse_bypass_of_access(rules: &[Value], placed: usize) -> Result<(), AppError> {
+    let rule = &rules[placed];
+    let host = rule_host(rule).unwrap_or("*");
+    if needs_access(rule) {
+        return Ok(());
+    }
+    let protected = rules[placed + 1..]
+        .iter()
+        .find(|other| needs_access(other) && hosts_overlap(rule_host(other), host));
+    let Some(protected) = protected else {
+        return Ok(());
+    };
+    Err(AppError::Conflict(format!(
+        "The route for {} could take requests from the route for {}, which is protected by Access. The tunnel was not changed. Make this change in the Cloudflare dashboard.",
+        route_name(host, rule_path(rule)),
+        route_name(rule_host(protected).unwrap_or("*"), rule_path(protected)),
+    )))
+}
+
 /// Make one change to the rules. All other rules keep their content and their
 /// order among themselves.
 fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppError> {
@@ -530,7 +562,9 @@ fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppE
             if let Some(path) = &new.path {
                 rule["path"] = json!(path);
             }
-            rules.insert(position_for(rules, &new.hostname), rule);
+            let position = position_for(rules, &new.hostname);
+            rules.insert(position, rule);
+            refuse_bypass_of_access(rules, position)?;
         }
         RouteChange::Edit(target, new) => {
             let index = find_rule(rules, target)?;
@@ -542,6 +576,8 @@ fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppE
             };
             let path = path.as_deref();
             let same_route = is_rule(&rules[index], &new.hostname, path);
+            let same_host = rule_host(&rules[index])
+                .is_some_and(|host| host.eq_ignore_ascii_case(&new.hostname));
             let mut rule = rules.remove(index);
             if !same_route {
                 refuse_duplicate(rules, &new.hostname, path)?;
@@ -563,13 +599,19 @@ fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppE
             let position = position_for(rules, &new.hostname);
             let hidden = position < index;
             let hides_others = takes_all_paths(path)
-                && rules[index..position.max(index)].iter().any(|other| {
-                    let host = rule_host(other);
-                    host_covers(host, &new.hostname)
-                        || host.is_some_and(|host| host_covers(Some(&new.hostname), host))
-                });
+                && rules[index..position.max(index)]
+                    .iter()
+                    .any(|other| hosts_overlap(rule_host(other), &new.hostname));
             let moves = !same_route && (hidden || hides_others);
-            rules.insert(if moves { position } else { index }, rule);
+            let position = if moves { position } else { index };
+            rules.insert(position, rule);
+
+            // Another path of the same host in the same place was in front of the
+            // later rules before, unless it now takes everything.
+            let stood_there = same_host && !moves && !takes_all_paths(path);
+            if !same_route && !stood_there {
+                refuse_bypass_of_access(rules, position)?;
+            }
         }
         RouteChange::Remove(target) => {
             rules.remove(find_rule(rules, target)?);

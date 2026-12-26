@@ -930,3 +930,120 @@ async fn the_last_rule_stays_a_catch_all_rule() {
     assert_eq!(panoptikon.writes(), Vec::<Value>::new());
     assert_eq!(panoptikon.dns(), Vec::<String>::new());
 }
+
+/// A rule that lets requests through only with Access.
+fn protected(host: Option<&str>, path: &str) -> Value {
+    let mut rule = json!({
+        "path": path, "service": "http://192.0.2.5",
+        "originRequest": { "access": { "required": true, "teamName": "team", "audTag": ["tag"] } }
+    });
+    if let Some(host) = host {
+        rule["hostname"] = json!(host);
+    }
+    rule
+}
+
+fn open_rule(host: &str, path: &str) -> Value {
+    json!({ "hostname": host, "path": path, "service": "http://192.0.2.1" })
+}
+
+fn with_last_rule(rules: &[Value]) -> Value {
+    let mut rules = rules.to_vec();
+    rules.push(json!({ "service": "http_status:404" }));
+    json!({ "ingress": rules })
+}
+
+#[tokio::test]
+async fn no_rule_is_put_in_front_of_one_that_access_protects() {
+    let old = || open_rule("old.example.com", "^/admin");
+    let add = "";
+    let edit = "/old.example.com?path=%5E%2Fadmin";
+    for (before, route, new, names) in [
+        // A new host, in front of a rule for all hosts, a wildcard or that host.
+        (
+            vec![old(), protected(None, "^/admin")],
+            edit,
+            open_rule("new.example.com", "^/admin"),
+            "'*' with path '^/admin'",
+        ),
+        (
+            vec![old(), protected(Some("*.example.com"), "^/admin")],
+            edit,
+            open_rule("new.example.com", "^/admin"),
+            "'*.example.com' with path '^/admin'",
+        ),
+        (
+            vec![old(), protected(Some("new.example.com"), "^/x")],
+            edit,
+            open_rule("*.example.com", "^/admin"),
+            "'new.example.com' with path '^/x'",
+        ),
+        // The same host, but now all of its paths.
+        (
+            vec![old(), protected(Some("*.example.com"), "/")],
+            edit,
+            open_rule("old.example.com", ""),
+            "'*.example.com' with path '/'",
+        ),
+        (
+            vec![protected(Some("*.example.com"), "/")],
+            add,
+            open_rule("app.example.com", "^/admin"),
+            "'*.example.com' with path '/'",
+        ),
+    ] {
+        let panoptikon = Panoptikon::with_config(with_last_rule(&before)).await;
+        let method = if route.is_empty() {
+            Method::POST
+        } else {
+            Method::PUT
+        };
+        let message = refused(&panoptikon, method, route, Some(new), StatusCode::CONFLICT).await;
+        assert!(message.contains("protected by Access"), "{message}");
+        assert!(message.contains(names), "{message}");
+        assert!(message.contains("Cloudflare dashboard"), "{message}");
+        assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+        assert_eq!(panoptikon.dns(), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn changes_that_take_nothing_from_a_protected_rule_are_allowed() {
+    // The protected rule stays in front of the new one.
+    let guard = protected(None, "^/admin");
+    let new = open_rule("app.example.com", "^/admin");
+    let panoptikon = Panoptikon::with_config(with_last_rule(std::slice::from_ref(&guard))).await;
+    assert_eq!(panoptikon.add(new.clone()).await, StatusCode::CREATED);
+    panoptikon.assert_written(&with_last_rule(&[guard.clone(), new.clone()]));
+
+    // The edited rule was in front before: another service, then another path.
+    let mut service = new.clone();
+    service["service"] = json!("http://192.0.2.9");
+    for changed in [service, open_rule("app.example.com", "^/public")] {
+        let before = with_last_rule(&[new.clone(), guard.clone()]);
+        let panoptikon = Panoptikon::with_config(before).await;
+        let route = "/app.example.com?path=%5E%2Fadmin";
+        assert_eq!(
+            panoptikon.edit(route, changed.clone()).await,
+            StatusCode::OK
+        );
+        panoptikon.assert_written(&with_last_rule(&[changed, guard.clone()]));
+    }
+
+    // The edited rule needs Access itself.
+    let own = protected(Some("old.example.com"), "^/admin");
+    let panoptikon = Panoptikon::with_config(with_last_rule(&[own.clone(), guard.clone()])).await;
+    let mut changed = own;
+    changed["hostname"] = json!("new.example.com");
+    let route = "/old.example.com?path=%5E%2Fadmin";
+    let body =
+        json!({ "hostname": "new.example.com", "path": "^/admin", "service": "http://192.0.2.5" });
+    assert_eq!(panoptikon.edit(route, body).await, StatusCode::OK);
+    panoptikon.assert_written(&with_last_rule(&[changed, guard]));
+
+    // The hosts have nothing in common.
+    let other = protected(Some("*.example.org"), "/");
+    let panoptikon = Panoptikon::with_config(with_last_rule(std::slice::from_ref(&other))).await;
+    assert_eq!(panoptikon.add(new.clone()).await, StatusCode::CREATED);
+    panoptikon.assert_written(&with_last_rule(&[other, new]));
+}
