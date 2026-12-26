@@ -186,15 +186,15 @@ pub async fn vpn_status(
         }
 
         // ── MikroTik OpenVPN ──
-        // Check if OVPN server is enabled; fetch active PPP sessions for ovpn service.
-        if let Ok(ovpn_server) = client.ovpn_server().await {
-            let ovpn_enabled = ovpn_server
-                .enabled
-                .as_deref()
-                .map(|v| v == "true" || v == "yes")
-                .unwrap_or(false);
+        // Fetch active PPP sessions for the ovpn service if a server is enabled.
+        if let Ok(servers) = client.ovpn_servers().await {
+            let enabled: Vec<_> = servers
+                .into_vec()
+                .into_iter()
+                .filter(|s| s.is_enabled())
+                .collect();
 
-            if ovpn_enabled {
+            if !enabled.is_empty() {
                 openvpn_available = true;
                 // Also mark mikrotik as available if it wasn't already (e.g. no WG but has OVPN)
                 mikrotik_available = true;
@@ -218,10 +218,21 @@ pub async fn vpn_status(
 
                 let peers_online = ovpn_clients.len();
                 let peers_total = ovpn_clients.len();
-                let ovpn_port = ovpn_server.port.and_then(|p| p.parse().ok());
+                // A session does not say which server it uses, so several
+                // servers share one entry, without a port.
+                let ovpn_port = match enabled.as_slice() {
+                    [server] => server.port.as_deref().and_then(|p| p.parse().ok()),
+                    _ => None,
+                };
+                let names: Vec<&str> = enabled.iter().filter_map(|s| s.name.as_deref()).collect();
+                let name = if names.is_empty() {
+                    "ovpn-server".to_string()
+                } else {
+                    names.join(", ")
+                };
 
                 interfaces.push(VpnInterfaceStatus {
-                    name: "ovpn-server".to_string(),
+                    name,
                     address: None,
                     port: ovpn_port,
                     public_key: None,

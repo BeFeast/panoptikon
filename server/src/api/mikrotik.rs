@@ -395,7 +395,11 @@ pub(super) fn write_error(e: anyhow::Error) -> AppError {
 
 /// The audit entry of an update, with the names of the fields that it removes.
 /// An update that is not valid is refused here, before it is logged.
-fn update_command<B: Serialize>(menu: &str, id: &str, req: &B) -> Result<String, AppError> {
+pub(super) fn update_command<B: Serialize>(
+    menu: &str,
+    id: &str,
+    req: &B,
+) -> Result<String, AppError> {
     let removed = removed_fields(menu, req).map_err(write_error)?;
     Ok(if removed.is_empty() {
         format!("PATCH {menu}/{id}")

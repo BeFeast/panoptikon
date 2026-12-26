@@ -2372,8 +2372,10 @@ export interface VpnStatusResponse {
   total_tx_bytes: number;
 }
 
-export interface OvpnServerResponse {
-  available: boolean;
+export interface OvpnServer {
+  /** RouterOS ID. A server without one cannot be changed. */
+  id: string | null;
+  name: string | null;
   enabled: boolean;
   port: number | null;
   mode: string | null;
@@ -2382,6 +2384,25 @@ export interface OvpnServerResponse {
   auth: string | null;
   cipher: string | null;
   default_profile: string | null;
+}
+
+export interface OvpnServersResponse {
+  /** False when MikroTik is not configured. */
+  available: boolean;
+  /** False when the router has one settings object instead of records. */
+  editable: boolean;
+  servers: OvpnServer[];
+}
+
+export interface OvpnServerUpdateRequest {
+  enabled: boolean;
+  port: number;
+  mode: string;
+  protocol: string;
+  certificate: string;
+  auth: string;
+  cipher: string;
+  default_profile: string;
 }
 
 export interface OvpnConnectedClient {
