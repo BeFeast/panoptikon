@@ -2017,7 +2017,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "panoptikon-agent"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "panoptikon-gw"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "anyhow",
  "axum",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "panoptikon-server"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "anyhow",
  "axum",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "routerd"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2583,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "routerd-core-client"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "routerd-engine",
  "routerd-protocol",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "routerd-engine"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "routerd-protocol",
  "serde",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "routerd-linux"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "routerd-core-client",
  "routerd-engine",
@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "routerd-openwrt"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "routerd-core-client",
  "routerd-engine",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "routerd-protocol"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "serde",
  "serde_json",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "routerd-transport"
-version = "0.6.214"
+version = "0.6.215"
 dependencies = [
  "base64 0.22.1",
  "rcgen",
