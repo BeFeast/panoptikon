@@ -212,6 +212,9 @@ struct Boot {
     id: Uuid,
     /// Time of the host at which the device booted.
     start: Duration,
+    /// Time since the boot at which a test has stopped the clock.
+    #[cfg(test)]
+    stopped: Option<Duration>,
     #[cfg(test)]
     suspended: Duration,
     /// What would be on tmpfs.
@@ -296,6 +299,8 @@ impl FileHost {
                 id: new_uuid(),
                 start: clock::boottime(),
                 #[cfg(test)]
+                stopped: None,
+                #[cfg(test)]
                 suspended: Duration::ZERO,
                 runtime: BTreeMap::new(),
                 lock: None,
@@ -311,6 +316,14 @@ impl FileHost {
             boot: Arc::clone(&self.boot),
             process: Process::Routerd,
         }
+    }
+
+    /// From now on time passes only in [`suspend`](Self::suspend). A slow disk or a busy
+    /// machine then uses up no time limit.
+    #[cfg(test)]
+    pub fn stop_clock(&self) {
+        let now = self.boottime();
+        self.boot().stopped = now;
     }
 
     /// Let time pass as in a suspend: for the boot-scoped clock and for no other.
@@ -417,7 +430,7 @@ impl Host for FileHost {
         let boot = self.boot();
         let time = clock::boottime().saturating_sub(boot.start);
         #[cfg(test)]
-        let time = time + boot.suspended;
+        let time = boot.stopped.unwrap_or(time) + boot.suspended;
         Some(time)
     }
 

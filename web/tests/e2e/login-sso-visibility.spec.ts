@@ -28,7 +28,7 @@ test.describe("Login page — SSO visibility", () => {
 
     await page.goto("/login/");
 
-    await expect(page.getByLabel("Operator")).toHaveValue("operator", {
+    await expect(page.locator("#password")).toBeVisible({
       timeout: 15000,
     });
     await expect(page.getByRole("button", { name: /Sign in/i })).toBeVisible();
@@ -65,7 +65,7 @@ test.describe("Login page — SSO visibility", () => {
 
     await page.goto("/login/");
 
-    await expect(page.getByLabel("Operator")).toHaveValue("operator", {
+    await expect(page.locator("#password")).toBeVisible({
       timeout: 15000,
     });
 

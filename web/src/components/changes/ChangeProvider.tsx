@@ -209,13 +209,25 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
     }
   }, [bump, setPending, settle]);
 
+  /** Restarts the wait for the next poll, because the interval has changed. */
+  const rescheduleRef = useRef<() => void>(() => {});
   useEffect(() => {
     let cancelled = false;
+    let polling = false;
     let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (cancelled) return;
+    const schedule = () => {
+      clearTimeout(timer);
       timer = setTimeout(loop, pendingRef.current ? POLL_PENDING_MS : POLL_IDLE_MS);
+    };
+    const loop = async () => {
+      polling = true;
+      await refresh();
+      polling = false;
+      if (!cancelled) schedule();
+    };
+    // A running poll schedules the next one itself.
+    rescheduleRef.current = () => {
+      if (!cancelled && !polling) schedule();
     };
     loop();
     return () => {
@@ -230,6 +242,8 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
         setPending(change);
         setOutcome(null);
         bump();
+        // Do not wait for the end of the idle interval.
+        rescheduleRef.current();
       } else {
         settle(change);
       }

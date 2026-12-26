@@ -3,12 +3,17 @@
 //! Provides endpoints for configuring OpenVPN servers on MikroTik,
 //! exporting client configurations, and listing certificates.
 
-use axum::{extract::State, Json};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
 use serde::{Deserialize, Serialize};
 
-use super::{AppError, AppState};
+use super::mikrotik::{update_command, write_error};
+use super::{audit, AppError, AppState};
 use crate::mikrotik::client::MikrotikClient;
-use crate::mikrotik::types::OvpnServerWriteRequest;
+use crate::mikrotik::types::{OvpnServer, OvpnServerWriteRequest, OvpnServers};
 
 // ── Helpers ─────────────────────────────────────────────────
 
@@ -66,7 +71,9 @@ fn extract_host(raw: &str) -> Option<String> {
 
 #[derive(Debug, Serialize)]
 pub struct OvpnServerResponse {
-    pub available: bool,
+    /// RouterOS `.id`. A server without one cannot be changed.
+    pub id: Option<String>,
+    pub name: Option<String>,
     pub enabled: bool,
     pub port: Option<u16>,
     pub mode: Option<String>,
@@ -75,6 +82,32 @@ pub struct OvpnServerResponse {
     pub auth: Option<String>,
     pub cipher: Option<String>,
     pub default_profile: Option<String>,
+}
+
+impl From<OvpnServer> for OvpnServerResponse {
+    fn from(server: OvpnServer) -> Self {
+        Self {
+            enabled: server.is_enabled(),
+            id: server.id,
+            name: server.name,
+            port: server.port.as_deref().and_then(|p| p.parse().ok()),
+            mode: server.mode,
+            protocol: server.protocol,
+            certificate: server.certificate,
+            auth: server.auth,
+            cipher: server.cipher,
+            default_profile: server.default_profile,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct OvpnServersResponse {
+    /// False when MikroTik is not configured.
+    pub available: bool,
+    /// False when the router has one settings object instead of records.
+    pub editable: bool,
+    pub servers: Vec<OvpnServerResponse>,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,11 +150,14 @@ pub struct OvpnClientConfigResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct OvpnClientConfigQuery {
+    /// RouterOS `.id` of the server; needed when the router has several.
+    pub server: Option<String>,
     pub remote_host: Option<String>,
 }
 
 // ── Request types ───────────────────────────────────────────
 
+/// An update keeps every field that is left out.
 #[derive(Debug, Deserialize)]
 pub struct UpdateOvpnServerRequest {
     pub enabled: Option<bool>,
@@ -136,72 +172,48 @@ pub struct UpdateOvpnServerRequest {
 
 // ── Handlers ────────────────────────────────────────────────
 
-/// GET /api/v1/openvpn/server
-pub async fn get_server(
+/// GET /api/v1/openvpn/servers
+pub async fn list_servers(
     State(state): State<AppState>,
-) -> Result<Json<OvpnServerResponse>, AppError> {
-    let client = mikrotik_client(&state).await;
-
-    let Some(client) = client else {
-        return Ok(Json(OvpnServerResponse {
+) -> Result<Json<OvpnServersResponse>, AppError> {
+    let Some(client) = mikrotik_client(&state).await else {
+        return Ok(Json(OvpnServersResponse {
             available: false,
-            enabled: false,
-            port: None,
-            mode: None,
-            protocol: None,
-            certificate: None,
-            auth: None,
-            cipher: None,
-            default_profile: None,
+            editable: false,
+            servers: vec![],
         }));
     };
-
-    match client.ovpn_server().await {
-        Ok(server) => {
-            let enabled = server
-                .enabled
-                .as_deref()
-                .map(|v| v == "true" || v == "yes")
-                .unwrap_or(false);
-            Ok(Json(OvpnServerResponse {
-                available: true,
-                enabled,
-                port: server.port.as_deref().and_then(|p| p.parse().ok()),
-                mode: server.mode,
-                protocol: server.protocol,
-                certificate: server.certificate,
-                auth: server.auth,
-                cipher: server.cipher,
-                default_profile: server.default_profile,
-            }))
-        }
-        Err(_) => Ok(Json(OvpnServerResponse {
-            available: false,
-            enabled: false,
-            port: None,
-            mode: None,
-            protocol: None,
-            certificate: None,
-            auth: None,
-            cipher: None,
-            default_profile: None,
-        })),
-    }
+    let servers = client
+        .ovpn_servers()
+        .await
+        .map_err(|e| AppError::BadGateway(e.to_string()))?;
+    Ok(Json(OvpnServersResponse {
+        available: true,
+        editable: matches!(servers, OvpnServers::Records(_)),
+        servers: servers.into_vec().into_iter().map(Into::into).collect(),
+    }))
 }
 
-/// PUT /api/v1/openvpn/server
+/// PATCH /api/v1/openvpn/servers/:id
 pub async fn update_server(
+    Path(id): Path<String>,
     State(state): State<AppState>,
     Json(req): Json<UpdateOvpnServerRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<StatusCode, AppError> {
+    if req.port == Some(0) {
+        return Err(AppError::Validation(
+            "Port must be between 1 and 65535".into(),
+        ));
+    }
     let client = mikrotik_client(&state)
         .await
-        .ok_or(AppError::Validation("MikroTik not configured".to_string()))?;
-
-    let write_req = OvpnServerWriteRequest {
-        enabled: req
+        .ok_or(AppError::ServiceUnavailable(
+            "MikroTik not configured".into(),
+        ))?;
+    let write = OvpnServerWriteRequest {
+        disabled: req
             .enabled
-            .map(|b| if b { "yes" } else { "no" }.to_string()),
+            .map(|on| if on { "false" } else { "true" }.to_string()),
         port: req.port.map(|p| p.to_string()),
         mode: req.mode,
         protocol: req.protocol,
@@ -209,16 +221,43 @@ pub async fn update_server(
         auth: req.auth,
         cipher: req.cipher,
         default_profile: req.default_profile,
-        require_client_certificate: None,
-        netmask: None,
     };
+    let command = update_command("/interface/ovpn-server/server", &id, &write)?;
 
-    client
-        .update_ovpn_server(&write_req)
+    // Read first: the audit entry names the server, and a router without
+    // records gets no write that nobody could test.
+    let servers = client
+        .ovpn_servers()
         .await
         .map_err(|e| AppError::BadGateway(e.to_string()))?;
+    let OvpnServers::Records(servers) = servers else {
+        return Err(AppError::Conflict(
+            "This RouterOS version has a single OpenVPN server without an ID. \
+             Changing it is not supported."
+                .into(),
+        ));
+    };
+    let server = servers
+        .iter()
+        .find(|s| s.id.as_deref() == Some(id.as_str()))
+        .ok_or(AppError::NotFound)?;
 
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let action = "mikrotik_ovpn_server_update";
+    let desc = format!(
+        "Update MikroTik OpenVPN server {}",
+        server.name.as_deref().unwrap_or(&id)
+    );
+    match client.update_ovpn_server(&id, &write).await {
+        Ok(()) => {
+            audit::log_success(&state.db, action, &desc, &[command]).await;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(e) => {
+            audit::log_failure(&state.db, action, &desc, &[command], &e.to_string()).await;
+            tracing::error!("MikroTik OpenVPN server update error: {e}");
+            Err(write_error(e))
+        }
+    }
 }
 
 /// GET /api/v1/openvpn/clients
@@ -317,10 +356,20 @@ pub async fn export_client_config(
         .await
         .ok_or(AppError::Validation("MikroTik not configured".to_string()))?;
 
-    let server = client
-        .ovpn_server()
+    let mut servers = client
+        .ovpn_servers()
         .await
-        .map_err(|e| AppError::BadGateway(e.to_string()))?;
+        .map_err(|e| AppError::BadGateway(e.to_string()))?
+        .into_vec();
+    if let Some(id) = &query.server {
+        servers.retain(|s| s.id.as_ref() == Some(id));
+    }
+    if servers.len() > 1 {
+        return Err(AppError::Validation(
+            "The router has several OpenVPN servers; name one with `server`".into(),
+        ));
+    }
+    let server = servers.pop().ok_or(AppError::NotFound)?;
 
     let port = server.port.as_deref().unwrap_or("1194");
     let protocol = server
@@ -329,6 +378,10 @@ pub async fn export_client_config(
         .unwrap_or("tcp")
         .to_lowercase()
         .replace("tcp", "tcp-client");
+    let dev = match server.mode.as_deref() {
+        Some("ethernet") => "tap",
+        _ => "tun",
+    };
     let cipher = server.cipher.as_deref().unwrap_or("aes256");
     let auth = server.auth.as_deref().unwrap_or("sha1");
 
@@ -341,7 +394,7 @@ pub async fn export_client_config(
 
     let config = format!(
         r#"client
-dev tun
+dev {dev}
 proto {protocol}
 remote {remote_host} {port}
 resolv-retry infinite

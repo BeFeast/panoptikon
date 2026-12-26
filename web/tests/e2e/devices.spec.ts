@@ -101,6 +101,43 @@ test.describe("Devices page with a fixed inventory", () => {
     await expect(drawer(page)).toHaveCount(0);
   });
 
+  for (const width of [375, 768, 1024]) {
+    test(`name, address and status can be read at ${width} px`, async ({ page }) => {
+      const long = "a-very-long-host-name-of-a-device-in-the-basement.example.com";
+      inventory = [SWITCH, { ...NAS, hostname: long }, UNNAMED];
+      await page.setViewportSize({ width, height: 800 });
+      await page.reload();
+      await expect(rows(page)).toHaveCount(3, { timeout: 15_000 });
+      await page.screenshot({ path: `tests/screenshots/devices-width-${width}.png` });
+      for (const [index, title] of ["Rack switch", long, "192.0.2.30"].entries()) {
+        const row = rows(page).nth(index);
+        const name = await row.getByText(title, { exact: true }).first().boundingBox();
+        expect(name!.width).toBeGreaterThan(60);
+        const boxes = [name!];
+        // Measure the text, which may stick out of its element. Only the name is cut off with an ellipsis.
+        for (const text of [/^192\.0\.2\.\d+$/, /^(online|offline)$/i, /^02:00/]) {
+          const part = row.getByText(text).last();
+          if (String(text).includes("02:00") && !(await part.isVisible())) continue;
+          await expect(part).toBeVisible();
+          boxes.push(await part.evaluate((element) => {
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            const { x, y, width: w, height } = range.getBoundingClientRect();
+            return { x, y, width: w, height };
+          }));
+        }
+        for (const [i, a] of boxes.entries()) {
+          expect(a.x).toBeGreaterThanOrEqual(0);
+          expect(a.x + a.width).toBeLessThanOrEqual(width);
+          for (const b of boxes.slice(i + 1)) {
+            const apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+            expect(apart, JSON.stringify([a, b])).toBe(true);
+          }
+        }
+      }
+    });
+  }
+
   test("measured traffic is drawn, and nothing is drawn without it", async ({ page }) => {
     const hours = [8, 9, 10].map((h) => ({
       time: `2026-01-15T${String(h).padStart(2, "0")}:00:00`,
@@ -191,7 +228,7 @@ test.describe("Devices page against the server", () => {
     await page.getByRole("button", { name: "Add device" }).click();
     const dialog = page.getByRole("dialog", { name: "Add Asset" });
     await dialog.getByPlaceholder("e.g. Office Switch, Main Printer").fill(name);
-    await dialog.getByPlaceholder("e.g. 10.10.0.1").fill(address);
+    await dialog.getByPlaceholder("e.g. 192.0.2.10").fill(address);
     await dialog.getByRole("button", { name: "Create Asset" }).click();
     await expect(dialog).toHaveCount(0, { timeout: 15_000 });
 

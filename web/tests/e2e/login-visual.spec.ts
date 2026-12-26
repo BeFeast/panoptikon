@@ -2,7 +2,7 @@ import { test, expect } from "../../e2e/fixtures";
 
 /**
  * E2E tests for the login page visual reference: network backdrop,
- * large bordered operations card, operator/password controls, and health footer.
+ * large bordered operations card, password control, and health footer.
  */
 test.describe("Login page visual upgrade", () => {
   test("login page has network background and reference card", async ({
@@ -13,7 +13,7 @@ test.describe("Login page visual upgrade", () => {
     await expect(
       page.getByRole("heading", { name: "Panoptikon", level: 1 }),
     ).toBeVisible({ timeout: 15000 });
-    await expect(page.getByLabel("Operator")).toHaveValue("operator", {
+    await expect(page.locator("#password")).toBeVisible({
       timeout: 15000,
     });
 
@@ -68,7 +68,7 @@ test.describe("Login page visual upgrade", () => {
     await expect(
       page.getByRole("heading", { name: "Panoptikon", level: 1 }),
     ).toBeVisible({ timeout: 15000 });
-    await expect(page.getByLabel("Operator")).toHaveValue("operator", {
+    await expect(page.locator("#password")).toBeVisible({
       timeout: 15000,
     });
 
@@ -93,7 +93,7 @@ test.describe("Login page visual upgrade", () => {
   test("password eye toggle switches icon", async ({ page }) => {
     await page.goto("/login/");
 
-    await expect(page.getByLabel("Operator")).toHaveValue("operator", {
+    await expect(page.locator("#password")).toBeVisible({
       timeout: 15000,
     });
 

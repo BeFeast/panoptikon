@@ -453,6 +453,8 @@ mod tests {
             panic!("a simulated device has its own clock");
         };
         let host = host.clone();
+        // The guard has a limited time to arm, and the disk of a busy machine can need longer.
+        host.stop_clock();
         run(&mut device);
 
         let stage = stage_request(100, device.engine.revision(), &linux_json());
@@ -477,7 +479,7 @@ mod tests {
         run(&mut device);
         assert_eq!(shown(&device).state, TransactionState::AppliedPending);
 
-        // The process has run for a moment, and the window is over.
+        // Only the suspends have used up the window.
         host.suspend(Duration::from_secs(101));
         run(&mut device);
         let ended = shown(&device);

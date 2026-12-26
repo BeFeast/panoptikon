@@ -46,21 +46,21 @@ interface FieldDef {
 }
 
 const CONNECTION: FieldDef[] = [
-  { key: "caddy_admin_url", id: "admin-url", label: "Admin URL", placeholder: "http://localhost:2019", hint: "The admin gate, e.g. https://caddy-admin.oklabs.uk:2019" },
-  { key: "caddy_admin_resolve_ip", id: "caddy-admin-resolve-ip", label: "Resolve admin host to", placeholder: "10.10.0.32", hint: "Pins the admin URL's hostname to this IP (the gate name has no DNS record)" },
+  { key: "caddy_admin_url", id: "admin-url", label: "Admin URL", placeholder: "http://localhost:2019", hint: "The admin gate, e.g. https://caddy-admin.example.com:2019" },
+  { key: "caddy_admin_resolve_ip", id: "caddy-admin-resolve-ip", label: "Resolve admin host to", placeholder: "192.0.2.32", hint: "Pins the admin URL's hostname to this IP (the gate name has no DNS record)" },
   { key: "caddy_admin_user", id: "caddy-admin-user", label: "Admin user", placeholder: "panoptikon" },
 ];
 
 const GATE: FieldDef[] = [
-  { key: "caddy_lan_ip", id: "caddy-lan-ip", label: "Caddy LAN IP", placeholder: "10.10.0.32" },
-  { key: "caddy_admin_gate_host", id: "caddy-admin-gate-host", label: "Gate TLS name", placeholder: "caddy-admin.oklabs.uk", hint: "Empty = plain-HTTP gate without a host matcher (lab only)" },
-  { key: "caddy_admin_allowed_ranges", id: "caddy-admin-allowed-ranges", label: "Allowed source ranges", placeholder: "10.10.0.22/32,127.0.0.1/32" },
+  { key: "caddy_lan_ip", id: "caddy-lan-ip", label: "Caddy LAN IP", placeholder: "192.0.2.32" },
+  { key: "caddy_admin_gate_host", id: "caddy-admin-gate-host", label: "Gate TLS name", placeholder: "caddy-admin.example.com", hint: "Empty = plain-HTTP gate without a host matcher (lab only)" },
+  { key: "caddy_admin_allowed_ranges", id: "caddy-admin-allowed-ranges", label: "Allowed source ranges", placeholder: "192.0.2.22/32,127.0.0.1/32" },
   { key: "caddy_admin_listen", id: "caddy-admin-listen", label: "Raw admin listener", placeholder: "127.0.0.1:2019" },
 ];
 
 const TLS: FieldDef[] = [
   { key: "caddy_acme_email", id: "caddy-acme-email", label: "ACME email", placeholder: "ops@example.com" },
-  { key: "caddy_acme_zones", id: "caddy-acme-zones", label: "Zones the DNS token owns", placeholder: "oklabs.uk,kossoy.com", hint: "A TLS host outside these zones is refused before it reaches Caddy" },
+  { key: "caddy_acme_zones", id: "caddy-acme-zones", label: "Zones the DNS token owns", placeholder: "example.com,example.org", hint: "A TLS host outside these zones is refused before it reaches Caddy" },
   { key: "caddy_dns_token_placeholder", id: "caddy-dns-token-placeholder", label: "DNS token placeholder", placeholder: "{file./etc/caddy/cf_token}", hint: "A Caddy placeholder; the token itself never leaves the Caddy host" },
   { key: "caddy_dns_resolvers", id: "caddy-dns-resolvers", label: "DNS-01 resolvers", placeholder: "1.1.1.1:53,8.8.8.8:53", hint: "Public resolvers: the LAN is split-horizon" },
   { key: "caddy_dns_propagation_delay", id: "caddy-dns-propagation-delay", label: "Propagation delay", placeholder: "20s" },

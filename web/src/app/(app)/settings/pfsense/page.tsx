@@ -195,7 +195,7 @@ function PfsensePanel() {
             value={host}
             onChange={(e) => setHost(e.target.value)}
             className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
-            placeholder="10.10.0.1"
+            placeholder="192.0.2.1"
           />
         </div>
 

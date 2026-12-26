@@ -571,18 +571,20 @@ impl MikrotikClient {
         Ok(res)
     }
 
-    /// Fetch OpenVPN server settings.
-    pub async fn ovpn_server(&self) -> Result<OvpnServer> {
+    /// Fetch the OpenVPN servers.
+    pub async fn ovpn_servers(&self) -> Result<OvpnServers> {
         let val = self.get("/interface/ovpn-server/server").await?;
-        let res: OvpnServer =
-            serde_json::from_value(val).context("failed to parse OVPN server settings")?;
-        Ok(res)
+        let servers = if val.is_array() {
+            serde_json::from_value(val).map(OvpnServers::Records)
+        } else {
+            serde_json::from_value(val).map(OvpnServers::Single)
+        };
+        servers.context("failed to parse OpenVPN servers")
     }
 
-    /// Update OpenVPN server settings.
-    pub async fn update_ovpn_server(&self, req: &OvpnServerWriteRequest) -> Result<()> {
-        self.send_json(Method::PATCH, "/interface/ovpn-server/server", req)
-            .await
+    /// Update an OpenVPN server by RouterOS `.id`.
+    pub async fn update_ovpn_server(&self, id: &str, req: &OvpnServerWriteRequest) -> Result<()> {
+        self.update("/interface/ovpn-server/server", id, req).await
     }
 
     /// Fetch active OpenVPN server connections (bindings).

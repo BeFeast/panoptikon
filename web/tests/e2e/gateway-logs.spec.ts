@@ -29,3 +29,22 @@ test("Gateway logs: firewall drops by default, quick journals, search, deep link
   const last = gw.requests.filter((r) => r.path === "/logs").at(-1);
   expect(last).toBeTruthy();
 });
+
+test("Gateway logs: two quick choices are both in the address at once", async ({ authenticatedPage: page }) => {
+  await mockGateway(page);
+  await page.goto("/gateway/logs/");
+  await expect(page.getByTestId("log-line")).toHaveCount(30, { timeout: 15_000 });
+  // Both choices in one task: the page cannot render or navigate in between.
+  const search = await page.evaluate(() => {
+    const element = <T extends HTMLElement>(id: string) => document.querySelector<T>(`[data-testid="${id}"]`)!;
+    element("logs-quick-dnsmasq").click();
+    const since = element<HTMLSelectElement>("logs-since");
+    since.value = "1d";
+    since.dispatchEvent(new Event("change", { bubbles: true }));
+    return window.location.search;
+  });
+  expect(Object.fromEntries(new URLSearchParams(search))).toEqual({ unit: "dnsmasq", since: "1d" });
+  await expect(page.getByTestId("logs-unit")).toHaveValue("dnsmasq");
+  await expect(page.getByTestId("logs-since")).toHaveValue("1d");
+  await expect(page.getByTestId("logs-body")).toContainText("DHCPREQUEST");
+});

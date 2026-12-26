@@ -666,8 +666,8 @@ pub fn router(state: AppState) -> Router {
         // VPN Status Dashboard
         .route("/vpn-status", get(vpn_status::vpn_status))
         // OpenVPN Management
-        .route("/openvpn/server", get(openvpn::get_server))
-        .route("/openvpn/server", put(openvpn::update_server))
+        .route("/openvpn/servers", get(openvpn::list_servers))
+        .route("/openvpn/servers/{id}", patch(openvpn::update_server))
         .route("/openvpn/clients", get(openvpn::list_clients))
         .route("/openvpn/certificates", get(openvpn::list_certificates))
         .route("/openvpn/export-config", get(openvpn::export_client_config))

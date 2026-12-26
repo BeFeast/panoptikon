@@ -171,6 +171,30 @@ test.describe("Gateway confirm UI", () => {
     await expect(banner(page)).toHaveAttribute("data-state", "confirmed");
   });
 
+  test("a new change is polled every second from the start", async ({ authenticatedPage: page }) => {
+    const gw = await mockGateway(page);
+    await page.clock.install();
+    await page.goto("/gateway/history/?gen=3");
+    await expect(page.getByTestId("restore-generation")).toBeVisible({ timeout: 15_000 });
+    // Stop the clock after a poll without a change: the next idle one is seconds away.
+    let polls = 0;
+    page.on("response", (r) => { if (r.url().endsWith("/api/v1/changes/pending")) polls += 1; });
+    await page.clock.pauseAt(Date.now() + 60_000);
+    const before = polls;
+    await expect.poll(async () => {
+      await page.clock.runFor(1_000);
+      return polls;
+    }, { timeout: 20_000 }).toBeGreaterThan(before);
+
+    await page.getByTestId("restore-generation").click();
+    await page.getByTestId("gateway-apply-dialog").getByTestId("gateway-apply-submit").click();
+    await expect(banner(page)).toHaveAttribute("data-state", "pending");
+    gw.patchPending({ checks: [{ name: "WAN next hop", before: "pass", after: "fail" }] });
+    await expect(banner(page).getByTestId("change-regressions")).toHaveCount(0);
+    await page.clock.runFor(1_000);
+    await expect(banner(page).getByTestId("change-regressions")).toContainText("WAN next hop");
+  });
+
   test("a v1.1 local recovery sends the operator to the device console", async ({ authenticatedPage: page }) => {
     const gw = await openChange(page);
     gw.patchPending({ operation: "local_recovery", source: "local_recovery", decision_scope: "local", steps: [] });
