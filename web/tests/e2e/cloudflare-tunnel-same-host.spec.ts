@@ -14,6 +14,7 @@ interface Write {
   method: string;
   hostname: string;
   path: string | null;
+  service: string | null;
   body: unknown;
 }
 
@@ -48,6 +49,7 @@ async function mockTunnel(page: Page): Promise<Write[]> {
       method: request.method(),
       hostname: decodeURIComponent(url.pathname.split("/").pop() ?? ""),
       path: url.searchParams.get("path"),
+      service: url.searchParams.get("service"),
       body: request.postDataJSON(),
     };
     writes.push(write);
@@ -96,9 +98,15 @@ test.describe("Cloudflare Tunnel: two routes of one host", () => {
         method: "PUT",
         hostname: HOST,
         path: "",
+        service: "http://192.0.2.2:8002",
         body: { hostname: HOST, service: "http://192.0.2.9:9000" },
       },
     ]);
+
+    await page.reload();
+    await expect(rows).toHaveCount(2, { timeout: 15000 });
+    await expect(rows.nth(1)).toContainText("http://192.0.2.9:9000");
+    await expect(rows.nth(0)).toContainText("http://192.0.2.1:8001");
     await page.screenshot({
       path: "tests/screenshots/cloudflare-tunnel-same-host-edited.png",
     });
@@ -122,7 +130,13 @@ test.describe("Cloudflare Tunnel: two routes of one host", () => {
     await expect(dialog).not.toBeVisible();
     await expect(rows.first()).toContainText("http://192.0.2.2:8002");
     expect(writes).toEqual([
-      { method: "DELETE", hostname: HOST, path: PATH, body: null },
+      {
+        method: "DELETE",
+        hostname: HOST,
+        path: PATH,
+        service: "http://192.0.2.1:8001",
+        body: null,
+      },
     ]);
   });
 });

@@ -5,6 +5,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::{
+    sync::{Mutex, MutexGuard},
+    time::{timeout, Duration, Instant},
+};
 use tracing::{error, info, warn};
 
 use super::{AppError, AppState};
@@ -86,10 +90,14 @@ pub struct UpdateRouteRequest {
 /// The path is a query value because it can hold slashes and regular expression
 /// characters. `path=` (empty) means the rule without a path. Without the
 /// parameter the host name alone has to be enough.
+///
+/// With `service` the rule is only changed while it still has that service.
 #[derive(Debug, Deserialize)]
 pub struct RouteSelector {
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 /// Generic write response.
@@ -136,11 +144,13 @@ async fn load_cf_config(state: &AppState) -> Option<CfConfig> {
 /// Build a reqwest client for Cloudflare API calls.
 fn cf_http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(Duration::from_secs(15))
         .build()
         .expect("cloudflare HTTP client")
 }
 
+/// Clean up a path that somebody typed as a new value. Paths that exist at
+/// Cloudflare are regular expressions and are never changed by this.
 fn normalize_path_matcher(path: Option<String>) -> Option<String> {
     let path = path?.trim().to_string();
     if path.is_empty() || path == "/" {
@@ -267,7 +277,11 @@ pub async fn add_route(
     State(state): State<AppState>,
     Json(body): Json<AddRouteRequest>,
 ) -> Result<(StatusCode, Json<TunnelWriteResponse>), AppError> {
-    let new = RouteSpec::new(body.hostname, body.service, body.path);
+    let new = RouteSpec::new(
+        body.hostname,
+        body.service,
+        normalize_path_matcher(body.path),
+    );
     let route = route_name(&new.hostname, new.path.as_deref());
     write_change(state, RouteChange::Add(new)).await?;
 
@@ -293,6 +307,7 @@ pub async fn delete_route(
     let target = RouteTarget {
         hostname,
         path: selector.path,
+        service: selector.service,
     };
     let route = target.name();
     write_change(state, RouteChange::Remove(target)).await?;
@@ -317,16 +332,17 @@ pub async fn update_route(
     let target = RouteTarget {
         hostname: old_hostname,
         path: selector.path,
+        service: selector.service,
     };
     let old_route = target.name();
     let new = RouteSpec::new(body.hostname, body.service, body.path);
-    let route = route_name(&new.hostname, new.path.as_deref());
+    let hostname = new.hostname.clone();
     write_change(state, RouteChange::Edit(target, new)).await?;
 
-    info!(old_route = %old_route, route = %route, "Updated Cloudflare Tunnel route");
+    info!(old_route = %old_route, hostname = %hostname, "Updated Cloudflare Tunnel route");
     Ok(Json(TunnelWriteResponse {
         success: true,
-        message: format!("Route for {route} updated successfully"),
+        message: format!("Route for '{hostname}' updated successfully"),
     }))
 }
 
@@ -348,23 +364,27 @@ impl RouteSpec {
         Self {
             hostname: hostname.trim().to_string(),
             service,
-            path: normalize_path_matcher(path),
+            path: path.filter(|path| !path.is_empty()),
         }
     }
 }
 
-/// The rule a client chose. `path` is `None` when the client did not name one.
+/// The rule a client chose. `path` is `None` when the client did not name one,
+/// and so is `service`.
 struct RouteTarget {
     hostname: String,
     path: Option<String>,
+    service: Option<String>,
 }
 
 impl RouteTarget {
+    /// The exact path, `None` for the rule without one.
+    fn path(&self) -> Option<&str> {
+        self.path.as_deref().filter(|path| !path.is_empty())
+    }
+
     fn name(&self) -> String {
-        route_name(
-            &self.hostname,
-            normalize_path_matcher(self.path.clone()).as_deref(),
-        )
+        route_name(&self.hostname, self.path())
     }
 }
 
@@ -386,13 +406,25 @@ fn rule_host(rule: &Value) -> Option<&str> {
     rule["hostname"].as_str().filter(|host| !host.is_empty())
 }
 
-fn rule_path(rule: &Value) -> Option<String> {
-    normalize_path_matcher(rule["path"].as_str().map(str::to_string))
+/// Path of a rule, exactly as it is. It is a regular expression, so `/a` and
+/// `/a ` are two paths. `None` when it is missing, null or empty.
+fn rule_path(rule: &Value) -> Option<&str> {
+    rule["path"].as_str().filter(|path| !path.is_empty())
 }
 
 fn is_rule(rule: &Value, hostname: &str, path: Option<&str>) -> bool {
     rule_host(rule).is_some_and(|host| host.eq_ignore_ascii_case(hostname))
-        && rule_path(rule).as_deref() == path
+        && rule_path(rule) == path
+}
+
+/// Whether a path matches every request. All request paths contain a slash.
+fn takes_all_paths(path: Option<&str>) -> bool {
+    path.is_none_or(|path| path == "/")
+}
+
+/// The rule for everything that no other rule takes. It has to be the last one.
+fn is_catch_all(rule: &Value) -> bool {
+    rule_host(rule).is_none_or(|host| host == "*") && rule_path(rule).is_none()
 }
 
 /// Whether a rule for `rule_host` receives every request for `host`, as
@@ -408,57 +440,77 @@ fn host_covers(rule_host: Option<&str>, host: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.') && host.ends_with(suffix))
 }
 
-/// Where a rule for `host` has to stand: in front of the first rule without a
-/// path that takes all requests of the host. The first match wins, so behind it
+/// Where a rule for `host` has to stand: in front of the first rule that takes
+/// all requests of the host. The first match wins, so behind it
 /// the rule would never match.
 fn position_for(rules: &[Value], host: &str) -> usize {
     rules
         .iter()
-        .position(|rule| rule_path(rule).is_none() && host_covers(rule_host(rule), host))
+        .position(|rule| takes_all_paths(rule_path(rule)) && host_covers(rule_host(rule), host))
         .unwrap_or(rules.len())
 }
 
 /// Index of the one rule the client chose.
 fn find_rule(rules: &[Value], target: &RouteTarget) -> Result<usize, AppError> {
-    let path = normalize_path_matcher(target.path.clone());
     let mut found = rules.iter().enumerate().filter(|(_, rule)| {
         if target.path.is_some() {
-            is_rule(rule, &target.hostname, path.as_deref())
+            is_rule(rule, &target.hostname, target.path())
         } else {
             rule_host(rule).is_some_and(|host| host.eq_ignore_ascii_case(&target.hostname))
         }
     });
 
-    let Some((index, _)) = found.next() else {
+    let Some((index, rule)) = found.next() else {
         return Err(AppError::Conflict(format!(
-            "There is no route for {} any more. Nothing was changed.",
+            "There is no route for {} any more. The tunnel was not changed.",
             target.name()
         )));
     };
     if found.next().is_some() {
         return Err(AppError::Conflict(if target.path.is_some() {
             format!(
-                "There are several identical routes for {}. Nothing was changed. Remove the extra one in the Cloudflare dashboard.",
+                "There are several identical routes for {}. The tunnel was not changed. Remove the extra one in the Cloudflare dashboard.",
                 target.name()
             )
         } else {
             format!(
-                "'{}' has several routes. Nothing was changed. Name the path of the route in the `path` parameter.",
+                "'{}' has several routes. The tunnel was not changed. Name the path of the route in the `path` parameter.",
                 target.hostname
             )
         }));
     }
+    if is_catch_all(rule) {
+        return Err(AppError::Conflict(
+            "This rule takes everything that no other route takes, and the tunnel needs it. The tunnel was not changed. Change it in the Cloudflare dashboard."
+                .into(),
+        ));
+    }
+    if target
+        .service
+        .as_deref()
+        .is_some_and(|service| rule["service"] != service)
+    {
+        return Err(AppError::Conflict(format!(
+            "The route for {} has another service now. The tunnel was not changed. Reload the routes and try again.",
+            target.name()
+        )));
+    }
     Ok(index)
 }
 
-fn refuse_duplicate(rules: &[Value], new: &RouteSpec) -> Result<(), AppError> {
-    if rules
-        .iter()
-        .any(|rule| is_rule(rule, &new.hostname, new.path.as_deref()))
-    {
+/// Two rules of one host must not have the same path, and only one of them can
+/// take all requests.
+fn refuse_duplicate(rules: &[Value], hostname: &str, path: Option<&str>) -> Result<(), AppError> {
+    let duplicate = rules.iter().any(|rule| {
+        is_rule(rule, hostname, path)
+            || (takes_all_paths(path)
+                && takes_all_paths(rule_path(rule))
+                && is_rule(rule, hostname, rule_path(rule)))
+    });
+    if duplicate {
         return Err(AppError::Conflict(format!(
             "Route for {} already exists",
-            route_name(&new.hostname, new.path.as_deref())
+            route_name(hostname, path)
         )));
     }
     Ok(())
@@ -469,7 +521,7 @@ fn refuse_duplicate(rules: &[Value], new: &RouteSpec) -> Result<(), AppError> {
 fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppError> {
     match change {
         RouteChange::Add(new) => {
-            refuse_duplicate(rules, new)?;
+            refuse_duplicate(rules, &new.hostname, new.path.as_deref())?;
             // The last rule of a configuration has to be a catch-all rule.
             if rules.is_empty() {
                 rules.push(json!({ "service": "http_status:404" }));
@@ -482,14 +534,23 @@ fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppE
         }
         RouteChange::Edit(target, new) => {
             let index = find_rule(rules, target)?;
-            let same_route = is_rule(&rules[index], &new.hostname, new.path.as_deref());
+            // A path that was not touched stays exactly as it is.
+            let path = if rule_path(&rules[index]) == new.path.as_deref() {
+                new.path.clone()
+            } else {
+                normalize_path_matcher(new.path.clone())
+            };
+            let path = path.as_deref();
+            let same_route = is_rule(&rules[index], &new.hostname, path);
             let mut rule = rules.remove(index);
-            refuse_duplicate(rules, new)?;
+            if !same_route {
+                refuse_duplicate(rules, &new.hostname, path)?;
+            }
 
             rule["hostname"] = json!(new.hostname);
             rule["service"] = json!(new.service);
-            if rule_path(&rule) != new.path {
-                if let Some(path) = &new.path {
+            if rule_path(&rule) != path {
+                if let Some(path) = path {
                     rule["path"] = json!(path);
                 } else if let Some(fields) = rule.as_object_mut() {
                     fields.remove("path");
@@ -497,12 +558,15 @@ fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppE
             }
 
             // The rule keeps its place, unless its new host or path would hide
-            // it behind another rule or hide others behind it.
+            // it behind another rule or hide others behind it. A rule without a
+            // host or with a wildcard also takes requests of the new host.
             let position = position_for(rules, &new.hostname);
             let hidden = position < index;
-            let hides_others = new.path.is_none()
+            let hides_others = takes_all_paths(path)
                 && rules[index..position.max(index)].iter().any(|other| {
-                    rule_host(other).is_some_and(|host| host_covers(Some(&new.hostname), host))
+                    let host = rule_host(other);
+                    host_covers(host, &new.hostname)
+                        || host.is_some_and(|host| host_covers(Some(&new.hostname), host))
                 });
             let moves = !same_route && (hidden || hides_others);
             rules.insert(if moves { position } else { index }, rule);
@@ -510,6 +574,14 @@ fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppE
         RouteChange::Remove(target) => {
             rules.remove(find_rule(rules, target)?);
         }
+    }
+
+    // cloudflared does not accept any other list.
+    if rules.iter().position(is_catch_all) != rules.len().checked_sub(1) {
+        return Err(AppError::Conflict(
+            "Exactly the last rule of a tunnel has to take everything that is left. The tunnel was not changed. Check the rules in the Cloudflare dashboard."
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -524,19 +596,56 @@ fn changed_config(
     Ok(config)
 }
 
+/// Held by the one write that runs. After a write without a clear answer it
+/// holds the time until which no other write may start.
+pub type WriteTurn = Mutex<Option<Instant>>;
+
+/// How long a write waits for the one before it.
+const TURN_WAIT: Duration = Duration::from_secs(15);
+/// How long the lookup of zone and records may take.
+const DNS_LOOKUP_LIMIT: Duration = Duration::from_secs(30);
+/// How long Cloudflare may still carry out a write that it did not answer.
+const UNCLEAR_WRITE_PAUSE: Duration = Duration::from_secs(60);
+
+/// Wait for the turn of this write. The client may have given up on a write that
+/// waited long, so that one must not start any more.
+async fn take_turn(
+    turn: &WriteTurn,
+    wait: Duration,
+) -> Result<MutexGuard<'_, Option<Instant>>, AppError> {
+    let held = timeout(wait, turn.lock()).await.map_err(|_| {
+        AppError::Conflict(
+            "Another change of the tunnel is still running. The tunnel was not changed. Try again later."
+                .into(),
+        )
+    })?;
+    if let Some(left) = held.and_then(|until| until.checked_duration_since(Instant::now())) {
+        return Err(AppError::Conflict(format!(
+            "Cloudflare did not confirm the last change and may still make it. The tunnel was not changed now. Reload the routes and try again in {} seconds.",
+            left.as_secs() + 1
+        )));
+    }
+    Ok(held)
+}
+
 /// Make one change to the tunnel configuration. Writes run one after another.
 ///
 /// The work is a task of its own: when the client gives up, the lock is still
 /// held until Cloudflare has answered.
+///
+/// It takes at most 135 seconds: 15 for the turn, 30 for each of the two reads of
+/// the configuration, 30 for the DNS lookup and 15 for each of the two writes.
+/// The limit of the web client (`TUNNEL_WRITE_TIMEOUT_MS`) has to be longer.
 async fn write_change(state: AppState, change: RouteChange) -> Result<(), AppError> {
     tokio::spawn(async move {
-        let _writing = state.cloudflare_tunnel_lock.lock().await;
+        let mut turn = take_turn(&state.cloudflare_tunnel_lock, TURN_WAIT).await?;
         let config = load_cf_config(&state).await.ok_or_else(not_configured)?;
 
+        let mut dns_change = None;
         if let RouteChange::Add(new) | RouteChange::Edit(_, new) = &change {
             // A change that will be refused must not touch DNS.
             changed_config(fetch_tunnel_config(&config).await?, &change)?;
-            ensure_route_dns(&config, &new.hostname)
+            dns_change = ensure_route_dns(&config, &new.hostname)
                 .await
                 .map_err(DnsEnsureError::into_app_error)?;
         }
@@ -544,8 +653,18 @@ async fn write_change(state: AppState, change: RouteChange) -> Result<(), AppErr
         // Cloudflare has no conditional write. The configuration is read again
         // right before the write, so that a change made in the dashboard in the
         // meantime is kept.
-        let changed = changed_config(fetch_tunnel_config(&config).await?, &change)?;
-        put_tunnel_config(&config, changed).await
+        let written = match fetch_tunnel_config(&config).await {
+            Ok(current) => match changed_config(current, &change) {
+                Ok(changed) => put_tunnel_config(&config, changed, &mut turn).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        written.map_err(|e| match (dns_change, e) {
+            (Some(dns), AppError::Conflict(m)) => AppError::Conflict(format!("{m} {dns}")),
+            (Some(dns), AppError::BadGateway(m)) => AppError::BadGateway(format!("{m} {dns}")),
+            (_, e) => e,
+        })
     })
     .await
     .map_err(|e| {
@@ -607,12 +726,19 @@ async fn fetch_tunnel_config(config: &CfConfig) -> Result<TunnelConfig, AppError
         )));
     }
 
-    parse_tunnel_config(body["result"].take()).map_err(|problem| {
+    let config_or_none = parse_tunnel_config(body["result"].take()).map_err(|problem| {
         error!("Unexpected Cloudflare tunnel configuration: {problem}");
         AppError::BadGateway(format!(
             "Cloudflare returned a tunnel configuration that Panoptikon cannot read: {problem}"
         ))
-    })
+    })?;
+    match config_or_none {
+        Some(config) => Ok(config),
+        None if is_managed_at_cloudflare(config).await? => Ok(TunnelConfig::new()),
+        None => Err(AppError::BadGateway(
+            "The tunnel has no configuration at Cloudflare and is not managed there".into(),
+        )),
+    }
 }
 
 /// A tunnel that is managed by a file on its origin also has no configuration at
@@ -625,11 +751,11 @@ async fn is_managed_at_cloudflare(config: &CfConfig) -> Result<bool, AppError> {
 }
 
 /// Take `config` out of the result and check everything that Panoptikon reads.
-fn parse_tunnel_config(mut result: Value) -> Result<TunnelConfig, String> {
+/// `None` when there is no configuration.
+fn parse_tunnel_config(mut result: Value) -> Result<Option<TunnelConfig>, String> {
     let config = match result.get_mut("config").map(Value::take) {
         Some(Value::Object(config)) => config,
-        // A new tunnel.
-        Some(Value::Null) => return Ok(TunnelConfig::new()),
+        Some(Value::Null) => return Ok(None),
         Some(_) => return Err("`config` is not an object".into()),
         None => return Err("`config` is missing".into()),
     };
@@ -646,7 +772,7 @@ fn parse_tunnel_config(mut result: Value) -> Result<TunnelConfig, String> {
             return Err(format!("rule {} has an unknown form", index + 1));
         }
     }
-    Ok(config)
+    Ok(Some(config))
 }
 
 fn ingress_rules(config: &TunnelConfig) -> &[Value] {
@@ -664,40 +790,54 @@ fn tunnel_routes(config: &TunnelConfig) -> Vec<TunnelRoute> {
             Some(TunnelRoute {
                 hostname: rule_host(rule)?.to_string(),
                 service: rule["service"].as_str().unwrap_or_default().to_string(),
-                path: rule_path(rule),
+                path: rule_path(rule).map(str::to_string),
                 dns: None,
             })
         })
         .collect()
 }
 
-/// Replace the tunnel configuration.
-async fn put_tunnel_config(config: &CfConfig, changed: TunnelConfig) -> Result<(), AppError> {
-    let unknown = |e: reqwest::Error| {
-        error!("No usable answer to the Cloudflare tunnel write: {e}");
-        AppError::BadGateway(
-            "Cloudflare did not confirm the change. It may have been made: reload the routes before you try again."
-                .into(),
-        )
-    };
-    let resp = cf_http_client()
+/// Replace the tunnel configuration. Without a clear answer Cloudflare may still
+/// carry out the write, so the next ones have to wait.
+async fn put_tunnel_config(
+    config: &CfConfig,
+    changed: TunnelConfig,
+    turn: &mut Option<Instant>,
+) -> Result<(), AppError> {
+    let sent = cf_http_client()
         .put(format!("{}/configurations", tunnel_url(config)))
         .bearer_auth(&config.api_token)
         .json(&json!({ "config": changed }))
         .send()
-        .await
-        .map_err(unknown)?;
-    let status = resp.status();
-    let body: Value = resp.json().await.map_err(unknown)?;
+        .await;
+    let answer = match sent {
+        Ok(resp) => {
+            let status = resp.status();
+            resp.json::<Value>().await.map(|body| (status, body))
+        }
+        Err(e) => Err(e),
+    };
 
-    if !status.is_success() || body["success"] != json!(true) {
-        let message = cf_answer_error(status, &body);
-        error!("Cloudflare refused the tunnel configuration: {message}");
-        return Err(AppError::BadGateway(format!(
-            "Cloudflare refused the tunnel configuration: {message}"
-        )));
-    }
-    Ok(())
+    let problem = match answer {
+        Ok((status, body)) if status.is_success() && body["success"] == json!(true) => {
+            return Ok(());
+        }
+        Ok((status, body)) if !status.is_server_error() && body["success"] == json!(false) => {
+            let message = cf_answer_error(status, &body);
+            error!("Cloudflare refused the tunnel configuration: {message}");
+            return Err(AppError::BadGateway(format!(
+                "Cloudflare refused the tunnel configuration: {message}"
+            )));
+        }
+        Ok((status, body)) => cf_answer_error(status, &body),
+        Err(e) => e.to_string(),
+    };
+    error!("No clear answer to the Cloudflare tunnel write: {problem}");
+    *turn = Some(Instant::now() + UNCLEAR_WRITE_PAUSE);
+    Err(AppError::BadGateway(
+        "Cloudflare did not confirm the change. It may have been made: reload the routes before you try again."
+            .into(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -784,6 +924,8 @@ fn cf_error_message(errors: &[CfApiError], fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Find the zone of a host in the account of the tunnel. A token can reach zones
+/// of other accounts, and a tunnel only serves hosts of its own.
 async fn find_managed_zone(
     client: &reqwest::Client,
     config: &CfConfig,
@@ -795,7 +937,11 @@ async fn find_managed_zone(
         let resp = client
             .get(&url)
             .bearer_auth(&config.api_token)
-            .query(&[("name", name.as_str()), ("status", "active")])
+            .query(&[
+                ("name", name.as_str()),
+                ("status", "active"),
+                ("account.id", config.account_id.as_str()),
+            ])
             .send()
             .await
             .map_err(|e| {
@@ -1034,30 +1180,22 @@ async fn create_dns_record(
     Ok(())
 }
 
+/// Switch on the proxy of an existing record and leave the rest of it alone.
 async fn update_dns_record_to_proxied(
     client: &reqwest::Client,
     config: &CfConfig,
     zone: &CfZone,
     record: &CfDnsRecord,
     hostname: &str,
-    target: &str,
 ) -> Result<(), DnsEnsureError> {
     let url = format!(
         "{}/zones/{}/dns_records/{}",
         config.api_base, zone.id, record.id
     );
-    let body = serde_json::json!({
-        "type": "CNAME",
-        "name": hostname,
-        "content": target,
-        "ttl": 1,
-        "proxied": true,
-    });
-
     let resp = client
-        .put(&url)
+        .patch(&url)
         .bearer_auth(&config.api_token)
-        .json(&body)
+        .json(&json!({ "proxied": true }))
         .send()
         .await
         .map_err(|e| {
@@ -1085,27 +1223,44 @@ async fn update_dns_record_to_proxied(
     Ok(())
 }
 
-async fn ensure_route_dns(config: &CfConfig, hostname: &str) -> Result<(), DnsEnsureError> {
+/// Make sure that the host leads to the tunnel. Returns what was changed for that,
+/// as a sentence for the error message in case the route is not written.
+async fn ensure_route_dns(
+    config: &CfConfig,
+    hostname: &str,
+) -> Result<Option<String>, DnsEnsureError> {
     let client = cf_http_client();
     let target = tunnel_dns_target(config);
-    let zone = find_managed_zone(&client, config, hostname).await?.ok_or_else(|| {
-        DnsEnsureError::MissingZone(format!(
-            "No managed Cloudflare zone was found for {hostname}. Add the zone to Cloudflare or create a proxied CNAME for {hostname} to {target} before creating this tunnel route."
+    let lookup = async {
+        let zone = find_managed_zone(&client, config, hostname).await?.ok_or_else(|| {
+            DnsEnsureError::MissingZone(format!(
+                "No managed Cloudflare zone was found for {hostname} in the account of the tunnel. Add the zone to this account before creating this tunnel route."
+            ))
+        })?;
+        let records = fetch_dns_records(&client, config, &zone, hostname).await?;
+        Ok::<_, DnsEnsureError>((zone, records))
+    };
+    let (zone, records) = timeout(DNS_LOOKUP_LIMIT, lookup).await.map_err(|_| {
+        DnsEnsureError::Upstream(format!(
+            "Cloudflare took too long to look up the DNS records of '{hostname}'. The tunnel was not changed."
         ))
-    })?;
-    let records = fetch_dns_records(&client, config, &zone, hostname).await?;
+    })??;
 
     if records.is_empty() {
         create_dns_record(&client, config, &zone, hostname, &target).await?;
-        return Ok(());
+        return Ok(Some(format!(
+            "The DNS record of '{hostname}' was created before that and stays."
+        )));
     }
 
     if let Some(record) = matching_cname(&records, &target) {
         if record.proxied.unwrap_or(false) {
-            return Ok(());
+            return Ok(None);
         }
-        update_dns_record_to_proxied(&client, config, &zone, record, hostname, &target).await?;
-        return Ok(());
+        update_dns_record_to_proxied(&client, config, &zone, record, hostname).await?;
+        return Ok(Some(format!(
+            "The DNS record of '{hostname}' was switched to proxied before that and stays so."
+        )));
     }
 
     let record = &records[0];

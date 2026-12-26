@@ -245,7 +245,9 @@ export default function CloudflareTunnelPage() {
         hostname: editHostname,
         service: editService,
       };
-      const normalizedPath = normalizePathMatcher(editPath);
+      // A path that was not touched stays exactly as it is.
+      const normalizedPath =
+        editPath === editTarget.path ? editPath : normalizePathMatcher(editPath);
       if (normalizedPath) body.path = normalizedPath;
       const result = await updateCloudflareTunnelRoute(
         editTarget,

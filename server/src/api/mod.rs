@@ -103,7 +103,7 @@ pub struct AppState {
     pub change_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serialises writes of the Cloudflare tunnel configuration, which is read,
     /// changed and sent back as a whole.
-    pub cloudflare_tunnel_lock: Arc<tokio::sync::Mutex<()>>,
+    pub cloudflare_tunnel_lock: Arc<cloudflare_tunnel::WriteTurn>,
     /// Long-lived Xiaomi MiWiFi clients, shared with the scanner so that the
     /// router sees one login per token lifetime rather than one per request.
     pub xiaomi_clients: Arc<crate::xiaomi::client::XiaomiClients>,

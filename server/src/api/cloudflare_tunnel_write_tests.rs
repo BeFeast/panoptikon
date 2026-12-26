@@ -7,14 +7,15 @@ use axum::{
     body::Body,
     extract::{Query, State},
     http::{Method, Request, StatusCode},
-    routing::get,
+    routing::{get, put},
     Json, Router,
 };
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Duration};
 use tower::Service;
 
-use crate::api::AppState;
+use super::{take_turn, WriteTurn};
+use crate::api::{AppError, AppState};
 
 type Change = Box<dyn FnOnce(&mut Value) + Send>;
 
@@ -28,6 +29,12 @@ struct Fake {
     writes: Mutex<Vec<Value>>,
     /// All requests for zones and DNS records.
     dns: Mutex<Vec<String>>,
+    /// Account that owns the zone `example.com`.
+    zone_account: Mutex<&'static str>,
+    /// Records of every host. `None` stands for one proxied CNAME to the tunnel.
+    records: Mutex<Option<Value>>,
+    /// Method and body of all DNS writes.
+    dns_writes: Mutex<Vec<(Method, Value)>>,
     /// A change made in the dashboard while Panoptikon looks at DNS.
     dashboard: Mutex<Option<Change>>,
     /// Set to hold a write until the test lets it go.
@@ -61,6 +68,8 @@ async fn write_config(
 #[derive(serde::Deserialize)]
 struct Name {
     name: String,
+    #[serde(rename = "account.id")]
+    account: Option<String>,
 }
 
 async fn zones(State(fake): State<Arc<Fake>>, Query(query): Query<Name>) -> Json<Value> {
@@ -71,7 +80,9 @@ async fn zones(State(fake): State<Arc<Fake>>, Query(query): Query<Name>) -> Json
     if let Some(change) = fake.dashboard.lock().unwrap().take() {
         change(&mut fake.read.lock().unwrap().1["result"]["config"]);
     }
-    let zones = if query.name == "example.com" {
+    let owner = *fake.zone_account.lock().unwrap();
+    let asked = query.account.as_deref().is_none_or(|id| id == owner);
+    let zones = if query.name == "example.com" && asked {
         json!([{ "id": "zone", "name": "example.com" }])
     } else {
         json!([])
@@ -84,10 +95,25 @@ async fn dns_records(State(fake): State<Arc<Fake>>, Query(query): Query<Name>) -
         .lock()
         .unwrap()
         .push(format!("records {}", query.name));
-    Json(json!({ "success": true, "result": [{
-        "id": "record", "type": "CNAME", "name": query.name,
-        "content": "tunnel.cfargotunnel.com", "proxied": true
-    }] }))
+    let records = fake.records.lock().unwrap().clone();
+    let records = records.unwrap_or_else(|| cname(&query.name, true));
+    Json(json!({ "success": true, "result": records }))
+}
+
+fn cname(name: &str, proxied: bool) -> Value {
+    json!([{
+        "id": "record", "type": "CNAME", "name": name,
+        "content": "tunnel.cfargotunnel.com", "proxied": proxied, "ttl": 300
+    }])
+}
+
+async fn write_dns(
+    State(fake): State<Arc<Fake>>,
+    method: Method,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    fake.dns_writes.lock().unwrap().push((method, body));
+    Json(json!({ "success": true, "result": cname("written", true)[0] }))
 }
 
 struct Panoptikon {
@@ -110,6 +136,9 @@ impl Panoptikon {
             config_src,
             writes: Mutex::default(),
             dns: Mutex::default(),
+            zone_account: Mutex::new("account"),
+            records: Mutex::default(),
+            dns_writes: Mutex::default(),
             dashboard: Mutex::default(),
             hold: Mutex::default(),
             write_arrived: Notify::new(),
@@ -124,7 +153,11 @@ impl Panoptikon {
             )
             .route("/accounts/account/cfd_tunnel/tunnel", get(tunnel))
             .route("/zones", get(zones))
-            .route("/zones/zone/dns_records", get(dns_records))
+            .route("/zones/zone/dns_records", get(dns_records).post(write_dns))
+            .route(
+                "/zones/zone/dns_records/record",
+                put(write_dns).patch(write_dns),
+            )
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -247,7 +280,6 @@ async fn remove_takes_only_the_chosen_path_and_leaves_dns_alone() {
     for (route, index) in [
         ("/app.example.com?path=%2Fapi", API),
         ("/APP.example.com?path=", APP),
-        ("/app.example.com?path=%2F", APP),
     ] {
         let panoptikon = Panoptikon::with_config(full_config()).await;
         assert_eq!(panoptikon.remove(route).await, StatusCode::OK, "{route}");
@@ -440,6 +472,8 @@ async fn nothing_is_written_when_the_chosen_rule_is_gone_or_not_unique() {
     for (config, route) in [
         (full_config(), "/app.example.com?path=%2Fgone"),
         (full_config(), "/app.example.com?path=%2FAPI"),
+        (full_config(), "/app.example.com?path=%2F"),
+        (full_config(), "/app.example.com?path=%2Fapi%20"),
         (full_config(), "/gone.example.com?path="),
         (twice, "/app.example.com?path=%2Fapi"),
     ] {
@@ -633,4 +667,266 @@ async fn a_write_that_cloudflare_refuses_is_reported() {
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("Bad configuration"), "{message}");
     }
+}
+
+/// Send a request that has to be refused, and return the message.
+async fn refused(
+    panoptikon: &Panoptikon,
+    method: Method,
+    route: &str,
+    body: Option<Value>,
+    expected: StatusCode,
+) -> String {
+    let (status, answer) = panoptikon.send(method, route, body).await;
+    assert_eq!(status, expected, "{answer}");
+    answer["message"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn an_edited_rule_does_not_hide_paths_that_count_for_its_new_host() {
+    // These rules guard a path of all hosts, or of all hosts of a domain.
+    for guard in [
+        json!({ "path": "^/admin", "service": "http://192.0.2.5" }),
+        json!({ "hostname": "", "path": "^/admin", "service": "http://192.0.2.5" }),
+        json!({ "hostname": "*.example.com", "path": "^/admin", "service": "http://192.0.2.5" }),
+    ] {
+        let last = json!({ "service": "http_status:404" });
+        let old = json!({ "hostname": "old.example.org", "service": "http://192.0.2.1" });
+        let config = json!({ "ingress": [old, guard, last] });
+        let panoptikon = Panoptikon::with_config(config).await;
+        let new = json!({ "hostname": "new.example.com", "service": "http://192.0.2.1" });
+        assert_eq!(
+            panoptikon.edit("/old.example.org?path=", new.clone()).await,
+            StatusCode::OK
+        );
+        panoptikon.assert_written(&json!({ "ingress": [guard, new, last] }));
+    }
+}
+
+#[tokio::test]
+async fn existing_paths_are_kept_and_compared_exactly() {
+    let rule = |path: &str| json!({ "hostname": "app.example.com", "path": path, "service": "http://192.0.2.1" });
+    let last = json!({ "service": "http_status:404" });
+    let config = json!({ "ingress": [rule("/admin"), rule("/admin "), rule("/"), last] });
+
+    let panoptikon = Panoptikon::with_config(config.clone()).await;
+    let (_, list) = panoptikon.send(Method::GET, "", None).await;
+    let paths: Vec<_> = list["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["path"])
+        .collect();
+    assert_eq!(paths, ["/admin", "/admin ", "/"]);
+
+    assert_eq!(
+        panoptikon.remove("/app.example.com?path=%2Fadmin%20").await,
+        StatusCode::OK
+    );
+    panoptikon.assert_written(&json!({ "ingress": [rule("/admin"), rule("/"), last] }));
+
+    // A new service leaves the path as it was.
+    for (route, path, index) in [
+        ("/app.example.com?path=%2Fadmin%20", "/admin ", 1),
+        ("/app.example.com?path=%2F", "/", 2),
+    ] {
+        let panoptikon = Panoptikon::with_config(config.clone()).await;
+        let mut body = rule(path);
+        body["service"] = json!("http://192.0.2.9");
+        assert_eq!(panoptikon.edit(route, body).await, StatusCode::OK);
+        let mut expected = config.clone();
+        expected["ingress"][index]["service"] = json!("http://192.0.2.9");
+        panoptikon.assert_written(&expected);
+    }
+}
+
+#[tokio::test]
+async fn a_rule_with_the_root_path_still_takes_the_whole_host() {
+    let rule = |path: &str| json!({ "hostname": "app.example.com", "path": path, "service": "http://192.0.2.1" });
+    let last = json!({ "service": "http_status:404" });
+    let panoptikon = Panoptikon::with_config(json!({ "ingress": [rule("/"), last] })).await;
+    let whole_host = json!({ "hostname": "app.example.com", "service": "http://192.0.2.1" });
+    assert_eq!(panoptikon.add(whole_host).await, StatusCode::CONFLICT);
+
+    // A typed path is still cleaned up.
+    assert_eq!(panoptikon.add(rule(" /new ")).await, StatusCode::CREATED);
+    panoptikon.assert_written(&json!({ "ingress": [rule("/new"), rule("/"), last] }));
+}
+
+#[tokio::test]
+async fn after_a_write_without_a_clear_answer_the_next_ones_wait() {
+    for (status, answer) in [
+        (StatusCode::BAD_GATEWAY, json!({ "success": false })),
+        (StatusCode::OK, json!("not the documented form")),
+    ] {
+        let panoptikon = Panoptikon::with_config(full_config()).await;
+        *panoptikon.fake.refuse_write.lock().unwrap() = Some((status, answer));
+        let api = "/app.example.com?path=%2Fapi";
+        let message = refused(
+            &panoptikon,
+            Method::DELETE,
+            api,
+            None,
+            StatusCode::BAD_GATEWAY,
+        )
+        .await;
+        assert!(message.contains("It may have been made"), "{message}");
+
+        *panoptikon.fake.refuse_write.lock().unwrap() = None;
+        let other = "/other.example.com?path=";
+        let message = refused(
+            &panoptikon,
+            Method::DELETE,
+            other,
+            None,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert!(
+            message.contains("did not confirm the last change"),
+            "{message}"
+        );
+        assert_eq!(panoptikon.writes().len(), 1);
+
+        // The pause is over.
+        let mut turn = panoptikon.state.cloudflare_tunnel_lock.lock().await;
+        assert!(turn.is_some());
+        *turn = Some(tokio::time::Instant::now());
+        drop(turn);
+        assert_eq!(panoptikon.remove(other).await, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_waited_too_long_does_not_start() {
+    let turn = WriteTurn::default();
+    let running = turn.lock().await;
+    let waited = take_turn(&turn, Duration::ZERO).await;
+    assert!(matches!(waited, Err(AppError::Conflict(_))));
+    drop(running);
+    assert!(take_turn(&turn, Duration::ZERO).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_rule_that_got_another_service_is_not_changed() {
+    let body =
+        json!({ "hostname": "app.example.com", "path": "/api", "service": "http://192.0.2.9" });
+    let shown = "/app.example.com?path=%2Fapi&service=https%3A%2F%2F192.0.2.1%3A8443";
+    let stale = "/app.example.com?path=%2Fapi&service=http%3A%2F%2F192.0.2.1";
+
+    let panoptikon = Panoptikon::with_config(full_config()).await;
+    for (method, body) in [(Method::PUT, Some(body.clone())), (Method::DELETE, None)] {
+        let message = refused(&panoptikon, method, stale, body, StatusCode::CONFLICT).await;
+        assert!(message.contains("another service"), "{message}");
+    }
+    assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+    assert_eq!(panoptikon.edit(shown, body.clone()).await, StatusCode::OK);
+
+    // It changes in the dashboard while Panoptikon looks at DNS.
+    let panoptikon = Panoptikon::with_config(full_config()).await;
+    *panoptikon.fake.dashboard.lock().unwrap() = Some(Box::new(|config| {
+        config["ingress"][API]["service"] = json!("http://192.0.2.7");
+    }));
+    assert_eq!(panoptikon.edit(shown, body).await, StatusCode::CONFLICT);
+    assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn dns_of_another_account_is_not_touched() {
+    let panoptikon = Panoptikon::with_config(full_config()).await;
+    *panoptikon.fake.zone_account.lock().unwrap() = "other-account";
+    *panoptikon.fake.records.lock().unwrap() = Some(json!([]));
+    let rule = json!({ "hostname": "new.example.com", "service": "http://192.0.2.9" });
+    assert_eq!(
+        panoptikon.add(rule).await,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(panoptikon.fake.dns_writes.lock().unwrap().len(), 0);
+    assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn only_the_proxy_of_an_existing_record_is_switched_on() {
+    let panoptikon = Panoptikon::with_config(full_config()).await;
+    *panoptikon.fake.records.lock().unwrap() = Some(cname("new.example.com", false));
+    let rule = json!({ "hostname": "new.example.com", "service": "http://192.0.2.9" });
+    assert_eq!(panoptikon.add(rule).await, StatusCode::CREATED);
+    assert_eq!(
+        *panoptikon.fake.dns_writes.lock().unwrap(),
+        [(Method::PATCH, json!({ "proxied": true }))]
+    );
+}
+
+#[tokio::test]
+async fn a_dns_change_that_stays_after_a_refused_write_is_reported() {
+    let rule = json!({ "hostname": "new.example.com", "service": "http://192.0.2.9" });
+    let refusal =
+        json!({ "success": false, "errors": [{ "code": 1056, "message": "Bad configuration" }] });
+    for (records, note) in [
+        (json!([]), Some("'new.example.com' was created")),
+        (
+            cname("new.example.com", false),
+            Some("'new.example.com' was switched to proxied"),
+        ),
+        (cname("new.example.com", true), None),
+    ] {
+        let panoptikon = Panoptikon::with_config(full_config()).await;
+        *panoptikon.fake.records.lock().unwrap() = Some(records.clone());
+        *panoptikon.fake.refuse_write.lock().unwrap() =
+            Some((StatusCode::BAD_REQUEST, refusal.clone()));
+        let body = Some(rule.clone());
+        let message = refused(&panoptikon, Method::POST, "", body, StatusCode::BAD_GATEWAY).await;
+        assert!(message.contains("Bad configuration"), "{message}");
+        match note {
+            Some(note) => assert!(message.contains(note), "{message}"),
+            None => assert!(!message.contains("DNS"), "{message}"),
+        }
+
+        // The same route appears in the dashboard while DNS is changed.
+        let panoptikon = Panoptikon::with_config(full_config()).await;
+        *panoptikon.fake.records.lock().unwrap() = Some(records);
+        let same = rule.clone();
+        *panoptikon.fake.dashboard.lock().unwrap() =
+            Some(Box::new(move |config| rules(config).insert(0, same)));
+        let body = Some(rule.clone());
+        let message = refused(&panoptikon, Method::POST, "", body, StatusCode::CONFLICT).await;
+        assert!(
+            message.contains(note.unwrap_or("already exists")),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_empty_configuration_of_a_locally_managed_tunnel_is_not_written() {
+    let answer = json!({ "success": true, "result": { "version": 7, "config": null } });
+    let panoptikon = Panoptikon::with_answer(StatusCode::OK, answer, "local").await;
+    let rule = json!({ "hostname": "app.example.com", "service": "http://192.0.2.9" });
+    assert_eq!(panoptikon.add(rule).await, StatusCode::BAD_GATEWAY);
+    assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+    assert_eq!(panoptikon.dns(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_last_rule_stays_a_catch_all_rule() {
+    let app = json!({ "hostname": "app.example.com", "service": "http://192.0.2.1" });
+    let last = json!({ "hostname": "*", "service": "http_status:503" });
+    let new = json!({ "hostname": "new.example.com", "service": "http://192.0.2.9" });
+
+    let panoptikon = Panoptikon::with_config(json!({ "ingress": [app, last] })).await;
+    assert_eq!(panoptikon.remove("/%2A?path=").await, StatusCode::CONFLICT);
+    assert_eq!(
+        panoptikon.edit("/%2A?path=", new.clone()).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+    assert_eq!(panoptikon.dns(), Vec::<String>::new());
+    assert_eq!(panoptikon.add(new.clone()).await, StatusCode::CREATED);
+    panoptikon.assert_written(&json!({ "ingress": [app, new, last] }));
+
+    // A list that already has no such rule is not sent back.
+    let panoptikon = Panoptikon::with_config(json!({ "ingress": [app] })).await;
+    assert_eq!(panoptikon.add(new).await, StatusCode::CONFLICT);
+    assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+    assert_eq!(panoptikon.dns(), Vec::<String>::new());
 }
