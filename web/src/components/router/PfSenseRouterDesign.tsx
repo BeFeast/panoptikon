@@ -22,7 +22,6 @@ import {
   RouterPage,
   type RouterInterfaceRow,
   type RouterStatRow,
-  gen,
   DEFAULT_ROUTER_FOOTER_ACTIONS,
 } from "@/components/router/RouterPage";
 import type { RouterTab } from "@/components/router/RouterTabs";
@@ -54,12 +53,12 @@ const HEADER_ACTIONS = [
 ];
 
 function ifaceTypeFromPfsense(t: string | null | undefined): string {
-  if (!t) return "ethernet";
+  if (!t) return "—";
   const lower = t.toLowerCase();
   if (lower.includes("bridge")) return "bridge";
   if (lower.includes("vlan")) return "vlan";
   if (lower.includes("wg") || lower.includes("wireguard")) return "wireguard";
-  return "ethernet";
+  return lower.startsWith("eth") ? "ethernet" : lower;
 }
 
 export default function PfSenseRouterDesign({
@@ -85,57 +84,43 @@ export default function PfSenseRouterDesign({
   }, [status.data]);
 
   const stats: RouterStatRow[] = useMemo(() => {
-    const cpu = Number(status.data?.cpu_usage ?? 0) || 0;
-    const memTotal = Number(status.data?.memory_total ?? 0) || 0;
-    const memUsed = Number(status.data?.memory_used ?? 0) || 0;
-    const memMb = memTotal > 0
-      ? Math.round(memUsed / (1024 * 1024))
-      : 0;
-    const totalIfaces = (interfaces.data ?? []).length;
-    const ruleCount = (rules.data ?? []).length;
-    const leaseCount = (leases.data ?? []).length;
+    const memUsed = status.data?.memory_used;
 
     return [
       {
         k: "CPU",
-        v: cpu.toString(),
+        v: status.data?.cpu_usage?.toString() ?? "—",
         u: "%",
-        spark: gen(28, Math.max(cpu, 8), 6),
         color: "var(--accent-cyan)",
       },
       {
         k: "Memory",
-        v: memMb.toString(),
+        v: memUsed != null ? Math.round(memUsed / (1024 * 1024)).toString() : "—",
         u: "MB",
-        spark: gen(28, Math.max(memMb, 128), 12),
         color: "var(--accent-violet)",
       },
       {
         k: "Uptime",
         v: status.data?.uptime ?? "—",
         u: "",
-        spark: gen(28, 50, 4),
         color: "#fbbf24",
       },
       {
         k: "Interfaces",
-        v: totalIfaces.toString(),
+        v: interfaces.data?.length.toString() ?? "—",
         u: "",
-        spark: gen(28, Math.max(totalIfaces, 4), 2),
         color: "#38bdf8",
       },
       {
         k: "Rules",
-        v: ruleCount.toString(),
+        v: rules.data?.length.toString() ?? "—",
         u: "FW",
-        spark: gen(28, Math.max(ruleCount, 10), 4),
         color: "var(--accent-violet)",
       },
       {
         k: "Leases",
-        v: leaseCount.toString(),
+        v: leases.data?.length.toString() ?? "—",
         u: "DHCP",
-        spark: gen(28, Math.max(leaseCount, 10), 4),
         color: "var(--text)",
       },
     ];
@@ -150,14 +135,14 @@ export default function PfSenseRouterDesign({
       role: it.descr ?? it.name,
       mac: it.mac ?? "—",
       mtu: it.mtu != null ? String(it.mtu) : "—",
-      rx: 0, // pfSense API does not expose per-interface byte counters
-      tx: 0,
+      rx: null, // pfSense API does not expose per-interface byte counters
+      tx: null,
     }));
   }, [interfaces.data]);
 
   const totalIfaces = ifaceRows.length;
   const runningIfaces = ifaceRows.filter((r) => r.running).length;
-  const downIfaces = totalIfaces - runningIfaces;
+  const downIfaces = ifaceRows.filter((r) => r.running === false).length;
 
   const connected = !!status.data?.reachable;
   const title = status.data?.hostname
@@ -186,6 +171,7 @@ export default function PfSenseRouterDesign({
     <RouterPage
       headerTitle={title}
       headerConnected={connected}
+      headerStatusLabel={status.loading && !status.data ? "CHECKING" : undefined}
       headerIcon={Shield}
       headerIconColor="#2563eb"
       headerMeta={headerMeta}
@@ -202,9 +188,10 @@ export default function PfSenseRouterDesign({
             ? "loading…"
             : "no data"
       }
+      interfacesEmpty={interfaces.loading ? "Loading…" : undefined}
       tabContent={tabContent}
       footer={{
-        snapshotLabel: "Live pfSense state",
+        snapshotLabel: connected ? "Live pfSense state" : "pfSense state not available",
         driftLabel: status.data?.domain
           ? `domain · ${status.data.domain}`
           : undefined,

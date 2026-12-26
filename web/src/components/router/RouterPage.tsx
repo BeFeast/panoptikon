@@ -14,8 +14,8 @@
  *   - Mock arrays INTERFACES / FW_RULES / DHCP_LEASES + scalar header
  *     metrics replaced by props so per-vendor pages can wire real
  *     fetch hooks (fetchMikrotikStatus / fetchPfsenseStatus / ...).
- *   - `gen()` sparkline RNG retained as the design's data fallback when
- *     a vendor API does not expose history yet — clearly marked.
+ *   - The sparklines of the design are left out: no endpoint returns the
+ *     history of a router.
  *   - Optional `tabContent` prop enables per-tab routing (one panel at a
  *     time) so callers like pfSense can wire hash subroutes to discrete
  *     sections. When omitted, all three panels render stacked as in the
@@ -41,7 +41,6 @@ import {
   Plus,
   ServerCog,
 } from "lucide-react";
-import { Spark } from "@/components/mesh/Spark";
 import {
   RouterHeader,
   type RouterHeaderAction,
@@ -49,22 +48,6 @@ import {
 } from "@/components/router/RouterHeader";
 import { RouterTabs, type RouterTab } from "@/components/router/RouterTabs";
 import type { LucideIcon } from "lucide-react";
-
-// ── Reproducible sparkline noise (router-header.jsx line 4). Used only
-//    where a vendor API does not yet expose history data. Same algorithm as
-//    the design source so visual fidelity is preserved.
-export function gen(n: number, b: number, v: number): number[] {
-  const a: number[] = [];
-  for (let i = 0; i < n; i++) {
-    a.push(
-      Math.max(
-        0,
-        b + Math.sin(i / 3) * v * 0.5 + (Math.random() - 0.5) * v,
-      ),
-    );
-  }
-  return a;
-}
 
 // ── Inline helpers ported byte-exact from router-page.jsx lines 3-39 ──────
 
@@ -129,20 +112,19 @@ export type RouterStatRow = {
   k: string;
   v: string;
   u: string;
-  spark: number[];
   color: string;
 };
 
 export type RouterInterfaceRow = {
   name: string;
   type: string;
-  running: boolean;
+  running: boolean | null; // null: the router does not report it
   ip: string;
   role: string;
   mac: string;
   mtu: string;
-  rx: number; // GB total
-  tx: number; // GB total
+  rx: number | null; // GB total, null when the router has no counter
+  tx: number | null;
 };
 
 export type RouterFirewallRow = {
@@ -186,6 +168,7 @@ export type RouterPageProps = {
   // Interfaces panel
   interfaces: RouterInterfaceRow[];
   interfacesTotalsLabel?: string; // e.g. "9 total · 8 running · 1 down"
+  interfacesEmpty?: string; // shown instead of rows
   onAddInterface?: () => void;
   onFilterInterface?: () => void;
 
@@ -237,12 +220,11 @@ const STATS_GRID: CSSProperties = {
   gap: 10,
 };
 
-const IFACE_GRID =
-  "60px 1.4fr 60px 1.2fr 1.4fr 60px 80px 80px 90px 28px";
+const IFACE_GRID = "60px 1.4fr 90px 1.2fr 1.4fr 60px 28px";
+const IFACE_GRID_COUNTERS = "60px 1.4fr 90px 1.2fr 1.4fr 60px 80px 80px 28px";
 
 const IFACE_HEADER_STYLE: CSSProperties = {
   display: "grid",
-  gridTemplateColumns: IFACE_GRID,
   padding: "8px 14px",
   font: "600 9.5px var(--font-sans)",
   letterSpacing: "0.08em",
@@ -272,6 +254,7 @@ export function RouterPage(props: RouterPageProps) {
     onTabChange,
     interfaces,
     interfacesTotalsLabel,
+    interfacesEmpty = "No interface data.",
     onAddInterface,
     onFilterInterface,
     firewall,
@@ -279,6 +262,10 @@ export function RouterPage(props: RouterPageProps) {
     footer,
     tabContent,
   } = props;
+
+  // The columns are there only for a router that has counters.
+  const counters = interfaces.some((it) => it.rx !== null || it.tx !== null);
+  const ifaceGrid = counters ? IFACE_GRID_COUNTERS : IFACE_GRID;
 
   // ── Panel JSX, extracted so we can either stack them (legacy stacked
   //    layout) or render only the panel matching `activeTab` in tabbed
@@ -339,31 +326,42 @@ export function RouterPage(props: RouterPageProps) {
           </button>
         </div>
       </div>
-      <div style={IFACE_HEADER_STYLE}>
+      <div style={{ ...IFACE_HEADER_STYLE, gridTemplateColumns: ifaceGrid }}>
         <span>State</span>
         <span>Interface</span>
         <span>Type</span>
         <span>IP / role</span>
         <span>MAC</span>
         <span>MTU</span>
-        <span style={{ textAlign: "right" }}>RX GB</span>
-        <span style={{ textAlign: "right" }}>TX GB</span>
-        <span>24h</span>
+        {counters && (
+          <>
+            <span style={{ textAlign: "right" }}>RX GB</span>
+            <span style={{ textAlign: "right" }}>TX GB</span>
+          </>
+        )}
         <span />
       </div>
+      {interfaces.length === 0 && (
+        <div
+          className="t-small"
+          style={{ padding: 24, textAlign: "center", color: "var(--text-mute)" }}
+        >
+          {interfacesEmpty}
+        </div>
+      )}
       {interfaces.map((it, i) => (
         <div
           key={it.name}
           style={{
             display: "grid",
-            gridTemplateColumns: IFACE_GRID,
+            gridTemplateColumns: ifaceGrid,
             padding: "8px 14px",
             alignItems: "center",
             borderBottom:
               i < interfaces.length - 1
                 ? "var(--hairline) solid rgba(96,144,212,0.20)"
                 : "none",
-            background: !it.running
+            background: it.running === false
               ? "rgba(251,113,133,0.03)"
               : "transparent",
             font: "400 12.5px var(--font-sans)",
@@ -395,10 +393,15 @@ export function RouterPage(props: RouterPageProps) {
                   width: 4,
                   height: 4,
                   borderRadius: 2,
-                  background: it.running ? "#4ade80" : "#fb7185",
+                  background:
+                    it.running === null
+                      ? "var(--text-mute)"
+                      : it.running
+                        ? "#4ade80"
+                        : "#fb7185",
                 }}
               />
-              {it.running ? "UP" : "DOWN"}
+              {it.running === null ? "—" : it.running ? "UP" : "DOWN"}
             </span>
           </span>
           <span
@@ -440,26 +443,22 @@ export function RouterPage(props: RouterPageProps) {
           >
             {it.mtu}
           </span>
-          <span
-            className="mono"
-            style={{ textAlign: "right", color: "var(--text)" }}
-          >
-            {it.rx.toFixed(1)}
-          </span>
-          <span
-            className="mono"
-            style={{ textAlign: "right", color: "var(--text-dim)" }}
-          >
-            {it.tx.toFixed(1)}
-          </span>
-          <span>
-            <Spark
-              data={gen(20, 30 + it.rx / 5, 18)}
-              width={70}
-              height={20}
-              color={it.running ? "#38bdf8" : "var(--text-mute)"}
-            />
-          </span>
+          {counters && (
+            <>
+              <span
+                className="mono"
+                style={{ textAlign: "right", color: "var(--text)" }}
+              >
+                {it.rx?.toFixed(1) ?? "—"}
+              </span>
+              <span
+                className="mono"
+                style={{ textAlign: "right", color: "var(--text-dim)" }}
+              >
+                {it.tx?.toFixed(1) ?? "—"}
+              </span>
+            </>
+          )}
           <span
             style={{
               color: "var(--text-mute)",
@@ -815,14 +814,6 @@ export function RouterPage(props: RouterPageProps) {
               >
                 {m.u}
               </span>
-            </div>
-            <div style={{ marginTop: 6 }}>
-              <Spark
-                data={m.spark}
-                width={180}
-                height={26}
-                color={m.color}
-              />
             </div>
           </div>
         ))}
