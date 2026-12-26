@@ -10,6 +10,7 @@ import { useWsEvent } from "@/lib/ws";
 import { useWsConnected } from "@/components/providers/WebSocketProvider";
 import { BrandMark } from "@/components/brand/BrandMark";
 import { StatusDot } from "@/components/mesh/StatusDot";
+import { sevFromAlert, type SevKey } from "@/lib/alerts";
 import type { Alert } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
 import { PendingChangePill } from "@/components/changes";
@@ -344,7 +345,7 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
                         alignItems: "center",
                         gap: 8,
                         font: "500 10px var(--font-mono)",
-                        color: severityColor(a.severity),
+                        color: severityColor(sevFromAlert(a)),
                       }}
                     >
                       {!a.is_read && (
@@ -359,7 +360,7 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
                           }}
                         />
                       )}
-                      <span>{a.severity}</span>
+                      <span data-testid="bell-alert-severity">{sevFromAlert(a).toUpperCase()}</span>
                       <span style={{ marginLeft: "auto", color: "var(--text-mute)" }}>
                         {timeAgo(a.created_at)}
                       </span>
@@ -419,14 +420,16 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
   );
 }
 
-function severityColor(severity: string): string {
+function severityColor(severity: SevKey): string {
   switch (severity) {
-    case "CRITICAL":
+    case "critical":
       return "#fb7185";
-    case "WARNING":
+    case "warning":
       return "#fbbf24";
-    case "INFO":
+    case "info":
       return "#38bdf8";
+    case "solved":
+      return "#4ade80";
     default:
       return "var(--text-dim)";
   }

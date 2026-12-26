@@ -160,6 +160,25 @@ test.describe("Dashboard overview", () => {
     await page.screenshot({ path: "tests/screenshots/dashboard-empty-states.png", fullPage: true });
   });
 
+  test("a solved alert keeps no colour of a problem, on the dashboard and in the bell", async ({ page }) => {
+    await mockDashboard(page, "full");
+    const alert = {
+      id: "s1", type: "device_offline", device_id: null, agent_id: null, message: "E2E problem that is over", details: null, is_read: false,
+      severity: "CRITICAL", acknowledged_at: null, acknowledged_by: null, created_at: new Date().toISOString(), resolved_at: new Date().toISOString(),
+    };
+    await page.route("**/api/v1/alerts?limit=*", (r) =>
+      r.fulfill({ json: [alert, { ...alert, id: "s2", message: "E2E open problem", resolved_at: null }] }));
+    await openDashboard(page);
+    const rows = page.getByTestId("alert-row");
+    await expect(rows.filter({ hasText: "problem that is over" })).toContainText("solved");
+    await expect(rows.filter({ hasText: "problem that is over" })).toHaveAttribute("data-severity", "solved");
+    await expect(rows.filter({ hasText: "open problem" })).toHaveAttribute("data-severity", "critical");
+    await expect(rows.filter({ hasText: "open problem" })).not.toContainText("solved");
+    await page.getByRole("button", { name: "Notifications" }).click();
+    await expect(page.getByTestId("bell-alert-severity")).toHaveText(["SOLVED", "CRITICAL"]);
+    await page.screenshot({ path: "tests/screenshots/dashboard-solved-alert.png" });
+  });
+
   test("tiles and decisions link to their modules", async ({ page }) => {
     await mockDashboard(page, "full", { pending: false });
     await openDashboard(page);
