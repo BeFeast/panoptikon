@@ -1,181 +1,131 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import type { Page } from "@playwright/test";
+import { test, expect, loginViaApi } from "../../e2e/fixtures";
 
-test.describe.skip("Cloudflare Tunnel Routes — Edit functionality", () => {
-  test.beforeEach(async ({ page }) => {
-    await login(page);
-    await page.goto("/cloudflare-tunnel/");
-    await expect(
-      page.getByRole("heading", { name: "Cloudflare Tunnel", exact: true }),
-    ).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState("networkidle");
+/**
+ * Route table of a configured tunnel. The E2E server has no tunnel, so the API
+ * is mocked. What a save sends for the path is in
+ * cloudflare-tunnel-path-normalization.spec.ts.
+ */
+const STATUS = {
+  configured: true,
+  connected: true,
+  tunnel_id: "tunnel-1",
+  tunnel_name: "e2e tunnel",
+  created_at: "2026-05-22T00:00:00Z",
+  connections: [],
+};
+const WEB = { hostname: "app.example.com", service: "http://192.0.2.10:8080", path: "/api" };
+const SSH = { hostname: "ssh.example.com", service: "ssh://192.0.2.11:22", path: null };
+
+type Change = { method: string; path: string; body: unknown };
+
+async function openTunnel(page: Page, status: object = STATUS) {
+  const changes: Change[] = [];
+  let routes: { hostname: string }[] = [WEB, SSH];
+  await loginViaApi(page);
+  await page.route("**/api/v1/cloudflare-tunnel/status", (route) => route.fulfill({ json: status }));
+  await page.route("**/api/v1/cloudflare-tunnel/routes", (route) => route.fulfill({ json: { routes } }));
+  await page.route("**/api/v1/cloudflare-tunnel/routes/*", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const hostname = decodeURIComponent(path.split("/").pop() ?? "");
+    const body = request.postDataJSON();
+    changes.push({ method: request.method(), path, body });
+    routes = request.method() === "DELETE"
+      ? routes.filter((r) => r.hostname !== hostname)
+      : routes.map((r) => (r.hostname === hostname ? { ...r, ...body } : r));
+    await route.fulfill({ json: { success: true, message: "Tunnel updated" } });
+  });
+  await page.goto("/cloudflare-tunnel/");
+  await expect(page.getByRole("heading", { name: "Cloudflare Tunnel", exact: true })).toBeVisible({ timeout: 15_000 });
+  return changes;
+}
+
+const row = (page: Page, hostname: string) => page.getByRole("row").filter({ hasText: hostname });
+// Icon buttons without a name: edit, then delete.
+const editButton = (page: Page, hostname: string) => row(page, hostname).getByRole("button").first();
+const deleteButton = (page: Page, hostname: string) => row(page, hostname).getByRole("button").last();
+
+test.describe("Cloudflare Tunnel Routes", () => {
+  test("only web services link to their host", async ({ page }) => {
+    await openTunnel(page);
+    const link = row(page, WEB.hostname).getByRole("link", { name: WEB.hostname });
+    await expect(link).toHaveAttribute("href", `https://${WEB.hostname}`);
+    await expect(link).toHaveAttribute("target", "_blank");
+    await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+
+    await expect(row(page, SSH.hostname)).toContainText(SSH.service);
+    await expect(row(page, SSH.hostname).getByRole("link")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/cloudflare-tunnel-hostname-links.png" });
   });
 
-  test("page renders with Tunnel Routes section", async ({ page }) => {
-    // The page should show the heading
-    await expect(
-      page.getByRole("heading", { name: "Cloudflare Tunnel", exact: true }),
-    ).toBeVisible();
+  test("the edit dialog shows the route; Cancel changes nothing", async ({ page }) => {
+    const changes = await openTunnel(page);
+    const dialog = page.getByRole("dialog", { name: "Edit Tunnel Route" });
+    await editButton(page, WEB.hostname).click();
+    await expect(dialog.getByLabel("Hostname")).toHaveValue(WEB.hostname);
+    await expect(dialog.getByLabel("Backend Service")).toHaveValue(WEB.service);
+    await expect(dialog.getByLabel("Path (optional)")).toHaveValue(WEB.path);
+    await page.screenshot({ path: "tests/screenshots/cloudflare-tunnel-edit-dialog.png" });
 
-    await page.screenshot({
-      path: "tests/screenshots/cloudflare-tunnel-routes-page.png",
-    });
-  });
+    await dialog.getByLabel("Hostname").fill("changed.example.com");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(row(page, WEB.hostname)).toHaveCount(1);
+    await expect(row(page, "changed.example.com")).toHaveCount(0);
 
-  test("edit button is visible in route actions when routes exist", async ({
-    page,
-  }) => {
-    // Check if the Tunnel Routes card is visible
-    await expect(page.getByText("Tunnel Routes", { exact: true })).toBeVisible({
-      timeout: 15000,
-    });
-
-    // If routes exist, check that edit (pencil) buttons are present
-    const rows = page.locator("table tbody tr");
-    const rowCount = await rows.count();
-
-    if (rowCount > 0) {
-      // Each route row should have both an edit and delete button
-      const firstRow = rows.first();
-      // The edit button is identifiable by its pencil icon SVG
-      const editButtons = firstRow.locator('button').filter({
-        has: page.locator('svg.lucide-pencil'),
-      });
-      await expect(editButtons).toBeVisible();
-
-      const deleteButtons = firstRow.locator('button').filter({
-        has: page.locator('svg.lucide-trash-2'),
-      });
-      await expect(deleteButtons).toBeVisible();
-
-      await page.screenshot({
-        path: "tests/screenshots/cloudflare-tunnel-route-actions.png",
-      });
+    // Neither the cancelled edit nor the route reaches another dialog.
+    await editButton(page, SSH.hostname).click();
+    await expect(dialog.getByLabel("Hostname")).toHaveValue(SSH.hostname);
+    await expect(dialog.getByLabel("Path (optional)")).toHaveValue("");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("button", { name: "Add Route" }).click();
+    const add = page.getByRole("dialog", { name: "Add Tunnel Route" });
+    for (const field of ["Hostname", "Backend Service", "Path (optional)"]) {
+      await expect(add.getByLabel(field)).toHaveValue("");
     }
-    // If no routes, that's OK — the tunnel may not be configured
+    await expect(add.getByRole("button", { name: "Add Route" })).toBeDisabled();
+    expect(changes).toEqual([]);
   });
 
-  test("clicking edit button opens edit dialog with pre-filled values", async ({
-    page,
-  }) => {
-    await expect(page.getByText("Tunnel Routes", { exact: true })).toBeVisible({
-      timeout: 15000,
-    });
-
-    const rows = page.locator("table tbody tr");
-    const rowCount = await rows.count();
-
-    if (rowCount > 0) {
-      // Get the text content from the first route row
-      const firstRow = rows.first();
-      const hostname = await firstRow.locator("td").nth(0).textContent();
-      const service = await firstRow.locator("td").nth(1).textContent();
-
-      // Click the edit button (first button in actions column)
-      const editButton = firstRow.locator('button').filter({
-        has: page.locator('svg.lucide-pencil'),
-      });
-      await editButton.click();
-
-      // The edit dialog should open
-      const dialog = page.locator('[role="dialog"]');
-      await expect(dialog).toBeVisible({ timeout: 3000 });
-
-      // Verify the dialog title
-      await expect(
-        dialog.getByText("Edit Tunnel Route"),
-      ).toBeVisible();
-
-      // Verify the form fields are pre-filled with the route's current values
-      await expect(page.locator("#edit-hostname")).toHaveValue(hostname?.trim() || "");
-      await expect(page.locator("#edit-service")).toHaveValue(service?.trim() || "");
-
-      // Save Changes button should be visible
-      await expect(
-        dialog.getByRole("button", { name: "Save Changes" }),
-      ).toBeVisible();
-
-      // Cancel button should be visible
-      await expect(
-        dialog.getByRole("button", { name: "Cancel" }),
-      ).toBeVisible();
-
-      await page.screenshot({
-        path: "tests/screenshots/cloudflare-tunnel-edit-dialog.png",
-      });
-
-      // Close the dialog via Cancel
-      await dialog.getByRole("button", { name: "Cancel" }).click();
-      await expect(dialog).not.toBeVisible({ timeout: 3000 });
-    }
+  test("a renamed host is saved under its old name", async ({ page }) => {
+    const changes = await openTunnel(page);
+    await editButton(page, WEB.hostname).click();
+    const dialog = page.getByRole("dialog", { name: "Edit Tunnel Route" });
+    await dialog.getByLabel("Hostname").fill("new.example.com");
+    await dialog.getByRole("button", { name: "Save Changes" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 15_000 });
+    await expect(row(page, "new.example.com")).toContainText(WEB.service);
+    await expect(row(page, WEB.hostname)).toHaveCount(0);
+    expect(changes).toEqual([{
+      method: "PUT",
+      path: `/api/v1/cloudflare-tunnel/routes/${WEB.hostname}`,
+      body: { ...WEB, hostname: "new.example.com" },
+    }]);
   });
 
-  test("edit dialog cancel does not modify route", async ({ page }) => {
-    await expect(page.getByText("Tunnel Routes", { exact: true })).toBeVisible({
-      timeout: 15000,
-    });
+  test("a route is removed only after confirmation", async ({ page }) => {
+    const changes = await openTunnel(page);
+    const confirm = page.getByRole("alertdialog", { name: "Remove Route" });
+    await deleteButton(page, SSH.hostname).click();
+    await expect(confirm).toContainText(SSH.hostname);
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect(confirm).toHaveCount(0);
+    expect(changes).toEqual([]);
 
-    const rows = page.locator("table tbody tr");
-    const rowCount = await rows.count();
-
-    if (rowCount > 0) {
-      const firstRow = rows.first();
-      const originalHostname = await firstRow.locator("td").nth(0).textContent();
-
-      // Open edit dialog
-      const editButton = firstRow.locator('button').filter({
-        has: page.locator('svg.lucide-pencil'),
-      });
-      await editButton.click();
-
-      const dialog = page.locator('[role="dialog"]');
-      await expect(dialog).toBeVisible({ timeout: 3000 });
-
-      // Modify a field
-      await page.locator("#edit-hostname").fill("modified-hostname.example.com");
-
-      // Cancel
-      await dialog.getByRole("button", { name: "Cancel" }).click();
-      await expect(dialog).not.toBeVisible({ timeout: 3000 });
-
-      // Verify the original hostname is still displayed
-      await expect(firstRow.locator("td").nth(0)).toContainText(
-        originalHostname?.trim() || "",
-      );
-
-      await page.screenshot({
-        path: "tests/screenshots/cloudflare-tunnel-edit-cancelled.png",
-      });
-    }
+    await deleteButton(page, SSH.hostname).click();
+    await confirm.getByRole("button", { name: "Remove" }).click();
+    await expect(row(page, SSH.hostname)).toHaveCount(0, { timeout: 15_000 });
+    await expect(row(page, WEB.hostname)).toHaveCount(1);
+    expect(changes).toMatchObject([{ method: "DELETE", path: `/api/v1/cloudflare-tunnel/routes/${SSH.hostname}` }]);
   });
 
-  test("add route button opens add dialog (not edit)", async ({ page }) => {
-    // If not configured, the Add Route button is hidden — skip in that case
-    const addButton = page.getByRole("button", { name: "Add Route" });
-    const isVisible = await addButton.isVisible();
-
-    if (isVisible) {
-      await addButton.click();
-
-      const dialog = page.locator('[role="dialog"]');
-      await expect(dialog).toBeVisible({ timeout: 3000 });
-
-      // Verify this is the Add dialog, not Edit
-      await expect(
-        dialog.getByText("Add Tunnel Route"),
-      ).toBeVisible();
-
-      // Fields should be empty (not pre-filled)
-      await expect(page.locator("#hostname")).toHaveValue("");
-      await expect(page.locator("#service")).toHaveValue("");
-      await expect(page.locator("#path")).toHaveValue("");
-
-      await page.screenshot({
-        path: "tests/screenshots/cloudflare-tunnel-add-dialog.png",
-      });
-
-      // Close
-      await dialog.getByRole("button", { name: "Cancel" }).click();
-      await expect(dialog).not.toBeVisible({ timeout: 3000 });
-    }
+  test("an unconfigured tunnel leads to its settings", async ({ page }) => {
+    await openTunnel(page, { ...STATUS, configured: false, connected: false });
+    await expect(page.getByRole("heading", { name: "Cloudflare Tunnel Not Configured" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add Route" })).toHaveCount(0);
+    await expect(page.getByText("Tunnel Routes")).toHaveCount(0);
+    await page.getByRole("main").getByRole("link", { name: "Settings" }).click();
+    await expect(page).toHaveURL(/\/settings\/cloudflare-tunnel\/?$/);
   });
 });

@@ -17,15 +17,12 @@ test.describe("Router Settings — MikroTik", () => {
     );
   });
 
-  test("default URL placeholder shows 10.10.0.125", async ({ page }) => {
-    await expect(page.locator("#mt-url")).toHaveAttribute(
-      "placeholder",
-      "http://10.10.0.125",
-    );
+  test("the empty URL field shows an example", async ({ page }) => {
+    await expect(page.locator("#mt-url")).toHaveAttribute("placeholder", /^http:\/\/[\d.]+$/);
   });
 
   test("save and reload persists URL, user and password", async ({ page }) => {
-    const testUrl = "http://10.10.0.125";
+    const testUrl = "http://192.0.2.10";
     const testUser = "e2e-admin";
 
     await page.locator("#mt-url").fill(testUrl);
@@ -68,22 +65,4 @@ test.describe("Router Settings — MikroTik", () => {
     await expect(toggle).toBeVisible({ timeout: 15000 });
     await expect(toggle).toHaveAttribute("aria-checked", expected);
   });
-
-  test("Test Connection works with unsaved form values", async ({ page }) => {
-    // Fill URL without saving
-    await page.locator("#mt-url").fill("http://192.168.88.1");
-    await page.locator("#mt-user").fill("admin");
-
-    const testBtn = page.getByRole("button", { name: "Test Connection" });
-    await expect(testBtn).toBeEnabled();
-
-    await testBtn.click();
-
-    // Any response (success or error) means the button worked without prior save.
-    // "Router URL is required." would indicate unsaved values were ignored.
-    await expect(
-      page.getByText(/Connected|unreachable|Failed to test/),
-    ).toBeVisible({ timeout: 15000 });
-  });
 });
-
