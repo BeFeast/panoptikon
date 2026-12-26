@@ -77,6 +77,80 @@ pub async fn effective_scan_interval_secs(db: &SqlitePool, toml_default: u64) ->
     .max(MIN_SCAN_INTERVAL_SECS)
 }
 
+/// Shortest prefix accepted for a saved subnet: 4096 addresses. A sweep probes
+/// about 64 silent addresses per second, so this is about one minute.
+pub const MIN_SUBNET_PREFIX: u8 = 20;
+
+/// Parse the `scan_subnets` setting: comma-separated IPv4 networks in CIDR
+/// notation. Blank text gives an empty list. The error is shown to the user.
+pub fn parse_scan_subnets(text: &str) -> Result<Vec<String>, String> {
+    let entries = text.split(',').map(str::trim).filter(|e| !e.is_empty());
+    entries
+        .map(|entry| {
+            // Without a prefix the parser would take the text as one address.
+            let network = entry
+                .contains('/')
+                .then(|| entry.parse::<ipnetwork::Ipv4Network>().ok())
+                .flatten()
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid subnet \"{entry}\": use an IPv4 network such as 192.168.1.0/24"
+                    )
+                })?;
+            if network.prefix() < MIN_SUBNET_PREFIX {
+                return Err(format!(
+                    "Subnet \"{entry}\" is too large: the largest network is /{MIN_SUBNET_PREFIX}"
+                ));
+            }
+            Ok(entry.to_string())
+        })
+        .collect()
+}
+
+/// What one scan cycle sweeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanTargets {
+    pub subnets: Vec<String>,
+    /// `false`: send no probes, only read the neighbour table.
+    pub ping_sweep: bool,
+}
+
+/// The subnets and the ping sweep switch the scanner actually uses.
+///
+/// Saved subnets win over the `[scanner] subnets` TOML value, which is used
+/// when the setting is absent, blank or not valid. Both kinds of scan and
+/// `GET /settings` call this, so the UI shows the values in effect. A database
+/// error is returned, because a guess could probe a network that the operator
+/// has excluded.
+pub async fn effective_scan_targets(
+    db: &SqlitePool,
+    toml_subnets: &[String],
+) -> sqlx::Result<ScanTargets> {
+    let read = |key: &'static str| {
+        sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(db)
+    };
+
+    let saved = read("scan_subnets").await?.unwrap_or_default();
+    let subnets = match parse_scan_subnets(&saved) {
+        Ok(subnets) if !subnets.is_empty() => subnets,
+        Ok(_) => toml_subnets.to_vec(),
+        Err(e) => {
+            warn!(error = %e, "Saved scan subnets are not valid; using the config file");
+            toml_subnets.to_vec()
+        }
+    };
+    let ping_sweep = read("ping_sweep_enabled")
+        .await?
+        .is_none_or(|v| v.is_empty() || v == "true");
+
+    Ok(ScanTargets {
+        subnets,
+        ping_sweep,
+    })
+}
+
 /// Discovered device from an ARP scan.
 #[derive(Debug, Clone)]
 pub struct DiscoveredDevice {
@@ -88,8 +162,9 @@ pub struct DiscoveredDevice {
 #[derive(Debug)]
 pub struct ArpScan {
     pub devices: Vec<DiscoveredDevice>,
-    /// `false` if at least one address could not be probed because of an error
-    /// on this host. A device missing from `devices` may then still be online.
+    /// `false` if the ping sweep is switched off, or if at least one address
+    /// could not be probed because of an error on this host. A device missing
+    /// from `devices` may then still be online.
     /// Hosts that were probed and did not answer do not make a scan incomplete.
     pub complete: bool,
 }
@@ -102,14 +177,38 @@ impl ArpScan {
     }
 }
 
-/// Run an ARP scan on the specified subnets.
+/// Run one ARP scan with the settings in effect now.
 ///
-/// First performs an active ping sweep on each configured subnet to populate
-/// the kernel ARP table with entries for all reachable hosts, then reads the
-/// ARP table. This discovers devices that would otherwise be invisible to
-/// passive ARP cache reading.
-pub async fn scan_subnets(subnets: &[String], arp_settle_millis: u64) -> Result<ArpScan> {
-    scan_subnets_with("ping", arp::PROC_NET_ARP, subnets, arp_settle_millis).await
+/// First performs an active ping sweep on each subnet to populate the kernel
+/// ARP table with entries for all reachable hosts, then reads the ARP table.
+/// This discovers devices that would otherwise be invisible to passive ARP
+/// cache reading. With the ping sweep switched off only the table is read.
+pub async fn scan_network(db: &SqlitePool, config: &ScannerConfig) -> Result<ArpScan> {
+    scan_network_with("ping", arp::PROC_NET_ARP, db, config).await
+}
+
+async fn scan_network_with(
+    ping_program: &'static str,
+    arp_table: &str,
+    db: &SqlitePool,
+    config: &ScannerConfig,
+) -> Result<ArpScan> {
+    let targets = effective_scan_targets(db, &config.subnets).await?;
+    if !targets.ping_sweep {
+        // Nobody was asked, so absence from the table proves nothing.
+        let devices = arp::read_neighbours(arp_table, "arp").await?;
+        return Ok(ArpScan {
+            devices,
+            complete: false,
+        });
+    }
+    scan_subnets_with(
+        ping_program,
+        arp_table,
+        &targets.subnets,
+        config.arp_settle_millis,
+    )
+    .await
 }
 
 async fn scan_subnets_with(
@@ -142,7 +241,8 @@ async fn scan_subnets_with(
 /// Start the periodic ARP scanner as a background tokio task.
 ///
 /// This task:
-/// 1. Runs ARP scans every [`effective_scan_interval_secs`] (re-read each cycle)
+/// 1. Runs ARP scans every [`effective_scan_interval_secs`] on the
+///    [`effective_scan_targets`] (both re-read each cycle)
 /// 2. Upserts discovered devices into the `devices` table
 /// 3. Detects online/offline state changes
 /// 4. Creates alerts for new devices, devices going offline, and devices coming back
@@ -154,15 +254,13 @@ pub fn start_scanner_task(
     ctx: ScanContext,
 ) {
     let grace = config.offline_grace_seconds;
-    let subnets = config.subnets.clone();
-    let arp_settle_millis = config.arp_settle_millis;
 
     tokio::spawn(async move {
         let mut interval_secs = effective_scan_interval_secs(&db, config.interval_seconds).await;
         info!(
             interval_secs,
             config_default_secs = config.interval_seconds,
-            subnets = ?subnets,
+            config_subnets = ?config.subnets,
             "ARP scanner started"
         );
 
@@ -172,7 +270,7 @@ pub fn start_scanner_task(
         loop {
             let cycle_started = tokio::time::Instant::now();
 
-            match scan_subnets(&subnets, arp_settle_millis).await {
+            match scan_network(&db, &config).await {
                 Ok(scan) => {
                     info!(
                         count = scan.devices.len(),
@@ -583,7 +681,8 @@ pub async fn process_scan_results(
                 .collect()
         }
         None => {
-            warn!("Scan incomplete; offline detection skipped for this cycle");
+            // The cause of a failed sweep is already logged as a warning.
+            info!("Not every address was probed; offline detection skipped for this cycle");
             Vec::new()
         }
     };
@@ -1757,6 +1856,142 @@ mod tests {
             .await
             .expect("query offline records");
             assert_eq!(offline, (0, 0, 0));
+        }
+    }
+
+    async fn save_setting(pool: &SqlitePool, key: &str, value: &str) {
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+            .bind(key)
+            .bind(value)
+            .execute(pool)
+            .await
+            .expect("save setting");
+    }
+
+    /// A `ping` that answers for every address and appends it to a log file.
+    /// The path lives as long as the test process: the sweep needs `'static`.
+    fn recording_ping(dir: &std::path::Path) -> (&'static str, std::path::PathBuf) {
+        let program = dir.join("ping");
+        // Written by a child process. If this process had the file open for
+        // writing, a test that forks at the same time would make it unusable.
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\necho "$5" >> "$0.log"\n' > "$0" && chmod +x "$0""#,
+            ])
+            .arg(&program)
+            .status()
+            .expect("run sh");
+        assert!(written.success());
+        let program: &'static str = program
+            .into_os_string()
+            .into_string()
+            .expect("utf-8")
+            .leak();
+        (program, dir.join("ping.log"))
+    }
+
+    /// Everything the fake ping was asked for since the last call, without
+    /// the loopback ping that checks whether ping works.
+    fn take_pinged(log: &std::path::Path) -> Vec<String> {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let _ = std::fs::remove_file(log);
+        let mut ips: Vec<String> = text
+            .lines()
+            .filter(|ip| *ip != "127.0.0.1")
+            .map(String::from)
+            .collect();
+        ips.sort();
+        ips
+    }
+
+    #[tokio::test]
+    async fn test_every_scan_reads_the_saved_subnets_again() {
+        let pool = test_pool().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path().join("arp");
+        std::fs::write(&table, EMPTY_ARP_TABLE).expect("write header-only table");
+        let (ping, log) = recording_ping(dir.path());
+        let config = ScannerConfig {
+            subnets: vec!["127.0.0.3/32".to_string()],
+            arp_settle_millis: 0,
+            ..Default::default()
+        };
+
+        let from_config = ["127.0.0.3"].as_slice();
+        // (saved value, addresses pinged); `None` is "never saved".
+        let cases = [
+            (None, from_config),
+            (
+                Some("127.0.0.4/32, 127.0.0.6/31"),
+                &["127.0.0.4", "127.0.0.6", "127.0.0.7"],
+            ),
+            (Some("127.0.0.5/32"), &["127.0.0.5"]),
+            (Some(""), from_config),
+            (Some(" , "), from_config),
+            // Values stored before the settings API checked them.
+            (Some("127.0.0.4/32, nonsense"), from_config),
+            (Some("127.0.0.0/8"), from_config),
+        ];
+        for (saved, expected) in cases {
+            if let Some(value) = saved {
+                save_setting(&pool, "scan_subnets", value).await;
+            }
+            let scan = scan_network_with(ping, table.to_str().expect("utf-8"), &pool, &config)
+                .await
+                .expect("scan");
+            assert!(scan.complete, "{saved:?}");
+            assert_eq!(take_pinged(&log), expected, "{saved:?}");
+        }
+    }
+
+    /// Without the sweep the table still finds devices, but a device that is
+    /// missing from it was not asked and must stay online.
+    #[tokio::test]
+    async fn test_sweep_switched_off_sends_no_ping_and_takes_nobody_offline() {
+        let pool = test_pool().await;
+        let ws_hub = WsHub::new();
+        let ctx = ScanContext::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path().join("arp");
+        std::fs::write(
+            &table,
+            format!(
+                "{EMPTY_ARP_TABLE}192.0.2.1        0x1         0x2         \
+                 aa:bb:cc:dd:ee:01     *        eth0\n"
+            ),
+        )
+        .expect("write neighbour table");
+        let (ping, log) = recording_ping(dir.path());
+        let config = ScannerConfig {
+            subnets: vec!["127.0.0.3/32".to_string()],
+            arp_settle_millis: 0,
+            ..Default::default()
+        };
+        seed_stale_online_device(&pool).await;
+
+        // (switch, addresses pinged, new devices, devices taken offline)
+        let cases = [
+            ("false", [].as_slice(), 1, 0),
+            ("true", &["127.0.0.3"], 0, 1),
+        ];
+        for (switch, pinged, new, offline) in cases {
+            save_setting(&pool, "ping_sweep_enabled", switch).await;
+            let scan = scan_network_with(ping, table.to_str().expect("utf-8"), &pool, &config)
+                .await
+                .expect("scan");
+            // No ping at all when off, not even the loopback check.
+            assert_eq!(log.exists(), switch == "true");
+            assert_eq!(take_pinged(&log), pinged);
+            let grace = scan.offline_grace(60);
+            let summary = process_scan_results(&pool, &scan.devices, grace, &ws_hub, &ctx)
+                .await
+                .expect("process scan");
+            assert_eq!(
+                (summary.new_devices, summary.offline_devices),
+                (new, offline),
+                "ping sweep {switch}"
+            );
         }
     }
 
