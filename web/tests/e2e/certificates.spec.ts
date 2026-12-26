@@ -149,13 +149,13 @@ test.describe("Certificates page", () => {
   test("probe settings save and reload roundtrip", async ({ page }) => {
     await page.goto("/settings/caddy/");
     await expect(page.locator("#cert-expiry-threshold")).toBeVisible({ timeout: 15000 });
-    await page.locator("#cert-probe-host").fill("10.0.0.32");
+    await page.locator("#cert-probe-host").fill("192.0.2.32");
     await page.locator("#cert-probe-interval").fill("3600");
     await page.locator("#cert-expiry-threshold").fill("21");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Caddy settings saved")).toBeVisible({ timeout: 10000 });
     await page.reload();
-    await expect(page.locator("#cert-probe-host")).toHaveValue("10.0.0.32", { timeout: 15000 });
+    await expect(page.locator("#cert-probe-host")).toHaveValue("192.0.2.32", { timeout: 15000 });
     await expect(page.locator("#cert-probe-interval")).toHaveValue("3600");
     await expect(page.locator("#cert-expiry-threshold")).toHaveValue("21");
     await page.screenshot({ path: "tests/screenshots/certificates-probe-settings.png" });

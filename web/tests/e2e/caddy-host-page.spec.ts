@@ -109,7 +109,7 @@ test.describe("Caddy host page", () => {
   test("an unconfirmed edit rolls back automatically", async ({ page }) => {
     test.setTimeout(180_000);
     const domain = `hp-rollback-${Date.now()}.example.com`;
-    await createCaddyHost(page, domain, "10.0.0.41", "8080");
+    await createCaddyHost(page, domain, "192.0.2.41", "8080");
     await page.evaluate((k) => localStorage.setItem(k, "8"), E2E_WINDOW_KEY);
 
     const banner = await applyPort(page, "9091");
@@ -125,7 +125,7 @@ test.describe("Caddy host page", () => {
   test("undo from History goes through the banner", async ({ page }, info) => {
     test.setTimeout(180_000);
     const domain = `hp-undo-${Date.now()}.example.com`;
-    await createCaddyHost(page, domain, "10.0.0.42", "8080");
+    await createCaddyHost(page, domain, "192.0.2.42", "8080");
     const banner = await applyPort(page, "9090");
     await banner.getByRole("button", { name: "Confirm" }).click();
     await expect(banner).toHaveAttribute("data-state", "confirmed", { timeout: 30_000 });

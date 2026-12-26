@@ -19,7 +19,7 @@ const REPORT = {
       npm_id: 9,
       domain: "m.example.com",
       reason: "domain m.example.com already exists (manual)",
-      existing_forward: "http://10.0.0.9:80",
+      existing_forward: "http://192.0.2.9:80",
     },
   ],
   needs_review: [
@@ -45,7 +45,7 @@ function importedHost(needsReview: boolean) {
   return {
     id: "npm-row-1",
     domain: "x.example.com",
-    forward_host: "10.0.0.1",
+    forward_host: "192.0.2.1",
     forward_port: 80,
     forward_scheme: "http",
     enabled: false,
@@ -143,7 +143,7 @@ test.describe("Import from NPM", () => {
     await dialog.getByText("Needs review (1)").click();
     await expect(dialog.getByTestId("npm-import-review")).toContainText("x.example.com");
     await dialog.getByText("Skipped (1)").click();
-    await expect(dialog.getByTestId("npm-import-skipped")).toContainText("http://10.0.0.9:80");
+    await expect(dialog.getByTestId("npm-import-skipped")).toContainText("http://192.0.2.9:80");
     await page.screenshot({ path: "tests/screenshots/caddy-npm-import-preview.png" });
 
     await dialog.getByRole("button", { name: "Import 4 hosts" }).click();

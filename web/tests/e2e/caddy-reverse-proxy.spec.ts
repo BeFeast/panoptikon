@@ -16,10 +16,10 @@ test.describe("Reverse Proxy UI", () => {
     const ts = Date.now();
     const a = `rp-a-${ts}.example.com`;
     const b = `rp-b-${ts}.example.com`;
-    await createCaddyHost(page, a, "10.0.0.11", "80", async (p) => {
+    await createCaddyHost(page, a, "192.0.2.11", "80", async (p) => {
       await p.locator("#tags").fill(`media-${ts}`);
     });
-    await createCaddyHost(page, b, "10.0.0.12", "80");
+    await createCaddyHost(page, b, "192.0.2.12", "80");
 
     await page.goto("/caddy/");
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toBeVisible({ timeout: 15000 });
@@ -30,7 +30,7 @@ test.describe("Reverse Proxy UI", () => {
     await page.keyboard.press("/");
     await expect(search).toBeFocused();
     // Search by upstream.
-    await page.keyboard.type("10.0.0.12");
+    await page.keyboard.type("192.0.2.12");
     await expect(page.getByTestId("host-row").filter({ hasText: b })).toBeVisible();
     await expect(page.getByTestId("host-row").filter({ hasText: a })).toHaveCount(0);
     // Search by tag.
@@ -108,7 +108,7 @@ test.describe("Reverse Proxy UI", () => {
 
   test("access log panel explains how to enable logs", async ({ page }) => {
     const domain = `rp-logs-${Date.now()}.example.com`;
-    await createCaddyHost(page, domain, "10.0.0.31", "80");
+    await createCaddyHost(page, domain, "192.0.2.31", "80");
     await page.getByRole("tab", { name: "Access log" }).click();
     await expect(page.getByTestId("logs-off")).toBeVisible({ timeout: 15000 });
   });

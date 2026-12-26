@@ -31,24 +31,24 @@ async function mockGatewayFull(page: Page) {
     source: { kind: "test" },
     system: { hostname: "gw-test", domain: "home.test" },
     wan: { pfsense_nic: "redacted", ppp_ifname: "ppp0", mtu: 1492, mss_clamp: true, pppoe: "<redacted:protected>" },
-    lan: { pfsense_nic: "redacted", address: "192.168.50.1", prefix: 24 },
+    lan: { pfsense_nic: "redacted", address: "192.0.2.1", prefix: 24 },
     firewall: { lan_to_wan_allowed: true, log_drops: false },
     dhcp: {
-      range_start: "192.168.50.100",
-      range_end: "192.168.50.199",
+      range_start: "192.0.2.100",
+      range_end: "192.0.2.199",
       default_lease_secs: 7200,
       max_lease_secs: 86400,
-      gateway: "192.168.50.1",
-      dns_servers: ["192.168.50.1"],
+      gateway: "192.0.2.1",
+      dns_servers: ["192.0.2.1"],
       domain: "home.test",
-      reservations: [{ mac: "02:00:00:00:00:10", ip: "192.168.50.10", hostname: "nas", description: "NAS" }],
+      reservations: [{ mac: "02:00:00:00:00:10", ip: "192.0.2.10", hostname: "nas", description: "NAS" }],
     },
     dns: {
       upstream_servers: ["1.1.1.1"],
       forward_tls_upstream: true,
       dnssec: true,
       register_dhcp_static_mappings: true,
-      host_overrides: [{ host: "nas", domain: "home.test", ips: ["192.168.50.10"] }],
+      host_overrides: [{ host: "nas", domain: "home.test", ips: ["192.0.2.10"] }],
       zones: [],
       domain_overrides: [],
       custom_options: "<redacted:protected>",
@@ -56,10 +56,10 @@ async function mockGatewayFull(page: Page) {
     nat: {
       outbound_mode: "hybrid",
       outbound_mappings: [
-        { source: "192.168.50.10/32", protocol: "udp", source_port: 51820, static_port: true, description: "VPN static port" },
+        { source: "192.0.2.10/32", protocol: "udp", source_port: 51820, static_port: true, description: "VPN static port" },
       ],
       port_forwards: [
-        { protocol: "tcp", external_port: 443, target: "192.168.50.20", target_port: 443, description: "reverse proxy" },
+        { protocol: "tcp", external_port: 443, target: "192.0.2.20", target_port: 443, description: "reverse proxy" },
       ],
       reflection: false,
     },
@@ -137,7 +137,7 @@ test.describe("Gateway dry-run ABA and refetch errors (#983)", () => {
         });
       }
       const confirmWarnings = abaRestored
-        ? [{ code: "lease_conflict", message: "192.168.50.44 has an active lease for 02:00:00:00:00:99 (other)." }]
+        ? [{ code: "lease_conflict", message: "192.0.2.44 has an active lease for 02:00:00:00:00:99 (other)." }]
         : [];
       return route.fulfill({
         status: 200,
@@ -149,9 +149,9 @@ test.describe("Gateway dry-run ABA and refetch errors (#983)", () => {
           errors: [],
           warnings: confirmWarnings.map((w) => w.message),
           protected_fields: [],
-          state_diff: "+ 192.168.50.44 02:00:00:00:00:44 printer",
+          state_diff: "+ 192.0.2.44 02:00:00:00:00:44 printer",
           files_changed: ["etc/dnsmasq.d/panoptikon.conf"],
-          rendered_diff: "--- a/etc/dnsmasq.d/panoptikon.conf\n+++ b/etc/dnsmasq.d/panoptikon.conf\n+dhcp-host=02:00:00:00:00:44,192.168.50.44,printer",
+          rendered_diff: "--- a/etc/dnsmasq.d/panoptikon.conf\n+++ b/etc/dnsmasq.d/panoptikon.conf\n+dhcp-host=02:00:00:00:00:44,192.0.2.44,printer",
           confirm_warnings: confirmWarnings,
         },
       });
@@ -196,7 +196,7 @@ test.describe("Gateway dry-run ABA and refetch errors (#983)", () => {
 
     await page.goto("/gateway/dhcp/new/");
     await page.locator("#res-mac").fill("02:00:00:00:00:44");
-    await page.locator("#res-ip").fill("192.168.50.44");
+    await page.locator("#res-ip").fill("192.0.2.44");
     await page.locator("#res-hostname").fill("printer");
     await page.getByRole("button", { name: "Check", exact: true }).last().click();
     await expect(page.getByTestId("check-dry-run")).toHaveAttribute("data-state", "ok");
@@ -206,13 +206,13 @@ test.describe("Gateway dry-run ABA and refetch errors (#983)", () => {
     const submit = dialog.getByTestId("gateway-apply-submit");
     await expect(submit).toBeEnabled();
 
-    // ABA happens before Apply: state B confirmed and state A restored as gen 7 with an active lease on 192.168.50.44.
+    // ABA happens before Apply: state B confirmed and state A restored as gen 7 with an active lease on 192.0.2.44.
     generation = 7;
     abaRestored = true;
 
     await submit.click();
     // Apply gets 409 plan_changed, re-runs dry-run with "g7-abc", and surfaces lease_conflict requiring acknowledgment.
-    await expect(dialog.getByTestId("confirm-warnings")).toContainText("192.168.50.44 has an active lease");
+    await expect(dialog.getByTestId("confirm-warnings")).toContainText("192.0.2.44 has an active lease");
     await expect(submit).toBeDisabled();
     await page.screenshot({ path: info.outputPath("gateway-aba-lease-warning.png") });
 
@@ -349,9 +349,9 @@ test.describe("Gateway dry-run ABA and refetch errors (#983)", () => {
           errors: [],
           warnings: [],
           protected_fields: [],
-          state_diff: "+ 192.168.50.45 02:00:00:00:00:45 scanner",
+          state_diff: "+ 192.0.2.45 02:00:00:00:00:45 scanner",
           files_changed: ["etc/dnsmasq.d/panoptikon.conf"],
-          rendered_diff: "+dhcp-host=02:00:00:00:00:45,192.168.50.45,scanner",
+          rendered_diff: "+dhcp-host=02:00:00:00:00:45,192.0.2.45,scanner",
           confirm_warnings: [],
         },
       });
@@ -395,7 +395,7 @@ test.describe("Gateway dry-run ABA and refetch errors (#983)", () => {
 
     await page.goto("/gateway/dhcp/new/");
     await page.locator("#res-mac").fill("02:00:00:00:00:45");
-    await page.locator("#res-ip").fill("192.168.50.45");
+    await page.locator("#res-ip").fill("192.0.2.45");
     await page.locator("#res-hostname").fill("scanner");
     await page.getByRole("button", { name: "Check", exact: true }).last().click();
     await expect(page.getByTestId("check-dry-run")).toHaveAttribute("data-state", "ok");

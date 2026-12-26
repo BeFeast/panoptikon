@@ -94,7 +94,7 @@ test.describe("Services page (Caddy + MikroTik)", () => {
     await expect(deployBtn).toBeDisabled();
 
     // Fill IP — still disabled
-    await page.getByPlaceholder("10.10.0.50").fill("192.168.1.100");
+    await page.getByPlaceholder("10.10.0.50").fill("192.0.2.100");
     await expect(deployBtn).toBeDisabled();
 
     // Fill port — still disabled (no domain)

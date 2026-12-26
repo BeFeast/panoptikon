@@ -20,7 +20,7 @@ test.describe("Ingress hosts list", () => {
     const defs = [
       { domain: `app-${tag}.example.com`, forward_host: "127.0.0.1", forward_port: selfPort, tls_enabled: true },
       { domain: `nas-${tag}.example.org`, forward_host: "127.0.0.1", forward_port: 9, tls_enabled: false },
-      { domain: `old-${tag}.example.com`, forward_host: "10.0.0.77", forward_port: 80, tls_enabled: false },
+      { domain: `old-${tag}.example.com`, forward_host: "192.0.2.77", forward_port: 80, tls_enabled: false },
     ];
     const ids: string[] = [];
     for (const d of defs) {

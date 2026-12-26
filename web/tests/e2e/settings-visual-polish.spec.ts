@@ -108,7 +108,7 @@ test.describe("Settings pages — visual sections, inline validation, save anima
   test("save button shows animated state on router settings save", async ({ page }) => {
     // Seed known state
     await page.request.patch("/api/v1/settings", {
-      data: { mikrotik_url: "http://10.10.0.125", mikrotik_enabled: false },
+      data: { mikrotik_url: "http://192.0.2.125", mikrotik_enabled: false },
     });
 
     await page.goto("/settings/router");
@@ -116,7 +116,7 @@ test.describe("Settings pages — visual sections, inline validation, save anima
     await page.waitForLoadState("networkidle");
 
     // Make a change to enable save
-    await page.locator("#mt-url").fill("http://10.10.0.126");
+    await page.locator("#mt-url").fill("http://192.0.2.126");
 
     // Find the save button by data-testid
     const saveBtn = page.locator('[data-testid="save-button"]');
