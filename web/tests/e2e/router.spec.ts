@@ -1,241 +1,72 @@
-import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, login, loginViaApi } from "../../e2e/fixtures";
+import { MIKROTIK_STATUS, mockRouter, openRouterTab, routerHeader, rowWith } from "../../e2e/router-view-mock";
 
 /**
- * E2E tests for the router pages (MikroTik + Xiaomi).
- *
- * These tests verify page load, connection status display, interface list
- * rendering, and mobile layout (regression for #416).
- *
- * Xiaomi is now only under Router tabs (not a separate nav item).
- *
- * The tests run against a dev environment where no real router is connected,
- * so they exercise the "not configured" / "unreachable" paths as well as
- * the "enabled + unreachable" state when MikroTik settings have been saved.
+ * E2E tests for the router pages. The full MikroTik view is mocked. The other
+ * tests run without a router, so they check the pages around the views.
  */
-test.describe.skip("Router Page — MikroTik", () => {
+test.describe("Router Page — MikroTik", () => {
+  const iface = { mac: "02:00:00:00:05:01", mtu: "1500", disabled: false, running: true, comment: null, ip_address: null, tx_bytes: null, rx_bytes: null };
+  const INTERFACES = [
+    { ...iface, name: "ether1", iface_type: "ether", ip_address: "203.0.113.5/24", tx_bytes: "1048576", rx_bytes: "2097152" },
+    { ...iface, name: "backup-port", iface_type: "ether", running: false },
+    { ...iface, name: "wlan-guest", iface_type: "wlan", running: false, disabled: true },
+  ];
+
   test.beforeEach(async ({ page }) => {
-    await login(page);
+    await loginViaApi(page);
   });
 
-  test("MikroTik router page loads and shows RouterSelector", async ({
-    page,
-  }) => {
+  test("a router that is switched off leads to its settings", async ({ page }) => {
+    await page.route("**/api/v1/settings", (route) => route.fulfill({ json: { mikrotik_enabled: false } }));
     await page.goto("/router/mikrotik/");
-
-    // RouterSelector should be visible with the MikroTik button active
-    await expect(
-      page.locator("main").getByRole("link", { name: "MikroTik" }),
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/router-mikrotik-loaded.png",
-    });
+    await expect(page.getByText("MikroTik Not Configured")).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator("main").getByRole("link", { name: "MikroTik" })).toBeVisible();
+    await page.getByRole("link", { name: /Configure Router/ }).click();
+    await expect(page).toHaveURL(/\/settings\/router\/?$/);
   });
 
-  test("MikroTik page shows connection status indicator", async ({ page }) => {
-    test.setTimeout(60_000); // extended: MikroTik status may take >15s in CI under load
-    // First enable MikroTik so we get past the "Not Configured" card
-    await page.goto("/settings/router/");
-    await expect(page.locator("#mt-url")).toBeVisible({ timeout: 15000 });
-    // Wait for settings API to load so the toggle reflects the saved state
-    await page.waitForLoadState("load");
-
-    // Enable MikroTik and save
-    const toggle = page.locator("#mt-enabled");
-    await expect(toggle).toBeVisible();
-    const checked = await toggle.getAttribute("aria-checked");
-    if (checked !== "true") {
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-checked", "true");
-    }
-    await page.locator("#mt-url").fill("http://10.10.0.125");
-    await page.locator("#mt-user").fill("admin");
-    await page.locator("#mt-password").fill("admin");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(
-      page.getByText("MikroTik settings saved."),
-    ).toBeVisible({ timeout: 10000 });
-
-    // Navigate to the router page
-    await page.goto("/router/mikrotik/");
-
-    // In test env (no real router), we expect an "unreachable" or "not configured"
-    // message. Valid text states:
-    //   "Connected"              — status header (reachable=true)
-    //   "Unreachable"            — status header (reachable=false, but only rendered
-    //                              when component reaches the full render path)
-    //   "unreachable"            — inline error: "MikroTik router is unreachable."
-    //   "not configured"         — inline error: "MikroTik router is not configured."
-    //   "Not Configured"         — page-level card when mikrotik_enabled=false
-    // Timeout raised to 40 s: the backend has a 10 s TCP timeout to 10.10.0.125;
-    // under CI load (services tests run in parallel) the response can take >25 s.
-    await expect(
-      page.getByText(
-        /Connected|Unreachable|unreachable|Not Configured|not configured/,
-      ).first(),
-    ).toBeVisible({ timeout: 40000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/router-mikrotik-status.png",
-    });
+  test("a router that does not answer is shown as offline", async ({ page }) => {
+    const status = { ...Object.fromEntries(Object.keys(MIKROTIK_STATUS).map((key) => [key, null])), configured: true, reachable: false };
+    await mockRouter(page, "mikrotik", { status });
+    await page.goto("/router/mikrotik/?legacy=1");
+    await expect(page.getByText("MikroTik router is unreachable")).toBeVisible({ timeout: 25_000 });
+    await expect(routerHeader(page)).toContainText("OFFLINE");
+    await expect(routerHeader(page)).not.toContainText("CONNECTED");
+    await expect(page.getByRole("tab", { name: "Firewall" })).toHaveCount(0);
   });
 
-  test("MikroTik page shows not-configured card when disabled", async ({
-    page,
-  }) => {
-    test.setTimeout(90_000); // extended: networkidle + status response may take >30s in CI under load
-    // Disable MikroTik
-    await page.goto("/settings/router/");
-    await expect(page.locator("#mt-url")).toBeVisible({ timeout: 15000 });
-    // Wait for settings API to load so the toggle reflects the saved state
-    await page.waitForLoadState("load");
-
-    const toggle = page.locator("#mt-enabled");
-    const checked = await toggle.getAttribute("aria-checked");
-    if (checked !== "false") {
-      await toggle.click();
+  test("system values and interfaces of a router that answers", async ({ page }) => {
+    await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, interfaces: INTERFACES });
+    await openRouterTab(page, "mikrotik", "System");
+    await expect(routerHeader(page)).toContainText("CONNECTED");
+    const values = { Version: "7.14.3", Uptime: "3d12h30m", "CPU Load": "5%", Memory: "128 MB / 256 MB", Platform: "MikroTik (arm)", Board: "hAP ac3" };
+    const panel = page.getByRole("tabpanel");
+    const widths: number[] = [];
+    for (const [label, value] of Object.entries(values)) {
+      const caption = panel.getByText(label, { exact: true });
+      await expect(caption.locator("xpath=following-sibling::p")).toHaveText(value);
+      widths.push((await caption.locator("xpath=ancestor::*[contains(@class,'col-span-1')]").boundingBox())!.width);
     }
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(
-      page.getByText("MikroTik settings saved."),
-    ).toBeVisible({ timeout: 20000 });
+    // The cards are equally wide (#480).
+    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(2);
 
-    // Navigate to MikroTik router page
-    await page.goto("/router/mikrotik/");
-
-    // Should show the "Not Configured" card
-    await expect(
-      page.getByText("MikroTik Not Configured"),
-    ).toBeVisible({ timeout: 25000 });
-    await expect(
-      page.getByRole("link", { name: /Configure Router/ }),
-    ).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/router-mikrotik-not-configured.png",
-    });
+    await page.getByRole("tab", { name: "Interfaces" }).click();
+    const wan = rowWith(page, "ether1");
+    for (const text of ["up", "203.0.113.5/24", "1.0 MB", "2.0 MB"]) await expect(wan).toContainText(text);
+    await expect(rowWith(page, "backup-port")).toContainText("down");
+    await expect(rowWith(page, "wlan-guest")).toContainText("disabled");
   });
 
-  test("MikroTik interface list renders when router is enabled", async ({
-    page,
-  }) => {
-    // Enable MikroTik with a URL
-    await page.goto("/settings/router/");
-    await expect(page.locator("#mt-url")).toBeVisible({ timeout: 15000 });
-    // Wait for settings API to load so the toggle reflects the saved state
-    await page.waitForLoadState("networkidle");
-
-    const toggle = page.locator("#mt-enabled");
-    await expect(toggle).toBeVisible();
-    const checked = await toggle.getAttribute("aria-checked");
-    if (checked !== "true") {
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-checked", "true");
-    }
-    await page.locator("#mt-url").fill("http://10.10.0.125");
-    await page.locator("#mt-user").fill("admin");
-    await page.locator("#mt-password").fill("admin");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(
-      page.getByText("MikroTik settings saved."),
-    ).toBeVisible({ timeout: 10000 });
-
-    // Navigate to MikroTik router page
-    await page.goto("/router/mikrotik/");
-
-    // In test env, the router is unreachable, so we get the fallback UI.
-    // We verify the page at least renders — either the status header with
-    // tabs (including Interfaces), or the unreachable/not-configured message.
-    await expect(
-      page.getByText(/Interfaces|unreachable|Unreachable|Not Configured/).first(),
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/router-mikrotik-interfaces.png",
-    });
-  });
-
-  test("System tab info cards have uniform widths (#480)", async ({ page }) => {
-    test.setTimeout(60_000);
-    // Enable MikroTik so System tab may render (if router is reachable)
-    await page.goto("/settings/router/");
-    await expect(page.locator("#mt-url")).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState("load");
-
-    const toggle = page.locator("#mt-enabled");
-    await expect(toggle).toBeVisible();
-    const checked = await toggle.getAttribute("aria-checked");
-    if (checked !== "true") {
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-checked", "true");
-    }
-    await page.locator("#mt-url").fill("http://10.10.0.125");
-    await page.locator("#mt-user").fill("admin");
-    await page.locator("#mt-password").fill("admin");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(
-      page.getByText("MikroTik settings saved."),
-    ).toBeVisible({ timeout: 10000 });
-
-    await page.goto("/router/mikrotik/");
-
-    // Wait for the page to resolve — either System tab (connected) or unreachable msg
-    const systemTab = page.getByRole("tab", { name: "System" });
-    const fallback = page.getByText(/unreachable|Unreachable|Not Configured/).first();
-    await expect(systemTab.or(fallback)).toBeVisible({ timeout: 25000 });
-
-    // If System tab is visible, verify info card widths are uniform
-    if (await systemTab.isVisible()) {
-      await systemTab.click();
-
-      // All info cards (Version, Uptime, CPU Load, Memory, Platform, Board)
-      // are inside a single grid with col-span-1 — their widths should match.
-      const cards = page.locator('[class*="col-span-1"][class*="border-slate-800"]');
-      const cardCount = await cards.count();
-      expect(cardCount).toBeGreaterThanOrEqual(4);
-
-      const widths: number[] = [];
-      for (let i = 0; i < cardCount; i++) {
-        const box = await cards.nth(i).boundingBox();
-        expect(box).toBeTruthy();
-        widths.push(box!.width);
-      }
-
-      // All cards in the same row should have equal width (within 2px tolerance)
-      // Cards wrap at breakpoints, so compare cards in groups that share a row
-      const firstWidth = widths[0];
-      for (const w of widths) {
-        expect(Math.abs(w - firstWidth)).toBeLessThanOrEqual(2);
-      }
-    }
-
-    await page.screenshot({
-      path: "tests/screenshots/router-mikrotik-card-widths.png",
-      fullPage: true,
-    });
-  });
-
-  test("MikroTik page mobile layout does not overflow (#416)", async ({
-    page,
-  }) => {
+  test("the page fits into a phone (#416)", async ({ page }) => {
+    await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, interfaces: INTERFACES });
     await page.setViewportSize({ width: 375, height: 667 });
-    await page.goto("/router/mikrotik/");
-
-    // RouterSelector should still be visible on mobile
-    await expect(
-      page.locator("main").getByRole("link", { name: "MikroTik" }),
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/router-mikrotik-mobile.png",
-      fullPage: true,
-    });
-
-    // Verify page content doesn't overflow the mobile viewport width
-    const overflowX = await page.evaluate(() => {
-      return document.documentElement.scrollWidth > window.innerWidth;
-    });
-    expect(overflowX).toBe(false);
+    // The tabs are icons here, but they keep their names.
+    await openRouterTab(page, "mikrotik", "Interfaces");
+    await expect(rowWith(page, "ether1")).toBeVisible();
+    const main = page.getByRole("main");
+    expect(await main.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: "tests/screenshots/router-mikrotik-mobile.png", fullPage: true });
   });
 });
 

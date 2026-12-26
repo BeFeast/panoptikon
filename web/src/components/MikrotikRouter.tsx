@@ -4141,6 +4141,7 @@ export default function MikrotikRouter() {
         >
           <TabsTrigger
             value="system"
+            aria-label="System"
             data-testid="router-tab-system"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4149,6 +4150,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="interfaces"
+            aria-label="Interfaces"
             data-testid="router-tab-interfaces"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4157,6 +4159,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="vlans"
+            aria-label="VLANs"
             data-testid="router-tab-vlans"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4165,6 +4168,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="routes"
+            aria-label="Routes"
             data-testid="router-tab-routes"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4173,6 +4177,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="dhcp"
+            aria-label="DHCP"
             data-testid="router-tab-dhcp"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4181,6 +4186,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="dns"
+            aria-label="DNS"
             data-testid="router-tab-dns"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4189,6 +4195,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="firewall"
+            aria-label="Firewall"
             data-testid="router-tab-firewall"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4197,6 +4204,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="vpn"
+            aria-label="VPN"
             data-testid="router-tab-vpn"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4205,6 +4213,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="traffic"
+            aria-label="Traffic"
             data-testid="router-tab-traffic"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4213,6 +4222,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="policy-routing"
+            aria-label="Policy Routing"
             data-testid="router-tab-policy-routing"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4221,6 +4231,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="gateway-monitoring"
+            aria-label="Gateways"
             data-testid="router-tab-gateway-monitoring"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
@@ -4229,6 +4240,7 @@ export default function MikrotikRouter() {
           </TabsTrigger>
           <TabsTrigger
             value="dynamic-routing"
+            aria-label="Dynamic Routing"
             data-testid="router-tab-dynamic-routing"
             className="data-[state=active]:bg-mesh-surface-1 data-[state=active]:text-white"
           >
