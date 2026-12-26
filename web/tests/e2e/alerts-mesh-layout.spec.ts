@@ -52,11 +52,12 @@ test.describe('Alerts mesh layout (U6 — literal port)', () => {
     // Skip when the DB is empty — the segmented control only renders inside the
     // list pane which is hidden by the empty state.
     const emptyState = page.getByText('All clear!');
-    if (await emptyState.isVisible().catch(() => false)) {
+    const allTab = page.getByRole('tab', { name: 'All' });
+    await expect(emptyState.or(allTab)).toBeVisible({ timeout: 15000 });
+    if (await emptyState.isVisible()) {
       return;
     }
 
-    const allTab = page.getByRole('tab', { name: 'All' });
     const openTab = page.getByRole('tab', { name: 'Open' });
     const ackTab = page.getByRole('tab', { name: 'Ack' });
     const resolvedTab = page.getByRole('tab', { name: 'Resolved' });

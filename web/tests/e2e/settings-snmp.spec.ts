@@ -46,45 +46,33 @@ test.describe("Settings — SNMP Management", () => {
   });
 
   test("SNMP settings save and reload in UI", async ({ page }) => {
-    // Seed via API
-    await page.request.patch("/api/v1/snmp/config", {
-      data: {
-        enabled: true,
-        community: "testcommunity",
-        version: "2c",
-        port: 161,
-        timeout_seconds: 5,
-        retries: 1,
-      },
-    });
+    const defaults = { enabled: false, community: "public", version: "2c", port: 161, timeout_seconds: 5, retries: 1 };
+    expect((await page.request.patch("/api/v1/snmp/config", { data: defaults })).ok()).toBeTruthy();
+    const values = {
+      "#snmp-community": "testcommunity",
+      "#snmp-port": "1161",
+      "#snmp-timeout": "7",
+      "#snmp-retries": "2",
+    };
+    const enabled = page.getByLabel("Enable SNMP scanning");
 
-    // Load page
-    await page.goto("/settings/snmp");
-    await expect(
-      page.getByRole("heading", { name: "SNMP Management", level: 1 }),
-    ).toBeVisible({ timeout: 15000 });
+    try {
+      await page.goto("/settings/snmp");
+      await expect(page.locator("#snmp-community")).toHaveValue("public", { timeout: 15000 });
+      for (const [field, value] of Object.entries(values)) await page.locator(field).fill(value);
+      await page.locator("#snmp-version").selectOption("1");
+      await enabled.check();
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByText("SNMP settings saved.")).toBeVisible({ timeout: 15000 });
 
-    // Verify fields loaded
-    await expect(page.locator("#snmp-community")).toHaveValue("testcommunity");
-    await expect(page.locator("#snmp-port")).toHaveValue("161");
-    await expect(page.locator("#snmp-timeout")).toHaveValue("5");
-    await expect(page.locator("#snmp-retries")).toHaveValue("1");
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-snmp-loaded.png",
-      fullPage: true,
-    });
-
-    // Reset to defaults
-    await page.request.patch("/api/v1/snmp/config", {
-      data: {
-        enabled: false,
-        community: "public",
-        version: "2c",
-        port: 161,
-        timeout_seconds: 5,
-        retries: 1,
-      },
-    });
+      await page.reload();
+      await expect(page.locator("#snmp-community")).toHaveValue(values["#snmp-community"], { timeout: 15000 });
+      for (const [field, value] of Object.entries(values)) await expect(page.locator(field)).toHaveValue(value);
+      await expect(page.locator("#snmp-version")).toHaveValue("1");
+      await expect(enabled).toBeChecked();
+      await page.screenshot({ path: "tests/screenshots/settings-snmp-loaded.png", fullPage: true });
+    } finally {
+      await page.request.patch("/api/v1/snmp/config", { data: defaults });
+    }
   });
 });

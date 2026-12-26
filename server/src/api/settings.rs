@@ -223,14 +223,10 @@ pub async fn get_settings(
         .await,
     );
 
-    let scan_subnets = get_setting(&state, "scan_subnets")
-        .await
-        .or_else(|| Some(state.config.scanner.subnets.join(",")));
-
-    let ping_sweep_enabled = get_setting(&state, "ping_sweep_enabled")
-        .await
-        .map(|v| v == "true")
-        .or(Some(true));
+    let targets =
+        crate::scanner::effective_scan_targets(&state.db, &state.config.scanner.subnets).await?;
+    let scan_subnets = Some(targets.subnets.join(", "));
+    let ping_sweep_enabled = Some(targets.ping_sweep);
 
     // Scanner source toggles (default: disabled for heavy scans).
     let nmap_scan_enabled = get_setting(&state, "nmap_scan_enabled")
@@ -460,6 +456,14 @@ pub async fn update_settings(
         || body.xiaomi_mesh_password.is_some()
         || body.xiaomi_mesh_poll_interval.is_some()
         || body.xiaomi_mesh_proxy_host.is_some();
+    // Checked first, so that a refused subnet leaves every setting as it was.
+    let scan_subnets = body
+        .scan_subnets
+        .as_deref()
+        .map(crate::scanner::parse_scan_subnets)
+        .transpose()
+        .map_err(AppError::Validation)?
+        .map(|subnets| subnets.join(", "));
     update_gateway_settings(&state, &headers, &body).await?;
 
     if let Some(ref url) = body.webhook_url {
@@ -479,7 +483,7 @@ pub async fn update_settings(
         info!(scan_interval_seconds = interval, "Scan interval updated");
     }
 
-    if let Some(ref subnets) = body.scan_subnets {
+    if let Some(ref subnets) = scan_subnets {
         upsert_setting(&state, "scan_subnets", subnets).await?;
         info!(scan_subnets = %subnets, "Scan subnets updated");
     }
@@ -1161,6 +1165,65 @@ mod tests {
         .await)
         .0;
         assert_eq!(shown.gateway_api_url, None);
+    }
+
+    #[tokio::test]
+    async fn invalid_scan_subnets_are_refused_before_anything_is_saved() {
+        let state = state_with_toml_interval(60).await;
+        let patch = |v: serde_json::Value| {
+            let body: UpdateSettingsRequest = serde_json::from_value(v).unwrap();
+            update_settings(State(state.clone()), HeaderMap::new(), Json(body))
+        };
+
+        let valid = "127.0.0.2/32, 10.0.0.0/20";
+        let shown = ok(patch(serde_json::json!({ "scan_subnets": valid })).await).0;
+        assert_eq!(shown.scan_subnets.as_deref(), Some(valid));
+
+        for (entry, reason) in [
+            ("nonsense", "Invalid subnet"),
+            ("192.168.1.0", "Invalid subnet"),
+            ("192.168.1.0/33", "Invalid subnet"),
+            ("2001:db8::/120", "Invalid subnet"),
+            ("10.0.0.0/8", "too large"),
+            ("10.0.0.0/19", "too large"),
+        ] {
+            let result = patch(serde_json::json!({
+                "webhook_url": "https://example.test/hook",
+                "scan_interval_seconds": 77,
+                "scan_subnets": format!("127.0.0.3/32, {entry}"),
+            }))
+            .await;
+            match result {
+                Err(AppError::Validation(message)) => {
+                    assert!(message.contains(reason), "{message}");
+                    assert!(message.contains(&format!("\"{entry}\"")), "{message}");
+                }
+                _ => panic!("{entry} was not refused as invalid"),
+            }
+            let shown = ok(get_settings(State(state.clone())).await).0;
+            assert_eq!(shown.scan_subnets.as_deref(), Some(valid));
+            assert_eq!(shown.scan_interval_seconds, Some(60));
+            assert_eq!(shown.webhook_url, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_show_the_subnets_the_scanner_uses() {
+        let pool = crate::db::init(":memory:").await.expect("DB init failed");
+        let mut config = AppConfig::default();
+        config.scanner.subnets = vec!["127.0.0.1/32".into(), "127.0.0.2/32".into()];
+        let state = AppState::new(pool, config);
+
+        // Stored before validation existed, or blank: the config file counts.
+        for stored in ["10.0.0.0/8", "nonsense", ""] {
+            ok(upsert_setting(&state, "scan_subnets", stored).await);
+            let shown = ok(get_settings(State(state.clone())).await).0;
+            assert_eq!(
+                shown.scan_subnets.as_deref(),
+                Some("127.0.0.1/32, 127.0.0.2/32"),
+                "{stored:?}"
+            );
+        }
     }
 
     #[tokio::test]

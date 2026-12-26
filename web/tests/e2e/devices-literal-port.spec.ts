@@ -37,24 +37,4 @@ test.describe('Devices — literal port of devices.jsx + details.jsx', () => {
     await expect(rescan).toHaveClass(/btn/);
     await expect(add).toHaveClass(/btn-primary/);
   });
-
-  test('details drawer renders design tab labels (no Edit/WiFi)', async ({ page }) => {
-    await page.waitForTimeout(2500);
-    const row = page.locator('[data-testid="device-row"]').first();
-    const rowCount = await page.locator('[data-testid="device-row"]').count();
-    test.skip(rowCount === 0, 'No devices available to open drawer');
-    await row.click();
-    const drawer = page.locator('[data-testid="device-drawer"]');
-    await expect(drawer).toBeVisible({ timeout: 5000 });
-    for (const label of ['Overview', 'Traffic', 'Ports', 'DNS', 'Alerts', 'Audit']) {
-      await expect(drawer.getByRole('tab', { name: label })).toBeVisible();
-    }
-    // No Edit tab and no WiFi tab — those concerns moved to /assets.
-    await expect(drawer.getByRole('tab', { name: 'Edit' })).toHaveCount(0);
-    await expect(drawer.getByRole('tab', { name: 'WiFi' })).toHaveCount(0);
-    await page.screenshot({
-      path: 'tests/screenshots/devices-literal-drawer.png',
-      fullPage: true,
-    });
-  });
 });

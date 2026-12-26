@@ -5,14 +5,13 @@ use crate::scanner::ScanSummary;
 
 /// POST /api/v1/scanner/trigger — trigger an immediate network scan.
 ///
+/// Uses the same saved subnets and ping sweep switch as the periodic scan.
 /// Runs ARP discovery + all enabled enrichment sources (nmap, NetBIOS, SNMP,
 /// HTTP fingerprinting) and returns a summary of what changed.
 pub async fn trigger(State(state): State<AppState>) -> Result<Json<ScanSummary>, AppError> {
-    let subnets = &state.config.scanner.subnets;
-    let arp_settle = state.config.scanner.arp_settle_millis;
     let grace = state.config.scanner.offline_grace_seconds;
 
-    let scan = crate::scanner::scan_subnets(subnets, arp_settle)
+    let scan = crate::scanner::scan_network(&state.db, &state.config.scanner)
         .await
         .map_err(|e| {
             tracing::error!("Manual scan failed: {e}");
