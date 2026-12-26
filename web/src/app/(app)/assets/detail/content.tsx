@@ -66,9 +66,13 @@ interface ChartPoint {
 // ─── Main Component ─────────────────────────────────────
 
 export default function AssetDetailContent() {
-  const searchParams = useSearchParams();
+  const id = useSearchParams().get("id");
+  // The key drops the kept data when the page moves to another asset.
+  return <AssetDetail key={id} id={id} />;
+}
+
+function AssetDetail({ id }: { id: string | null }) {
   const router = useRouter();
-  const id = searchParams.get("id");
 
   const [device, setDevice] = useState<Device | null>(null);
   const [sysinfo, setSysinfo] = useState<DeviceSysinfo | null | undefined>(undefined);
@@ -89,6 +93,9 @@ export default function AssetDetailContent() {
       ]);
       setDevice(dev);
       setSysinfo(sys);
+      setError(null);
+
+      // A failed load of the parts below keeps what the page already shows.
 
       // Load agent reports if agent is linked
       if (dev.agent) {
@@ -96,7 +103,7 @@ export default function AssetDetailContent() {
           const reports = await fetchAgentReports(dev.agent.id, 100);
           setAgentReports(reports);
         } catch {
-          setAgentReports(null);
+          // Agent reports not available
         }
       }
 
@@ -105,7 +112,7 @@ export default function AssetDetailContent() {
         const scan = await fetchPortScan(id);
         setPortScan(scan);
       } catch {
-        setPortScan(null);
+        // Port scan not available
       }
 
       // Find SSH target linked by matching IP
@@ -120,7 +127,7 @@ export default function AssetDetailContent() {
             const reports = await fetchSshTargetReports(match.id, 100);
             setSshReports(reports);
           } catch {
-            setSshReports(null);
+            // SSH reports not available
           }
         }
       } catch {
@@ -170,7 +177,8 @@ export default function AssetDetailContent() {
 
   if (!id) return null;
 
-  if (error) {
+  // A failed refresh keeps the data on the page; the next load tries again.
+  if (error && !device) {
     return <ErrorState message={error} onRetry={load} />;
   }
 
