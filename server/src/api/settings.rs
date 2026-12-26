@@ -460,6 +460,7 @@ pub async fn update_settings(
         || body.xiaomi_mesh_password.is_some()
         || body.xiaomi_mesh_poll_interval.is_some()
         || body.xiaomi_mesh_proxy_host.is_some();
+    validate_cloudflare_ids(&body)?;
     update_gateway_settings(&state, &headers, &body).await?;
 
     if let Some(ref url) = body.webhook_url {
@@ -919,6 +920,30 @@ pub async fn vacuum(State(state): State<AppState>) -> Result<StatusCode, AppErro
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Cloudflare IDs have a fixed format, and an empty value clears one. Checked
+/// before anything is saved; a stored value that is not sent is not checked.
+fn validate_cloudflare_ids(body: &UpdateSettingsRequest) -> Result<(), AppError> {
+    let is_account_id = |v: &str| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit());
+    // The parser also takes other notations; Cloudflare uses the 36-character one.
+    let is_tunnel_id = |v: &str| v.len() == 36 && uuid::Uuid::try_parse(v).is_ok();
+
+    if let Some(v) = body.cloudflare_account_id.as_deref() {
+        if !v.is_empty() && !is_account_id(v) {
+            return Err(AppError::Validation(
+                "Cloudflare account ID must be a 32-character hex string".into(),
+            ));
+        }
+    }
+    if let Some(v) = body.cloudflare_tunnel_id.as_deref() {
+        if !v.is_empty() && !is_tunnel_id(v) {
+            return Err(AppError::Validation(
+                "Cloudflare tunnel ID must be a UUID".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Gateway API connection settings: admin only, validated before anything is saved.
 async fn update_gateway_settings(
     state: &AppState,
@@ -1161,6 +1186,55 @@ mod tests {
         .await)
         .0;
         assert_eq!(shown.gateway_api_url, None);
+    }
+
+    #[tokio::test]
+    async fn cloudflare_ids_are_validated_before_anything_is_saved() {
+        const ACCOUNT: &str = "1a2b3c4d5e6f7890ABCDEF1234567890";
+        const TUNNEL: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+        let state = state_with_toml_interval(60).await;
+        let patch = |v: serde_json::Value| {
+            let body: UpdateSettingsRequest = serde_json::from_value(v).unwrap();
+            update_settings(State(state.clone()), HeaderMap::new(), Json(body))
+        };
+
+        let shown = ok(patch(serde_json::json!({
+            "cloudflare_account_id": ACCOUNT,
+            "cloudflare_tunnel_id": TUNNEL,
+        }))
+        .await)
+        .0;
+        assert_eq!(shown.cloudflare_account_id.as_deref(), Some(ACCOUNT));
+        assert_eq!(shown.cloudflare_tunnel_id.as_deref(), Some(TUNNEL));
+
+        let braced = format!("{{{TUNNEL}}}");
+        let undashed = TUNNEL.replace('-', "");
+        for (key, bad) in [
+            ("cloudflare_account_id", "not-an-id"),
+            ("cloudflare_account_id", &ACCOUNT[1..]),
+            ("cloudflare_account_id", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            ("cloudflare_account_id", TUNNEL),
+            ("cloudflare_account_id", " "),
+            ("cloudflare_tunnel_id", "not-a-uuid"),
+            ("cloudflare_tunnel_id", braced.as_str()),
+            ("cloudflare_tunnel_id", undashed.as_str()),
+        ] {
+            let r = patch(serde_json::json!({ key: bad, "webhook_url": "http://e.test" })).await;
+            assert!(matches!(r, Err(AppError::Validation(_))), "{key}: {bad}");
+        }
+        let shown = ok(get_settings(State(state.clone())).await).0;
+        assert_eq!(shown.cloudflare_account_id.as_deref(), Some(ACCOUNT));
+        assert_eq!(shown.cloudflare_tunnel_id.as_deref(), Some(TUNNEL));
+        assert_eq!(shown.webhook_url, None);
+
+        // A bad value from before the check does not block other fields, and
+        // an empty value clears it.
+        ok(upsert_setting(&state, "cloudflare_account_id", "not-an-id").await);
+        let shown = ok(patch(serde_json::json!({ "cloudflare_tunnel_id": "" })).await).0;
+        assert_eq!(shown.cloudflare_account_id.as_deref(), Some("not-an-id"));
+        assert_eq!(shown.cloudflare_tunnel_id, None);
+        let shown = ok(patch(serde_json::json!({ "cloudflare_account_id": "" })).await).0;
+        assert_eq!(shown.cloudflare_account_id, None);
     }
 
     #[tokio::test]
