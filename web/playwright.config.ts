@@ -1,4 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
+import { CONTROLLER_CHANGES_PROJECT } from "./e2e/changes";
 
 // These specs all create transactions in the Controller's single pending slot.
 const controllerChanges = /(?:caddy|caddy-add-host|caddy-host-page|caddy-reverse-proxy|caddy-v2-fields|ingress-acl-changes|ingress-changes|ingress-gaps)\.spec\.ts$/;
@@ -10,7 +11,8 @@ const chrome = devices["Desktop Chrome"];
 
 export default defineConfig({
   testDir: "./tests/e2e",
-  timeout: 30_000,
+  // On the slowest CI runner a passing test can take more than 30 s.
+  timeout: 60_000,
   retries: 1,
   reporter: [["html", { outputFolder: "playwright-report", open: "never" }], ["list"]],
   use: {
@@ -22,12 +24,12 @@ export default defineConfig({
   },
   projects: [
     { name: "chromium", testIgnore: [controllerChanges, scannerSettings, endsAllSessions], use: chrome },
-    { name: "chromium-controller-changes", testMatch: controllerChanges, workers: 1, use: chrome },
+    { name: CONTROLLER_CHANGES_PROJECT, testMatch: controllerChanges, workers: 1, use: chrome },
     { name: "chromium-scanner-settings", testMatch: scannerSettings, workers: 1, use: chrome },
     {
       name: "chromium-ends-sessions",
       testMatch: endsAllSessions,
-      dependencies: ["chromium", "chromium-controller-changes", "chromium-scanner-settings"],
+      dependencies: ["chromium", CONTROLLER_CHANGES_PROJECT, "chromium-scanner-settings"],
       use: chrome,
     },
   ],

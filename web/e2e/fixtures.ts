@@ -1,4 +1,5 @@
 import { test as base, expect, Page } from "@playwright/test";
+import { CONTROLLER_CHANGES_PROJECT, rollBackLeftoverChange } from "./changes";
 
 export const PASSWORD = process.env.PANOPTIKON_PASSWORD || "panoptikon";
 
@@ -93,8 +94,25 @@ export async function rect(page: Page, selector: string) {
  * Extended Playwright test that provides an `authenticatedPage` fixture.
  * The fixture logs in once before each test, so individual tests don't need
  * to call login() in beforeEach.
+ *
+ * `noLeftoverChange` runs by itself before each test of the
+ * controller-changes project and does nothing in the other projects.
  */
-export const test = base.extend<{ authenticatedPage: Page }>({
+export const test = base.extend<{ authenticatedPage: Page; noLeftoverChange: void }>({
+  noLeftoverChange: [async ({ playwright, baseURL }, use, testInfo) => {
+    if (testInfo.project.name === CONTROLLER_CHANGES_PROJECT) {
+      const request = await playwright.request.newContext({ baseURL });
+      const status = await request.get("/api/v1/auth/status");
+      await expect(status).toBeOK();
+      // Before the initial setup there is no change and no password to sign in with.
+      if (!(await status.json()).needs_setup) {
+        await expect(await request.post("/api/v1/auth/login", { data: { password: PASSWORD } })).toBeOK();
+        await rollBackLeftoverChange(request);
+      }
+      await request.dispose();
+    }
+    await use();
+  }, { auto: true }],
   authenticatedPage: async ({ page }, use) => {
     await login(page);
     await use(page);

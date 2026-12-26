@@ -1,106 +1,38 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import type { Page } from "@playwright/test";
+import { test, expect, loginViaApi } from "../../e2e/fixtures";
 
-/**
- * E2E tests for Cmd+K search result ordering (#652).
- *
- * When searching for a device IP/name, entity matches (devices, agents)
- * should appear before navigation items and actions.
- */
-test.describe.skip("Command Palette Search Order (#652)", () => {
+/** Found entities come before the fixed actions and pages (#652). */
+const headings = (page: Page) => page.locator("[cmdk-group-heading]");
+
+test.describe("Command palette order", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
+    await loginViaApi(page);
+    await page.route("**/api/v1/search?*", (route) => route.fulfill({
+      json: {
+        devices: [{ id: "d1", ip_address: "192.0.2.10", hostname: "core-switch", name: "Core switch", mac_address: "02:00:00:00:00:10", vendor: null, is_online: true }],
+        agents: [{ id: "a1", name: "core-agent", hostname: null, is_online: true }],
+        alerts: [],
+        ssh_targets: [{ id: "s1", name: "core-ssh", host: "192.0.2.20", username: "ops", is_online: true }],
+        assets: [{ id: "x1", name: "Core rack", asset_type: "other", location: null, serial_number: null }],
+      },
+    }));
+    await page.goto("/agents/");
+    await expect(page.getByRole("heading", { name: "Agents", level: 1 })).toBeVisible({ timeout: 15_000 });
+    await page.keyboard.press("Control+k");
+    await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
   });
 
-  test("entity results appear before actions and pages when searching", async ({
-    page,
-  }) => {
-    await page.goto("/dashboard");
-    await expect(
-      page.getByRole("heading", { name: "Dashboard", level: 1 }),
-    ).toBeVisible({ timeout: 10000 });
-
-    // Open command palette
-    await page.keyboard.press("Control+k");
-    const dialog = page.locator("[cmdk-dialog]");
-    await expect(dialog).toBeVisible({ timeout: 3000 });
-
-    // Type a search query — use "10." which is likely to match device IPs
-    const input = page.locator("[cmdk-input]");
-    await input.fill("10.");
-
-    // Wait for debounce + API response
-    await page.waitForTimeout(500);
-
-    // Check if any device results appeared
-    const deviceGroup = dialog.locator('[cmdk-group] [cmdk-group-heading]:text("Devices")');
-    const hasDeviceResults = (await deviceGroup.count()) > 0;
-
-    if (hasDeviceResults) {
-      // Verify Devices group appears before Pages group in DOM order
-      const allGroupHeadings = dialog.locator("[cmdk-group-heading]");
-      const headingTexts: string[] = [];
-      const count = await allGroupHeadings.count();
-      for (let i = 0; i < count; i++) {
-        const text = await allGroupHeadings.nth(i).textContent();
-        if (text) headingTexts.push(text.trim());
-      }
-
-      const devicesIndex = headingTexts.indexOf("Devices");
-      const actionsIndex = headingTexts.indexOf("Actions");
-      const pagesIndex = headingTexts.indexOf("Pages");
-
-      // Devices should come before Actions and Pages
-      expect(devicesIndex).toBeGreaterThanOrEqual(0);
-      expect(devicesIndex).toBeLessThan(actionsIndex);
-      expect(devicesIndex).toBeLessThan(pagesIndex);
-
-      // Actions should come before Pages
-      expect(actionsIndex).toBeLessThan(pagesIndex);
-
-      await page.screenshot({
-        path: "tests/screenshots/command-palette-search-order-devices.png",
-        fullPage: true,
-      });
-    }
-    // If no devices in test environment, test passes vacuously
+  test("without a query it offers actions, then pages", async ({ page }) => {
+    await expect(headings(page)).toHaveText(["Actions", "Pages"]);
+    await expect(page.getByRole("option", { name: "Scan Now" })).toBeVisible();
+    await expect(page.getByRole("option", { name: "Dashboard" })).toBeAttached();
+    await page.screenshot({ path: "tests/screenshots/command-palette-idle-order.png" });
   });
 
-  test("idle palette shows actions and pages groups", async ({ page }) => {
-    await page.goto("/dashboard");
-    await expect(
-      page.getByRole("heading", { name: "Dashboard", level: 1 }),
-    ).toBeVisible({ timeout: 10000 });
-
-    // Open command palette without typing
-    await page.keyboard.press("Control+k");
-    const dialog = page.locator("[cmdk-dialog]");
-    await expect(dialog).toBeVisible({ timeout: 3000 });
-
-    // Both groups should be visible
-    await expect(dialog.getByText("Actions")).toBeVisible();
-    await expect(dialog.getByText("Pages")).toBeVisible();
-    await expect(dialog.getByText("Scan Now")).toBeVisible();
-    await expect(dialog.getByText("Dashboard")).toBeVisible();
-
-    // Collect visible group headings in order
-    const allGroupHeadings = dialog.locator("[cmdk-group-heading]");
-    const headingTexts: string[] = [];
-    const count = await allGroupHeadings.count();
-    for (let i = 0; i < count; i++) {
-      const text = await allGroupHeadings.nth(i).textContent();
-      if (text) headingTexts.push(text.trim());
-    }
-
-    // Actions should appear before Pages (entity groups are not rendered)
-    const actionsIndex = headingTexts.indexOf("Actions");
-    const pagesIndex = headingTexts.indexOf("Pages");
-    expect(actionsIndex).toBeGreaterThanOrEqual(0);
-    expect(pagesIndex).toBeGreaterThanOrEqual(0);
-    expect(actionsIndex).toBeLessThan(pagesIndex);
-
-    await page.screenshot({
-      path: "tests/screenshots/command-palette-idle-order.png",
-      fullPage: true,
-    });
+  test("a query puts what it found first", async ({ page }) => {
+    await page.getByRole("combobox").fill("core");
+    await expect(headings(page)).toHaveText(["Devices", "Agents", "SSH Hosts", "Assets", "Actions", "Pages"]);
+    await expect(page.getByRole("option").first()).toContainText("Core switch");
+    await page.screenshot({ path: "tests/screenshots/command-palette-search-order-devices.png" });
   });
 });

@@ -340,7 +340,7 @@ export default function DevicesPage() {
   return (
     <div data-testid="devices-root" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
       {/* Header */}
-      <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between" }}>
+      <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div>
           <div className="t-micro">Network</div>
           <h1 className="t-display" style={{ margin: "4px 0 6px" }}>
@@ -356,7 +356,7 @@ export default function DevicesPage() {
             <span>{counts?.all ?? "—"} known total</span>
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           <button
             type="button"
             className="btn"
@@ -436,7 +436,7 @@ export default function DevicesPage() {
             esc
           </kbd>
         </div>
-        <div style={{ display: "flex", gap: 6 }} role="tablist" aria-label="Status filters">
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }} role="tablist" aria-label="Status filters">
           <FilterChip
             label="All"
             count={counts?.all}

@@ -64,7 +64,7 @@ test.describe("Ingress hosts page", () => {
 
   test("search filters domain list", async ({ page }) => {
     // Creating two hosts runs the upstream probe against unroutable test IPs
-    // twice; on a loaded runner that alone can take most of the default 30 s.
+    // twice; on a loaded runner that alone can take 30 s.
     test.setTimeout(90_000);
     const tag = Date.now();
     const d1 = `search-alpha-${tag}.example.com`;

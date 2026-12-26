@@ -101,6 +101,9 @@ pub struct AppState {
     pub caddy_logs: crate::caddy_logs::SharedAccessLogs,
     /// Serialises change-workflow transitions (apply, confirm, rollback).
     pub change_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serialises writes of the Cloudflare tunnel configuration, which is read,
+    /// changed and sent back as a whole.
+    pub cloudflare_tunnel_lock: Arc<cloudflare_tunnel::WriteTurn>,
     /// Long-lived Xiaomi MiWiFi clients, shared with the scanner so that the
     /// router sees one login per token lifetime rather than one per request.
     pub xiaomi_clients: Arc<crate::xiaomi::client::XiaomiClients>,
@@ -140,6 +143,7 @@ impl AppState {
             caddy_ops: Default::default(),
             caddy_logs: Default::default(),
             change_lock: Default::default(),
+            cloudflare_tunnel_lock: Default::default(),
             xiaomi_clients: scan_ctx.xiaomi_clients.clone(),
             mesh_manager: Arc::new(crate::mesh_manage::MeshManager::new(
                 scan_ctx.xiaomi_clients.clone(),

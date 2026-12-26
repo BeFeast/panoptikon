@@ -2241,31 +2241,65 @@ export function fetchCloudflareTunnelRoutes(): Promise<
   );
 }
 
+/** Longer than the server can need for one write (`write_change`: 135 s). */
+const TUNNEL_WRITE_TIMEOUT_MS = 150_000;
+
+/** Without an answer of the server nobody knows whether the write was made. */
+async function writeCloudflareTunnel(
+  path: string,
+  method: "POST" | "PUT" | "DELETE",
+  body?: unknown
+): Promise<import("./types").CloudflareTunnelWriteResponse> {
+  try {
+    return await request<import("./types").CloudflareTunnelWriteResponse>(path, {
+      method,
+      body: body ? JSON.stringify(body) : undefined,
+      timeoutMs: TUNNEL_WRITE_TIMEOUT_MS,
+    });
+  } catch (err) {
+    // `request` throws a plain Error for every answer. 504 comes from a proxy.
+    const answered =
+      err instanceof Error &&
+      err.name === "Error" &&
+      !err.message.startsWith("API error 504");
+    if (answered) throw err;
+    throw new Error(
+      "No answer from the server. The change may have been made: reload the routes before you try again."
+    );
+  }
+}
+
 export function addCloudflareTunnelRoute(
   body: import("./types").AddCloudflareRouteRequest
 ): Promise<import("./types").CloudflareTunnelWriteResponse> {
-  return apiPost<import("./types").CloudflareTunnelWriteResponse>(
-    "/api/v1/cloudflare-tunnel/routes",
-    body
-  );
+  return writeCloudflareTunnel("/api/v1/cloudflare-tunnel/routes", "POST", body);
+}
+
+/**
+ * One host can have several routes, so the path names the route too. It is a
+ * query value because it can hold slashes and regular expression characters;
+ * an empty value means the route without a path. The server refuses the write
+ * when the route no longer has the service that the page shows.
+ */
+function cloudflareTunnelRoutePath(
+  route: import("./types").CloudflareTunnelRoute
+): string {
+  const path = encodeURIComponent(route.path ?? "");
+  const service = encodeURIComponent(route.service);
+  return `/api/v1/cloudflare-tunnel/routes/${encodeURIComponent(route.hostname)}?path=${path}&service=${service}`;
 }
 
 export function deleteCloudflareTunnelRoute(
-  hostname: string
+  route: import("./types").CloudflareTunnelRoute
 ): Promise<import("./types").CloudflareTunnelWriteResponse> {
-  return apiDelete(
-    `/api/v1/cloudflare-tunnel/routes/${encodeURIComponent(hostname)}`
-  ) as unknown as Promise<import("./types").CloudflareTunnelWriteResponse>;
+  return writeCloudflareTunnel(cloudflareTunnelRoutePath(route), "DELETE");
 }
 
 export function updateCloudflareTunnelRoute(
-  oldHostname: string,
+  route: import("./types").CloudflareTunnelRoute,
   body: import("./types").UpdateCloudflareRouteRequest
 ): Promise<import("./types").CloudflareTunnelWriteResponse> {
-  return apiPut<import("./types").CloudflareTunnelWriteResponse>(
-    `/api/v1/cloudflare-tunnel/routes/${encodeURIComponent(oldHostname)}`,
-    body
-  );
+  return writeCloudflareTunnel(cloudflareTunnelRoutePath(route), "PUT", body);
 }
 
 // ─── Tailscale ──────────────────────────────────────────────

@@ -31,9 +31,13 @@ import { formatBytes, formatPercent, timeAgo } from "@/lib/format";
 import { useWsEvent } from "@/lib/ws";
 
 export default function AgentDetailContent() {
-  const searchParams = useSearchParams();
+  const id = useSearchParams().get("id");
+  // The key drops the kept data when the page moves to another agent.
+  return <AgentDetail key={id} id={id} />;
+}
+
+function AgentDetail({ id }: { id: string | null }) {
   const router = useRouter();
-  const id = searchParams.get("id");
 
   const [agent, setAgent] = useState<Agent | null>(null);
   const [reports, setReports] = useState<AgentReport[] | null>(null);
@@ -48,6 +52,7 @@ export default function AgentDetailContent() {
       ]);
       setAgent(a);
       setReports(r);
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load agent");
     }
@@ -67,7 +72,8 @@ export default function AgentDetailContent() {
 
   if (!id) return null;
 
-  if (error) {
+  // A failed refresh keeps the data on the page; the next load tries again.
+  if (error && (!agent || !reports)) {
     return <ErrorState message={error} onRetry={load} />;
   }
 
