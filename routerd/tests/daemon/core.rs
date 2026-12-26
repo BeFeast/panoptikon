@@ -2,6 +2,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use routerd_core_client::manager::{
@@ -78,7 +79,7 @@ enum Way {
     /// Core connects to the socket.
     Socket(PathBuf),
     /// Core waits until the daemon dials.
-    Remote(Box<Remote>),
+    Remote(Arc<Remote>),
 }
 
 pub struct Core {
@@ -94,8 +95,8 @@ impl Core {
         Self::over(Way::Socket(socket))
     }
 
-    pub fn remote(remote: Remote) -> Self {
-        Self::over(Way::Remote(Box::new(remote)))
+    pub fn remote(remote: impl Into<Arc<Remote>>) -> Self {
+        Self::over(Way::Remote(remote.into()))
     }
 
     fn over(way: Way) -> Self {

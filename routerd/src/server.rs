@@ -530,11 +530,12 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             // If the file is not from here, nothing else is made next to it.
             let saved = state.events()?;
             let approvers = state.approvers()?;
-            let id = state.device_id(device_id.as_ref())?;
+            let identity = state.identity(device_id.as_ref())?;
             let links = Links::open(local, remote).await?;
-            state.keep_device_id(&id)?;
+            state.keep_identity(&identity)?;
+            let id = identity.id;
             let keys = Keys {
-                device: state.device_key()?,
+                device: identity.key,
                 approvers,
             };
             if keys.approvers.keys().len() == 0 {
@@ -556,18 +557,22 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             device_id,
         } => {
             let state = state_dir.as_deref().map(StateDir::open).transpose()?;
-            let id = match (&state, device_id) {
-                (Some(state), given) => state.device_id(given.as_ref())?,
-                (None, Some(given)) => given,
-                (None, None) => anyhow::bail!("the device has no ID"),
-            };
+            let identity = state
+                .as_ref()
+                .map(|state| state.identity(device_id.as_ref()))
+                .transpose()?;
             let links = Links::open(local, remote).await?;
-            // A key that ends with the process would tell nobody which device this is.
-            let mut signer: Box<dyn DeviceSigner + Send + Sync> = Box::new(SimulatorSigner);
-            if let Some(state) = &state {
-                state.keep_device_id(&id)?;
-                signer = Box::new(state.device_key()?);
-            }
+            let (id, signer): (_, Box<dyn DeviceSigner + Send + Sync>) = match (&state, identity) {
+                (Some(state), Some(identity)) => {
+                    state.keep_identity(&identity)?;
+                    (identity.id, Box::new(identity.key))
+                }
+                // A key that ends with the process would tell nobody which device this is.
+                _ => (
+                    device_id.context("the device has no ID")?,
+                    Box::new(SimulatorSigner),
+                ),
+            };
             run_linux(id, signer, Arc::new(Reading::host), links, stop).await?;
         }
     }

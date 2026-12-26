@@ -4,6 +4,9 @@
 //! purpose is worth nothing for another. A public key and a signature are standard base64
 //! with padding on the wire and in files. A key ID is the SHA-256 of the 32 raw bytes of
 //! the public key.
+//!
+//! Signing uses a private key and has to take the same time for every key and message, which
+//! `ring` does. Verification takes public input only, so its time may depend on it.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -16,7 +19,8 @@ use routerd_protocol::transaction::{
     Approval, ApprovalScheme, ApprovalStatement, DeviceSignature, Signature,
 };
 use routerd_protocol::{ErrorCode, ProtocolError};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::canonical::sha256;
 use crate::confirm::{signed_message, ApprovalVerifier};
@@ -186,7 +190,19 @@ impl DeviceSigner for SigningKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Approvers {
+    #[serde(deserialize_with = "distinct")]
     ed25519: BTreeSet<PublicKey>,
+}
+
+/// A key that is there twice means that somebody else has edited the list.
+fn distinct<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeSet<PublicKey>, D::Error> {
+    let listed = Vec::<PublicKey>::deserialize(from)?;
+    let count = listed.len();
+    let keys = BTreeSet::from_iter(listed);
+    if keys.len() < count {
+        return Err(D::Error::custom("a key is listed twice"));
+    }
+    Ok(keys)
 }
 
 impl Approvers {
@@ -361,6 +377,29 @@ mod tests {
         assert!(refusal(&removed, &message, &good).contains("not enrolled"));
     }
 
+    /// The eight points of small order, computed as the multiples of a point of order 8. They
+    /// are those of the table in libsodium 1.0.18. This list does not come from the code above.
+    const LOW_ORDER: [&str; 8] = [
+        // Order 1, 2 and 4.
+        "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "7P///////////////////////////////////////38=",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA=",
+        // Order 8.
+        "JuiVj8KyJ7BFw/SJ8u+Y8NXfrAXTxjM5sTgCiG1T/AU=",
+        "JuiVj8KyJ7BFw/SJ8u+Y8NXfrAXTxjM5sTgCiG1T/IU=",
+        "xxdqcD1N2E+6PAt2DRBnDyogU/osOczGTsf9d5KsA3o=",
+        "xxdqcD1N2E+6PAt2DRBnDyogU/osOczGTsf9d5KsA/o=",
+    ];
+
+    /// Other spellings: x = 0 with a sign, and y that is not below 2^255 - 19.
+    const SECOND_SPELLING: [&str; 4] = [
+        "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA=",
+        "7P////////////////////////////////////////8=",
+        "7f///////////////////////////////////////38=",
+        "7v///////////////////////////////////////38=",
+    ];
+
     /// With the neutral element as the key, S = 1 and R = B fit every message.
     #[test]
     fn a_key_that_anybody_can_sign_for_is_refused() {
@@ -369,15 +408,13 @@ mod tests {
         let mut forged = [0; 64];
         forged[..32].copy_from_slice(&base);
         forged[32] = 1;
-        let accepts = UnparsedPublicKey::new(&ED25519, &SMALL_ORDER[1]).verify(b"any", &forged);
+        let neutral = decode::<32>(LOW_ORDER[0]).unwrap();
+        let accepts = UnparsedPublicKey::new(&ED25519, &neutral).verify(b"any", &forged);
         assert!(accepts.is_ok(), "this test does not show what it should");
 
-        for y in SMALL_ORDER {
-            for sign in [0, 0x80] {
-                let mut bytes = y;
-                bytes[31] |= sign;
-                assert!(PublicKey::new(bytes).is_err(), "{bytes:?}");
-            }
+        for text in LOW_ORDER.into_iter().chain(SECOND_SPELLING) {
+            assert!(decode::<32>(text).is_some());
+            assert!(PublicKey::try_from(text.to_owned()).is_err(), "{text}");
         }
         // 2^255 - 19 and 2^255 - 18 are other spellings of 0 and 1.
         for low in 0xed..=0xff {
@@ -395,11 +432,13 @@ mod tests {
         let text = serde_json::to_string(&approvers).unwrap();
         assert_eq!(text, format!("{{\"ed25519\":[\"{PUBLIC}\"]}}"));
         assert_eq!(serde_json::from_str::<Approvers>(&text).unwrap(), approvers);
-        let neutral = STANDARD.encode(SMALL_ORDER[1]);
+        let neutral = LOW_ORDER[0];
         for damaged in [
             "{}".to_owned(),
             "{\"ed25519\":[],\"webauthn\":[]}".to_owned(),
             format!("{{\"ed25519\":[\"{neutral}\"]}}"),
+            format!("{{\"ed25519\":[\"{PUBLIC}\",\"{PUBLIC}\"]}}"),
+            format!("{{\"ed25519\":[],\"ed25519\":[\"{PUBLIC}\"]}}"),
             format!("{{\"ed25519\":[\"{}\"]}}", PUBLIC.trim_end_matches('=')),
         ] {
             assert!(serde_json::from_str::<Approvers>(&damaged).is_err());

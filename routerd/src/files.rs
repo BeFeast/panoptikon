@@ -70,6 +70,56 @@ pub fn target_of(name: &str) -> Option<&str> {
     Uuid::new(id).ok().map(|_| target)
 }
 
+/// Lets the next write of a file end at one of its steps, for the thread of the test.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+    use std::io;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Step {
+        Write,
+        Sync,
+        Rename,
+        /// The new file has its name already.
+        SyncDirectory,
+    }
+
+    impl Step {
+        pub const ALL: [Self; 4] = [Self::Write, Self::Sync, Self::Rename, Self::SyncDirectory];
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum How {
+        /// The system call returns an error.
+        Fail,
+        /// The process ends and cleans nothing up. It is a panic that the test catches.
+        Die,
+    }
+
+    thread_local!(static NEXT: Cell<Option<(&'static str, Step, How)>> = const { Cell::new(None) });
+
+    pub fn set(name: &'static str, step: Step, how: How) {
+        NEXT.set(Some((name, step, how)));
+    }
+
+    /// Whether the fault has happened.
+    pub fn is_over() -> bool {
+        NEXT.get().is_none()
+    }
+
+    pub(super) fn reach(name: &str, step: Step) -> io::Result<()> {
+        match NEXT.get() {
+            Some((at, when, how)) if at == name && when == step => {
+                NEXT.set(None);
+                assert!(how == How::Fail, "the process ends here");
+                Err(io::Error::other("the test wants an error"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// An open directory.
 #[derive(Debug)]
 pub struct Directory(File);
@@ -122,7 +172,8 @@ impl Directory {
         check(open(&self.0, name, OFlags::WRONLY | OFlags::CREATE)?, false)
     }
 
-    /// Replace a file in one step. It is durable when this returns.
+    /// Replace a file in one step. It is durable when this returns. After an error the file is
+    /// the old one or the new one, and the next [`read`](Self::read) makes it durable.
     pub fn replace(&self, name: &str, content: &[u8]) -> io::Result<()> {
         if content.len() as u64 > MAX_FILE {
             // Nobody could read it again.
@@ -132,8 +183,14 @@ impl Directory {
         let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
         let mut file = open(&self.0, &temporary, new)?;
         let mut write = || {
+            #[cfg(test)]
+            fault::reach(name, fault::Step::Write)?;
             file.write_all(content)?;
+            #[cfg(test)]
+            fault::reach(name, fault::Step::Sync)?;
             file.sync_all()?;
+            #[cfg(test)]
+            fault::reach(name, fault::Step::Rename)?;
             io::Result::Ok(renameat(&self.0, &temporary, &self.0, name)?)
         };
         if let Err(error) = write() {
@@ -141,6 +198,8 @@ impl Directory {
             let _ = unlinkat(&self.0, &temporary, AtFlags::empty());
             return Err(error);
         }
+        #[cfg(test)]
+        fault::reach(name, fault::Step::SyncDirectory)?;
         self.sync()
     }
 

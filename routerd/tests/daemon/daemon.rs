@@ -204,7 +204,22 @@ impl Place {
 
 /// Run a command that has to fail, and return what it says.
 pub fn refused(command: &mut Command) -> String {
-    let output = command.output().unwrap();
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A daemon that starts after all would never end.
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > PATIENCE {
+            child.kill().unwrap();
+            let text = child.wait_with_output().unwrap().stderr;
+            panic!("not refused: {}", String::from_utf8_lossy(&text));
+        }
+        sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{text}");
     text

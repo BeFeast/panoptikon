@@ -27,7 +27,7 @@ fn pem(label: &str, der: &[u8]) -> String {
 }
 
 /// The device gets no `--device-id`.
-fn command(place: &Place, remote: &Remote, device: &Issued, pin: &SpkiPin) -> Command {
+pub fn command(place: &Place, remote: &Remote, device: &Issued, pin: &SpkiPin) -> Command {
     let credentials = &device.credentials;
     let mut command = place.without_id();
     command
@@ -125,7 +125,10 @@ async fn the_device_has_the_id_of_its_certificate_and_keeps_it() {
         let core = authority.issue(Leaf::core());
         let device = authority.issue(Leaf::routerd());
         let remote = Remote::with(&core, &device).await;
-        let stored = place.path("state/device-id");
+        let stored = || -> serde_json::Value {
+            let record = fs::read_to_string(place.path("state/identity.json")).unwrap();
+            serde_json::from_str(&record).unwrap()
+        };
         let start = |device: &Issued| {
             let mut command = command(&place, &remote, device, &core.pin);
             command.args(["--mode", mode]);
@@ -139,10 +142,7 @@ async fn the_device_has_the_id_of_its_certificate_and_keeps_it() {
             let core = RawCore::on(peer.connection).await;
             let session = core.link.negotiated().unwrap();
             assert_eq!(session.agreement.device_id, uuid(0xd), "{mode}");
-            assert_eq!(
-                fs::read_to_string(&stored).unwrap().trim(),
-                uuid(0xd).as_str()
-            );
+            assert_eq!(stored()["device_id"], uuid(0xd).as_str());
             daemon.stop();
         }
 
@@ -162,8 +162,7 @@ async fn the_device_has_the_id_of_its_certificate_and_keeps_it() {
         let text = refused(&mut start(&authority.issue(Leaf::core())));
         assert!(text.contains("does not name one routerd"), "{text}");
         assert!(!text.contains("ready for Core"), "{text}");
-        let kept = fs::read_to_string(&stored).unwrap();
-        assert_eq!(kept.trim(), uuid(0xd).as_str());
+        assert_eq!(stored()["device_id"], uuid(0xd).as_str());
     }
 }
 
@@ -185,10 +184,12 @@ async fn tls_that_cannot_work_leaves_the_state_as_it_is() {
     let kept = fs::read(place.path("state/events.json")).unwrap();
     assert_eq!(kept, events);
 
-    // A first start that fails gives the device no ID.
+    // A first start that fails gives the device no ID and no key.
     let fresh = Place::new();
     refused(&mut command(&fresh, &remote, &device, &core.pin));
-    assert!(!fresh.path("state/device-id").exists());
+    for name in ["identity.json", "device-key"] {
+        assert!(!fresh.path("state").join(name).exists(), "{name}");
+    }
 }
 
 #[tokio::test]

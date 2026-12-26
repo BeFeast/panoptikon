@@ -7,6 +7,7 @@
 //! ctl --offline --state-dir DIR approver enroll --public-key KEY
 //! ctl --offline --state-dir DIR approver remove --key-id ID
 //! ctl --offline --state-dir DIR device-key
+//! ctl --offline --state-dir DIR new-device-key
 //! ```
 //!
 //! `status` only reads, takes no lock and works next to routerd and the guard. `resolve` is
@@ -14,8 +15,10 @@
 //! works on the [simulated device](crate::shared_device) only, like everything here.
 //!
 //! `approver` is the only way to say whose signature confirms a change: no request of Core
-//! reaches these keys. `list` and `device-key` only read. The other two need the lock of the
-//! state directory, so routerd has to be stopped, and it uses the new list from its next start.
+//! reaches these keys. `list` and `device-key` only read. The others need the lock of the
+//! state directory, so routerd has to be stopped, and it uses the new keys from its next start.
+//! An error of a write can come after the file was replaced. The way to know is to look, and
+//! the command can be repeated.
 //!
 //! It runs as the user of routerd, because the store takes no files of another user.
 //!
@@ -24,9 +27,10 @@
 //! Store I/O is given up after a time, see [`store_io`](crate::store_io). A thread in `D`
 //! state still keeps its process from ending, and whoever waits for it hangs too. So a second
 //! process does the work. The first one waits for its answer, and not for its end, and kills
-//! it if there is none in time. A write that is stuck then keeps the engine lock, because the
-//! kernel closes the files of a process only when its last thread has ended. A decision that
-//! is cut short can be repeated.
+//! it if there is none in time. A write that is stuck then keeps its lock, because the
+//! kernel closes the files of a process only when its last thread has ended: `resolve` has the
+//! engine lock and the lock of the state directory, and a change of the keys only the latter. A
+//! decision that is cut short can be repeated.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -125,13 +129,19 @@ enum Action {
     Approver(ApproverAction),
     /// Show the public key that this device signs its plans with, and the ID of the key
     DeviceKey,
+    /// Give this device a new private key: because the old one is lost or known to others, or
+    /// because the device is from before there were device keys. Every signer has to learn the
+    /// new key. routerd has to be stopped
+    NewDeviceKey,
 }
 
 #[derive(Debug, Subcommand)]
 enum ApproverAction {
     /// Show the ID and the public key of each approver
     List,
-    /// Accept approvals that are signed with this key. routerd has to be stopped
+    /// Accept approvals that are signed with this key. routerd has to be stopped. Not every
+    /// wrong key can be told from a right one here, so compare the printed ID with the one that
+    /// the signer shows. With a wrong key nobody can confirm
     Enroll {
         /// Ed25519 public key, 32 bytes in base64
         #[arg(long, value_name = "KEY", value_parser = public_key)]
@@ -363,6 +373,17 @@ fn approver(state: &Path, action: ApproverAction) -> Result<Answer> {
     })
 }
 
+fn new_device_key(state: &Path) -> Result<Answer> {
+    // First, because the other one creates a missing directory.
+    Directory::open(state).context("cannot use the state directory")?;
+    let key = StateDir::open(state)?.replace_device_key()?;
+    let public = key.public();
+    Ok(Answer {
+        output: format!("{} {public}\n", public.key_id()),
+        ..Answer::default()
+    })
+}
+
 fn device_key(state: &Path) -> Result<Answer> {
     let directory = Directory::open(state).context("cannot use the state directory")?;
     let key = read_device_key(&directory)?
@@ -549,6 +570,7 @@ fn act(cli: Cli) -> Answer {
         }
         Action::Approver(action) => approver(&cli.state_dir, action),
         Action::DeviceKey => device_key(&cli.state_dir),
+        Action::NewDeviceKey => new_device_key(&cli.state_dir),
     };
     let mut answer = result.unwrap_or_else(|error| Answer {
         errors: format!("{error:#}\n"),
@@ -674,7 +696,10 @@ pub fn main(arguments: Vec<OsString>) -> ExitCode {
     }
     let result = checked.and_then(|()| {
         let limit = match cli.action {
-            Action::Status { .. } | Action::Approver(_) | Action::DeviceKey => STATUS_LIMIT,
+            Action::Status { .. }
+            | Action::Approver(_)
+            | Action::DeviceKey
+            | Action::NewDeviceKey => STATUS_LIMIT,
             Action::Resolve { .. } => RESOLVE_LIMIT,
         };
         // Not the path, which can be another program by now.

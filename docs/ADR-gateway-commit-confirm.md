@@ -231,7 +231,9 @@ directory ([section 5.5](#55-openwrt-edge)).
 | `…/gen/<n>/` | `document.json`, `artifact/`, `manifest.json` with SHA-256, mode and artifact format version | Yes |
 | `…/lkg.a`, `…/lkg.b` | `seq`, `store_epoch`, `generation`, manifest digest, SHA-256 of the record itself | Yes |
 | `…/lkg-copy/` | Second copy of the LKG artifact | Yes |
-| `…/approvers.json`, `…/device-key` | Public keys of the approvers. Private key of the device, mode 0600. | Yes |
+| `…/identity.json` | Version, device ID and fingerprint of the device key. Written after the key, so it says that the device is initialized. | Yes |
+| `…/device-key` | Private key of the device, mode 0600 | Yes |
+| `…/approvers.json` | Public keys of the approvers | Yes |
 | `…/tx.json` | Open transaction: IDs, base, candidate, boot ID, deadline, phase, touched resources, prior service states and sysctls | Yes, as evidence of an undecided change |
 | `…/journal/` | Append-only outcomes, each record with the hash of the previous one | Yes |
 | `…/reserve` | Preallocated file, proposed 8 MiB on x86 and 256 KiB on Edge | Yes |
@@ -885,7 +887,11 @@ safe, and the UI has to explain it before the operator applies anything.
 **Encoding.** A public key is 32 raw bytes and an `ed25519` signature is 64, each in
 standard base64 with padding. No other spelling is accepted. `key_id` is the SHA-256 of
 the 32 raw bytes. Verification is strict: the scalar has to be reduced, and a public key
-of small order or with a second encoding cannot be enrolled. The device signs a plan in
+of small order or with a second encoding cannot be enrolled. A key that is no point of
+the curve is not recognized at enrollment. No signature fits it, so the operator has to
+compare the printed `key_id` with the one that the signer shows. Signing with a private
+key has to take constant time. Verification has only public input, so this does not
+apply to it. The device signs a plan in
 the same way as an approver signs a statement: the domain string
 `panoptikon-routerd/plan/v1`, a zero byte and the canonical JSON of the plan without
 `device_signature`.
@@ -894,13 +900,29 @@ the same way as an approver signs a statement: the domain string
 
 | | What |
 |---|---|
-| **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
-| **Current**, in every mode with a state directory | The device key, and its signature on plans. `ctl --offline device-key` shows the public half. |
+| **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
+| **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans. `ctl --offline device-key` shows the public half. |
 | **Planned** | `webauthn`, which is refused until CC-6, and evidence from the real socket table (CC-6). The standalone signer (CC-12). `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
 | **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. |
 
 A change of the approver keys needs a stopped routerd until `admin.sock` exists. The new
 list counts from the next start.
+
+**The key of a device does not change by itself.** The first start writes `device-key` and
+then `identity.json` with its fingerprint. If it is interrupted in between, the next start
+goes on with the same key. After that, a key that is missing or has another fingerprint
+stops the start, and so does a directory that has a device ID and no such record. An
+operator restores the file, or uses `ctl --offline new-device-key` and tells every signer
+the new key. If a restore loses `identity.json` and `device-key` together with the old ID,
+the device counts as new.
+
+**What this needs from the operating system.** The guarantee that Core cannot change the
+approver keys has two parts. The protocol has no request for it, and P-31 tests that over
+both transports. The other part is that Core cannot write to the state directory. For that
+Core and routerd need separate service accounts, and every directory above the state
+directory has to belong to root or to the account of routerd. File modes do not separate
+two processes of one user. The simulator tests run both as one user, so they say nothing
+about this part. It has to be tested with the packages (CC-4), before anybody claims it.
 
 **What the resolution does not cover:**
 
@@ -1081,10 +1103,11 @@ with the same library.
 | `ctl resolve --keep lkg\|running` | Proposed. Decide about a tainted store, see below |
 | `ctl approver list`, `ctl approver enroll`, `ctl approver remove` | The keys whose signature can confirm a change ([section 9.3](#93-compromised-core-resolution-of-884-113)) |
 | `ctl device-key` | The public key of the device, for a standalone signer |
+| `ctl new-device-key` | Give the device a new key after a loss, and keep its ID |
 
-**Status: planned.** The repository has four of these commands, and only as
-`ctl --offline`: `status` and `resolve` on the simulated device, and `approver` and
-`device-key` on the state directory of any routerd. There is no
+**Status: planned.** The repository has five of these commands, and only as
+`ctl --offline`: `status` and `resolve` on the simulated device, and `approver`,
+`device-key` and `new-device-key` on the state directory of any routerd. There is no
 `admin.sock` and no write path to a real network configuration. All other
 commands are not implemented.
 
@@ -1097,7 +1120,10 @@ the record that tells whether routerd runs.
 A child process does the work of each command, because a thread in `D` state would
 keep the command itself from ending. The command waits for a limited time and then
 kills the child, and the child also ends with the command. A write that is stuck
-keeps the engine lock until it has ended.
+keeps its locks until it has ended. For `resolve` these are the engine lock and the lock of
+the state directory. A change of the approver keys or of the device key takes only the lock
+of the state directory. While it is stuck, routerd and the settle step cannot start. A guard
+that runs does not need this lock and can still revert.
 
 The offline commands run as the user of routerd, because the store accepts only
 files of one user. Whether `ctl` started by root changes to that user by itself

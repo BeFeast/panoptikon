@@ -72,7 +72,9 @@ pub struct Cli {
     #[command(flatten)]
     pub mtls: MtlsArgs,
 
-    /// Directory for the device ID and the store. The simulator needs it
+    /// Directory for the ID and the private key of the device, the keys of the approvers and
+    /// the store. The simulator needs it. Core must not have access to it, so on a real device
+    /// Core has to run as another user
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
@@ -156,7 +158,7 @@ pub enum DeviceConfig {
         device_id: Option<Uuid>,
     },
     LinuxReadOnly {
-        /// Only for the device ID.
+        /// For the ID and the key of the device. The store and the approvers are not used.
         state_dir: Option<PathBuf>,
         /// From the command line or the device certificate.
         device_id: Option<Uuid>,

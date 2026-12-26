@@ -16,6 +16,7 @@ mod core;
 mod daemon;
 mod guarded;
 mod linux;
+mod p31;
 mod probe;
 mod process;
 mod remote;

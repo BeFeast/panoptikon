@@ -457,7 +457,7 @@ mod tests {
         let state = StateDir::open(&place.path().join("state")).unwrap();
         let keys = Keys {
             approvers: Approvers::default(),
-            device: state.device_key().unwrap(),
+            device: state.identity(None).unwrap().key,
         };
         let mut device = Device::simulator(&state, uuid(0xd), keys, None).unwrap();
         let Clock::Simulated(host) = &device.clock else {
