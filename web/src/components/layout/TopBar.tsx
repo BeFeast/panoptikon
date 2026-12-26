@@ -196,7 +196,7 @@ export function TopBar({ mobileMenu }: { mobileMenu?: ReactNode }) {
         }}
       >
         <StatusDot status={wsConnected ? "online" : "offline"} pulse={wsConnected} size={6} />
-        <span>live · ws</span>
+        <span>{wsConnected ? "live" : "offline"} · ws</span>
         <span style={{ color: "var(--text-faint)" }}>·</span>
         <span style={{ color: "var(--text-mute)" }}>
           {latencyMs == null ? "—" : `${latencyMs}ms`}

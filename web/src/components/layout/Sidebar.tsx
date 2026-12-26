@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { logout, searchAll } from "@/lib/api";
+import { formatUptime } from "@/lib/format";
 import { useWsConnected } from "@/components/providers/WebSocketProvider";
 import { useGatewayAccess } from "@/components/gateway-ops/GatewayUi";
 import type {
@@ -91,16 +92,6 @@ export function useServerStatus(): ServerStatus {
     };
   }, []);
   return state;
-}
-
-export function formatUptime(seconds: number | null): string {
-  if (seconds == null || seconds < 0) return "—";
-  const d = Math.floor(seconds / 86400);
-  const h = Math.floor((seconds % 86400) / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  return `${m}m`;
 }
 
 /* ==========================================================================
