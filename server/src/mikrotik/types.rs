@@ -67,10 +67,12 @@ pub struct VlanInterface {
 /// MikroTik VLAN write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct VlanWriteRequest {
-    pub name: String,
-    pub interface: String,
-    #[serde(rename = "vlan-id")]
-    pub vlan_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "vlan-id")]
+    pub vlan_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtu: Option<String>,
 }
@@ -208,7 +210,8 @@ pub struct DhcpNetwork {
 /// MikroTik DHCP network write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct DhcpNetworkWriteRequest {
-    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "dns-server")]
@@ -235,8 +238,10 @@ pub struct IpPool {
 /// MikroTik IP pool write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct IpPoolWriteRequest {
-    pub name: String,
-    pub ranges: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranges: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -282,8 +287,10 @@ pub struct FirewallFilter {
 /// MikroTik firewall filter write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct FirewallFilterWriteRequest {
-    pub chain: String,
-    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "src-address")]
@@ -347,8 +354,10 @@ pub struct FirewallNat {
 /// MikroTik firewall NAT write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct FirewallNatWriteRequest {
-    pub chain: String,
-    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "src-address")]
@@ -386,8 +395,10 @@ pub struct FirewallAddressList {
 /// MikroTik firewall address list write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct FirewallAddressListWriteRequest {
-    pub list: String,
-    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -483,10 +494,12 @@ pub struct SimpleQueue {
 /// MikroTik simple queue write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct SimpleQueueWriteRequest {
-    pub name: String,
-    pub target: String,
-    #[serde(rename = "max-limit")]
-    pub max_limit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "max-limit")]
+    pub max_limit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "burst-limit")]
     pub burst_limit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "burst-threshold")]
@@ -537,8 +550,10 @@ pub struct QueueTree {
 /// MikroTik queue tree write payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueTreeWriteRequest {
-    pub name: String,
-    pub parent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "packet-mark")]
     pub packet_mark: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

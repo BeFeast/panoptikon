@@ -870,7 +870,7 @@ export function createMikrotikVlan(body: MikrotikVlanRequest): Promise<void> {
 
 export function updateMikrotikVlan(
   id: string,
-  body: MikrotikVlanRequest
+  body: Partial<MikrotikVlanRequest>
 ): Promise<void> {
   return apiPut<void>(`/api/v1/mikrotik/vlans/${encodeURIComponent(id)}`, body);
 }
@@ -924,7 +924,7 @@ export function createMikrotikDhcpNetwork(
 
 export function updateMikrotikDhcpNetwork(
   id: string,
-  body: MikrotikDhcpNetworkRequest
+  body: Partial<MikrotikDhcpNetworkRequest>
 ): Promise<void> {
   return apiPatch<void>(
     `/api/v1/mikrotik/dhcp/networks/${encodeURIComponent(id)}`,
@@ -950,7 +950,7 @@ export function createMikrotikDhcpPool(
 
 export function updateMikrotikDhcpPool(
   id: string,
-  body: MikrotikIpPoolRequest
+  body: Partial<MikrotikIpPoolRequest>
 ): Promise<void> {
   return apiPut<void>(
     `/api/v1/mikrotik/dhcp/pools/${encodeURIComponent(id)}`,
@@ -978,7 +978,7 @@ export function createMikrotikFirewallFilter(
 
 export function updateMikrotikFirewallFilter(
   id: string,
-  body: MikrotikFirewallFilterRequest
+  body: Partial<MikrotikFirewallFilterRequest>
 ): Promise<void> {
   return apiPatch<void>(
     `/api/v1/mikrotik/firewall/filter/${encodeURIComponent(id)}`,
@@ -1020,7 +1020,7 @@ export function createMikrotikFirewallNat(
 
 export function updateMikrotikFirewallNat(
   id: string,
-  body: MikrotikFirewallNatRequest
+  body: Partial<MikrotikFirewallNatRequest>
 ): Promise<void> {
   return apiPatch<void>(
     `/api/v1/mikrotik/firewall/nat/${encodeURIComponent(id)}`,
@@ -1052,7 +1052,7 @@ export function createMikrotikAddressList(
 
 export function updateMikrotikAddressList(
   id: string,
-  body: MikrotikAddressListRequest
+  body: Partial<MikrotikAddressListRequest>
 ): Promise<void> {
   return apiPatch<void>(
     `/api/v1/mikrotik/firewall/address-list/${encodeURIComponent(id)}`,
@@ -1928,7 +1928,7 @@ export function createMikrotikSimpleQueue(
 
 export function updateMikrotikSimpleQueue(
   id: string,
-  body: import("./types").MikrotikSimpleQueueRequest
+  body: Partial<import("./types").MikrotikSimpleQueueRequest>
 ): Promise<void> {
   return apiPut<void>(
     `/api/v1/qos/mikrotik/simple-queues/${encodeURIComponent(id)}`,
@@ -1958,7 +1958,7 @@ export function createMikrotikQueueTree(
 
 export function updateMikrotikQueueTree(
   id: string,
-  body: import("./types").MikrotikQueueTreeRequest
+  body: Partial<import("./types").MikrotikQueueTreeRequest>
 ): Promise<void> {
   return apiPut<void>(
     `/api/v1/qos/mikrotik/queue-tree/${encodeURIComponent(id)}`,
@@ -2049,7 +2049,7 @@ export function createMikrotikNatRule(
 
 export function updateMikrotikNatRule(
   id: string,
-  body: import("./types").CreateMikrotikNatRuleRequest
+  body: Partial<import("./types").CreateMikrotikNatRuleRequest>
 ): Promise<void> {
   return apiPut<void>(
     `/api/v1/nat/mikrotik/rules/${encodeURIComponent(id)}`,
