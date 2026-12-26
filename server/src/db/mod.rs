@@ -1202,6 +1202,8 @@ mod tests {
                 ('a-back', 'agent_offline', NULL, 'agent-back', 'm', 'WARNING', '2026-12-01T10:00:00+00:00'),
                 ('a-gone', 'agent_offline', NULL, 'agent-gone', 'm', 'WARNING', '2026-12-01T10:00:00+00:00'),
                 ('s-over', 'mesh_drift', NULL, NULL, 'Xiaomi mesh has 1 verified satellites (2 expected, 1 unverified)', 'CRITICAL', '2026-12-01 10:00:00'),
+                ('s-first-text', 'mesh_drift', NULL, NULL, 'Mesh topology shows 0 of 3 satellites', 'CRITICAL', '2026-12-01 09:00:00'),
+                ('s-first-text-new', 'mesh_drift', NULL, NULL, 'Mesh topology shows 0 of 3 satellites', 'CRITICAL', '2026-12-01 12:00:00'),
                 ('s-end', 'mesh_drift', NULL, NULL, 'All expected Xiaomi mesh satellites are verified', 'INFO', '2026-12-01 11:00:00'),
                 ('s-new', 'mesh_drift', NULL, NULL, 'Xiaomi mesh has 0 verified satellites (2 expected, 2 unverified)', 'CRITICAL', '2026-12-01 12:00:00'),
                 ('n-drift', 'mesh_drift', NULL, NULL, 'Mesh node 192.0.2.3 drifted: band5_on off (want on)', 'WARNING', '2026-12-01 10:00:00'),
@@ -1217,7 +1219,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(over, ["a-back", "d-back", "s-over"]);
+        assert_eq!(over, ["a-back", "d-back", "s-first-text", "s-over"]);
     }
 
     #[tokio::test]

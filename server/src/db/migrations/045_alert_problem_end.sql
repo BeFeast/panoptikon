@@ -33,7 +33,8 @@ WHERE type = 'agent_offline';
 
 -- Existing alerts about missing or unverified satellites. This message was
 -- only ever written when the topology was readable and all satellites were
--- verified. The older messages about one node also appeared when the node did
+-- verified. 'Mesh topology shows' is the text that the first version wrote for
+-- the same problem. The older messages about one node also appeared when the node did
 -- not answer, so they prove nothing and those problems stay open.
 UPDATE alerts
 SET resolved_at = (
@@ -43,4 +44,5 @@ SET resolved_at = (
       AND julianday(e.created_at) > julianday(alerts.created_at)
 )
 WHERE type = 'mesh_drift' AND severity = 'CRITICAL'
-  AND message LIKE 'Xiaomi mesh has % verified satellites (%';
+  AND (message LIKE 'Xiaomi mesh has % verified satellites (%'
+       OR message LIKE 'Mesh topology shows % of % satellites');
