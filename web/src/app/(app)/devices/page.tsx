@@ -537,7 +537,7 @@ export default function DevicesPage() {
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 84px 28px",
+              gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 100px 28px",
               padding: "8px 12px",
               font: "600 9.5px var(--font-sans)",
               letterSpacing: "0.08em",
@@ -557,7 +557,7 @@ export default function DevicesPage() {
             <span style={{ textAlign: "right" }}>RX GB</span>
             <span style={{ textAlign: "right" }}>TX GB</span>
             <span style={{ textAlign: "right" }}>Mbps</span>
-            <span>Status</span>
+            <span style={{ paddingLeft: 16 }}>Status</span>
             <span />
           </div>
 
@@ -661,7 +661,7 @@ function DeviceRow({
         position: "relative",
         display: "grid",
         width: "100%",
-        gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 84px 28px",
+        gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 100px 28px",
         padding: "8px 12px",
         alignItems: "center",
         borderBottom: isLast ? "none" : "var(--hairline) solid rgba(96,144,212,0.20)",
@@ -742,7 +742,7 @@ function DeviceRow({
       <span className="mono" style={{ textAlign: "right", color: "var(--text)" }}>
         {mbps}
       </span>
-      <span>
+      <span style={{ paddingLeft: 16 }}>
         <StatusBadge status={status} />
       </span>
       <span style={{ color: "var(--text-mute)", display: "flex", justifyContent: "flex-end" }}>
