@@ -300,7 +300,12 @@ impl Place {
     pub fn routerd_with_lkg(&self) -> Routerd {
         let mut routerd = self.routerd();
         assert_eq!(routerd.ask("change 1 300"), "pending");
-        assert_eq!(routerd.ask("confirm"), "confirmed");
+        // On a busy machine the lock may not come free in time. Nothing has changed then, and
+        // the change stays open for longer than `wait` repeats this.
+        let answer = wait("answer that is not busy", || {
+            Some(routerd.ask("confirm")).filter(|answer| answer != "refused busy")
+        });
+        assert_eq!(answer, "confirmed");
         assert!(self.runs(1));
         routerd
     }
