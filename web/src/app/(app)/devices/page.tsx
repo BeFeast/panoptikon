@@ -41,7 +41,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { Spark } from "@/components/mesh/Spark";
+import { DeviceTrafficChart } from "@/components/DeviceTrafficChart";
 import { StatusDot } from "@/components/mesh/StatusDot";
 import { EmptyState as MeshEmptyState } from "@/components/mesh/state/EmptyState";
 import { LoadingState } from "@/components/mesh/state/LoadingState";
@@ -63,25 +63,8 @@ import { useWsEvent } from "@/lib/ws";
 import { AddAssetDialog } from "./AddAssetDialog";
 
 // ─────────────────────────────────────────────────────────────────────────
-// Helpers — design `genS` / `gen` synthetic sparkline placeholders. The
-// backend doesn't expose a per-device 24h series today (TODO BACKEND), so
-// we keep the deterministic generator from the design source. Mark with
-// `data-synthetic` so future audits can find them once the real series
-// lands.
+// Helpers
 // ─────────────────────────────────────────────────────────────────────────
-function genS(n: number, b: number, v: number, seed = 0): number[] {
-  const a: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const noise = Math.sin((i + seed) / 2) * v * 0.7 + (pseudo(i + seed) - 0.5) * v;
-    a.push(Math.max(0, b + noise));
-  }
-  return a;
-}
-function pseudo(x: number): number {
-  const s = Math.sin(x * 12.9898) * 43758.5453;
-  return s - Math.floor(s);
-}
-
 function deriveVlan(ip: string): string {
   const seg = ip.split(".")[2];
   if (!seg) return "trusted";
@@ -554,7 +537,7 @@ export default function DevicesPage() {
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 1fr 84px 28px",
+              gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 84px 28px",
               padding: "8px 12px",
               font: "600 9.5px var(--font-sans)",
               letterSpacing: "0.08em",
@@ -574,7 +557,6 @@ export default function DevicesPage() {
             <span style={{ textAlign: "right" }}>RX GB</span>
             <span style={{ textAlign: "right" }}>TX GB</span>
             <span style={{ textAlign: "right" }}>Mbps</span>
-            <span>24h</span>
             <span>Status</span>
             <span />
           </div>
@@ -662,11 +644,6 @@ function DeviceRow({
       ? "offline"
       : "warning";
   const rowBg = selected ? "var(--surface-2)" : "transparent";
-  const sparkData = useMemo(
-    () => genS(28, 15 + (d.is_online ? 12 : 1) * 6, d.is_online ? 9 : 0.5, (d.id.charCodeAt(0) || 1) % 11),
-    [d.id, d.is_online],
-  );
-  const sparkColor = status === "online" ? "#38bdf8" : "var(--text-mute)";
   // TODO BACKEND: per-device 24h totals + current mbps
   const rxGb = "—";
   const txGb = "—";
@@ -684,7 +661,7 @@ function DeviceRow({
         position: "relative",
         display: "grid",
         width: "100%",
-        gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 1fr 84px 28px",
+        gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 84px 28px",
         padding: "8px 12px",
         alignItems: "center",
         borderBottom: isLast ? "none" : "var(--hairline) solid rgba(96,144,212,0.20)",
@@ -764,9 +741,6 @@ function DeviceRow({
       </span>
       <span className="mono" style={{ textAlign: "right", color: "var(--text)" }}>
         {mbps}
-      </span>
-      <span>
-        <Spark data={sparkData} width={120} height={18} color={sparkColor} />
       </span>
       <span>
         <StatusBadge status={status} />
@@ -1159,10 +1133,7 @@ function DeviceDetail({
       {activeTab === "Overview" ? (
         <OverviewBody device={device} events={events} ports={ports} />
       ) : activeTab === "Traffic" ? (
-        <TabPlaceholder
-          title="Traffic · 24h"
-          message="Per-device 24h traffic series is not yet exposed by the backend. The summary chart on the Overview tab uses the live rate fallback."
-        />
+        <DeviceTrafficChart deviceId={device.id} height={280} />
       ) : activeTab === "Ports" ? (
         <PortsTab ports={ports} />
       ) : activeTab === "DNS" ? (
@@ -1207,31 +1178,6 @@ function OverviewBody({
   events: DeviceEvent[] | null;
   ports: PortScanResult | null;
 }) {
-  // TODO BACKEND: real per-device KPIs / time series.
-  const kpis: Array<{ label: string; value: string; unit: string; accent?: string }> = [
-    { label: "Now", value: "—", unit: "Mbps", accent: "#38bdf8" },
-    { label: "Peak · 24h", value: "—", unit: "Mbps" },
-    { label: "RX · 24h", value: "—", unit: "GB" },
-    { label: "TX · 24h", value: "—", unit: "GB" },
-    {
-      label: "Latency p99",
-      value: "—",
-      unit: "ms",
-      accent: "#4ade80",
-    },
-  ];
-
-  // Synthetic traffic series for Overview chart — replace once backend exposes it.
-  const seed = (device.id.charCodeAt(0) || 1) % 11;
-  const rx = useMemo(() => genS(60, 80, 50, seed), [seed]);
-  const tx = useMemo(() => genS(60, 30, 20, seed + 3), [seed]);
-  const sx = 600 / 59;
-  const max = Math.max(...rx, ...tx) * 1.1 || 1;
-  const toY = (v: number) => 180 - (v / max) * 170;
-  const lp = (a: number[]) =>
-    a.map((v, i) => `${i === 0 ? "M" : "L"}${(i * sx).toFixed(1)},${toY(v).toFixed(1)}`).join(" ");
-  const ap = (a: number[]) => `${lp(a)} L600,180 L0,180 Z`;
-
   // Recent activity from real events
   const recent = (events ?? []).slice(0, 6).map((e) => {
     const ts = new Date(e.occurred_at);
@@ -1249,116 +1195,9 @@ function OverviewBody({
 
   return (
     <>
-      {/* KPI row */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 10 }}>
-        {kpis.map((k) => (
-          <div key={k.label} className="mesh-card" style={{ padding: 14 }}>
-            <div className="t-micro">{k.label}</div>
-            <div style={{ display: "flex", alignItems: "baseline", gap: 5, marginTop: 6 }}>
-              <span
-                className="mono"
-                style={{
-                  font: "600 22px var(--font-mono)",
-                  color: k.accent ?? "var(--text)",
-                  lineHeight: 1,
-                  letterSpacing: "-0.01em",
-                }}
-              >
-                {k.value}
-              </span>
-              <span className="t-small mono" style={{ color: "var(--text-mute)" }}>
-                {k.unit}
-              </span>
-            </div>
-          </div>
-        ))}
-      </div>
-
       {/* Body — 2 cols */}
       <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
-        <div
-          className="mesh-card"
-          style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-            <h3 className="t-h3">Traffic · 24h</h3>
-            <span
-              className="mono"
-              style={{ font: "500 11px var(--font-mono)", color: "var(--text-mute)" }}
-            >
-              5m buckets · 288 points
-            </span>
-          </div>
-          <svg viewBox="0 0 600 180" style={{ width: "100%", height: 180 }}>
-            <defs>
-              <linearGradient id="dd-rx" x1="0" x2="0" y1="0" y2="1">
-                <stop offset="0" stopColor="#38bdf8" stopOpacity="0.35" />
-                <stop offset="1" stopColor="#38bdf8" stopOpacity="0" />
-              </linearGradient>
-              <linearGradient id="dd-tx" x1="0" x2="0" y1="0" y2="1">
-                <stop offset="0" stopColor="#818cf8" stopOpacity="0.35" />
-                <stop offset="1" stopColor="#818cf8" stopOpacity="0" />
-              </linearGradient>
-            </defs>
-            {[0, 0.25, 0.5, 0.75].map((p, i) => (
-              <line
-                key={i}
-                x1="0"
-                x2="600"
-                y1={p * 180}
-                y2={p * 180}
-                stroke="rgba(96,144,212,0.20)"
-                strokeWidth="0.5"
-                strokeDasharray="2 4"
-              />
-            ))}
-            <path d={ap(rx)} fill="url(#dd-rx)" />
-            <path d={lp(rx)} stroke="#38bdf8" strokeWidth="1.4" fill="none" />
-            <path d={ap(tx)} fill="url(#dd-tx)" />
-            <path d={lp(tx)} stroke="#818cf8" strokeWidth="1.4" fill="none" />
-          </svg>
-          <div
-            style={{
-              display: "flex",
-              gap: 18,
-              font: "500 11px var(--font-mono)",
-              color: "var(--text-mute)",
-            }}
-          >
-            <span>
-              <span
-                style={{
-                  display: "inline-block",
-                  width: 8,
-                  height: 2,
-                  background: "#38bdf8",
-                  verticalAlign: "middle",
-                  marginRight: 6,
-                }}
-              />
-              rx
-            </span>
-            <span>
-              <span
-                style={{
-                  display: "inline-block",
-                  width: 8,
-                  height: 2,
-                  background: "#818cf8",
-                  verticalAlign: "middle",
-                  marginRight: 6,
-                }}
-              />
-              tx
-            </span>
-            <span style={{ flex: 1 }} />
-            <span>00:00</span>
-            <span>06:00</span>
-            <span>12:00</span>
-            <span>18:00</span>
-            <span>now</span>
-          </div>
-        </div>
+        <DeviceTrafficChart deviceId={device.id} />
 
         {/* Path */}
         <div className="mesh-card" style={{ padding: 14 }}>
