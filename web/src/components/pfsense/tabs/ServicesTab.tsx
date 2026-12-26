@@ -7,13 +7,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchPfsenseServices, pfsenseServiceAction } from "@/lib/api";
+import { ErrorState } from "@/components/ErrorState";
 import { useData } from "@/hooks/useData";
 import type { PfsenseService } from "@/lib/types";
 import { toast } from "sonner";
 
 export function ServicesTab() {
   const fetcher = useCallback(() => fetchPfsenseServices(), []);
-  const { data: services, loading, reload } = useData(fetcher);
+  const { data: services, loading, error, reload } = useData(fetcher);
   const [acting, setActing] = useState<string | null>(null);
 
   async function handleAction(
@@ -37,6 +38,8 @@ export function ServicesTab() {
   if (loading) {
     return <Skeleton className="h-64 w-full" />;
   }
+
+  if (error) return <ErrorState message={error} onRetry={reload} />;
 
   const sorted = [...(services ?? [])].sort((a, b) =>
     a.name.localeCompare(b.name),

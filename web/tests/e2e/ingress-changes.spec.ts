@@ -15,7 +15,7 @@ async function createHosts(page: Page, tag: string, n: number): Promise<{ id: st
   for (let i = 0; i < n; i++) {
     const domain = `chg-${tag}-${i}.example.com`;
     const r = await page.request.post("/api/v1/caddy/proxy-hosts", {
-      data: { domain, forward_host: "10.0.0.40", forward_port: 8080 + i, forward_scheme: "http", tls_enabled: false, tags: [tag] },
+      data: { domain, forward_host: "192.0.2.40", forward_port: 8080 + i, forward_scheme: "http", tls_enabled: false, tags: [tag] },
     });
     expect(r.ok(), await r.text()).toBeTruthy();
     out.push({ id: (await r.json()).id as string, domain });

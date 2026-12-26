@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchPfsenseInterfaces } from "@/lib/api";
+import { ErrorState } from "@/components/ErrorState";
 import { useData } from "@/hooks/useData";
 import type { PfsenseInterface } from "@/lib/types";
 
@@ -49,12 +50,13 @@ function statusBadge(status: string) {
 
 export function InterfacesTab() {
   const fetcher = useCallback(() => fetchPfsenseInterfaces(), []);
-  const { data: interfaces, loading } = useData(fetcher);
+  const { data: interfaces, loading, error, reload } = useData(fetcher);
   const [filter, setFilter] = useState<IfaceFilter>("All");
 
   if (loading) {
     return <Skeleton className="h-64 w-full" />;
   }
+  if (error) return <ErrorState message={error} onRetry={reload} />;
 
   const filtered = (interfaces ?? []).filter((i) => matchesFilter(i, filter));
 

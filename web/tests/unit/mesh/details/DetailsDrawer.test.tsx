@@ -14,13 +14,13 @@ describe("DetailsHeader", () => {
       <DetailsHeader
         title="nas-01"
         pills={<span>ONLINE</span>}
-        meta="10.0.1.12"
+        meta="192.0.2.12"
         actions={<button type="button">Edit</button>}
       />,
     );
     expect(html).toContain("nas-01");
     expect(html).toContain("ONLINE");
-    expect(html).toContain("10.0.1.12");
+    expect(html).toContain("192.0.2.12");
     expect(html).toContain(">Edit<");
     expect(html).toContain('data-component="mesh-details-header"');
   });

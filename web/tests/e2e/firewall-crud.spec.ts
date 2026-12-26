@@ -1,248 +1,201 @@
-import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
+import { MIKROTIK_STATUS, field, mockRouter, openRouterTab, rowWith, type RouterWrite } from "../../e2e/router-view-mock";
+import type { Page } from "@playwright/test";
 
 /**
- * E2E tests for MikroTik firewall rule management (CRUD):
- * - Filter rule create/edit/delete via dialogs
- * - NAT rule create/edit/delete via dialogs
- * - Address list entry create/edit/toggle/delete
- * - Enable/disable toggle for rules
- *
- * These tests verify the UI renders CRUD controls and dialogs correctly.
- * They may not complete real mutations if no MikroTik router is reachable.
+ * Filter rules, NAT rules and address lists of the full MikroTik view. An edit
+ * is checked by the field it changes; how a dialog sends the others is not
+ * the subject here.
  */
-test.describe.skip("Firewall CRUD — filter rules, NAT rules, address lists", () => {
+
+type Item = Record<string, unknown> & { id: string; disabled: boolean };
+interface Firewall { filter_rules: Item[]; nat_rules: Item[]; address_lists: Item[] }
+
+const firewall = (): Firewall => ({
+  filter_rules: [{
+    id: "*1", chain: "input", action: "accept", protocol: "tcp", src_address: "192.0.2.0/24", dst_address: null,
+    src_port: null, dst_port: "22", in_interface: null, out_interface: null, comment: "ssh from office",
+    disabled: false, bytes: "2048", packets: "12", time: null,
+  }],
+  nat_rules: [{
+    id: "*1", chain: "srcnat", action: "masquerade", protocol: null, src_address: null, dst_address: null,
+    dst_port: null, to_addresses: null, to_ports: null, in_interface: null, out_interface: "ether1",
+    comment: "internet access", disabled: false,
+  }],
+  address_lists: [
+    { id: "*1", list: "blocked", address: "203.0.113.66", comment: "scanner", disabled: false, dynamic: false },
+    { id: "*2", list: "blocked", address: "203.0.113.77", comment: "from a rule", disabled: false, dynamic: true },
+  ],
+});
+
+/** Applies a write as the router would. */
+function apply(items: Item[], write: RouterWrite, base: string) {
+  const [id, action] = write.path.slice(base.length).split("/").filter(Boolean);
+  const at = items.findIndex((item) => item.id === id);
+  if (write.method === "DELETE") items.splice(at, 1);
+  else if (action === "toggle" || write.method === "PATCH") Object.assign(items[at], write.body);
+  else items.push({ id: "*9", disabled: false, dynamic: false, ...write.body });
+}
+
+async function open(page: Page) {
+  const data = firewall();
+  const router = await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, firewall: data }, (write) => {
+    if (write.path.startsWith("firewall/filter")) apply(data.filter_rules, write, "firewall/filter");
+    if (write.path.startsWith("firewall/nat")) apply(data.nat_rules, write, "firewall/nat");
+    if (write.path.startsWith("firewall/address-list")) apply(data.address_lists, write, "firewall/address-list");
+  });
+  await openRouterTab(page, "mikrotik", "Firewall");
+  return router;
+}
+
+test.describe("MikroTik firewall", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
-
-    // Enable MikroTik so the firewall tab renders
-    await page.goto("/settings/router/");
-    await expect(page.locator("#mt-url")).toBeVisible({ timeout: 15000 });
-    await page.waitForLoadState("load");
-
-    const toggle = page.locator("#mt-enabled");
-    await expect(toggle).toBeVisible();
-    const checked = await toggle.getAttribute("aria-checked");
-    if (checked !== "true") {
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-checked", "true");
-    }
-    await page.locator("#mt-url").fill("http://10.10.0.125");
-    await page.locator("#mt-user").fill("admin");
-    await page.locator("#mt-password").fill("admin");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(
-      page.getByText("MikroTik settings saved.")
-    ).toBeVisible({ timeout: 10000 });
+    await loginViaApi(page);
   });
 
-  test("filter rule CRUD dialog opens with all fields", async ({ page }) => {
-    test.setTimeout(60_000);
+  test("a filter rule can be added, changed, switched off and deleted", async ({ page }) => {
+    const router = await open(page);
+    await expect(rowWith(page, "ssh from office")).toContainText("192.0.2.0/24");
 
-    await page.goto("/router/mikrotik/");
-    await expect(
-      page.getByText(
-        /Connected|Unreachable|unreachable|Not Configured|not configured/
-      ).first()
-    ).toBeVisible({ timeout: 40000 });
+    await page.getByRole("button", { name: "Add Rule", exact: true }).click();
+    const add = page.getByRole("dialog", { name: "Create Filter Rule" });
+    // Ports belong to tcp and udp only.
+    await expect(add.getByText("Dst Port", { exact: true })).toHaveCount(0);
+    await field(add, "Chain").selectOption("input");
+    await field(add, "Action").selectOption("accept");
+    await field(add, "Protocol").selectOption("tcp");
+    await field(add, "Src Address").fill("198.51.100.0/24");
+    await field(add, "Dst Port").fill("443");
+    await field(add, "Comment").fill("web from branch");
+    await add.getByRole("button", { name: "Create" }).click();
+    await expect(add).toHaveCount(0);
+    const row = rowWith(page, "web from branch");
+    for (const text of ["input", "accept", "tcp", "198.51.100.0/24", "443", "enabled"]) await expect(row).toContainText(text);
 
-    // Click the Firewall tab
-    const firewallTab = page.getByRole("tab", { name: /Firewall/ });
-    if (await firewallTab.isVisible()) {
-      await firewallTab.click();
-      await page.waitForTimeout(1000);
+    const [toggle, editButton, remove] = [1, 2, 3].map((n) => row.getByRole("button").nth(n));
+    await editButton.click();
+    const edit = page.getByRole("dialog", { name: "Edit Filter Rule" });
+    await expect(field(edit, "Src Address")).toHaveValue("198.51.100.0/24");
+    await field(edit, "Action").selectOption("reject");
+    await edit.getByRole("button", { name: "Update" }).click();
+    await expect(row).toContainText("reject");
 
-      // Click "Add Rule" button
-      const addButton = page.getByRole("button", { name: "Add Rule" });
-      await expect(addButton).toBeVisible({ timeout: 5000 });
-      await addButton.click();
+    await toggle.click();
+    await expect(row).toContainText("disabled");
+    await toggle.click();
+    await expect(row).toContainText("enabled");
 
-      // Verify dialog opens
-      const dialog = page.locator('[role="dialog"]');
-      await expect(dialog).toBeVisible({ timeout: 5000 });
+    await remove.click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete Filter Rule" });
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect(row).toBeVisible();
+    await remove.click();
+    await confirm.getByRole("button", { name: "Delete" }).click();
+    await expect(row).toHaveCount(0);
+    await expect(rowWith(page, "ssh from office")).toBeVisible();
 
-      // Verify all form fields are present
-      await expect(dialog.getByText("Chain")).toBeVisible();
-      await expect(dialog.getByText("Action")).toBeVisible();
-
-      await page.screenshot({
-        path: "tests/screenshots/firewall-filter-crud-dialog.png",
-        fullPage: true,
-      });
-
-      // Close the dialog
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await expect(dialog).not.toBeVisible({ timeout: 3000 });
-    }
+    const created = {
+      chain: "input", action: "accept", protocol: "tcp", src_address: "198.51.100.0/24", dst_port: "443",
+      comment: "web from branch", disabled: false,
+    };
+    expect(router.writes).toEqual([
+      { method: "POST", path: "firewall/filter", body: created },
+      { method: "PATCH", path: "firewall/filter/*9", body: expect.objectContaining({ action: "reject" }) },
+      { method: "POST", path: "firewall/filter/*9/toggle", body: { disabled: true } },
+      { method: "POST", path: "firewall/filter/*9/toggle", body: { disabled: false } },
+      { method: "DELETE", path: "firewall/filter/*9", body: null },
+    ]);
   });
 
-  test("NAT rule CRUD dialog opens with all fields", async ({ page }) => {
-    test.setTimeout(60_000);
+  test("a NAT rule can be added, changed, switched off and deleted", async ({ page }) => {
+    const router = await open(page);
+    await expect(rowWith(page, "internet access")).toContainText("masquerade");
 
-    await page.goto("/router/mikrotik/");
-    await expect(
-      page.getByText(
-        /Connected|Unreachable|unreachable|Not Configured|not configured/
-      ).first()
-    ).toBeVisible({ timeout: 40000 });
+    await page.getByRole("button", { name: "Add NAT Rule" }).click();
+    const add = page.getByRole("dialog", { name: "Create NAT Rule" });
+    await field(add, "Protocol").selectOption("tcp");
+    await field(add, "Dst Address").fill("203.0.113.1");
+    await field(add, "Dst Port").fill("8443");
+    await field(add, "To Addresses").fill("192.0.2.20");
+    await field(add, "To Ports").fill("443");
+    await field(add, "Comment").fill("web server");
+    await add.getByRole("button", { name: "Create" }).click();
+    const row = rowWith(page, "web server");
+    for (const text of ["dstnat", "dst-nat", "203.0.113.1", "8443", "192.0.2.20:443"]) await expect(row).toContainText(text);
 
-    const firewallTab = page.getByRole("tab", { name: /Firewall/ });
-    if (await firewallTab.isVisible()) {
-      await firewallTab.click();
-      await page.waitForTimeout(1000);
+    const [toggle, editButton, remove] = [0, 1, 2].map((n) => row.getByRole("button").nth(n));
+    await editButton.click();
+    const edit = page.getByRole("dialog", { name: "Edit NAT Rule" });
+    await field(edit, "To Addresses").fill("192.0.2.21");
+    await edit.getByRole("button", { name: "Update" }).click();
+    await expect(row).toContainText("192.0.2.21:443");
+    await toggle.click();
+    await expect(row).toContainText("disabled");
+    await remove.click();
+    await page.getByRole("alertdialog", { name: "Delete NAT Rule" }).getByRole("button", { name: "Delete" }).click();
+    await expect(row).toHaveCount(0);
 
-      // Click "Add NAT Rule" button
-      const addButton = page.getByRole("button", { name: "Add NAT Rule" });
-      await expect(addButton).toBeVisible({ timeout: 5000 });
-      await addButton.click();
-
-      // Verify dialog opens
-      const dialog = page.locator('[role="dialog"]');
-      await expect(dialog).toBeVisible({ timeout: 5000 });
-
-      // Verify NAT-specific fields
-      await expect(dialog.getByText("Chain")).toBeVisible();
-      await expect(dialog.getByText("Action")).toBeVisible();
-
-      await page.screenshot({
-        path: "tests/screenshots/firewall-nat-crud-dialog.png",
-        fullPage: true,
-      });
-
-      // Close
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await expect(dialog).not.toBeVisible({ timeout: 3000 });
-    }
+    const created = {
+      chain: "dstnat", action: "dst-nat", protocol: "tcp", dst_address: "203.0.113.1", dst_port: "8443",
+      to_addresses: "192.0.2.20", to_ports: "443", comment: "web server", disabled: false,
+    };
+    expect(router.writes).toEqual([
+      { method: "POST", path: "firewall/nat", body: created },
+      { method: "PATCH", path: "firewall/nat/*9", body: expect.objectContaining({ to_addresses: "192.0.2.21" }) },
+      { method: "POST", path: "firewall/nat/*9/toggle", body: { disabled: true } },
+      { method: "DELETE", path: "firewall/nat/*9", body: null },
+    ]);
   });
 
-  test("address list CRUD dialog opens for create and has required fields", async ({
-    page,
-  }) => {
-    test.setTimeout(60_000);
+  test("an address list entry can be added, changed, switched off and deleted", async ({ page }) => {
+    const router = await open(page);
+    await expect(rowWith(page, "203.0.113.66")).toContainText("static");
+    // The router owns dynamic entries.
+    await expect(rowWith(page, "203.0.113.77")).toContainText("dynamic");
+    await expect(rowWith(page, "203.0.113.77").getByRole("button")).toHaveCount(0);
 
-    await page.goto("/router/mikrotik/");
-    await expect(
-      page.getByText(
-        /Connected|Unreachable|unreachable|Not Configured|not configured/
-      ).first()
-    ).toBeVisible({ timeout: 40000 });
+    await page.getByRole("button", { name: "Add Entry" }).click();
+    const add = page.getByRole("dialog", { name: "Add Address List Entry" });
+    await field(add, "List Name").fill("trusted");
+    await add.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(page.getByText("List name and address are required.")).toBeVisible();
+    await field(add, "Address").fill("198.51.100.7");
+    await add.getByRole("button", { name: "Add", exact: true }).click();
+    const row = rowWith(page, "198.51.100.");
+    await expect(row).toContainText("198.51.100.7");
+    await expect(page.getByText("trusted", { exact: true })).toBeVisible();
 
-    const firewallTab = page.getByRole("tab", { name: /Firewall/ });
-    if (await firewallTab.isVisible()) {
-      await firewallTab.click();
-      await page.waitForTimeout(1000);
-
-      // Click "Add Entry" button for address lists
-      const addButton = page.getByRole("button", { name: "Add Entry" });
-      await expect(addButton).toBeVisible({ timeout: 5000 });
-      await addButton.click();
-
-      // Verify dialog opens with "Add" title
-      const dialog = page.locator('[role="dialog"]');
-      await expect(dialog).toBeVisible({ timeout: 5000 });
-      await expect(
-        dialog.getByText("Add Address List Entry")
-      ).toBeVisible();
-
-      // Verify form fields
-      await expect(dialog.getByText("List Name")).toBeVisible();
-      await expect(dialog.getByText("Address")).toBeVisible();
-      await expect(dialog.getByText("Comment")).toBeVisible();
-
-      // Verify placeholders
-      await expect(
-        dialog.getByPlaceholder("e.g. blocked")
-      ).toBeVisible();
-      await expect(
-        dialog.getByPlaceholder("e.g. 10.0.0.0/8")
-      ).toBeVisible();
-
-      await page.screenshot({
-        path: "tests/screenshots/firewall-address-list-add-dialog.png",
-        fullPage: true,
-      });
-
-      // Close the dialog
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await expect(dialog).not.toBeVisible({ timeout: 3000 });
-    }
+    const [toggle, editButton, remove] = [0, 1, 2].map((n) => row.getByRole("button").nth(n));
+    await editButton.click();
+    const edit = page.getByRole("dialog", { name: "Edit Address List Entry" });
+    await expect(field(edit, "List Name")).toHaveValue("trusted");
+    await field(edit, "Address").fill("198.51.100.8");
+    await edit.getByRole("button", { name: "Save" }).click();
+    await expect(row).toContainText("198.51.100.8");
+    await toggle.click();
+    await expect(row).toContainText("disabled");
+    await remove.click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete Address List Entry" });
+    await expect(confirm).toContainText("198.51.100.8");
+    await confirm.getByRole("button", { name: "Delete" }).click();
+    await expect(row).toHaveCount(0);
+    expect(router.writes).toEqual([
+      { method: "POST", path: "firewall/address-list", body: { list: "trusted", address: "198.51.100.7" } },
+      { method: "PATCH", path: "firewall/address-list/*9", body: expect.objectContaining({ address: "198.51.100.8" }) },
+      { method: "POST", path: "firewall/address-list/*9/toggle", body: { disabled: true } },
+      { method: "DELETE", path: "firewall/address-list/*9", body: null },
+    ]);
   });
 
-  test("address list table shows Status column and action buttons", async ({
-    page,
-  }) => {
-    test.setTimeout(60_000);
-
-    await page.goto("/router/mikrotik/");
-    await expect(
-      page.getByText(
-        /Connected|Unreachable|unreachable|Not Configured|not configured/
-      ).first()
-    ).toBeVisible({ timeout: 40000 });
-
-    const firewallTab = page.getByRole("tab", { name: /Firewall/ });
-    if (await firewallTab.isVisible()) {
-      await firewallTab.click();
-      await page.waitForTimeout(2000);
-
-      // Check if the Address Lists card is visible
-      const addressListCard = page.getByText("Address Lists");
-      await expect(addressListCard.first()).toBeVisible({ timeout: 5000 });
-
-      // Check if there are address list entries to verify Status column
-      const statusHeader = page
-        .locator("th")
-        .filter({ hasText: "Status" });
-
-      // The address list table should have a Status column if entries exist
-      if (
-        await statusHeader
-          .first()
-          .isVisible({ timeout: 3000 })
-          .catch(() => false)
-      ) {
-        await expect(statusHeader.first()).toBeVisible();
-
-        await page.screenshot({
-          path: "tests/screenshots/firewall-address-list-status-column.png",
-          fullPage: true,
-        });
-      }
-    }
-  });
-
-  test("filter rules table has toggle and edit action buttons", async ({
-    page,
-  }) => {
-    test.setTimeout(60_000);
-
-    await page.goto("/router/mikrotik/");
-    await expect(
-      page.getByText(
-        /Connected|Unreachable|unreachable|Not Configured|not configured/
-      ).first()
-    ).toBeVisible({ timeout: 40000 });
-
-    const firewallTab = page.getByRole("tab", { name: /Firewall/ });
-    if (await firewallTab.isVisible()) {
-      await firewallTab.click();
-      await page.waitForTimeout(2000);
-
-      // Verify the Filter Rules card has Add Rule button
-      const addRuleBtn = page.getByRole("button", { name: "Add Rule" });
-      await expect(addRuleBtn).toBeVisible({ timeout: 5000 });
-
-      // Verify the NAT Rules card has Add NAT Rule button
-      const addNatBtn = page.getByRole("button", { name: "Add NAT Rule" });
-      await expect(addNatBtn).toBeVisible({ timeout: 5000 });
-
-      // Verify the Address Lists card has Add Entry button
-      const addEntryBtn = page.getByRole("button", { name: "Add Entry" });
-      await expect(addEntryBtn).toBeVisible({ timeout: 5000 });
-
-      await page.screenshot({
-        path: "tests/screenshots/firewall-crud-buttons.png",
-        fullPage: true,
-      });
-    }
+  test("a rejected rule stays in the dialog with the reason", async ({ page }) => {
+    const router = await open(page);
+    router.failing.add("firewall/filter");
+    await page.getByRole("button", { name: "Add Rule", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Create Filter Rule" });
+    await field(dialog, "Comment").fill("kept text");
+    await dialog.getByRole("button", { name: "Create" }).click();
+    await expect(page.getByText(/router did not answer/)).toBeVisible();
+    await expect(field(dialog, "Comment")).toHaveValue("kept text");
+    await expect(dialog.getByRole("button", { name: "Create" })).toBeEnabled();
   });
 });

@@ -34,6 +34,7 @@ import type {
   XiaomiWifiDevice,
   XiaomiFirmware,
 } from "@/lib/types";
+import { ErrorState } from "@/components/ErrorState";
 import {
   RouterWorkspaceHeader,
   RouterWorkspaceState,
@@ -80,10 +81,9 @@ function formatUptime(seconds: string | null): string {
   return `${mins}m`;
 }
 
-function formatSpeed(bytesPerSec: string | null): string {
-  if (!bytesPerSec) return "0 B/s";
-  const n = parseFloat(bytesPerSec);
-  if (isNaN(n) || n === 0) return "0 B/s";
+export function formatSpeed(bytesPerSec: string | null | undefined): string {
+  const n = bytesPerSec ? parseFloat(bytesPerSec) : NaN;
+  if (isNaN(n)) return "\u2014";
   return `${formatBytes(n)}/s`;
 }
 
@@ -101,9 +101,10 @@ function tempColor(temp: number): string {
 
 // ── System Stats Section ─────────────────────────────────
 
-function SystemStats({ status }: { status: XiaomiStatus }) {
-  const cpuLoad = status.cpu_load ? Math.round(status.cpu_load * 100) : 0;
-  const memUsage = status.mem_usage ? Math.round(status.mem_usage * 100) : 0;
+export function SystemStats({ status }: { status: XiaomiStatus }) {
+  const percent = (share: number | null) => (share == null ? null : Math.round(share * 100));
+  const cpuLoad = percent(status.cpu_load);
+  const memUsage = percent(status.mem_usage);
 
   return (
     <Card>
@@ -120,12 +121,12 @@ function SystemStats({ status }: { status: XiaomiStatus }) {
             <span className="text-mesh-text-dim">
               CPU ({status.cpu_cores ?? "?"}-core @ {status.cpu_freq ?? "?"})
             </span>
-            <span className="font-mono text-mesh-text">{cpuLoad}%</span>
+            <span className="font-mono text-mesh-text">{cpuLoad == null ? "\u2014" : `${cpuLoad}%`}</span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-mesh-surface-1">
             <div
-              className={`h-full rounded-full transition-all ${progressColor(cpuLoad)}`}
-              style={{ width: `${cpuLoad}%` }}
+              className={`h-full rounded-full transition-all ${progressColor(cpuLoad ?? 0)}`}
+              style={{ width: `${cpuLoad ?? 0}%` }}
             />
           </div>
         </div>
@@ -136,12 +137,12 @@ function SystemStats({ status }: { status: XiaomiStatus }) {
             <span className="text-mesh-text-dim">
               RAM ({status.mem_total ?? "?"} {status.mem_type ?? ""})
             </span>
-            <span className="font-mono text-mesh-text">{memUsage}%</span>
+            <span className="font-mono text-mesh-text">{memUsage == null ? "\u2014" : `${memUsage}%`}</span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-mesh-surface-1">
             <div
-              className={`h-full rounded-full transition-all ${progressColor(memUsage)}`}
-              style={{ width: `${memUsage}%` }}
+              className={`h-full rounded-full transition-all ${progressColor(memUsage ?? 0)}`}
+              style={{ width: `${memUsage ?? 0}%` }}
             />
           </div>
         </div>
@@ -178,9 +179,9 @@ function SystemStats({ status }: { status: XiaomiStatus }) {
               Devices Online
             </div>
             <p className="mt-1.5 text-lg font-semibold text-mesh-text">
-              {status.devices_online ?? 0}
+              {status.devices_online ?? "\u2014"}
               <span className="ml-1 text-sm font-normal text-mesh-text-mute">
-                / {status.devices_total ?? 0}
+                / {status.devices_total ?? "\u2014"}
               </span>
             </p>
           </div>
@@ -361,17 +362,11 @@ function WifiBandsSection({
           <div className="grid gap-4 md:grid-cols-2">
             {dedupedBands.map((band, i) => {
               const bandLabel = toBandDisplayLabel(band.band, band.channel, i);
+              // Clients carry the band as "5G", "5GHz" or "5 GHz".
+              const bandPrefix = `${bandLabel.split(" ")[0]}g`.toLowerCase();
               const clientCount = Object.entries(clientsByBand).reduce(
-                (sum, [key, count]) => {
-                  if (
-                    (bandLabel === "5 GHz" && key.includes("5g")) ||
-                    (bandLabel === "2.4 GHz" && key.includes("2.4g")) ||
-                    key.includes(bandLabel)
-                  ) {
-                    return sum + count;
-                  }
-                  return sum;
-                },
+                (sum, [key, count]) =>
+                  key.toLowerCase().replace(" ", "").startsWith(bandPrefix) ? sum + count : sum,
                 0
               );
 
@@ -570,7 +565,7 @@ export default function XiaomiRouter() {
   const meta: { label: string; value: string; mono?: boolean }[] = [
     {
       label: "devices",
-      value: `${status.devices_online ?? 0}/${status.devices_total ?? 0}`,
+      value: `${status.devices_online ?? "\u2014"}/${status.devices_total ?? "\u2014"}`,
       mono: true,
     },
   ];
@@ -587,7 +582,7 @@ export default function XiaomiRouter() {
         title="Xiaomi Router"
         tone="amber"
         icon={<Router className="h-5 w-5" />}
-        subtitle={`${status.devices_online ?? 0} devices online`}
+        subtitle={status.devices_online != null ? `${status.devices_online} devices online` : "number of devices not known"}
         connected={Boolean(status.reachable)}
         meta={meta}
       />
@@ -600,7 +595,9 @@ export default function XiaomiRouter() {
         <Skeleton className="h-48 w-full" />
       ) : wan.data ? (
         <WanInfoSection wan={wan.data} />
-      ) : null}
+      ) : (
+        <ErrorState message={`WAN info: ${wan.error ?? "no data"}`} onRetry={wan.reload} />
+      )}
 
       {/* WiFi Bands */}
       {bands.loading || wifiDevices.loading ? (
@@ -610,14 +607,18 @@ export default function XiaomiRouter() {
           bands={bands.data}
           wifiDevices={wifiDevices.data ?? []}
         />
-      ) : null}
+      ) : (
+        <ErrorState message={`WiFi bands: ${bands.error ?? "no data"}`} onRetry={bands.reload} />
+      )}
 
       {/* Firmware */}
       {firmware.loading ? (
         <Skeleton className="h-48 w-full" />
       ) : firmware.data?.reachable ? (
         <FirmwareSection firmware={firmware.data} />
-      ) : null}
+      ) : (
+        <ErrorState message={`Firmware: ${firmware.error ?? "the router did not answer"}`} onRetry={firmware.reload} />
+      )}
     </div>
   );
 }

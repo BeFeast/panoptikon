@@ -1,417 +1,166 @@
-import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
+import { MIKROTIK_STATUS, field, mockRouter, openRouterTab, rowWith } from "../../e2e/router-view-mock";
+import type { Page } from "@playwright/test";
 
-/**
- * Mock MikroTik APIs so the DHCP pool configuration UI renders in CI
- * (where no real MikroTik router is available).
- *
- * IMPORTANT: In Playwright, routes added LAST take priority. So we register
- * the catch-all first, then add specific routes that should override it.
- */
-async function mockMikrotikDhcpApis(page: import("@playwright/test").Page) {
-  // 1) Catch-all for any unhandled MikroTik endpoints (registered FIRST = lowest priority)
-  await page.route("**/api/v1/mikrotik/**", (route) =>
-    route.fulfill({ json: [] }),
-  );
+/** DHCP management of the full MikroTik view: leases, servers, pools, networks and the log. */
 
-  // 2) Settings: MikroTik enabled (overrides catch-all for this path)
-  await page.route("**/api/v1/settings", async (route) => {
-    const response = await route.fetch().catch(() => null);
-    if (response && response.ok()) {
-      const body = await response.json();
-      body.mikrotik_enabled = true;
-      body.mikrotik_url = "https://10.0.0.1";
-      await route.fulfill({ json: body });
-    } else {
-      await route.fulfill({
-        json: {
-          mikrotik_enabled: true,
-          mikrotik_url: "https://10.0.0.1",
-        },
-      });
-    }
-  });
+const lease = (address: string, host: string, dynamic: boolean) => ({
+  address, mac_address: `02:00:00:00:00:${address.split(".")[3].padStart(2, "0").slice(-2)}`, host_name: host,
+  status: "bound", expires_after: dynamic ? "23h55m" : null, server: "office", dynamic, disabled: false, comment: null,
+});
 
-  // 3) MikroTik status
-  await page.route("**/api/v1/mikrotik/status", (route) =>
-    route.fulfill({
-      json: {
-        configured: true,
-        reachable: true,
-        version: "7.14.3",
-        uptime: "3d12h30m",
-        cpu_load: "5",
-        total_memory: "268435456",
-        free_memory: "134217728",
-        board_name: "hAP ac3",
-        architecture: "arm",
-        platform: "MikroTik",
-      },
-    }),
-  );
+const openSubTab = async (page: Page, name: string) => {
+  await openRouterTab(page, "mikrotik", "DHCP");
+  await page.getByRole("tab", { name, exact: true }).click();
+};
 
-  // 4) DHCP leases
-  await page.route("**/api/v1/mikrotik/dhcp-leases", (route) =>
-    route.fulfill({
-      json: [
-        {
-          address: "192.168.88.100",
-          mac_address: "AA:BB:CC:DD:EE:01",
-          host_name: "workstation-1",
-          status: "bound",
-          expires_after: "23h55m",
-          server: "defconf",
-          dynamic: true,
-          disabled: false,
-          comment: null,
-        },
-        {
-          address: "192.168.88.200",
-          mac_address: "AA:BB:CC:DD:EE:02",
-          host_name: "server-1",
-          status: "bound",
-          expires_after: null,
-          server: "defconf",
-          dynamic: false,
-          disabled: false,
-          comment: "Reserved for server",
-        },
-      ],
-    }),
-  );
-
-  // 5) DHCP servers
-  await page.route("**/api/v1/mikrotik/dhcp/servers**", (route) => {
-    if (route.request().method() === "GET") {
-      return route.fulfill({
-        json: [
-          {
-            id: "*1",
-            name: "defconf",
-            interface: "bridge",
-            address_pool: "dhcp-pool1",
-            lease_time: "1d",
-            disabled: false,
-            authoritative: "yes",
-            dynamic: false,
-            invalid: false,
-          },
-        ],
-      });
-    }
-    return route.fulfill({ status: 204 });
-  });
-
-  // 6) DHCP networks
-  await page.route("**/api/v1/mikrotik/dhcp/networks**", (route) => {
-    if (route.request().method() === "GET") {
-      return route.fulfill({
-        json: [
-          {
-            id: "*1",
-            address: "192.168.88.0/24",
-            gateway: "192.168.88.1",
-            dns_server: "8.8.8.8,8.8.4.4",
-            domain: "local",
-            ntp_server: "pool.ntp.org",
-            comment: "Default network",
-            dynamic: false,
-          },
-        ],
-      });
-    }
-    return route.fulfill({ status: 204 });
-  });
-
-  // 7) IP pools
-  await page.route("**/api/v1/mikrotik/dhcp/pools**", (route) => {
-    if (route.request().method() === "GET") {
-      return route.fulfill({
-        json: [
-          {
-            id: "*1",
-            name: "dhcp-pool1",
-            ranges: "192.168.88.100-192.168.88.200",
-            comment: "Default DHCP pool",
-            dynamic: false,
-          },
-        ],
-      });
-    }
-    return route.fulfill({ status: 204 });
-  });
-
-  // 8) DHCP logs
-  await page.route("**/api/v1/mikrotik/dhcp/logs", (route) =>
-    route.fulfill({
-      json: [
-        {
-          id: "*1",
-          time: "mar/24 09:15:00",
-          topics: "dhcp",
-          message: "defconf assigned 192.168.88.100 to AA:BB:CC:DD:EE:01",
-        },
-        {
-          id: "*2",
-          time: "mar/24 09:10:00",
-          topics: "dhcp",
-          message: "defconf deassigned 192.168.88.101 from AA:BB:CC:DD:EE:03",
-        },
-      ],
-    }),
-  );
-}
-
-/**
- * SKIPPED (PR #792 — fix/port-router-literal):
- *   The literal port of router-page.jsx renders DHCP as a single tab with
- *   a flat leases table (router-page.jsx lines 143-200) — it does not
- *   define the Leases / Servers / IP Pools / Networks / Logs sub-tabs.
- *   The full CRUD UI for DHCP pool configuration is still reachable via
- *   `/router/mikrotik?legacy=1` (renders <MikrotikRouter /> which keeps
- *   the original tabbed UI).
- *
- * Follow-up tracking: re-enable once the DHCP sub-tab CRUD is ported into
- * <MikrotikRouterDesign /> as a per-tab content slot.
- */
-test.describe.skip("DHCP Server Pool Configuration", () => {
+test.describe("MikroTik DHCP management", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
-    await mockMikrotikDhcpApis(page);
+    await loginViaApi(page);
   });
 
-  test("DHCP tab shows sub-tabs for Leases, Servers, Pools, Networks, Logs", async ({
-    page,
-  }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    // Click the top-level DHCP tab
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Verify sub-tabs are visible
-    await expect(page.getByRole("tab", { name: "Leases" })).toBeVisible({
-      timeout: 10000,
+  test("a dynamic lease can be reserved, a static one cannot", async ({ page }) => {
+    const leases = [lease("192.0.2.50", "workstation", true), lease("192.0.2.60", "printer", false)];
+    const router = await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, "dhcp-leases": leases }, () => {
+      leases[0] = lease("192.0.2.50", "workstation", false);
     });
-    await expect(page.getByRole("tab", { name: "Servers" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: "IP Pools" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: "Networks" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: "Logs" })).toBeVisible();
-
-    // Page title should show DHCP Server Management
-    await expect(page.getByText("DHCP Server Management")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-pool-config-tabs.png",
-    });
+    await openRouterTab(page, "mikrotik", "DHCP");
+    await expect(page.getByRole("tab", { name: "Leases", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(rowWith(page, "printer")).toContainText("static");
+    await expect(rowWith(page, "printer").getByRole("button")).toHaveCount(0);
+    await expect(rowWith(page, "workstation")).toContainText("bound");
+    await rowWith(page, "workstation").getByTitle("Reserve (create static mapping)").click();
+    await expect(rowWith(page, "workstation")).toContainText("static");
+    expect(router.writes).toEqual([{
+      method: "POST", path: "dhcp-static-mappings",
+      body: { address: "192.0.2.50", mac_address: "02:00:00:00:00:50", comment: "Reserved for workstation" },
+    }]);
   });
 
-  test("Servers sub-tab shows DHCP server with lease time", async ({
-    page,
-  }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Click Servers sub-tab
-    const serversTab = page.getByRole("tab", { name: "Servers" });
-    await expect(serversTab).toBeVisible({ timeout: 10000 });
-    await serversTab.click();
-
-    // Verify server data is displayed
-    await expect(page.getByText("defconf")).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText("bridge")).toBeVisible();
-    await expect(page.getByText("dhcp-pool1")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-servers-tab.png",
+  test("the lease time of a server can be changed", async ({ page }) => {
+    const server = {
+      id: "*1", name: "office", interface: "bridge1", address_pool: "office-pool", lease_time: "1d",
+      disabled: false, authoritative: "yes", dynamic: false, invalid: false,
+    };
+    const router = await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, "dhcp-leases": [], "dhcp/servers": [server] }, ({ body }) => {
+      server.lease_time = String(body?.lease_time);
     });
+    await openSubTab(page, "Servers");
+    const row = rowWith(page, "office-pool");
+    for (const text of ["office", "bridge1", "1d", "active"]) await expect(row).toContainText(text);
+
+    await row.getByRole("button").click();
+    await row.getByPlaceholder("e.g. 1d").fill("2h");
+    await row.getByRole("button", { name: "Cancel" }).click();
+    await expect(row).toContainText("1d");
+    expect(router.writes).toEqual([]);
+
+    await row.getByRole("button").click();
+    await row.getByPlaceholder("e.g. 1d").fill("12h");
+    await row.getByRole("button", { name: "Save" }).click();
+    await expect(row).toContainText("12h");
+    await expect(row.getByPlaceholder("e.g. 1d")).toHaveCount(0);
+    expect(router.writes).toEqual([{ method: "PATCH", path: "dhcp/servers/*1", body: { lease_time: "12h" } }]);
   });
 
-  test("IP Pools sub-tab shows pool ranges and Add Pool button", async ({
-    page,
-  }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Click IP Pools sub-tab
-    const poolsTab = page.getByRole("tab", { name: "IP Pools" });
-    await expect(poolsTab).toBeVisible({ timeout: 10000 });
-    await poolsTab.click();
-
-    // Verify pool data
-    await expect(page.getByText("dhcp-pool1")).toBeVisible({ timeout: 10000 });
-    await expect(
-      page.getByText("192.168.88.100-192.168.88.200"),
-    ).toBeVisible();
-
-    // Add Pool button should be visible
-    await expect(
-      page.getByRole("button", { name: "Add Pool" }),
-    ).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-pools-tab.png",
+  test("an address pool can be added, changed and deleted", async ({ page }) => {
+    const pools = [{ id: "*1", name: "office-pool", ranges: "192.0.2.100-192.0.2.150", comment: "Office", dynamic: false }];
+    const router = await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, "dhcp-leases": [], "dhcp/pools": pools }, ({ method, path, body }) => {
+      if (method === "POST") pools.push({ id: "*2", dynamic: false, comment: "", ...(body as { name: string; ranges: string }) });
+      const at = pools.findIndex((p) => path.endsWith(p.id));
+      if (method === "PUT") Object.assign(pools[at], body);
+      if (method === "DELETE") pools.splice(at, 1);
     });
-  });
+    await openSubTab(page, "IP Pools");
+    await expect(rowWith(page, "office-pool")).toContainText("192.0.2.100-192.0.2.150");
 
-  test("Add Pool dialog opens with correct form fields", async ({ page }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    const poolsTab = page.getByRole("tab", { name: "IP Pools" });
-    await expect(poolsTab).toBeVisible({ timeout: 10000 });
-    await poolsTab.click();
-
-    // Click Add Pool
     await page.getByRole("button", { name: "Add Pool" }).click();
+    const add = page.getByRole("dialog", { name: "Add IP Pool" });
+    await expect(add.getByRole("button", { name: "Create" })).toBeDisabled();
+    await field(add, "Pool Name").fill("guest-pool");
+    await field(add, "IP Ranges").fill("198.51.100.10-198.51.100.20");
+    await add.getByRole("button", { name: "Create" }).click();
+    await expect(rowWith(page, "guest-pool")).toContainText("198.51.100.10-198.51.100.20");
 
-    // Dialog should open with form fields
-    await expect(page.getByText("Add IP Pool")).toBeVisible({ timeout: 5000 });
-    await expect(page.getByPlaceholder("dhcp-pool1")).toBeVisible();
-    await expect(
-      page.getByPlaceholder("192.168.1.100-192.168.1.200"),
-    ).toBeVisible();
+    await rowWith(page, "guest-pool").getByRole("button").first().click();
+    const edit = page.getByRole("dialog", { name: "Edit IP Pool" });
+    await expect(field(edit, "Pool Name")).toHaveValue("guest-pool");
+    await field(edit, "IP Ranges").fill("198.51.100.10-198.51.100.99");
+    await edit.getByRole("button", { name: "Update" }).click();
+    await expect(rowWith(page, "guest-pool")).toContainText("198.51.100.99");
 
-    // Create button should be visible
-    await expect(
-      page.getByRole("button", { name: "Create" }),
-    ).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-add-pool-dialog.png",
-    });
+    await rowWith(page, "guest-pool").getByRole("button").last().click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete IP Pool" });
+    await expect(confirm).toContainText("guest-pool");
+    await confirm.getByRole("button", { name: "Delete" }).click();
+    await expect(rowWith(page, "guest-pool")).toHaveCount(0);
+    await expect(rowWith(page, "office-pool")).toBeVisible();
+    expect(router.writes.map((w) => `${w.method} ${w.path}`)).toEqual(["POST dhcp/pools", "PUT dhcp/pools/*2", "DELETE dhcp/pools/*2"]);
+    expect(router.writes[0].body).toMatchObject({ name: "guest-pool", ranges: "198.51.100.10-198.51.100.20" });
+    expect(router.writes[1].body).toMatchObject({ ranges: "198.51.100.10-198.51.100.99" });
   });
 
-  test("Networks sub-tab shows DHCP options and Add Network button", async ({
-    page,
-  }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Click Networks sub-tab
-    const networksTab = page.getByRole("tab", { name: "Networks" });
-    await expect(networksTab).toBeVisible({ timeout: 10000 });
-    await networksTab.click();
-
-    // Verify network data (gateway, DNS, domain, NTP)
-    await expect(page.getByText("192.168.88.0/24")).toBeVisible({
-      timeout: 10000,
+  test("a network with its options can be added, changed and deleted", async ({ page }) => {
+    const network = (id: string, address: string) => ({
+      id, address, gateway: "192.0.2.1", dns_server: "192.0.2.53,192.0.2.54", domain: "office.example.com",
+      ntp_server: "192.0.2.123", comment: null as string | null, dynamic: false,
     });
-    await expect(page.getByText("192.168.88.1")).toBeVisible();
-    await expect(page.getByText("8.8.8.8,8.8.4.4")).toBeVisible();
-    await expect(page.getByText("pool.ntp.org")).toBeVisible();
-
-    // Add Network button
-    await expect(
-      page.getByRole("button", { name: "Add Network" }),
-    ).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-networks-tab.png",
+    const networks = [network("*1", "192.0.2.0/24")];
+    const router = await mockRouter(page, "mikrotik", { status: MIKROTIK_STATUS, "dhcp-leases": [], "dhcp/networks": networks }, ({ method, path, body }) => {
+      if (method === "POST") networks.push({ ...network("*2", ""), ...body });
+      const at = networks.findIndex((n) => path.endsWith(n.id));
+      if (method === "PATCH") Object.assign(networks[at], body);
+      if (method === "DELETE") networks.splice(at, 1);
     });
-  });
+    await openSubTab(page, "Networks");
+    const office = rowWith(page, "192.0.2.0/24");
+    for (const text of ["192.0.2.1", "192.0.2.53,192.0.2.54", "office.example.com", "192.0.2.123"]) await expect(office).toContainText(text);
 
-  test("Add Network dialog has gateway, DNS, domain, NTP fields", async ({
-    page,
-  }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    const networksTab = page.getByRole("tab", { name: "Networks" });
-    await expect(networksTab).toBeVisible({ timeout: 10000 });
-    await networksTab.click();
-
-    // Click Add Network
     await page.getByRole("button", { name: "Add Network" }).click();
+    const add = page.getByRole("dialog", { name: "Add DHCP Network" });
+    await expect(add.getByRole("button", { name: "Create" })).toBeDisabled();
+    const values = {
+      address: "198.51.100.0/24", gateway: "198.51.100.1", dns_server: "198.51.100.53", domain: "guest.example.com",
+      ntp_server: "198.51.100.123", comment: "Guests",
+    };
+    await field(add, "Network Address (CIDR)").fill(values.address);
+    await field(add, "Gateway").fill(values.gateway);
+    await field(add, "DNS Servers (comma-separated)").fill(values.dns_server);
+    await field(add, "Domain").fill(values.domain);
+    await field(add, "NTP Server").fill(values.ntp_server);
+    await field(add, "Comment").fill(values.comment);
+    await add.getByRole("button", { name: "Create" }).click();
+    const guest = rowWith(page, values.address);
+    await expect(guest).toContainText(values.domain);
 
-    // Dialog should have all DHCP option fields
-    await expect(page.getByText("Add DHCP Network")).toBeVisible({
-      timeout: 5000,
-    });
-    await expect(page.getByPlaceholder("192.168.1.0/24")).toBeVisible();
-    await expect(page.getByPlaceholder("192.168.1.1")).toBeVisible();
-    await expect(page.getByPlaceholder("8.8.8.8,8.8.4.4")).toBeVisible();
-    await expect(page.getByPlaceholder("local")).toBeVisible();
-    await expect(page.getByPlaceholder("pool.ntp.org")).toBeVisible();
+    await guest.getByRole("button").first().click();
+    const edit = page.getByRole("dialog", { name: "Edit DHCP Network" });
+    await expect(field(edit, "Gateway")).toHaveValue(values.gateway);
+    await field(edit, "Gateway").fill("198.51.100.254");
+    await edit.getByRole("button", { name: "Update" }).click();
+    await expect(guest).toContainText("198.51.100.254");
 
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-add-network-dialog.png",
-    });
+    await guest.getByRole("button").last().click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete DHCP Network" });
+    await expect(confirm).toContainText(values.address);
+    await confirm.getByRole("button", { name: "Delete" }).click();
+    await expect(guest).toHaveCount(0);
+    expect(router.writes).toEqual([
+      { method: "POST", path: "dhcp/networks", body: values },
+      { method: "PATCH", path: "dhcp/networks/*2", body: expect.objectContaining({ gateway: "198.51.100.254" }) },
+      { method: "DELETE", path: "dhcp/networks/*2", body: null },
+    ]);
   });
 
-  test("Logs sub-tab shows DHCP log entries", async ({ page }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Click Logs sub-tab
-    const logsTab = page.getByRole("tab", { name: "Logs" });
-    await expect(logsTab).toBeVisible({ timeout: 10000 });
-    await logsTab.click();
-
-    // Verify log entries are shown
-    await expect(
-      page.getByText("assigned 192.168.88.100"),
-    ).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText("deassigned 192.168.88.101")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-logs-tab.png",
+  test("the log shows the newest entry first", async ({ page }) => {
+    await mockRouter(page, "mikrotik", {
+      status: MIKROTIK_STATUS, "dhcp-leases": [],
+      "dhcp/logs": [
+        { id: "*1", time: "09:10:00", topics: "dhcp", message: "office deassigned 192.0.2.101" },
+        { id: "*2", time: "09:15:00", topics: "dhcp", message: "office assigned 192.0.2.100" },
+      ],
     });
-  });
-
-  test("switching between DHCP sub-tabs preserves state", async ({ page }) => {
-    await page.goto("/router/mikrotik");
-    await page.waitForLoadState("networkidle");
-
-    const dhcpTab = page.getByRole("tab", { name: "DHCP" });
-    await expect(dhcpTab).toBeVisible({ timeout: 15000 });
-    await dhcpTab.click();
-
-    // Navigate to Pools
-    const poolsTab = page.getByRole("tab", { name: "IP Pools" });
-    await expect(poolsTab).toBeVisible({ timeout: 10000 });
-    await poolsTab.click();
-    await expect(poolsTab).toHaveAttribute("data-state", "active");
-
-    // Navigate to Networks
-    const networksTab = page.getByRole("tab", { name: "Networks" });
-    await networksTab.click();
-    await expect(networksTab).toHaveAttribute("data-state", "active");
-    await expect(poolsTab).toHaveAttribute("data-state", "inactive");
-
-    // Navigate back to Leases
-    const leasesTab = page.getByRole("tab", { name: "Leases" });
-    await leasesTab.click();
-    await expect(leasesTab).toHaveAttribute("data-state", "active");
-    await expect(networksTab).toHaveAttribute("data-state", "inactive");
-
-    await page.screenshot({
-      path: "tests/screenshots/dhcp-tab-switching.png",
-    });
+    await openSubTab(page, "Logs");
+    await expect(page.getByRole("row")).toContainText([/Time/, /09:15:00.*office assigned 192\.0\.2\.100/, /09:10:00.*office deassigned/]);
   });
 });

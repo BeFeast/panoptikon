@@ -10,7 +10,7 @@ const baseNode: XiaomiTopoNode = {
   mac: "AA:BB:CC:00:00:01",
   name: null,
   locale: null,
-  ip: "10.10.0.199",
+  ip: "192.0.2.199",
   online: 0,
   hardware: null,
   model: null,
@@ -18,7 +18,7 @@ const baseNode: XiaomiTopoNode = {
 
 const baseLeaf: XiaomiTopoLeaf = {
   mac: "DE:AD:BE:EF:00:01",
-  ip: "10.10.0.100",
+  ip: "192.0.2.100",
   name: null,
   online: 1,
   parent_id: "AA:BB:CC:00:00:01",
@@ -79,9 +79,9 @@ describe("mesh label resolution (#807)", () => {
           ...baseNode,
           name: "default",
           locale: "default",
-          ip: "10.10.0.199",
+          ip: "192.0.2.199",
         }),
-      ).toBe("10.10.0.199");
+      ).toBe("192.0.2.199");
 
       expect(
         meshNodeLabel({
@@ -113,8 +113,8 @@ describe("mesh label resolution (#807)", () => {
 
     it("filters placeholder names and falls back to ip / mac", () => {
       expect(
-        meshLeafLabel({ ...baseLeaf, name: "default", ip: "10.10.0.100" }),
-      ).toBe("10.10.0.100");
+        meshLeafLabel({ ...baseLeaf, name: "default", ip: "192.0.2.100" }),
+      ).toBe("192.0.2.100");
       expect(
         meshLeafLabel({ ...baseLeaf, name: "default", ip: null }),
       ).toBe("DE:AD:BE:EF:00:01");

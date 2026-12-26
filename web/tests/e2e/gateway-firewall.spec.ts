@@ -12,7 +12,7 @@ test.describe("Gateway firewall", () => {
     await expect(page.getByTestId("kpi-forwards")).toContainText("2");
     const ruleset = page.getByTestId("firewall-ruleset");
     await expect(ruleset).toContainText("iifname ppp0");
-    await expect(ruleset).toContainText("dnat to 192.168.50.20:443");
+    await expect(ruleset).toContainText("dnat to 192.0.2.20:443");
     await expect(ruleset).toContainText("ct state established,related");
     await expect(page.locator('[data-testid="firewall-policy"][data-chain="input"]')).toContainText("drop");
     await screenshotThemes(page, "gateway-firewall");

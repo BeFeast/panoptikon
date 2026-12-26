@@ -37,7 +37,7 @@ test.describe("Gateway diagnostics", () => {
     await page.getByTestId("tab-conntrack").click();
     await expect(page.getByTestId("ct-count")).toContainText("1,843");
     await expect(page.getByTestId("ct-states")).toContainText("ESTABLISHED");
-    await expect(page.getByTestId("ct-sources")).toContainText("192.168.50.10");
+    await expect(page.getByTestId("ct-sources")).toContainText("192.0.2.10");
     await screenshotThemes(page, "gateway-diagnostics-conntrack");
   });
 

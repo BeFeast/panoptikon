@@ -3,8 +3,8 @@ import type { GatewayEdit } from "@/lib/gateway/changes";
 import { outboundEdit } from "@/lib/gateway/edits";
 import type { DesiredState, OutboundMapping } from "@/lib/gateway/types";
 
-const A: OutboundMapping = { source: "10.99.0.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "A" };
-const B: OutboundMapping = { source: "10.99.0.32/27", protocol: null, static_port: false, description: "B" };
+const A: OutboundMapping = { source: "192.0.2.44/32", protocol: "udp", source_port: 51820, static_port: true, description: "A" };
+const B: OutboundMapping = { source: "192.0.2.32/27", protocol: null, static_port: false, description: "B" };
 const stateWith = (mappings: OutboundMapping[]) =>
   ({ nat: { outbound_mode: "hybrid", outbound_mappings: mappings, port_forwards: [], reflection: false } }) as unknown as DesiredState;
 

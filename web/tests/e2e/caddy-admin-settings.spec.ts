@@ -36,10 +36,10 @@ test.describe("Caddy admin settings", () => {
 
     await page.locator("#caddy-admin-user").fill("panoptikon-e2e");
     await page.locator("#caddy-admin-password").fill("e2e-secret-pw");
-    await page.locator("#caddy-lan-ip").fill("10.10.0.32");
+    await page.locator("#caddy-lan-ip").fill("192.0.2.32");
     await page.locator("#caddy-admin-gate-port").fill("2029");
     await page.locator("#caddy-admin-gate-host").fill("caddy-admin.example.test");
-    await page.locator("#caddy-admin-allowed-ranges").fill("10.10.0.22/32");
+    await page.locator("#caddy-admin-allowed-ranges").fill("192.0.2.22/32");
     await page.locator("#caddy-acme-email").fill("ops@example.test");
     await page.locator("#caddy-dns-token-placeholder").fill("{file./etc/caddy/cf_token}");
     await page.locator("#caddy-lane-zone").fill("c.example.test");
@@ -50,10 +50,10 @@ test.describe("Caddy admin settings", () => {
     await page.reload();
     await page.waitForLoadState("networkidle");
     await expect(page.locator("#caddy-admin-user")).toHaveValue("panoptikon-e2e", { timeout: 15000 });
-    await expect(page.locator("#caddy-lan-ip")).toHaveValue("10.10.0.32");
+    await expect(page.locator("#caddy-lan-ip")).toHaveValue("192.0.2.32");
     await expect(page.locator("#caddy-admin-gate-port")).toHaveValue("2029");
     await expect(page.locator("#caddy-admin-gate-host")).toHaveValue("caddy-admin.example.test");
-    await expect(page.locator("#caddy-admin-allowed-ranges")).toHaveValue("10.10.0.22/32");
+    await expect(page.locator("#caddy-admin-allowed-ranges")).toHaveValue("192.0.2.22/32");
     await expect(page.locator("#caddy-acme-email")).toHaveValue("ops@example.test");
     await expect(page.locator("#caddy-dns-token-placeholder")).toHaveValue(
       "{file./etc/caddy/cf_token}",
@@ -145,7 +145,7 @@ test.describe("Caddy admin settings", () => {
           },
           diff: "--- live\n+++ generated\n-  \"old.example.test\"\n+  \"new.example.test\"\n",
           host_diffs: [
-            { host: "new.example.test", change: "added", diff: "+  \"dial\": \"10.0.0.5:80\"" },
+            { host: "new.example.test", change: "added", diff: "+  \"dial\": \"192.0.2.5:80\"" },
           ],
         },
       }),

@@ -47,28 +47,12 @@ test.describe('Empty states', () => {
   });
 });
 
-// Skipped since #779: returns early when there are alerts. Needs fixed data (#1067).
-test.describe.skip('Empty states — alerts', () => {
-  test.beforeEach(async ({ page }) => {
-    await login(page);
-  });
-
-  test('Alerts page shows celebratory empty state when no alerts', async ({ page }) => {
-    await page.goto('/alerts/');
-    await expect(page.getByRole('heading', { name: 'Alerts', level: 1 })).toBeVisible({ timeout: 15000 });
-
-    const emptyState = page.getByText('All clear!');
-    const alertsList = page.locator('[class*="space-y-2"]').filter({ has: page.locator('[class*="border-slate-800"]') });
-
-    await Promise.race([
-      emptyState.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {}),
-      alertsList.first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => {}),
-    ]);
-
-    if (await emptyState.isVisible()) {
-      await expect(page.getByText('No alerts right now')).toBeVisible();
-      await expect(page.getByRole('link', { name: 'Configure Alert Rules' })).toBeVisible();
-      await page.screenshot({ path: 'tests/screenshots/alerts-empty-state.png', fullPage: true });
-    }
-  });
+test('Empty states — no alerts, with a way to the alert rules', async ({ page }) => {
+  await login(page);
+  await page.route('**/api/v1/alerts?*', (route) => route.fulfill({ json: [] }));
+  await page.goto('/alerts/');
+  await expect(page.getByText('All clear!')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('alert-row')).toHaveCount(0);
+  await page.getByRole('link', { name: 'Configure rules' }).click();
+  await expect(page).toHaveURL(/\/settings\/alert-rules\/?$/);
 });

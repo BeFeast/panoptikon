@@ -84,4 +84,31 @@ test.describe('Agents page', () => {
       expect(box.x + box.width).toBeLessThanOrEqual(375 + 1); // Allow 1px tolerance
     }
   });
+
+  test('Enter creates an agent; only a confirmed deletion removes it', async ({ page }) => {
+    const agentName = `e2e-agent-delete-${Date.now()}`;
+    await page.getByRole('button', { name: 'Add Agent', exact: true }).first().click();
+    await page.getByPlaceholder(/docker-lxc/).fill(agentName);
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('heading', { name: 'Agent Created' })).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole('dialog').getByText(/^pnk_/)).toBeVisible();
+    await page.getByRole('button', { name: 'Done' }).click();
+
+    const row = page.getByRole('row').filter({ hasText: agentName });
+    const confirm = page.getByRole('alertdialog');
+    await row.getByTitle('Delete agent').click();
+    await expect(confirm).toContainText(agentName);
+    await page.keyboard.press('Escape');
+    await expect(confirm).toHaveCount(0);
+    await expect(row).toBeVisible();
+
+    await row.getByTitle('Delete agent').click();
+    await confirm.getByRole('button', { name: 'Delete' }).click();
+    await expect(row).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Agents', level: 1 })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('button', { name: 'Add Agent', exact: true }).first()).toBeVisible();
+    const agents: { name: string }[] = await (await page.request.get('/api/v1/agents')).json();
+    expect(agents.map((a) => a.name)).not.toContain(agentName);
+  });
 });

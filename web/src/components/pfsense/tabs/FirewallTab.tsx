@@ -42,6 +42,7 @@ import {
   updatePfsenseAlias,
   deletePfsenseAlias,
 } from "@/lib/api";
+import { ErrorState } from "@/components/ErrorState";
 import { useData } from "@/hooks/useData";
 import type { PfsenseFirewallRule, PfsenseNatRule, PfsenseAlias } from "@/lib/types";
 
@@ -101,7 +102,7 @@ const EMPTY_RULE: EditableRule = {
 
 function FilterRulesSection() {
   const fetcher = useCallback(() => fetchPfsenseFirewallRules(), []);
-  const { data: rules, loading, reload } = useData(fetcher);
+  const { data: rules, loading, error, reload } = useData(fetcher);
   const [editRule, setEditRule] = useState<EditableRule | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<PfsenseFirewallRule | null>(null);
   const [saving, setSaving] = useState(false);
@@ -176,6 +177,7 @@ function FilterRulesSection() {
   };
 
   if (loading) return <Skeleton className="h-48 w-full" />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
 
   return (
     <>
@@ -384,7 +386,7 @@ const EMPTY_NAT = {
 
 function NatSection() {
   const fetcher = useCallback(() => fetchPfsenseNatRules(), []);
-  const { data: rules, loading, reload } = useData(fetcher);
+  const { data: rules, loading, error, reload } = useData(fetcher);
   const [editRule, setEditRule] = useState<(typeof EMPTY_NAT & { id?: string }) | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<PfsenseNatRule | null>(null);
   const [saving, setSaving] = useState(false);
@@ -446,6 +448,7 @@ function NatSection() {
   };
 
   if (loading) return <Skeleton className="h-48 w-full" />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
 
   return (
     <>
@@ -587,7 +590,7 @@ const EMPTY_ALIAS = { name: "", alias_type: "host", address: "", description: ""
 
 function AliasesSection() {
   const fetcher = useCallback(() => fetchPfsenseAliases(), []);
-  const { data: aliases, loading, reload } = useData(fetcher);
+  const { data: aliases, loading, error, reload } = useData(fetcher);
   const [editAlias, setEditAlias] = useState<(typeof EMPTY_ALIAS & { originalName?: string }) | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<PfsenseAlias | null>(null);
   const [saving, setSaving] = useState(false);
@@ -642,6 +645,7 @@ function AliasesSection() {
   };
 
   if (loading) return <Skeleton className="h-48 w-full" />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
 
   return (
     <>
