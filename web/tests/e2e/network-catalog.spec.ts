@@ -992,7 +992,7 @@ test.describe("Alerts grouping", () => {
     await page.goto("/alerts/");
     const card = page.getByTestId("alert-groups");
     await expect(card).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId("alert-groups-summary")).toHaveText("732 open alerts → 2 groups by type and device");
+    await expect(page.getByTestId("alert-groups-summary")).toHaveText("732 alerts not acknowledged → 2 groups by type and device");
     await expect(card.getByTestId("alert-group").first()).toHaveAttribute("data-count", "700");
     await expect(card.getByRole("link", { name: "nas" })).toHaveAttribute("href", /\/network\/devices\/detail\/\?id=d1&tab=alerts/);
     await page.screenshot({ path: "tests/screenshots/catalog-alert-groups-dark.png", fullPage: true });
