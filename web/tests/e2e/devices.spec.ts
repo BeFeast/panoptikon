@@ -228,7 +228,7 @@ test.describe("Devices page against the server", () => {
     await page.getByRole("button", { name: "Add device" }).click();
     const dialog = page.getByRole("dialog", { name: "Add Asset" });
     await dialog.getByPlaceholder("e.g. Office Switch, Main Printer").fill(name);
-    await dialog.getByPlaceholder("e.g. 10.10.0.1").fill(address);
+    await dialog.getByPlaceholder("e.g. 192.0.2.10").fill(address);
     await dialog.getByRole("button", { name: "Create Asset" }).click();
     await expect(dialog).toHaveCount(0, { timeout: 15_000 });
 

@@ -585,7 +585,7 @@ export default function ServicesPage() {
                     <Input
                       value={internalIp}
                       onChange={(e) => setInternalIp(e.target.value)}
-                      placeholder="10.10.0.50"
+                      placeholder="192.0.2.50"
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -608,7 +608,7 @@ export default function ServicesPage() {
                   <Input
                     value={domain}
                     onChange={(e) => setDomain(e.target.value)}
-                    placeholder="myapp.oklabs.uk"
+                    placeholder="app.example.com"
                   />
                 </div>
 

@@ -200,7 +200,7 @@ export function AddAssetDialog({
                 <Input
                   value={ip}
                   onChange={(e) => setIp(e.target.value)}
-                  placeholder="e.g. 10.10.0.1"
+                  placeholder="e.g. 192.0.2.10"
                   className="h-8 text-sm font-mono"
                 />
               </div>

@@ -1752,6 +1752,12 @@ async fn setup_mikrotik(
     let app = axum::Router::new()
         .fallback(mock_routeros)
         .with_state(router.clone());
+    let (client, base_url) = connect_mikrotik(app).await;
+    (client, base_url, router)
+}
+
+/// A logged-in client and the base URL of a server that uses `app` as router.
+async fn connect_mikrotik(app: axum::Router) -> (reqwest::Client, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let router_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -1780,7 +1786,7 @@ async fn setup_mikrotik(
             .await
             .unwrap();
     }
-    (client, base_url, router)
+    (client, base_url)
 }
 
 fn filter_entry() -> Value {
@@ -2450,4 +2456,261 @@ async fn mikrotik_new_entries_are_put_on_the_menu() {
             "{api}"
         );
     }
+}
+
+// ── MikroTik OpenVPN servers (#1089) ─────────────────────────────────
+
+/// Answers `GET` on the menu, and `PATCH` on a record only.
+async fn mock_ovpn_router(
+    axum::extract::State((answer, requests)): axum::extract::State<(
+        Value,
+        std::sync::Arc<std::sync::Mutex<Vec<RouterRequest>>>,
+    )>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    body: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = uri.path().strip_prefix("/rest").unwrap();
+    let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+    requests
+        .lock()
+        .unwrap()
+        .push(router_request(method.as_str(), path, body));
+    match (method.as_str(), path) {
+        ("GET", "/interface/ovpn-server/server") => axum::Json(answer).into_response(),
+        ("GET", "/ppp/active") => axum::Json(serde_json::json!([
+            {"name": "phone", "service": "ovpn", "address": "192.0.2.9"}
+        ]))
+        .into_response(),
+        ("GET", "/interface/wireguard" | "/interface/wireguard/peers") => {
+            axum::Json(serde_json::json!([])).into_response()
+        }
+        ("PATCH", p) if p.contains("/*") => axum::Json(serde_json::json!({})).into_response(),
+        _ => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": 400, "detail": "missing or invalid resource identifier"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+struct OvpnTest {
+    client: reqwest::Client,
+    api: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<RouterRequest>>>,
+}
+
+impl OvpnTest {
+    async fn new(answer: Value) -> Self {
+        let requests = std::sync::Arc::<std::sync::Mutex<Vec<RouterRequest>>>::default();
+        let app = axum::Router::new()
+            .fallback(mock_ovpn_router)
+            .with_state((answer, requests.clone()));
+        let (client, base_url) = connect_mikrotik(app).await;
+        Self {
+            client,
+            api: format!("{base_url}/api/v1"),
+            requests,
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        send(&self.client, method, format!("{}/{path}", self.api), body).await
+    }
+
+    fn writes(&self) -> Vec<RouterRequest> {
+        let all = std::mem::take(&mut *self.requests.lock().unwrap());
+        all.into_iter().filter(|r| r.0 != "GET").collect()
+    }
+}
+
+/// Two servers, as RouterOS 7.25.3 returns them.
+fn ovpn_records() -> Value {
+    serde_json::json!([
+        {".id": "*1", "name": "office", "disabled": "false", "port": "1194", "mode": "ip",
+         "protocol": "udp", "certificate": "vpn-cert", "auth": "sha256", "cipher": "aes256-gcm",
+         "default-profile": "default"},
+        {".id": "*2", "name": "lab", "disabled": "true", "port": "1195", "mode": "ethernet",
+         "protocol": "tcp", "certificate": "none"}
+    ])
+}
+
+/// The settings object of older versions.
+fn ovpn_settings() -> Value {
+    serde_json::json!({"enabled": "yes", "port": "1194", "mode": "ip", "protocol": "tcp"})
+}
+
+#[tokio::test]
+async fn mikrotik_openvpn_lists_every_server() {
+    let test = OvpnTest::new(ovpn_records()).await;
+    let (status, body) = test.send("GET", "openvpn/servers", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["available"], true);
+    assert_eq!(body["editable"], true);
+    let servers = body["servers"].as_array().unwrap();
+    let seen: Vec<_> = servers
+        .iter()
+        .map(|s| (&s["id"], &s["name"], &s["enabled"], &s["port"]))
+        .map(|(id, name, enabled, port)| serde_json::json!([id, name, enabled, port]))
+        .collect();
+    assert_eq!(
+        serde_json::json!(seen),
+        serde_json::json!([["*1", "office", true, 1194], ["*2", "lab", false, 1195]])
+    );
+
+    let test = OvpnTest::new(serde_json::json!([])).await;
+    let (_, body) = test.send("GET", "openvpn/servers", Value::Null).await;
+    assert_eq!(body["editable"], true);
+    assert_eq!(body["servers"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn mikrotik_openvpn_change_uses_the_server_id() {
+    let test = OvpnTest::new(ovpn_records()).await;
+    for (change, sent) in [
+        (
+            serde_json::json!({"port": 1196}),
+            serde_json::json!({"port": "1196"}),
+        ),
+        (
+            serde_json::json!({"enabled": true}),
+            serde_json::json!({"disabled": "false"}),
+        ),
+        (
+            serde_json::json!({"enabled": false}),
+            serde_json::json!({"disabled": "true"}),
+        ),
+    ] {
+        let (status, body) = test.send("PATCH", "openvpn/servers/*2", change).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(
+            test.writes(),
+            [router_request(
+                "PATCH",
+                "/interface/ovpn-server/server/*2",
+                sent
+            )]
+        );
+    }
+    let (_, log) = test
+        .send(
+            "GET",
+            "audit-log?action=mikrotik_ovpn_server_update",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(log["total"], 3);
+    let description = log["items"][0]["description"].as_str().unwrap();
+    assert!(description.contains("lab"), "{description}");
+}
+
+#[tokio::test]
+async fn mikrotik_openvpn_invalid_change_writes_nothing() {
+    let test = OvpnTest::new(ovpn_records()).await;
+    for (id, change, expected) in [
+        (
+            "*2",
+            serde_json::json!({"certificate": ""}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "*2",
+            serde_json::json!({"cipher": " "}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "*2",
+            serde_json::json!({"port": 0}),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("*2", serde_json::json!({}), StatusCode::BAD_REQUEST),
+        (
+            "*9",
+            serde_json::json!({"port": 1196}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let path = format!("openvpn/servers/{id}");
+        let (status, _) = test.send("PATCH", &path, change.clone()).await;
+        assert_eq!(status, expected, "{id} {change}");
+        assert!(test.writes().is_empty(), "{id} {change}");
+    }
+}
+
+#[tokio::test]
+async fn mikrotik_openvpn_settings_object_is_read_only() {
+    let test = OvpnTest::new(ovpn_settings()).await;
+    let (status, body) = test.send("GET", "openvpn/servers", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["editable"], false);
+    assert_eq!(body["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(body["servers"][0]["id"], Value::Null);
+    assert_eq!(body["servers"][0]["enabled"], true);
+
+    let change = serde_json::json!({"port": 1196});
+    let (status, body) = test.send("PATCH", "openvpn/servers/*1", change).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["message"].as_str().unwrap().contains("not supported"));
+    assert!(test.writes().is_empty());
+}
+
+/// The status page and the client configuration read the same menu.
+#[tokio::test]
+async fn mikrotik_openvpn_other_readers_accept_both_answers() {
+    for (answer, name, port) in [
+        (ovpn_records(), "office", 1194),
+        (ovpn_settings(), "ovpn-server", 1194),
+    ] {
+        let test = OvpnTest::new(answer).await;
+        let (_, body) = test.send("GET", "vpn-status", Value::Null).await;
+        assert_eq!(body["openvpn_available"], true);
+        assert_eq!(body["interfaces"][0]["name"], name);
+        assert_eq!(body["interfaces"][0]["port"], port);
+        assert_eq!(body["interfaces"][0]["peers"][0]["name"], "phone");
+    }
+
+    let test = OvpnTest::new(ovpn_records()).await;
+    let export = "openvpn/export-config?remote_host=vpn.example.com";
+    let (status, _) = test.send("GET", export, Value::Null).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // "office" is in mode `ip`, "lab" in mode `ethernet`.
+    for (id, dev, port) in [("*1", "tun", 1194), ("*2", "tap", 1195)] {
+        let path = format!("{export}&server={id}");
+        let (status, body) = test.send("GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let config = body["config"].as_str().unwrap();
+        for line in [
+            format!("dev {dev}"),
+            format!("remote vpn.example.com {port}"),
+        ] {
+            assert!(config.lines().any(|l| l == line), "{line}: {config}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mikrotik_openvpn_status_without_a_server() {
+    let test = OvpnTest::new(serde_json::json!([])).await;
+    let (status, body) = test.send("GET", "vpn-status", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["openvpn_available"], false);
+    assert_eq!(body["interfaces"], serde_json::json!([]));
+}
+
+/// A session does not name its server, so the servers share one entry.
+#[tokio::test]
+async fn mikrotik_openvpn_status_with_several_enabled_servers() {
+    let mut servers = ovpn_records();
+    servers[1]["disabled"] = "false".into();
+    let test = OvpnTest::new(servers).await;
+    let (_, body) = test.send("GET", "vpn-status", Value::Null).await;
+    assert_eq!(body["openvpn_available"], true);
+    let interfaces = body["interfaces"].as_array().unwrap();
+    assert_eq!(interfaces.len(), 1);
+    assert_eq!(interfaces[0]["name"], "office, lab");
+    assert_eq!(interfaces[0]["port"], Value::Null);
+    assert_eq!(interfaces[0]["peers_total"], 1);
 }
