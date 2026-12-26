@@ -22,6 +22,7 @@ const drawer = (page: Page) => page.getByTestId("device-drawer");
 const title = (page: Page, name: string) => drawer(page).getByRole("heading", { name, level: 1, exact: true });
 
 test.describe("Devices page with a fixed inventory", () => {
+  test.use({ timezoneId: "Africa/Lagos" });
   let inventory: object[];
 
   test.beforeEach(async ({ page }) => {
@@ -100,6 +101,40 @@ test.describe("Devices page with a fixed inventory", () => {
     await expect(drawer(page)).toHaveCount(0);
   });
 
+  test("measured traffic is drawn, and nothing is drawn without it", async ({ page }) => {
+    const hours = [8, 9, 10].map((h) => ({
+      time: `2026-01-15T${String(h).padStart(2, "0")}:00:00`,
+      rx_bps: h * 1_000_000, tx_bps: 500_000, max_rx_bps: null, max_tx_bps: null,
+    }));
+    await page.route("**/api/v1/devices/*/traffic?*", (route) => {
+      const url = new URL(route.request().url());
+      const measured = url.pathname.includes(SWITCH.id) && url.searchParams.get("range") === "24h";
+      return route.fulfill({ json: measured ? hours : [] });
+    });
+    const curves = drawer(page).locator(".recharts-area-curve");
+    await expect(page.getByTestId("devices-table-card").getByText("24h")).toHaveCount(0);
+
+    await rows(page).filter({ hasText: NAS.mac }).click();
+    await expect(drawer(page).getByText("No traffic data for this device in the last hour.")).toBeVisible();
+    // Every traffic curve in this app is filled with a gradient; the icons are not.
+    await expect(page.getByTestId("devices-root").locator("svg linearGradient")).toHaveCount(0);
+    await expect(drawer(page)).not.toContainText(/buckets|points|Mbps/);
+    await page.screenshot({ path: "tests/screenshots/devices-traffic-empty.png", fullPage: true });
+    await page.keyboard.press("Escape");
+
+    await rows(page).filter({ hasText: SWITCH.mac }).click();
+    await drawer(page).getByRole("button", { name: "24h" }).click();
+    await expect(curves).toHaveCount(2);
+    // The server sends UTC; the browser of this test is one hour ahead.
+    await expect(drawer(page).getByText(/^11:00/)).toBeVisible();
+    await expect(drawer(page).getByText("No traffic data")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/devices-traffic-chart.png", fullPage: true });
+
+    await drawer(page).getByRole("tab", { name: "Traffic" }).click();
+    await drawer(page).getByRole("button", { name: "24h" }).click();
+    await expect(curves).toHaveCount(2);
+  });
+
   test("a device without a name is titled by its address, not its MAC", async ({ page }) => {
     const row = rows(page).filter({ hasText: UNNAMED.mac });
     await expect(row).toContainText("NEW");
@@ -176,6 +211,8 @@ test.describe("Devices page against the server", () => {
     await page.goto(`/devices?selected=${device.id}`);
     await expect(title(page, name)).toBeVisible({ timeout: 15_000 });
     await expect(page).toHaveURL(/\/devices\/?$/);
+
+    await expect(drawer(page).getByText("No traffic data for this device in the last hour.")).toBeVisible();
 
     // The page shows the same text after an error, so check the answer too.
     expect((await scan).status()).toBe(200);

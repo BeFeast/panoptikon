@@ -34,7 +34,6 @@ pub mod caddy_import;
 pub mod caddy_ops;
 pub mod changes;
 pub mod cloudflare_tunnel;
-pub mod config_backups;
 pub mod cutover;
 pub mod dashboard;
 pub mod ddns;
@@ -288,20 +287,6 @@ pub fn router(state: AppState) -> Router {
         // Traffic
         .route("/traffic/history", get(traffic::history))
         .route("/devices/{id}/traffic", get(traffic::device_traffic))
-        // Config backups
-        .route("/config-backups", get(config_backups::list))
-        .route("/config-backups", post(config_backups::create))
-        .route("/config-backups/current", get(config_backups::show_current))
-        .route("/config-backups/pending", get(config_backups::pending))
-        .route("/config-backups/commit", post(config_backups::commit))
-        .route("/config-backups/discard", post(config_backups::discard))
-        .route("/config-backups/{id}", get(config_backups::get_one))
-        .route("/config-backups/{id}", delete(config_backups::delete))
-        .route("/config-backups/{id}/diff", get(config_backups::diff))
-        .route(
-            "/config-backups/{id}/restore",
-            post(config_backups::restore),
-        )
         // Nginx Proxy Manager
         .route("/npm/status", get(npm::status))
         .route("/npm/proxy-hosts", get(npm::proxy_hosts))

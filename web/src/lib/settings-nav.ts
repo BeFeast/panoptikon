@@ -122,12 +122,6 @@ export const settingsNav: SettingsNavGroup[] = [
           "View all configuration changes made via Panoptikon.",
       },
       {
-        href: "/settings/config-backup",
-        title: "Config Backup",
-        description:
-          "Download, snapshot, and restore router configurations.",
-      },
-      {
         href: "/settings/users",
         title: "User Management",
         description: "Manage users and role-based access control.",

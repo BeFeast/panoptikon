@@ -37,10 +37,9 @@ export default function CloudflareTunnelSettingsPage() {
     setSavedTunnelId(data.cloudflare_tunnel_id ?? null);
   });
 
-  const dirty =
-    apiToken.length > 0 ||
-    accountId !== (savedAccountId ?? "") ||
-    tunnelId !== (savedTunnelId ?? "");
+  const accountDirty = accountId !== (savedAccountId ?? "");
+  const tunnelDirty = tunnelId !== (savedTunnelId ?? "");
+  const dirty = apiToken.length > 0 || accountDirty || tunnelDirty;
 
   // Inline validation for hex account ID
   const accountValid =
@@ -57,16 +56,20 @@ export default function CloudflareTunnelSettingsPage() {
         ? "valid"
         : "error";
 
+  // A malformed value that is already stored and not edited is not sent, so it
+  // does not block the other fields.
+  const invalidEdit =
+    (accountDirty && accountValid === "error") ||
+    (tunnelDirty && tunnelValid === "error");
+
   async function handleSave() {
     setStatus("loading");
     setMsg("");
     try {
       const body: Record<string, string> = {};
       if (apiToken.length > 0) body.cloudflare_api_token = apiToken;
-      if (accountId !== (savedAccountId ?? ""))
-        body.cloudflare_account_id = accountId;
-      if (tunnelId !== (savedTunnelId ?? ""))
-        body.cloudflare_tunnel_id = tunnelId;
+      if (accountDirty) body.cloudflare_account_id = accountId;
+      if (tunnelDirty) body.cloudflare_tunnel_id = tunnelId;
 
       const res = await fetch("/api/v1/settings", {
         method: "PATCH",
@@ -86,8 +89,9 @@ export default function CloudflareTunnelSettingsPage() {
         setMsg("Cloudflare Tunnel settings saved.");
         setTimeout(() => setStatus("idle"), 3000);
       } else {
+        const answer = await res.json().catch(() => null);
         setStatus("error");
-        setMsg(`Failed to save (${res.status}).`);
+        setMsg(answer?.message ?? `Failed to save (${res.status}).`);
       }
     } catch {
       setStatus("error");
@@ -234,7 +238,7 @@ export default function CloudflareTunnelSettingsPage() {
 
             <SaveButton
               status={status}
-              disabled={!dirty}
+              disabled={!dirty || invalidEdit}
               onClick={handleSave}
             />
           </StoredSettingsGate>

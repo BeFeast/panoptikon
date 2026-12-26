@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AreaChart,
   Area,
@@ -21,18 +21,19 @@ import type { DeviceTrafficPoint } from "@/lib/types";
 type TimeRange = "1h" | "24h" | "7d" | "30d";
 
 const RANGE_LABELS: Record<TimeRange, string> = {
-  "1h": "1 Hour",
-  "24h": "24 Hours",
-  "7d": "7 Days",
-  "30d": "30 Days",
+  "1h": "hour",
+  "24h": "24 hours",
+  "7d": "7 days",
+  "30d": "30 days",
 };
 
+/** The server sends UTC without a zone: `YYYY-MM-DDTHH:MM:SS`, or a day for "30d". */
 function formatTime(iso: string, range: TimeRange): string {
   try {
-    const d = new Date(iso);
     if (range === "30d") {
-      return d.toLocaleDateString([], { month: "short", day: "numeric" });
+      return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" });
     }
+    const d = new Date(`${iso}Z`);
     if (range === "7d") {
       return d.toLocaleDateString([], {
         weekday: "short",
@@ -56,29 +57,35 @@ export function DeviceTrafficChart({
   deviceId,
   height = 200,
 }: DeviceTrafficChartProps) {
-  const [data, setData] = useState<DeviceTrafficPoint[]>([]);
+  const [data, setData] = useState<DeviceTrafficPoint[] | null>(null);
+  const [failed, setFailed] = useState(false);
   const [range, setRange] = useState<TimeRange>("1h");
-  const [loading, setLoading] = useState(true);
-
-  const load = useCallback(async () => {
-    try {
-      const points = await fetchDeviceTraffic(deviceId, range);
-      setData(points);
-    } catch {
-      // Keep stale data on error
-    } finally {
-      setLoading(false);
-    }
-  }, [deviceId, range]);
 
   useEffect(() => {
-    setLoading(true);
+    let cancelled = false;
+    // Never show the points of one device or range under the name of another.
+    setData(null);
+    setFailed(false);
+    const load = async () => {
+      try {
+        const points = await fetchDeviceTraffic(deviceId, range);
+        if (cancelled) return;
+        setData(points);
+        setFailed(false);
+      } catch {
+        // Points that are already shown stay.
+        if (!cancelled) setFailed(true);
+      }
+    };
     load();
     // Refresh every 30s for short ranges, less for longer
     const intervalMs = range === "1h" ? 30_000 : 60_000;
     const interval = setInterval(load, intervalMs);
-    return () => clearInterval(interval);
-  }, [load, range]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [deviceId, range]);
 
   return (
     <div className="mesh-card p-4">
@@ -108,9 +115,9 @@ export function DeviceTrafficChart({
         </div>
       </div>
 
-      {loading && data.length === 0 ? (
+      {data === null && !failed ? (
         <Skeleton className="w-full rounded-xl" style={{ height }} />
-      ) : data.length > 0 ? (
+      ) : data !== null && data.length > 0 ? (
         <div style={{ height }}>
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={data}>
@@ -197,7 +204,9 @@ export function DeviceTrafficChart({
           style={{ height }}
         >
           <p className="text-sm text-mesh-text-mute">
-            No traffic data for this device.
+            {failed
+              ? "Traffic data could not be loaded."
+              : `No traffic data for this device in the last ${RANGE_LABELS[range]}.`}
           </p>
         </div>
       )}

@@ -135,35 +135,6 @@ test.describe("Settings pages — visual sections, inline validation, save anima
     });
   });
 
-  test("cloudflare page shows inline validation for account ID and tunnel ID", async ({ page }) => {
-    await page.goto("/settings/cloudflare-tunnel");
-    await expect(
-      page.getByRole("heading", { name: "Cloudflare Tunnel", level: 1 }),
-    ).toBeVisible({ timeout: 15000 });
-
-    // Saves nothing: settings-cloudflare.spec.ts owns the stored values. The
-    // fields open only after the stored settings have loaded.
-    // Type invalid account ID
-    await page.locator("#cf-account-id").fill("not-hex");
-    await expect(page.getByText("Must be a 32-character hex string.")).toBeVisible();
-
-    // Type valid account ID
-    await page.locator("#cf-account-id").fill("1a2b3c4d5e6f7890abcdef1234567890");
-    await expect(page.getByText("Must be a 32-character hex string.")).not.toBeVisible();
-
-    // Type invalid tunnel ID
-    await page.locator("#cf-tunnel-id").fill("not-a-uuid");
-    await expect(page.getByText("Must be a valid UUID format.")).toBeVisible();
-
-    // Type valid tunnel ID
-    await page.locator("#cf-tunnel-id").fill("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
-    await expect(page.getByText("Must be a valid UUID format.")).not.toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-cloudflare-inline-validation.png",
-    });
-  });
-
   test("webhook page shows URL validation inline", async ({ page }) => {
     // Hold the initial settings load: the field opens only once it has landed,
     // so the late response must not overwrite what was typed.

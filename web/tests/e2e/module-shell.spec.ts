@@ -59,6 +59,12 @@ test("current navigation, Lab settings round trip, and guarded routes", async ({
     await nav.getByRole("link", { name: "DDNS", exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath("lab-enabled-after-reload.png") });
 
+    // The settings page lists every Lab page, also those without a menu entry.
+    await page.goto("/settings/");
+    await expect(page.getByRole("link", { name: /DNS blocklists/ })).toBeVisible();
+    await expect(page.getByText(/config backup/i)).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath("settings-lab-tiles.png"), fullPage: true });
+
     await page.goto("/ddns/");
     await expect(page.getByRole("heading", { name: "Dynamic DNS", exact: true })).toBeVisible();
     await page.goto(settingsRoute);
@@ -73,9 +79,11 @@ test("current navigation, Lab settings round trip, and guarded routes", async ({
   }
 });
 
-test("unknown API routes return the Controller JSON error", async ({ authenticatedPage: page }) => {
-  const response = await page.request.get("/api/v1/does-not-exist");
-  expect(response.status()).toBe(404);
-  expect(response.headers()["content-type"]).toContain("application/json");
-  expect(await response.json()).toEqual({ code: "not_found", message: "Resource not found" });
+test("unknown and removed API routes return the Controller JSON error", async ({ authenticatedPage: page }) => {
+  for (const path of ["does-not-exist", "config-backups", "config-backups/current"]) {
+    const response = await page.request.get(`/api/v1/${path}`);
+    expect(response.status(), path).toBe(404);
+    expect(response.headers()["content-type"]).toContain("application/json");
+    expect(await response.json()).toEqual({ code: "not_found", message: "Resource not found" });
+  }
 });

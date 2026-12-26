@@ -1,5 +1,5 @@
 import {
-  Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, FileArchive, Filter, Flame,
+  Activity, ArrowRightLeft, Bell, Box, Cable, Cloud, Cpu, Filter, Flame,
   Gauge, GitBranch, Globe, History, KeyRound, Layers, LayoutDashboard, Lock, MonitorSmartphone, Network, Plus, Radar, Route, Router,
   ScrollText, Search, Server, Settings, Share2, Shield, Stethoscope, Wifi, Workflow,
   type LucideIcon,
@@ -115,7 +115,6 @@ export const modules: readonly ModuleEntry[] = [
   { id: "dns-security", title: "DNS security", route: "/settings/dns-security", icon: Lock, group: "lab", backend: "unbound", status: "lab", menu: false },
   { id: "dns-blocklists", title: "DNS blocklists", route: "/settings/dns-blocklists", icon: Shield, group: "lab", backend: "unbound", status: "lab", menu: false },
   { id: "audit-settings", title: "Audit log", route: "/settings/audit-log", icon: ScrollText, group: "lab", backend: "controller", status: "lab", menu: false },
-  { id: "config-backup", title: "Config backup", route: "/settings/config-backup", icon: FileArchive, group: "lab", backend: "controller", status: "lab", menu: false },
   { id: "tailscale", title: "Tailscale", route: "/settings/tailscale", icon: Cable, group: "lab", backend: "tailscale", status: "lab", menu: false },
   { id: "settings", title: "Settings", route: "/settings", icon: Settings, group: "settings", backend: "controller", status: "current" },
 ];
@@ -167,7 +166,6 @@ export function getNavigation(configuration: ModuleConfiguration | null) {
 /** Labels for path segments below a module route (e.g. /settings/email). */
 const SEGMENT_LABELS: Record<string, string> = {
   "alert-rules": "Alert rules",
-  "config-backup": "Config backup",
   detail: "Detail",
   email: "Email",
   health: "Health",
