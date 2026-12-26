@@ -1863,18 +1863,19 @@ export function fetchVpnStatus(): Promise<
 
 // ─── OpenVPN Management ─────────────────────────────────────
 
-export function fetchOvpnServer(): Promise<
-  import("./types").OvpnServerResponse
+export function fetchOvpnServers(): Promise<
+  import("./types").OvpnServersResponse
 > {
-  return apiGet<import("./types").OvpnServerResponse>(
-    "/api/v1/openvpn/server"
+  return apiGet<import("./types").OvpnServersResponse>(
+    "/api/v1/openvpn/servers"
   );
 }
 
 export function updateOvpnServer(
-  data: Record<string, unknown>
-): Promise<{ ok: boolean }> {
-  return apiPut<{ ok: boolean }>("/api/v1/openvpn/server", data);
+  id: string,
+  body: Partial<import("./types").OvpnServerUpdateRequest>
+): Promise<void> {
+  return apiPatch<void>(`/api/v1/openvpn/servers/${encodeURIComponent(id)}`, body);
 }
 
 export function fetchOvpnClients(): Promise<

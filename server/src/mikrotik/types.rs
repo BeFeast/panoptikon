@@ -786,9 +786,15 @@ pub struct Ipv6Nd {
     pub comment: Option<String>,
 }
 
-/// MikroTik OpenVPN server settings (`/rest/interface/ovpn-server/server`).
+/// A MikroTik OpenVPN server (`/rest/interface/ovpn-server/server`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OvpnServer {
+    #[serde(rename = ".id")]
+    pub id: Option<String>,
+    pub name: Option<String>,
+    /// Set on a record.
+    pub disabled: Option<String>,
+    /// Set on the single settings object of older versions.
     pub enabled: Option<String>,
     pub port: Option<String>,
     pub mode: Option<String>,
@@ -804,11 +810,40 @@ pub struct OvpnServer {
     pub netmask: Option<String>,
 }
 
-/// MikroTik OpenVPN server write payload.
+impl OvpnServer {
+    pub fn is_enabled(&self) -> bool {
+        let yes = |v: &String| v == "true" || v == "yes";
+        match (&self.enabled, &self.disabled) {
+            (Some(enabled), _) => yes(enabled),
+            (None, Some(disabled)) => !yes(disabled),
+            (None, None) => false,
+        }
+    }
+}
+
+/// The answer to `GET /rest/interface/ovpn-server/server`.
+#[derive(Debug, Clone)]
+pub enum OvpnServers {
+    /// Current RouterOS: a list of servers, each with an ID.
+    Records(Vec<OvpnServer>),
+    /// Older RouterOS: one settings object without an ID.
+    Single(Box<OvpnServer>),
+}
+
+impl OvpnServers {
+    pub fn into_vec(self) -> Vec<OvpnServer> {
+        match self {
+            Self::Records(servers) => servers,
+            Self::Single(server) => vec![*server],
+        }
+    }
+}
+
+/// MikroTik OpenVPN server write payload, for a record.
 #[derive(Debug, Clone, Serialize)]
 pub struct OvpnServerWriteRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<String>,
+    pub disabled: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -817,19 +852,12 @@ pub struct OvpnServerWriteRequest {
     pub default_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        rename = "require-client-certificate"
-    )]
-    pub require_client_certificate: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cipher: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub netmask: Option<String>,
 }
 
 /// Active OpenVPN server connection/interface (`/rest/interface/ovpn-server`).

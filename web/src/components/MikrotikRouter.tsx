@@ -139,6 +139,7 @@ import {
   fetchMikrotikIpv6Nd,
 } from "@/lib/api";
 import { EntryEdit, newEntry } from "@/lib/mikrotik-edit";
+import { MikrotikOpenVpnServers } from "@/components/MikrotikOpenVpnServers";
 import { formatBps } from "@/lib/format";
 import { useData } from "@/hooks/useData";
 import {
@@ -4472,6 +4473,7 @@ export default function MikrotikRouter() {
               />
             </CardContent>
           </Card>
+          <MikrotikOpenVpnServers />
         </TabsContent>
 
         <TabsContent value="traffic">
