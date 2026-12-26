@@ -2,10 +2,11 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { Info, Pause, Play, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { setAddressParams } from "@/lib/address";
 import { cn } from "@/lib/utils";
 import { fetchAccessLogs, type AccessLogs, type StatusClass } from "@/lib/ingress";
 
@@ -58,7 +59,6 @@ export default function IngressAccessLogsPage() {
 }
 
 function AccessLogsView() {
-  const router = useRouter();
   const params = useSearchParams();
   const host = params.get("host") ?? "";
   const status = (params.get("status") ?? "all") as "all" | StatusClass;
@@ -69,24 +69,13 @@ function AccessLogsView() {
   const [data, setData] = useState<AccessLogs | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const setParam = useCallback(
-    (key: string, value: string, empty: string) => {
-      const next = new URLSearchParams(params.toString());
-      if (!value || value === empty) next.delete(key);
-      else next.set(key, value);
-      const qs = next.toString();
-      router.replace(`/ingress/access-logs/${qs ? `?${qs}` : ""}`, { scroll: false });
-    },
-    [params, router],
-  );
-
   // Client filter → URL after a short pause.
   useEffect(() => {
     const t = setTimeout(() => {
-      if ((params.get("client") ?? "") !== client.trim()) setParam("client", client.trim(), "");
+      if ((params.get("client") ?? "") !== client.trim()) setAddressParams({ client: client.trim() || null });
     }, 300);
     return () => clearTimeout(t);
-  }, [client, params, setParam]);
+  }, [client, params]);
 
   const load = useCallback(async () => {
     const secs = WINDOWS.find(([k]) => k === windowKey)?.[2] ?? 0;
@@ -176,7 +165,7 @@ function AccessLogsView() {
             id="log-host"
             aria-label="Host"
             value={host}
-            onChange={(e) => setParam("host", e.target.value, "")}
+            onChange={(e) => setAddressParams({ host: e.target.value || null })}
             className={selectCls}
           >
             <option value="">All hosts</option>
@@ -202,7 +191,7 @@ function AccessLogsView() {
             id="log-window"
             aria-label="Time"
             value={windowKey}
-            onChange={(e) => setParam("window", e.target.value, "all")}
+            onChange={(e) => setAddressParams({ window: e.target.value === "all" ? null : e.target.value })}
             className={selectCls}
           >
             {WINDOWS.map(([k, l]) => (
@@ -219,7 +208,7 @@ function AccessLogsView() {
               type="button"
               data-testid={`status-chip-${c.key}`}
               aria-pressed={status === c.key}
-              onClick={() => setParam("status", c.key, "all")}
+              onClick={() => setAddressParams({ status: c.key === "all" ? null : c.key })}
               className={cn(
                 "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px] transition-colors",
                 status === c.key
