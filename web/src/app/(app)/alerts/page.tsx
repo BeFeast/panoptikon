@@ -41,6 +41,7 @@ import {
   acknowledgeAlert,
   deleteAlert,
   deleteAllAlerts,
+  fetchAlertCounts,
   fetchAlerts,
   fetchDevice,
   markAlertRead,
@@ -48,7 +49,7 @@ import {
   markAllAlertsRead,
   muteDevice,
 } from "@/lib/api";
-import type { Alert, Device } from "@/lib/types";
+import type { Alert, AlertCounts, Device } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
 import { useApiFetch } from "@/hooks/useApiFetch";
 import { useWsEvent } from "@/lib/ws";
@@ -72,10 +73,11 @@ import { Button } from "@/components/ui/button";
 // ── Severity model ───────────────────────────────────────────────
 // Source `SevBadge` (alerts-login.jsx 24-41) + `SevIcon` 13-23.
 
-type SevKey = "critical" | "warning" | "info" | "acknowledged";
+type SevKey = "critical" | "warning" | "info" | "solved" | "acknowledged";
 
 function sevFromAlert(alert: Alert): SevKey {
   if (alert.acknowledged_at) return "acknowledged";
+  if (alert.resolved_at) return "solved";
   switch (alert.severity) {
     case "CRITICAL":
       return "critical";
@@ -109,6 +111,12 @@ const SEV_BADGE: Record<
     border: "rgba(56,189,248,0.30)",
     label: "INFO",
   },
+  solved: {
+    bg: "rgba(74,222,128,0.10)",
+    color: "#4ade80",
+    border: "rgba(74,222,128,0.30)",
+    label: "SOLVED",
+  },
   acknowledged: {
     bg: "var(--surface-2)",
     color: "var(--text-mute)",
@@ -122,6 +130,7 @@ const SEV_COLOR: Record<SevKey, string> = {
   critical: "#fb7185", // var(--status-offline) in source
   warning: "#fbbf24", // var(--status-warning)
   info: "#38bdf8", // var(--status-info)
+  solved: "#4ade80", // var(--status-online)
   acknowledged: "#4ade80", // var(--status-online)
 };
 
@@ -259,11 +268,19 @@ function AlertsPageInner() {
     { refreshInterval: 30_000 },
   );
 
+  // The server counts: the list has only the newest alerts.
+  const { data: counts, mutate: mutateCounts } = useApiFetch<AlertCounts>(
+    deviceId ? `/api/v1/alerts/counts?device=${deviceId}` : "/api/v1/alerts/counts",
+    () => fetchAlertCounts(deviceId),
+    { refreshInterval: 30_000 },
+  );
+
   const { data: device } = useApiFetch<Device>(
     deviceId ? `/api/v1/devices/${deviceId}` : null,
     () => fetchDevice(deviceId!),
   );
-  const limited = (alerts?.length ?? 0) >= ALERT_LIMIT;
+  const loaded = alerts?.length ?? 0;
+  const limited = loaded >= ALERT_LIMIT && counts?.total !== loaded;
 
   const showAllDevices = () => {
     const sp = new URLSearchParams(searchParams.toString());
@@ -298,7 +315,10 @@ function AlertsPageInner() {
       "agent_online",
       "certificate_expiring",
     ],
-    () => mutate(),
+    () => {
+      mutate();
+      mutateCounts();
+    },
   );
 
   // Sync URL with current filter for shareable links.
@@ -310,20 +330,6 @@ function AlertsPageInner() {
     router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
-
-  const buckets = useMemo(() => {
-    const list = alerts ?? [];
-    const open = list.filter((a) => !a.acknowledged_at);
-    const ack = list.filter((a) => !!a.acknowledged_at);
-    return {
-      critical: open.filter((a) => a.severity === "CRITICAL").length,
-      warning: open.filter((a) => a.severity === "WARNING").length,
-      info: open.filter((a) => a.severity === "INFO").length,
-      acknowledged: ack.length,
-      open: open.length,
-      all: list.length,
-    };
-  }, [alerts]);
 
   // Apply the segmented filter to the list pane.
   const filtered = useMemo(() => {
@@ -373,6 +379,7 @@ function AlertsPageInner() {
           ),
         { revalidate: false },
       );
+      mutateCounts();
       toast.success("Alert acknowledged");
     } catch {
       toast.error("Failed to acknowledge");
@@ -385,6 +392,7 @@ function AlertsPageInner() {
       mutate((prev) => (prev ?? []).filter((a) => a.id !== id), {
         revalidate: false,
       });
+      mutateCounts();
       if (selectedId === id) setSelectedId(null);
     } catch {
       /* noop */
@@ -395,6 +403,7 @@ function AlertsPageInner() {
     try {
       await deleteAllAlerts();
       mutate([], { revalidate: false });
+      mutateCounts();
       setClearAllOpen(false);
       setSelectedId(null);
       toast.success("All alerts cleared");
@@ -458,7 +467,7 @@ function AlertsPageInner() {
     return (
       <PageTransition>
         <div className="space-y-6" data-testid="alerts-root">
-          <PageHeader buckets={buckets} disabled />
+          <PageHeader counts={null} disabled />
           <ErrorState
             title="Couldn't reach the alerts service"
             message={String(error)}
@@ -474,7 +483,7 @@ function AlertsPageInner() {
     return (
       <PageTransition>
         <div className="space-y-5" data-testid="alerts-root">
-          <PageHeader buckets={buckets} disabled />
+          <PageHeader counts={null} disabled />
           <LoadingState
             title="Loading alerts"
             message="Pulling open alerts and their history…"
@@ -487,12 +496,12 @@ function AlertsPageInner() {
   }
 
   // ── Empty state ──
-  if (buckets.all === 0) {
+  if (loaded === 0) {
     return (
       <PageTransition>
         <div className="space-y-5" data-testid="alerts-root">
           <PageHeader
-            buckets={buckets}
+            counts={counts}
             onMarkAllRead={undefined}
             onClearAll={undefined}
           />
@@ -527,15 +536,15 @@ function AlertsPageInner() {
         }}
       >
         <PageHeader
-          buckets={buckets}
-          limited={limited}
+          counts={counts}
+          limited={limited ? loaded : undefined}
           // Both act on the alerts of every device.
           onMarkAllRead={
-            !deviceId && buckets.open > 0 && (alerts ?? []).some((a) => !a.is_read)
+            !deviceId && (alerts ?? []).some((a) => !a.is_read)
               ? handleMarkAllRead
               : undefined
           }
-          onClearAll={!deviceId && buckets.all > 0 ? () => setClearAllOpen(true) : undefined}
+          onClearAll={!deviceId ? () => setClearAllOpen(true) : undefined}
         />
 
         {deviceFilter}
@@ -551,14 +560,15 @@ function AlertsPageInner() {
         >
           {(
             [
-              { sev: "critical", count: buckets.critical, color: "#fb7185" },
-              { sev: "warning", count: buckets.warning, color: "#fbbf24" },
-              { sev: "info", count: buckets.info, color: "#38bdf8" },
-              { sev: "acknowledged", count: buckets.acknowledged, color: "#4ade80" },
+              { sev: "critical", count: counts?.critical, color: "#fb7185" },
+              { sev: "warning", count: counts?.warning, color: "#fbbf24" },
+              { sev: "info", count: counts?.info, color: "#38bdf8" },
+              { sev: "acknowledged", count: counts?.acknowledged, color: "#4ade80" },
             ] as const
           ).map((b) => (
             <div
               key={b.sev}
+              data-testid={`alerts-count-${b.sev}`}
               className="mesh-card"
               style={{
                 padding: "var(--card-pad)",
@@ -592,7 +602,7 @@ function AlertsPageInner() {
                     marginTop: 2,
                   }}
                 >
-                  {b.count}
+                  {b.count ?? "—"}
                 </div>
               </div>
             </div>
@@ -886,7 +896,7 @@ function AlertsPageInner() {
             <DialogDescription>
               {limited
                 ? "Delete all alerts, also the older ones that are not shown?"
-                : `Delete all ${buckets.all} alerts?`}{" "}
+                : `Delete all ${loaded} alerts?`}{" "}
               This cannot be undone.
             </DialogDescription>
           </DialogHeader>
@@ -919,25 +929,19 @@ function AlertsPageInner() {
 // ── Header — source 60-77 ──────────────────────────────────────
 
 function PageHeader({
-  buckets,
+  counts,
   onMarkAllRead,
   onClearAll,
   disabled,
   limited,
 }: {
-  buckets: {
-    critical: number;
-    warning: number;
-    info: number;
-    acknowledged: number;
-    open: number;
-    all: number;
-  };
+  /** Null until the server has answered. */
+  counts: AlertCounts | null;
   onMarkAllRead?: () => void;
   onClearAll?: () => void;
   disabled?: boolean;
-  /** Older alerts may exist that are not loaded. */
-  limited?: boolean;
+  /** Length of the list, when older alerts exist that it does not have. */
+  limited?: number;
 }) {
   // Compatibility: existing alerts-severity test asserts "N critical",
   // "N warning", "N info" text — keep those phrases visible in subtitle.
@@ -970,36 +974,37 @@ function PageHeader({
           className="t-small mono"
           style={{ color: "var(--text-mute)" }}
         >
-          {disabled ? (
+          {disabled || !counts ? (
             "—"
           ) : (
             <>
-              {limited ? `latest ${buckets.all} alerts, older ones are not shown` : `${buckets.all} total`} · {" "}
+              {counts.total} total{limited ? `, the list shows the latest ${limited}` : ""} · {" "}
               <span
                 style={{
-                  color: buckets.critical > 0 ? "#fb7185" : undefined,
+                  color: counts.critical > 0 ? "#fb7185" : undefined,
                 }}
               >
-                {buckets.critical} critical
+                {counts.critical} critical
               </span>
               {" · "}
               <span
                 style={{
-                  color: buckets.warning > 0 ? "#fbbf24" : undefined,
+                  color: counts.warning > 0 ? "#fbbf24" : undefined,
                 }}
               >
-                {buckets.warning} warning
+                {counts.warning} warning
               </span>
               {" · "}
               <span
                 style={{
-                  color: buckets.info > 0 ? "#38bdf8" : undefined,
+                  color: counts.info > 0 ? "#38bdf8" : undefined,
                 }}
               >
-                {buckets.info} info
+                {counts.info} info
               </span>
               {" · "}
-              {buckets.acknowledged} acknowledged
+              {counts.solved > 0 && `${counts.solved} solved · `}
+              {counts.acknowledged} acknowledged
             </>
           )}
         </div>
@@ -1158,9 +1163,11 @@ function AlertDetail({
               "status",
               alert.acknowledged_at
                 ? "acknowledged"
-                : alert.is_read
-                  ? "read"
-                  : "unread",
+                : alert.resolved_at
+                  ? "solved"
+                  : alert.is_read
+                    ? "read"
+                    : "unread",
             ],
           ] as [string, string][]
         ).map(([k, v]) => (

@@ -329,11 +329,24 @@ pub async fn insert_alert(
     message: &str,
     details: serde_json::Value,
 ) {
+    insert_problem(db, None, alert_type, severity, message, details).await;
+}
+
+/// Save an alert; `problem` names the problem that [`end_problem`] can end.
+pub async fn insert_problem(
+    db: &SqlitePool,
+    problem: Option<&str>,
+    alert_type: &str,
+    severity: &str,
+    message: &str,
+    details: serde_json::Value,
+) {
     let res = sqlx::query(
-        "INSERT INTO alerts (id, type, message, details, severity, created_at) \
-         VALUES (?, ?, ?, ?, ?, datetime('now'))",
+        "INSERT INTO alerts (id, problem_key, type, message, details, severity, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
     )
     .bind(uuid::Uuid::new_v4().to_string())
+    .bind(problem)
     .bind(alert_type)
     .bind(message)
     .bind(details.to_string())
@@ -342,6 +355,24 @@ pub async fn insert_alert(
     .await;
     if let Err(e) = res {
         tracing::error!("mesh alert not saved: {e}");
+    }
+}
+
+/// Mark the open alerts of `problem` as over. Returns whether there were any.
+pub async fn end_problem(db: &SqlitePool, problem: &str) -> bool {
+    let res = sqlx::query(
+        "UPDATE alerts SET resolved_at = datetime('now') \
+         WHERE problem_key = ? AND resolved_at IS NULL",
+    )
+    .bind(problem)
+    .execute(db)
+    .await;
+    match res {
+        Ok(r) => r.rows_affected() > 0,
+        Err(e) => {
+            tracing::error!("end of a mesh problem not saved: {e}");
+            false
+        }
     }
 }
 

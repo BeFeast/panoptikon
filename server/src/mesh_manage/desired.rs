@@ -225,6 +225,15 @@ fn item(field: &str, want: String, got: String, fixable: bool) -> DriftItem {
     }
 }
 
+/// The node reported every value that [`radio_drift`] compares.
+pub fn radio_known(target: &RadioTarget, actual: &RadioActual) -> bool {
+    let band5_values = !target.band5_on
+        || (actual.band5_bandwidth.is_some()
+            && actual.band5_channel.is_some()
+            && actual.band5_txpwr.is_some());
+    actual.band5_on.is_some() && actual.band24_on.is_some() && band5_values
+}
+
 /// Radio drift of one node. Unknown actual values are not reported as drift.
 pub fn radio_drift(target: &RadioTarget, actual: &RadioActual) -> Vec<DriftItem> {
     let mut out = Vec::new();

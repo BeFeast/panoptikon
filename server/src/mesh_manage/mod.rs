@@ -210,6 +210,10 @@ pub struct NodeSnapshot {
     pub auth_mac: Option<String>,
     pub mlo: Option<String>,
     pub drift: Vec<DriftItem>,
+    /// Every setting that can drift was read. Without it an empty `drift`
+    /// does not say that the node is in the desired state.
+    #[serde(skip)]
+    pub drift_complete: bool,
     pub ignored: bool,
     pub last_login_s: Option<f64>,
     pub last_login_at: Option<DateTime<Utc>>,

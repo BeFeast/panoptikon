@@ -238,6 +238,7 @@ pub fn router(state: AppState) -> Router {
         // Alerts
         .route("/alerts", get(alerts::list))
         .route("/alerts/groups", get(alerts::groups))
+        .route("/alerts/counts", get(alerts::counts))
         .route("/alerts", delete(alerts::delete_all))
         .route("/alerts/mark-all-read", post(alerts::mark_all_read))
         .route("/alerts/read-all", patch(alerts::mark_all_read))

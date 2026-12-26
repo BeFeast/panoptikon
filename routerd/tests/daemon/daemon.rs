@@ -44,7 +44,10 @@ pub fn is_ordinary_user(test: &str) -> bool {
     // The build directory may be closed for others.
     let copy = |from: PathBuf, name: &str| {
         let to = home.path().join(name);
-        fs::copy(from, &to).unwrap();
+        // In a process of its own: a test that starts a program at this moment would hand on
+        // the open copy, and the copy could not start ("Text file busy").
+        let status = Command::new("cp").arg("--").arg(from).arg(&to).status();
+        assert!(status.unwrap().success());
         fs::set_permissions(&to, Permissions::from_mode(0o755)).unwrap();
         to
     };

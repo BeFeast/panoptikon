@@ -157,12 +157,15 @@ test("the alerts page says when it shows only the latest 200", async ({ page }) 
       details: null, is_read: true, severity: "INFO", acknowledged_at: null, acknowledged_by: null, created_at: new Date().toISOString(),
     })),
   }));
+  await page.route(/\/api\/v1\/alerts\/counts/, (route) => route.fulfill({
+    json: { total: count === 200 ? 1578 : count, critical: 0, warning: 0, info: count, solved: 0, acknowledged: 0 },
+  }));
   const root = page.getByTestId("alerts-root");
   await page.goto("/alerts/");
   await expect(root).toContainText("199 total", { timeout: 15_000 });
   count = 200;
   await page.reload();
-  await expect(root).toContainText("latest 200 alerts, older ones are not shown", { timeout: 15_000 });
+  await expect(root).toContainText("1578 total, the list shows the latest 200", { timeout: 15_000 });
   await expect(root).not.toContainText("200 total");
   await page.getByTestId("alerts-clear-all").click();
   await expect(page.getByRole("dialog")).toContainText("also the older ones that are not shown");

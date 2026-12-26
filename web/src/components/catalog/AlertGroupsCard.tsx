@@ -14,6 +14,8 @@ export interface AlertGroup {
   device_name: string | null;
   agent_id: string | null;
   severity: "CRITICAL" | "WARNING" | "INFO" | string;
+  /** The group had problems, and all of them are over. */
+  solved?: boolean;
   count: number;
   unread: number;
   first_at: string;
@@ -34,6 +36,7 @@ const SEV: Record<string, string> = {
   CRITICAL: "border-status-offline/40 bg-status-offline/15 text-status-offline",
   WARNING: "border-status-warning/40 bg-status-warning/15 text-status-warning",
   INFO: "border-mesh-accent/40 bg-mesh-accent/10 text-mesh-accent",
+  SOLVED: "border-status-online/40 bg-status-online/15 text-status-online",
 };
 
 const TYPE_LABELS: Record<string, string> = {
@@ -94,11 +97,13 @@ export function AlertGroupsCard({ revision = 0 }: { revision?: number }) {
               </tr>
             </thead>
             <tbody>
-              {shown.map((g) => (
+              {shown.map((g) => {
+                const severity = g.solved ? "SOLVED" : g.severity;
+                return (
                 <tr key={g.key} className="border-t border-mesh-border" data-testid="alert-group" data-type={g.type} data-count={g.count}>
                   <td className="px-3 py-2">
-                    <span className={cn("inline-flex rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold", SEV[g.severity] ?? SEV.INFO)}>
-                      {g.severity.toLowerCase()}
+                    <span className={cn("inline-flex rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold", SEV[severity] ?? SEV.INFO)}>
+                      {severity.toLowerCase()}
                     </span>
                   </td>
                   <td className="px-3 py-2">
@@ -122,7 +127,8 @@ export function AlertGroupsCard({ revision = 0 }: { revision?: number }) {
                   </td>
                   <td className="whitespace-nowrap px-3 py-2 text-mesh-text-dim">{when(g.last_at)}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
           {groups.length > COLLAPSED && (

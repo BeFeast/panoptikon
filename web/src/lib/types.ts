@@ -246,6 +246,20 @@ export interface Alert {
   acknowledged_at: string | null;
   acknowledged_by: string | null;
   created_at: string;
+  /** When the problem of this alert was over. */
+  resolved_at?: string | null;
+}
+
+/** Numbers over all alerts (of one device); each alert is in one of them. */
+export interface AlertCounts {
+  total: number;
+  /** Open problems: not acknowledged and not over. */
+  critical: number;
+  warning: number;
+  info: number;
+  /** Problems that are over and were not acknowledged. */
+  solved: number;
+  acknowledged: number;
 }
 
 // ─── Dashboard / Stats ──────────────────────────────────
@@ -349,11 +363,14 @@ export interface TopologyDevice {
 
 /** Router hub node in the topology graph. */
 export interface TopologyRouter {
-  router_type: DashboardRouterType | "unknown";
+  /** With Lab off: "gateway" (see gateway_ip) or "none" (no source names the router). */
+  router_type: DashboardRouterType | "unknown" | "gateway" | "none";
   is_online: boolean;
   wan_ip: string | null;
   hostname: string | null;
   version: string | null;
+  /** Default gateway of its own subnet; the router of other subnets is not known. */
+  gateway_ip?: string;
 }
 
 /** Saved node position for the topology layout. */

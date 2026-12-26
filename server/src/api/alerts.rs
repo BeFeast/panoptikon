@@ -23,6 +23,9 @@ pub struct Alert {
     pub acknowledged_at: Option<String>,
     pub acknowledged_by: Option<String>,
     pub created_at: String,
+    /// When the problem of this alert was over; `None` while it is open and
+    /// for alerts that report no problem.
+    pub resolved_at: Option<String>,
 }
 
 /// Query parameters for listing alerts.
@@ -65,6 +68,7 @@ impl Alert {
             acknowledged_at: row.try_get("acknowledged_at").unwrap_or(None),
             acknowledged_by: row.try_get("acknowledged_by").unwrap_or(None),
             created_at: row.try_get("created_at")?,
+            resolved_at: row.try_get("resolved_at")?,
         })
     }
 }
@@ -127,7 +131,7 @@ pub async fn list(
     };
 
     let query_str = format!(
-        r#"SELECT id, type, device_id, agent_id, message, details, is_read, severity, acknowledged_at, acknowledged_by, created_at
+        r#"SELECT id, type, device_id, agent_id, message, details, is_read, severity, acknowledged_at, acknowledged_by, created_at, resolved_at
          FROM alerts {where_clause} ORDER BY created_at DESC LIMIT ?"#
     );
 
@@ -158,13 +162,15 @@ pub struct AlertGroup {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub agent_id: Option<String>,
-    /// Highest severity in the group.
+    /// Highest severity of the open problems in the group, else `INFO`.
     pub severity: String,
+    /// The group had problems, and all of them are over.
+    pub solved: bool,
     pub count: i64,
     pub unread: i64,
     pub first_at: String,
     pub last_at: String,
-    /// Id and message of the newest alert of the group.
+    /// Id and message of the newest open problem, else of the newest alert.
     pub latest_id: String,
     pub latest_message: String,
 }
@@ -197,17 +203,23 @@ pub async fn load_alert_groups(
         r#"
         WITH ranked AS (
             SELECT id, type, device_id, agent_id, created_at, is_read,
-                   CASE severity WHEN 'CRITICAL' THEN 3 WHEN 'WARNING' THEN 2 ELSE 1 END AS severity_rank,
+                   resolved_at IS NOT NULL AND severity <> 'INFO' AS is_over,
+                   CASE WHEN resolved_at IS NOT NULL THEN 1
+                        WHEN severity = 'CRITICAL' THEN 3
+                        WHEN severity = 'WARNING' THEN 2
+                        ELSE 1 END AS severity_rank,
                    row_number() OVER (
                        PARTITION BY type, device_id, CASE WHEN device_id IS NULL THEN agent_id END
-                       ORDER BY created_at DESC, id DESC
+                       ORDER BY resolved_at IS NULL AND severity <> 'INFO' DESC, created_at DESC,
+                                -- the report of an end, when it has the time of its problem
+                                severity = 'INFO' DESC, id DESC
                    ) AS newest
             FROM alerts {filter}
         ), grouped AS (
             SELECT type, device_id, CASE WHEN device_id IS NULL THEN agent_id END AS group_agent,
                    count(*) AS count, sum(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
                    min(created_at) AS first_at, max(created_at) AS last_at,
-                   max(severity_rank) AS severity_rank,
+                   max(severity_rank) AS severity_rank, max(is_over) AS any_over,
                    max(CASE WHEN newest = 1 THEN id END) AS latest_id
             FROM ranked
             GROUP BY type, device_id, group_agent
@@ -220,6 +232,7 @@ pub async fn load_alert_groups(
                g.type AS alert_type, g.device_id, a.agent_id,
                COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.name, ''), d.hostname) AS device_name,
                CASE g.severity_rank WHEN 3 THEN 'CRITICAL' WHEN 2 THEN 'WARNING' ELSE 'INFO' END AS severity,
+               g.severity_rank = 1 AND g.any_over AS solved,
                g.count, g.unread, g.first_at, g.last_at, g.latest_id, a.message AS latest_message
         FROM grouped g
         JOIN alerts a ON a.id = g.latest_id
@@ -247,6 +260,132 @@ pub async fn groups(
             tracing::error!("Failed to group alerts: {e}");
             AppError::Internal(e.to_string())
         })
+}
+
+/// `GET /api/v1/alerts/counts` response: every alert of the filter is in
+/// exactly one of the numbers below `total`.
+#[derive(Debug, Serialize, Deserialize, PartialEq, sqlx::FromRow)]
+pub struct AlertCounts {
+    pub total: i64,
+    /// Open problems: not acknowledged and not over.
+    pub critical: i64,
+    pub warning: i64,
+    pub info: i64,
+    /// Problems that are over and were not acknowledged.
+    pub solved: i64,
+    pub acknowledged: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlertCountsQuery {
+    /// Only alerts of this device.
+    pub device_id: Option<String>,
+}
+
+/// Count all alerts (of one device).
+pub async fn load_alert_counts(
+    db: &sqlx::SqlitePool,
+    device_id: Option<&str>,
+) -> Result<AlertCounts, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        WITH a AS (
+            SELECT CASE
+                WHEN acknowledged_at IS NOT NULL THEN 'acknowledged'
+                WHEN severity NOT IN ('CRITICAL', 'WARNING') THEN 'info'
+                WHEN resolved_at IS NOT NULL THEN 'solved'
+                ELSE lower(severity)
+            END AS bucket
+            FROM alerts WHERE ?1 IS NULL OR device_id = ?1
+        )
+        SELECT count(*) AS total,
+               count(CASE WHEN bucket = 'critical' THEN 1 END) AS critical,
+               count(CASE WHEN bucket = 'warning' THEN 1 END) AS warning,
+               count(CASE WHEN bucket = 'info' THEN 1 END) AS info,
+               count(CASE WHEN bucket = 'solved' THEN 1 END) AS solved,
+               count(CASE WHEN bucket = 'acknowledged' THEN 1 END) AS acknowledged
+        FROM a
+        "#,
+    )
+    .bind(device_id)
+    .fetch_one(db)
+    .await
+}
+
+/// GET /api/v1/alerts/counts — numbers per severity over all alerts.
+pub async fn counts(
+    State(state): State<AppState>,
+    Query(params): Query<AlertCountsQuery>,
+) -> Result<Json<AlertCounts>, AppError> {
+    let device_id = params.device_id.as_deref().filter(|d| !d.is_empty());
+    load_alert_counts(&state.db, device_id)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            tracing::error!("Failed to count alerts: {e}");
+            AppError::Internal(e.to_string())
+        })
+}
+
+/// What an offline alert is about.
+#[derive(Debug, Clone, Copy)]
+pub enum OfflineAlert {
+    Device,
+    Agent,
+}
+
+impl OfflineAlert {
+    /// Condition for the offline alerts of one device or agent (bind: its id).
+    fn condition(self) -> &'static str {
+        match self {
+            Self::Device => "type = 'device_offline' AND device_id = ?",
+            Self::Agent => "type = 'agent_offline' AND agent_id = ?",
+        }
+    }
+}
+
+/// The device or agent is online again: its offline alerts are over.
+pub async fn end_offline_alerts<'e, E>(
+    executor: E,
+    kind: OfflineAlert,
+    id: &str,
+    now: &str,
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let condition = kind.condition();
+    sqlx::query(&format!(
+        "UPDATE alerts SET resolved_at = ? WHERE {condition} AND resolved_at IS NULL"
+    ))
+    .bind(now)
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// The device or agent is offline and gets no new alert (muted, or one was
+/// written a short time ago): its last offline alert is a problem again.
+/// Without this a device that flaps would look solved while it is offline.
+pub async fn reopen_offline_alert<'e, E>(
+    executor: E,
+    kind: OfflineAlert,
+    id: &str,
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let condition = kind.condition();
+    sqlx::query(&format!(
+        "UPDATE alerts SET resolved_at = NULL WHERE id = (
+             SELECT id FROM alerts WHERE {condition}
+             ORDER BY acknowledged_at IS NULL DESC, created_at DESC, id DESC LIMIT 1)"
+    ))
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(())
 }
 
 /// POST /api/v1/alerts/:id/read — mark an alert as read.
@@ -993,5 +1132,128 @@ mod tests {
             .find(|g| g.device_id.as_deref() == Some(d2.as_str()))
             .unwrap();
         assert_eq!(printer.device_name.as_deref(), Some("printer"));
+    }
+
+    /// One alert with a fixed time; `resolved` marks its problem as over.
+    async fn insert_at(
+        pool: &sqlx::SqlitePool,
+        id: &str,
+        device: Option<&str>,
+        severity: &str,
+        at: &str,
+        resolved: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO alerts (id, type, device_id, message, severity, created_at, resolved_at)
+             VALUES (?1, 'mesh_drift', ?2, ?1, ?3, ?4, CASE WHEN ?5 THEN '2026-12-02 00:00:00' END)",
+        )
+        .bind(id)
+        .bind(device)
+        .bind(severity)
+        .bind(at)
+        .bind(resolved)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn counts_cover_all_alerts_and_the_device_filter() {
+        let pool = test_db().await;
+        let device = insert_test_device(&pool, "02:00:5e:00:00:81").await;
+        let other = insert_test_device(&pool, "02:00:5e:00:00:82").await;
+        let d = Some(device.as_str());
+        insert_at(&pool, "old", d, "CRITICAL", "2026-12-01 09:00:00", false).await;
+        insert_at(&pool, "over", d, "CRITICAL", "2026-12-01 09:00:00", true).await;
+        insert_at(&pool, "acked", d, "CRITICAL", "2026-12-01 09:00:00", false).await;
+        sqlx::query("UPDATE alerts SET acknowledged_at = datetime('now') WHERE id = 'acked'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in 0..250 {
+            let id = format!("new-{i}");
+            insert_at(
+                &pool,
+                &id,
+                Some(&other),
+                "INFO",
+                "2026-12-01 10:00:00",
+                false,
+            )
+            .await;
+        }
+        let all = AlertCounts {
+            total: 253,
+            critical: 1,
+            warning: 0,
+            info: 250,
+            solved: 1,
+            acknowledged: 1,
+        };
+        assert_eq!(load_alert_counts(&pool, None).await.unwrap(), all);
+        let one = AlertCounts {
+            total: 3,
+            info: 0,
+            ..all
+        };
+        assert_eq!(load_alert_counts(&pool, d).await.unwrap(), one);
+    }
+
+    #[tokio::test]
+    async fn a_group_is_solved_only_when_every_problem_is_over() {
+        let pool = test_db().await;
+        let group = || async {
+            let mut groups = load_alert_groups(&pool, None).await.unwrap().groups;
+            assert_eq!(groups.len(), 1);
+            groups.remove(0)
+        };
+        insert_at(&pool, "a", None, "CRITICAL", "2026-12-01 09:00:00", false).await;
+        insert_at(&pool, "b", None, "WARNING", "2026-12-01 09:10:00", true).await;
+        insert_at(&pool, "b-end", None, "INFO", "2026-12-01 09:20:00", false).await;
+        // B is over, A is not: A gives the severity and the text.
+        let g = group().await;
+        assert_eq!((g.severity.as_str(), g.solved), ("CRITICAL", false));
+        assert_eq!(g.latest_message, "a");
+        assert_eq!(g.last_at, "2026-12-01 09:20:00");
+
+        sqlx::query("UPDATE alerts SET resolved_at = datetime('now') WHERE id = 'a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let g = group().await;
+        assert_eq!((g.severity.as_str(), g.solved, g.count), ("INFO", true, 3));
+        assert_eq!(g.latest_message, "b-end");
+
+        // A new problem after the end.
+        insert_at(&pool, "c", None, "WARNING", "2026-12-01 09:30:00", false).await;
+        let g = group().await;
+        assert_eq!((g.severity.as_str(), g.solved), ("WARNING", false));
+        assert_eq!(g.latest_message, "c");
+    }
+
+    #[tokio::test]
+    async fn offline_alerts_end_and_reopen_per_agent() {
+        let pool = test_db().await;
+        let a = insert_test_agent(&pool, "agent-a").await;
+        let b = insert_test_agent(&pool, "agent-b").await;
+        for id in [&a, &b] {
+            sqlx::query(
+                "INSERT INTO alerts (id, type, agent_id, message, severity, created_at)
+                 VALUES (?1, 'agent_offline', ?1, 'm', 'WARNING', datetime('now'))",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let warnings = || async { load_alert_counts(&pool, None).await.unwrap().warning };
+        end_offline_alerts(&pool, OfflineAlert::Agent, &a, "2026-12-02T00:00:00+00:00")
+            .await
+            .unwrap();
+        assert_eq!(warnings().await, 1);
+        reopen_offline_alert(&pool, OfflineAlert::Agent, &a)
+            .await
+            .unwrap();
+        assert_eq!(warnings().await, 2);
     }
 }

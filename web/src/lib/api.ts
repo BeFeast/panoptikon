@@ -10,6 +10,7 @@ import type {
   AgentReport,
   FastfetchInfo,
   Alert,
+  AlertCounts,
   SshTarget,
   SshTargetRequest,
   SshReport,
@@ -258,6 +259,10 @@ export function fetchAlerts(
   if (alertType) params.set("type", alertType);
   if (deviceId) params.set("device_id", deviceId);
   return apiGet<Alert[]>(`/api/v1/alerts?${params}`);
+}
+
+export function fetchAlertCounts(deviceId?: string | null): Promise<AlertCounts> {
+  return apiGet<AlertCounts>(`/api/v1/alerts/counts${deviceId ? `?${new URLSearchParams({ device_id: deviceId })}` : ""}`);
 }
 
 export function markAlertRead(id: string): Promise<void> {

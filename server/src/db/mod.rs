@@ -126,6 +126,9 @@ const CHANGE_RESTORE_RETRY_MIGRATION: &str =
 const MESH_LOGIN_RESERVATIONS_MIGRATION: &str =
     include_str!("migrations/043_mesh_login_reservations.sql");
 
+/// Migration 045: the end of a problem on its own alert.
+const ALERT_PROBLEM_END_MIGRATION: &str = include_str!("migrations/045_alert_problem_end.sql");
+
 /// Migration 033: Xiaomi mesh health (observations, login events).
 const MESH_MANAGEMENT_MIGRATION: &str = include_str!("migrations/033_mesh_management.sql");
 
@@ -940,6 +943,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     // other migrations and never ran the catalog MAC normalisation or created
     // idx_alerts_open_groups.
     apply_versioned(pool, 44, CATALOG_INTEGRITY_MIGRATION).await?;
+    apply_versioned(pool, 45, ALERT_PROBLEM_END_MIGRATION).await?;
 
     // Purge expired sessions on startup.
     let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= datetime('now')")
@@ -1171,6 +1175,51 @@ mod tests {
         assert_eq!(mac, "02:00:5e:00:00:01");
         // Running again changes nothing.
         run_migrations(&pool).await.unwrap();
+    }
+
+    /// Existing alerts: only a certain end lowers one.
+    #[tokio::test]
+    async fn alert_problem_end_migration_keeps_uncertain_problems_open() {
+        let pool = init(":memory:").await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO devices (id, mac, first_seen_at, last_seen_at, is_online) VALUES
+                ('back', '02:00:5e:00:00:01', '2026-12-01', '2026-12-01', 1),
+                ('gone', '02:00:5e:00:00:02', '2026-12-01', '2026-12-01', 0),
+                ('unlogged', '02:00:5e:00:00:03', '2026-12-01', '2026-12-01', 1);
+             INSERT INTO device_state_log (device_id, state, changed_at) VALUES
+                ('back', 'online', '2026-12-01T09:00:00+00:00'),
+                ('back', 'online', '2026-12-01T11:00:00+00:00'),
+                ('gone', 'online', '2026-12-01T11:00:00+00:00'),
+                ('gone', 'offline', '2026-12-01T11:05:00+00:00'),
+                ('unlogged', 'online', '2026-12-01T09:00:00+00:00');
+             INSERT INTO agents (id, api_key_hash, is_online, last_report_at) VALUES
+                ('agent-back', 'x', 1, '2026-12-01T11:00:00+00:00'),
+                ('agent-gone', 'x', 0, '2026-12-01T11:00:00+00:00');
+             INSERT INTO alerts (id, type, device_id, agent_id, message, severity, created_at) VALUES
+                ('d-back', 'device_offline', 'back', NULL, 'm', 'WARNING', '2026-12-01T10:00:00+00:00'),
+                ('d-gone', 'device_offline', 'gone', NULL, 'm', 'WARNING', '2026-12-01T10:00:00+00:00'),
+                ('d-unlogged', 'device_offline', 'unlogged', NULL, 'm', 'WARNING', '2026-12-01T10:00:00+00:00'),
+                ('a-back', 'agent_offline', NULL, 'agent-back', 'm', 'WARNING', '2026-12-01T10:00:00+00:00'),
+                ('a-gone', 'agent_offline', NULL, 'agent-gone', 'm', 'WARNING', '2026-12-01T10:00:00+00:00'),
+                ('s-over', 'mesh_drift', NULL, NULL, 'Xiaomi mesh has 1 verified satellites (2 expected, 1 unverified)', 'CRITICAL', '2026-12-01 10:00:00'),
+                ('s-first-text', 'mesh_drift', NULL, NULL, 'Mesh topology shows 0 of 3 satellites', 'CRITICAL', '2026-12-01 09:00:00'),
+                ('s-first-text-new', 'mesh_drift', NULL, NULL, 'Mesh topology shows 0 of 3 satellites', 'CRITICAL', '2026-12-01 12:00:00'),
+                ('s-end', 'mesh_drift', NULL, NULL, 'All expected Xiaomi mesh satellites are verified', 'INFO', '2026-12-01 11:00:00'),
+                ('s-new', 'mesh_drift', NULL, NULL, 'Xiaomi mesh has 0 verified satellites (2 expected, 2 unverified)', 'CRITICAL', '2026-12-01 12:00:00'),
+                ('n-drift', 'mesh_drift', NULL, NULL, 'Mesh node 192.0.2.3 drifted: band5_on off (want on)', 'WARNING', '2026-12-01 10:00:00'),
+                ('n-text', 'mesh_drift', NULL, NULL, 'Mesh node 192.0.2.3 is back in the desired state', 'INFO', '2026-12-01 10:30:00');
+             DELETE FROM _migrations WHERE version = 45;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_migrations(&pool).await.unwrap();
+        let over: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM alerts WHERE resolved_at IS NOT NULL ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(over, ["a-back", "d-back", "s-first-text", "s-over"]);
     }
 
     #[tokio::test]

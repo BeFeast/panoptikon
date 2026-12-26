@@ -18,7 +18,10 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::api::alerts::{is_device_muted, recent_alert_exists, severity_for_alert_type};
+use crate::api::alerts::{
+    end_offline_alerts, is_device_muted, recent_alert_exists, reopen_offline_alert,
+    severity_for_alert_type, OfflineAlert,
+};
 use crate::config::ScannerConfig;
 
 /// Enrichment target tuple: (device_id, ip, mac, hostname, vendor, mdns_services).
@@ -477,6 +480,9 @@ pub async fn process_scan_results(
                     .execute(&mut *tx)
                     .await?;
 
+                    // Also for a muted device: its offline alerts are over.
+                    end_offline_alerts(&mut *tx, OfflineAlert::Device, &device_id, &now).await?;
+
                     // Create alert (skip if device is muted or duplicate).
                     if !is_device_muted(&mut *tx, &device_id).await
                         && !recent_alert_exists(&mut *tx, &device_id, "device_online", 600).await
@@ -736,6 +742,8 @@ pub async fn process_scan_results(
             .bind(&now)
             .execute(&mut *tx)
             .await?;
+        } else {
+            reopen_offline_alert(&mut *tx, OfflineAlert::Device, device_id).await?;
         }
 
         info!(mac = %mac, "Device went offline");
@@ -1587,6 +1595,58 @@ mod tests {
             alert_count, 0,
             "Muted device should not generate device_online alert"
         );
+    }
+
+    /// Offline, online, offline: the second time no new alert is written
+    /// (cooldown), so the first one has to be a problem again.
+    #[tokio::test]
+    async fn offline_alert_ends_with_its_device_and_returns_when_it_flaps() {
+        let pool = test_pool().await;
+        let ws_hub = Arc::new(WsHub::new());
+        let dev = |n: u8| DiscoveredDevice {
+            ip: format!("192.0.2.{n}"),
+            mac: format!("02:00:5e:00:00:{n:02x}"),
+        };
+        let scan = |found: Vec<DiscoveredDevice>| {
+            let (pool, ws_hub) = (&pool, &ws_hub);
+            async move {
+                sqlx::query("UPDATE devices SET last_seen_at = datetime('now', '-1 hour')")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                process_scan_results(pool, &found, Some(300), ws_hub, &ScanContext::default())
+                    .await
+                    .unwrap();
+            }
+        };
+        let open = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT d.mac FROM alerts a JOIN devices d ON d.id = a.device_id
+                 WHERE a.type = 'device_offline' AND a.resolved_at IS NULL ORDER BY d.mac",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let (one, two) = (dev(1).mac, dev(2).mac);
+
+        scan(vec![dev(1), dev(2)]).await;
+        scan(vec![]).await;
+        assert_eq!(open().await, [one.clone(), two.clone()]);
+        scan(vec![dev(1)]).await;
+        assert_eq!(
+            open().await,
+            std::slice::from_ref(&two),
+            "the other stays open"
+        );
+        scan(vec![]).await;
+        assert_eq!(open().await, [one, two], "offline again");
+        let written: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE type = 'device_offline'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(written, 2, "no new alert within the cooldown");
     }
 
     #[tokio::test]

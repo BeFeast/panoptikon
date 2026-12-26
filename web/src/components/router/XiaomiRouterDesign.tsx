@@ -130,7 +130,7 @@ export default function XiaomiRouterDesign({
       {
         k: "Temperature",
         v: status.data?.temperature?.toString() ?? "—",
-        u: "°C",
+        u: status.data?.temperature != null ? "°C" : "",
         color: "#fbbf24",
       },
       {

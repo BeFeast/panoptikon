@@ -100,12 +100,12 @@ const MOCK_GRAPH = {
   positions: [],
 };
 
-async function mockTopologyGraph(page: Page, data = MOCK_GRAPH) {
+async function mockTopologyGraph(page: Page, router: object = MOCK_GRAPH.router) {
   await page.route('**/api/v1/topology/graph', (route) =>
     route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify(data),
+      body: JSON.stringify({ ...MOCK_GRAPH, router }),
     }),
   );
 }
@@ -215,5 +215,43 @@ test.describe('Topology — literal port of topology.jsx', () => {
     await reset.click({ timeout: 15_000 });
     await expect(reset).toHaveCount(0);
     expect(positions).toEqual([]);
+  });
+
+  test('with Lab off the router is the default gateway of its own subnet', async ({ page }) => {
+    const router = { router_type: 'gateway', is_online: true, wan_ip: null, hostname: 'home-gateway', version: null, gateway_ip: '192.168.1.1' };
+    await mockTopologyGraph(page, router);
+    await page.reload();
+    const canvas = page.getByTestId('topology-canvas');
+    const panel = page.getByTestId('topology-side-panel');
+    await expect(canvas.getByText('home-gateway', { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(panel).toContainText('uplink · default gateway 192.168.1.1');
+    await expect(panel).toContainText(/WAN→home-gateway→192\.168\.1\.0\/24→/);
+    await expect(page.getByTestId('topology-root')).not.toContainText(/mikrotik|rb5009/i);
+    await page.screenshot({ path: 'tests/screenshots/topology-default-gateway.png', fullPage: true });
+
+    // Nothing names the router of the other subnet.
+    await canvas.getByText('phone-01', { exact: true }).click();
+    await expect(panel.getByRole('heading', { name: 'phone-01' })).toBeVisible();
+    await expect(panel).toContainText('uplink · not known');
+    await expect(panel).not.toContainText('home-gateway');
+  });
+
+  test('with Lab off and no source for the router there is no invented name or path', async ({ page }) => {
+    const router = { router_type: 'none', is_online: false, wan_ip: null, hostname: null, version: null };
+    await mockTopologyGraph(page, router);
+    await page.reload();
+    const panel = page.getByTestId('topology-side-panel');
+    await expect(page.getByTestId('topology-canvas').getByText('router not known')).toBeVisible({ timeout: 15_000 });
+    await expect(panel).toContainText('uplink · not known');
+    await expect(panel).not.toContainText('WAN');
+    await page.screenshot({ path: 'tests/screenshots/topology-router-not-known.png', fullPage: true });
+  });
+
+  test('with Lab on the MikroTik is the router of every subnet', async ({ page }) => {
+    const panel = page.getByTestId('topology-side-panel');
+    await expect(panel).toContainText('uplink · mikrotik', { timeout: 15_000 });
+    await expect(panel).toContainText(/WAN→rb5009-e2e→192\.168\.1\.0\/24→/);
+    await page.getByTestId('topology-canvas').getByText('phone-01', { exact: true }).click();
+    await expect(panel).toContainText(/WAN→rb5009-e2e→192\.168\.2\.0\/24→/);
   });
 });

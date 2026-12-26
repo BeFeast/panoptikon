@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::desired::{backhaul_drift, mlo_drift, radio_drift, DriftItem, RadioActual};
+use super::desired::{backhaul_drift, mlo_drift, radio_drift, radio_known, DriftItem, RadioActual};
 use super::guards::{classify, degraded_twice, NodeClass};
 use super::{
     normalize_mac, redact, store, MeshConfig, MeshManager, MeshSnapshot, NodeSnapshot,
@@ -113,6 +113,7 @@ async fn observe(
         auth_mac: None,
         mlo: None,
         drift: Vec::new(),
+        drift_complete: false,
         ignored,
         last_login_s: None,
         last_login_at: None,
@@ -123,6 +124,7 @@ async fn observe(
         return snap;
     };
 
+    let mut mlo_read = false;
     let started = Instant::now();
     match client.system_status().await {
         Ok(st) => {
@@ -144,7 +146,10 @@ async fn observe(
             }
             if node.is_primary {
                 match client.hostap_mlo().await {
-                    Ok(v) => snap.mlo = v,
+                    Ok(v) => {
+                        snap.mlo = v;
+                        mlo_read = true;
+                    }
                     Err(e) => tracing::debug!(node = %node.ip, "MLO state unavailable: {e}"),
                 }
             }
@@ -188,6 +193,16 @@ async fn observe(
                 snap.mlo.as_deref(),
             ));
         }
+        let link_known = if node.is_primary {
+            mlo_read || !cfg.desired.mlo_off_on_primary
+        } else {
+            snap.backhaul.is_some() || !cfg.desired.require_wired_backhaul
+        };
+        snap.drift_complete = link_known
+            && snap
+                .radio
+                .as_ref()
+                .is_some_and(|radio| radio_known(&snap.target, radio));
     }
     snap
 }
@@ -371,6 +386,26 @@ pub struct AlertTracker {
     alerted: HashMap<String, bool>,
 }
 
+/// What one poll says about a condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    Problem,
+    /// Checked, and there is no problem.
+    Fine,
+    /// Not checked (node silent, ignored, value missing). Never an end.
+    Unknown,
+}
+
+impl Seen {
+    fn new(problem: bool, checked: bool) -> Self {
+        match (problem, checked) {
+            (true, _) => Self::Problem,
+            (false, true) => Self::Fine,
+            (false, false) => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Edge {
     Fire,
@@ -379,8 +414,8 @@ pub enum Edge {
 }
 
 impl AlertTracker {
-    pub fn update(&mut self, key: &str, active: bool, confirm: u32) -> Edge {
-        if active {
+    pub fn update(&mut self, key: &str, seen: Seen, confirm: u32) -> Edge {
+        if seen == Seen::Problem {
             let n = self.streak.entry(key.to_string()).or_default();
             *n += 1;
             let alerted = self.alerted.entry(key.to_string()).or_default();
@@ -391,7 +426,7 @@ impl AlertTracker {
             Edge::None
         } else {
             self.streak.remove(key);
-            if self.alerted.remove(key).unwrap_or(false) {
+            if seen == Seen::Fine && self.alerted.remove(key).unwrap_or(false) {
                 Edge::Resolve
             } else {
                 Edge::None
@@ -415,34 +450,99 @@ fn drift_text(drift: &[DriftItem]) -> String {
         .join(", ")
 }
 
+/// Name of a node in a problem key. A satellite is its MAC address (the
+/// identity check gives every polled one), because addresses move between
+/// nodes; the primary is the configured address.
+fn node_identity(n: &NodeSnapshot) -> String {
+    match &n.mac {
+        Some(mac) if !n.is_primary => mac.clone(),
+        _ => n.ip.clone(),
+    }
+}
+
+/// A change to write after one poll.
+enum Change {
+    Fire {
+        problem: String,
+        kind: &'static str,
+        severity: &'static str,
+        message: String,
+        details: serde_json::Value,
+    },
+    /// The poll checked `problem` and it is not there. Alerts written before
+    /// a restart end here too, so this does not depend on the tracker.
+    Fine {
+        problem: String,
+        kind: &'static str,
+        /// Text of the INFO alert that reports the end, if there is one.
+        message: Option<String>,
+        details: serde_json::Value,
+        /// This process wrote the alert of the problem.
+        resolved: bool,
+    },
+}
+
 async fn raise_alerts(db: &SqlitePool, manager: &MeshManager, snap: &MeshSnapshot) {
     let ledger = manager.clients.ledger();
-    let mut pending: Vec<(&'static str, &'static str, String, serde_json::Value)> = Vec::new();
+    let mut pending = Vec::new();
     {
         let mut tracker = manager.alerts.lock().unwrap_or_else(|e| e.into_inner());
+        // `fire` and `fine` give the severity and texts for the two outcomes.
+        let mut check = |problem: String,
+                         kind: &'static str,
+                         seen: Seen,
+                         confirm: u32,
+                         fire: (&'static str, String, serde_json::Value),
+                         fine: (Option<String>, serde_json::Value)| {
+            let edge = tracker.update(&problem, seen, confirm);
+            if edge == Edge::Fire {
+                let (severity, message, details) = fire;
+                pending.push(Change::Fire {
+                    problem,
+                    kind,
+                    severity,
+                    message,
+                    details,
+                });
+            } else if seen == Seen::Fine {
+                let (message, details) = fine;
+                pending.push(Change::Fine {
+                    problem,
+                    kind,
+                    message,
+                    details,
+                    resolved: edge == Edge::Resolve,
+                });
+            }
+        };
         for n in &snap.nodes {
             let label = node_label(n);
+            let id = node_identity(n);
             // Drift must persist for two polls (radio settings flap during a
             // Wi-Fi restart).
-            match tracker.update(&format!("drift:{}", n.ip), !n.drift.is_empty(), 2) {
-                Edge::Fire => pending.push((
-                    "mesh_drift",
+            check(
+                format!("mesh_drift:{id}"),
+                "mesh_drift",
+                Seen::new(!n.drift.is_empty(), n.drift_complete),
+                2,
+                (
                     "WARNING",
                     format!("Mesh node {label} drifted: {}", drift_text(&n.drift)),
                     json!({"node_ip": n.ip, "drift": n.drift}),
-                )),
-                Edge::Resolve => pending.push((
-                    "mesh_drift",
-                    "INFO",
-                    format!("Mesh node {label} is back in the desired state"),
+                ),
+                (
+                    Some(format!("Mesh node {label} is back in the desired state")),
                     json!({"node_ip": n.ip}),
-                )),
-                Edge::None => {}
-            }
-            let degraded = degraded_twice(n.class, n.prev_class);
-            match tracker.update(&format!("degraded:{}", n.ip), degraded, 1) {
-                Edge::Fire => pending.push((
-                    "mesh_node_degraded",
+                ),
+            );
+            // Only an answer with a recent fast login shows a healthy node.
+            let healthy = n.class == NodeClass::Ok && n.last_login_s.is_some();
+            check(
+                format!("mesh_node_degraded:{id}"),
+                "mesh_node_degraded",
+                Seen::new(degraded_twice(n.class, n.prev_class), healthy),
+                1,
+                (
                     if n.class == NodeClass::Dead {
                         "CRITICAL"
                     } else {
@@ -456,38 +556,36 @@ async fn raise_alerts(db: &SqlitePool, manager: &MeshManager, snap: &MeshSnapsho
                             .unwrap_or_default()
                     ),
                     json!({"node_ip": n.ip, "class": n.class, "prev_class": n.prev_class}),
-                )),
-                Edge::Resolve => pending.push((
-                    "mesh_node_degraded",
-                    "INFO",
-                    format!("Mesh node {label} recovered"),
+                ),
+                (
+                    Some(format!("Mesh node {label} recovered")),
                     json!({"node_ip": n.ip}),
-                )),
-                Edge::None => {}
-            }
-            let refused = ledger.usage(&n.ip).refused > 0;
-            if tracker.update(&format!("budget:{}", n.ip), refused, 1) == Edge::Fire {
-                pending.push((
-                    "mesh_login_budget",
+                ),
+            );
+            // The budget is per address and day.
+            check(
+                format!("mesh_login_budget:{}", n.ip),
+                "mesh_login_budget",
+                Seen::new(ledger.usage(&n.ip).refused > 0, n.api_ok),
+                1,
+                (
                     "CRITICAL",
                     format!(
                         "MiWiFi login budget reached for {label}. New logins resume as budget becomes available."
                     ),
                     json!({"node_ip": n.ip, "limit": ledger.limit()}),
-                ));
-            }
+                ),
+                (None, json!({})),
+            );
         }
         // An unreadable topology cannot confirm that missing nodes returned.
-        let edge = if snap.topology_ok {
-            let missing_or_unverified = !snap.mesh_drift.is_empty() || !snap.untrusted.is_empty();
-            tracker.update("satellites", missing_or_unverified, 2)
-        } else {
-            tracker.streak.remove("satellites");
-            Edge::None
-        };
-        match edge {
-            Edge::Fire => pending.push((
-                "mesh_drift",
+        let missing_or_unverified = !snap.mesh_drift.is_empty() || !snap.untrusted.is_empty();
+        check(
+            format!("mesh_satellites:{}", snap.primary_ip),
+            "mesh_drift",
+            Seen::new(snap.topology_ok && missing_or_unverified, snap.topology_ok),
+            2,
+            (
                 "CRITICAL",
                 format!(
                     "Xiaomi mesh has {} verified satellites ({} expected, {} unverified)",
@@ -496,19 +594,39 @@ async fn raise_alerts(db: &SqlitePool, manager: &MeshManager, snap: &MeshSnapsho
                     snap.untrusted.len()
                 ),
                 json!({"drift": snap.mesh_drift, "untrusted_nodes": snap.untrusted}),
-            )),
-            Edge::Resolve => pending.push((
-                "mesh_drift",
-                "INFO",
-                "All expected Xiaomi mesh satellites are verified".to_string(),
+            ),
+            (
+                Some("All expected Xiaomi mesh satellites are verified".to_string()),
                 json!({}),
-            )),
-            Edge::None => {}
-        }
+            ),
+        );
     }
-    for (kind, severity, message, details) in pending {
-        tracing::warn!(kind, severity, "{message}");
-        store::insert_alert(db, kind, severity, &message, details).await;
+    for change in pending {
+        match change {
+            Change::Fire {
+                problem,
+                kind,
+                severity,
+                message,
+                details,
+            } => {
+                tracing::warn!(kind, severity, "{message}");
+                store::insert_problem(db, Some(&problem), kind, severity, &message, details).await;
+            }
+            Change::Fine {
+                problem,
+                kind,
+                message,
+                details,
+                resolved,
+            } => {
+                let ended = store::end_problem(db, &problem).await;
+                if let Some(message) = message.filter(|_| ended || resolved) {
+                    tracing::info!(kind, "{message}");
+                    store::insert_alert(db, kind, "INFO", &message, details).await;
+                }
+            }
+        }
     }
 }
 
@@ -519,13 +637,18 @@ mod tests {
     #[test]
     fn tracker_confirms_then_alerts_once_and_resolves_once() {
         let mut t = AlertTracker::default();
-        assert_eq!(t.update("k", true, 2), Edge::None);
-        assert_eq!(t.update("k", true, 2), Edge::Fire);
-        assert_eq!(t.update("k", true, 2), Edge::None);
-        assert_eq!(t.update("k", false, 2), Edge::Resolve);
-        assert_eq!(t.update("k", false, 2), Edge::None);
+        assert_eq!(t.update("k", Seen::Problem, 2), Edge::None);
+        assert_eq!(t.update("k", Seen::Problem, 2), Edge::Fire);
+        assert_eq!(t.update("k", Seen::Problem, 2), Edge::None);
+        assert_eq!(t.update("k", Seen::Fine, 2), Edge::Resolve);
+        assert_eq!(t.update("k", Seen::Fine, 2), Edge::None);
+        // A poll that could not look is not an end.
+        assert_eq!(t.update("k", Seen::Problem, 1), Edge::Fire);
+        assert_eq!(t.update("k", Seen::Unknown, 1), Edge::None);
+        assert_eq!(t.update("k", Seen::Problem, 1), Edge::None);
+        assert_eq!(t.update("k", Seen::Fine, 1), Edge::Resolve);
         // A single blip does not alert and does not resolve anything.
-        assert_eq!(t.update("k", true, 2), Edge::None);
-        assert_eq!(t.update("k", false, 2), Edge::None);
+        assert_eq!(t.update("k", Seen::Problem, 2), Edge::None);
+        assert_eq!(t.update("k", Seen::Fine, 2), Edge::None);
     }
 }
