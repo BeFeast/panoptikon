@@ -2719,6 +2719,7 @@ async fn mikrotik_openvpn_export_writes_openvpn_names() {
                 format!("data-ciphers {cipher}"),
                 format!("data-ciphers-fallback {cipher}"),
                 format!("auth {auth}"),
+                "auth-user-pass".to_string(),
             ]
         );
     }

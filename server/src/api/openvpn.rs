@@ -469,6 +469,8 @@ nobind
 persist-key
 persist-tun
 {crypto}
+# RouterOS asks every client for a name and a password.
+auth-user-pass
 verb 3
 
 # Paste your CA certificate between the tags below
