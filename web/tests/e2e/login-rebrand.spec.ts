@@ -13,7 +13,9 @@ test.describe("Login page rebrand", () => {
 
     await expect(page.locator('[data-lucide="shield"]')).toHaveCount(0);
     await expect(page.locator("main.login-bg svg").first()).toBeVisible();
-    await expect(page.getByLabel("Operator")).toHaveValue("operator");
+    await expect(page.locator("#password")).toBeVisible();
+    // Sign-in uses only the password.
+    await expect(page.getByRole("textbox")).toHaveCount(1);
     // Continue with SSO is only rendered when authStatus.sso_enabled is true (default: false).
     await expect(page.getByRole("button", { name: "Continue with SSO" })).toHaveCount(0);
     await expect(page.getByText("server reachable")).toBeVisible();

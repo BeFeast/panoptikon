@@ -1169,6 +1169,8 @@ function SidePanel({
             lineHeight: 1.5,
           }}
         >
+          Switches and access points in between are not known.
+          <br />
           uplink · {router?.router_type ?? "router"}
           <br />
           subnet · {subnet}

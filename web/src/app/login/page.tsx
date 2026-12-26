@@ -158,21 +158,6 @@ export default function LoginPage() {
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-3">
-              <label
-                htmlFor="operator"
-                className="block font-mono text-[16px] font-semibold uppercase tracking-[0.08em] text-[#6a83aa] max-md:text-sm"
-              >
-                Operator
-              </label>
-              <input
-                id="operator"
-                value="operator"
-                readOnly
-                className="h-12 w-full rounded-[5px] border-2 border-[#2c5289] bg-[#091832] px-5 font-sans text-[22px] text-mesh-text outline-none shadow-[inset_0_0_0_1px_rgba(81,124,185,0.16)] max-md:h-12 max-md:text-lg"
-              />
-            </div>
-
-            <div className="space-y-3">
               <div className="flex items-center justify-between gap-4">
                 <label
                   htmlFor="password"

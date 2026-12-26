@@ -90,6 +90,7 @@ test.describe("Topology", () => {
     await expect(curves(panel)).toHaveCount(0);
     await expect(panel).toContainText("No traffic data in the last hour.");
     await expect(panel).not.toContainText(/Mbps|hops|port/);
+    await expect(panel).toContainText("Switches and access points in between are not known.");
     // The colours belong to subnets, not to roles nobody assigned.
     await expect(page.getByTestId("topology-legend")).toHaveText("192.0.2.0/24");
     await expect(page.getByTestId("topology-canvas")).not.toContainText(/ticks|\/16/);
@@ -145,6 +146,26 @@ test.describe("Alerts", () => {
     await expect(root.getByRole("tab", { name: "Ack" })).toBeVisible();
     await page.screenshot({ path: "tests/screenshots/alerts-no-curve.png", fullPage: true });
   });
+});
+
+test("the alerts page says when it shows only the latest 200", async ({ page }) => {
+  await loginViaApi(page);
+  let count = 199;
+  await page.route("**/api/v1/alerts?*", (route) => route.fulfill({
+    json: Array.from({ length: count }, (_, i) => ({
+      id: `e2e-${String(i).padStart(4, "0")}-alert`, type: "new_device", device_id: null, agent_id: null, message: "E2E device",
+      details: null, is_read: true, severity: "INFO", acknowledged_at: null, acknowledged_by: null, created_at: new Date().toISOString(),
+    })),
+  }));
+  const root = page.getByTestId("alerts-root");
+  await page.goto("/alerts/");
+  await expect(root).toContainText("199 total", { timeout: 15_000 });
+  count = 200;
+  await page.reload();
+  await expect(root).toContainText("latest 200 alerts, older ones are not shown", { timeout: 15_000 });
+  await expect(root).not.toContainText("200 total");
+  await page.getByTestId("alerts-clear-all").click();
+  await expect(page.getByRole("dialog")).toContainText("also the older ones that are not shown");
 });
 
 test.describe("Login and status pill", () => {
