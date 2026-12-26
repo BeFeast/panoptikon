@@ -6,6 +6,9 @@ import { applyFromDialog, changeBanner, confirmFromBanner, waitForNoPendingChang
  * Reverse Proxy UI: list filters + keyboard, create → save → reload on the
  * host page and test before save. Undo from History: caddy-host-page.spec.ts.
  */
+// The E2E server itself is a reachable upstream.
+const PORT = new URL(process.env.PANOPTIKON_URL || "http://localhost:8080").port;
+
 test.describe("Reverse Proxy UI", () => {
   test.beforeEach(async ({ page }) => {
     await login(page);
@@ -69,14 +72,13 @@ test.describe("Reverse Proxy UI", () => {
     // Smart defaults for a public name: HTTPS + HSTS.
     await expect(page.locator("#tls-enabled")).toBeChecked();
     await expect(page.locator("#hsts")).toBeChecked();
-    // The E2E server itself is a reachable upstream.
     await page.locator("#forward-host").fill("127.0.0.1");
-    await page.locator("#forward-port").fill("8080");
+    await page.locator("#forward-port").fill(PORT);
     await page.getByRole("button", { name: "Test", exact: true }).click();
     await expect(page.getByTestId("test-valid")).toContainText("valid", { timeout: 30000 });
     await expect(page.getByTestId("test-upstream")).toContainText("reachable");
     await page.getByTestId("test-panel").locator("summary", { hasText: "Caddy route" }).click();
-    await expect(page.getByTestId("test-route-diff")).toContainText("127.0.0.1:8080");
+    await expect(page.getByTestId("test-route-diff")).toContainText(`127.0.0.1:${PORT}`);
     await page.screenshot({ path: "tests/screenshots/caddy-rp-test-before-save.png", fullPage: true });
 
     await waitForNoPendingChange(page);
@@ -93,7 +95,7 @@ test.describe("Reverse Proxy UI", () => {
     await expect(page.getByTestId("host-title")).toHaveText(domain, { timeout: 15000 });
     await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.locator("#forward-host")).toHaveValue("127.0.0.1");
-    await expect(page.locator("#forward-port")).toHaveValue("8080");
+    await expect(page.locator("#forward-port")).toHaveValue(PORT);
     await expect(page.locator("#hsts")).toBeChecked();
   });
 
