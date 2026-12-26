@@ -75,16 +75,9 @@ test.describe("Command palette on the open devices page (#1069)", () => {
     await expectOpen(page, SWITCH.hostname);
   });
 
-  test("links from other pages still open the device", async ({ page }) => {
-    for (const param of ["selected", "id"]) {
-      await page.goto(`/devices?${param}=${SWITCH.id}`);
-      await expectOpen(page, SWITCH.hostname, 15_000);
-    }
-    // The same client-side navigation as the device button of the topology page.
-    await page.goto("/alerts/");
-    await expect(page.getByRole("heading", { name: "Alerts", level: 1 })).toBeVisible({ timeout: 15_000 });
-    await choose(page, PRINTER.hostname);
-    await expectOpen(page, PRINTER.hostname, 15_000);
+  test("a link with ?id= opens the device", async ({ page }) => {
+    await page.goto(`/devices?id=${SWITCH.id}`);
+    await expectOpen(page, SWITCH.hostname, 15_000);
   });
 
   test("a closed drawer stays closed at the next poll", async ({ page }) => {

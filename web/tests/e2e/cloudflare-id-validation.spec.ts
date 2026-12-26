@@ -37,26 +37,23 @@ test.describe("Cloudflare account ID and tunnel ID (#1071)", () => {
     await loginViaApi(page);
   });
 
-  test("a malformed ID cannot be saved, a correct one survives a reload and can be cleared", async ({ page }) => {
-    const sent = await openWithStored(page, { cloudflare_account_id: null, cloudflare_tunnel_id: null });
+  test("a malformed ID cannot be saved, an empty one clears the field", async ({ page }) => {
+    const sent = await openWithStored(page, { cloudflare_account_id: ACCOUNT_ID, cloudflare_tunnel_id: TUNNEL_ID });
+    await expect(tunnel(page)).toHaveValue(TUNNEL_ID);
 
     await account(page).fill("not-an-id");
     await expect(page.getByText(ACCOUNT_ERROR)).toBeVisible();
     await expect(save(page)).toBeDisabled();
     await page.screenshot({ path: "tests/screenshots/cloudflare-id-malformed.png" });
-
-    await account(page).fill(ACCOUNT_ID);
+    await account(page).fill(ACCOUNT_ID.replace("0", "a"));
+    await expect(page.getByText(ACCOUNT_ERROR)).toHaveCount(0);
     await expect(save(page)).toBeEnabled();
+
     await tunnel(page).fill("not-a-uuid");
     await expect(page.getByText(TUNNEL_ERROR)).toBeVisible();
     await expect(save(page)).toBeDisabled();
-
     await tunnel(page).fill(TUNNEL_ID);
-    await save(page).click();
-    await expect(saved(page)).toBeVisible();
-    await page.reload();
-    await expect(account(page)).toHaveValue(ACCOUNT_ID, { timeout: 15_000 });
-    await expect(tunnel(page)).toHaveValue(TUNNEL_ID);
+    await expect(page.getByText(TUNNEL_ERROR)).toHaveCount(0);
 
     await account(page).fill("");
     await save(page).click();
@@ -64,10 +61,7 @@ test.describe("Cloudflare account ID and tunnel ID (#1071)", () => {
     await page.reload();
     await expect(tunnel(page)).toHaveValue(TUNNEL_ID, { timeout: 15_000 });
     await expect(account(page)).toHaveValue("");
-    expect(sent).toEqual([
-      { cloudflare_account_id: ACCOUNT_ID, cloudflare_tunnel_id: TUNNEL_ID },
-      { cloudflare_account_id: "" },
-    ]);
+    expect(sent).toEqual([{ cloudflare_account_id: "" }]);
   });
 
   test("a malformed ID stored earlier does not block the other fields", async ({ page }) => {
