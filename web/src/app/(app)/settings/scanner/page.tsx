@@ -97,7 +97,9 @@ export default function ScannerSettingsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           scan_interval_seconds: interval,
-          scan_subnets: scanSubnets,
+          // The field also shows subnets from the config file. Sent only when
+          // edited, so that another change does not save a copy of them.
+          scan_subnets: scanSubnets !== savedScanSubnets ? scanSubnets : undefined,
           ping_sweep_enabled: pingSweepEnabled,
           nmap_scan_enabled: nmapEnabled,
           netbios_scan_enabled: netbiosEnabled,
@@ -134,7 +136,8 @@ export default function ScannerSettingsPage() {
         setTimeout(() => setScannerStatus("idle"), 3000);
       } else {
         setScannerStatus("error");
-        setScannerMsg(`Failed to save (${res.status}).`);
+        const refused = res.status === 400 ? await res.json().catch(() => null) : null;
+        setScannerMsg(refused?.message ?? `Failed to save (${res.status}).`);
       }
     } catch {
       setScannerStatus("error");
@@ -212,8 +215,9 @@ export default function ScannerSettingsPage() {
                 className="border-mesh-border bg-mesh-surface-1 text-white placeholder:text-mesh-text-mute"
                 placeholder="10.0.0.0/24, 192.168.1.0/24"
               />
-              <p className="text-[10px] text-mesh-text-mute">
-                Leave empty to auto-detect from router interfaces.
+              <p data-testid="scan-subnets-help" className="text-[10px] text-mesh-text-mute">
+                IPv4 networks up to /20. Leave empty to use the subnets from the
+                config file.
               </p>
             </div>
 
@@ -237,6 +241,10 @@ export default function ScannerSettingsPage() {
                 Active ping sweep
               </Label>
             </div>
+            <p className="text-[10px] text-mesh-text-mute">
+              When off, the scanner only reads the ARP table and does not mark
+              devices offline.
+            </p>
           </StoredSettingsGate>
         </SettingsSection>
 

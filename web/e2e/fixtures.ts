@@ -13,7 +13,7 @@ export async function setupIfNeeded(page: Page): Promise<boolean> {
   // or dashboard content. This handles client-side redirects after auth status check.
   const signInButton = page.getByRole('button', { name: 'Sign In' });
   const setupButton = page.getByRole('button', { name: 'Complete Setup' });
-  const dashboardHeading = page.getByRole('heading', { name: 'Dashboard', level: 1 });
+  const dashboardHeading = page.getByTestId('dashboard-title');
   
   // Wait for one of these to appear (whichever page we end up on)
   await Promise.race([

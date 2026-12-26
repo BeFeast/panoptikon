@@ -1,116 +1,56 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
 
-test.describe.skip("DNS Security settings page", () => {
+const DEFAULTS = { dnssec_enabled: false, dot_enabled: false, dot_servers: [] };
+
+test.describe("DNS Security settings page", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
-    await page.goto("/settings/dns-security");
+    await loginViaApi(page);
+    expect((await page.request.patch("/api/v1/dns-security", { data: DEFAULTS })).ok()).toBeTruthy();
+    await page.goto("/settings/dns-security/");
   });
 
-  test("page loads with DNS Security heading", async ({ page }) => {
-    await expect(
-      page.getByRole("heading", { name: "DNS Security", level: 1 })
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/dns-security-page.png",
-      fullPage: true,
-    });
+  test.afterEach(async ({ page }) => {
+    await page.request.patch("/api/v1/dns-security", { data: DEFAULTS });
   });
 
-  test("shows DNSSEC and DoT sections", async ({ page }) => {
-    await expect(
-      page.getByRole("heading", { name: "DNS Security", level: 1 })
-    ).toBeVisible({ timeout: 15000 });
+  test("DNSSEC and DoT switches stay on after a reload", async ({ page }) => {
+    const dnssec = page.getByTestId("dnssec-toggle");
+    const dot = page.getByTestId("dot-toggle");
+    await expect(dnssec).not.toBeChecked({ timeout: 15_000 });
+    await expect(dot).not.toBeChecked();
 
-    // DNSSEC section
-    await expect(page.getByText("DNSSEC Validation")).toBeVisible();
-    await expect(
-      page.getByText("Validate DNS responses with cryptographic signatures")
-    ).toBeVisible();
+    await dnssec.click();
+    await expect(page.getByText("DNSSEC enabled")).toBeVisible({ timeout: 15_000 });
+    await dot.click();
+    await expect(page.getByText("DNS-over-TLS enabled")).toBeVisible({ timeout: 15_000 });
 
-    // DoT section
-    await expect(page.getByText("DNS-over-TLS (DoT)")).toBeVisible();
-    await expect(
-      page.getByText("Encrypt DNS queries to upstream resolvers using TLS")
-    ).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dns-security-sections.png",
-      fullPage: true,
-    });
+    await page.reload();
+    await expect(dnssec).toBeChecked({ timeout: 15_000 });
+    await expect(dot).toBeChecked();
+    await page.screenshot({ path: "tests/screenshots/dns-security-persisted.png", fullPage: true });
   });
 
-  test("DNSSEC toggle is visible and clickable", async ({ page }) => {
-    await expect(
-      page.getByRole("heading", { name: "DNS Security", level: 1 })
-    ).toBeVisible({ timeout: 15000 });
+  test("a DoT server can be added and removed", async ({ page }) => {
+    await page.getByRole("button", { name: "Add Server" }).click({ timeout: 15_000 });
+    const dialog = page.getByRole("dialog", { name: "Add DoT Upstream Server" });
+    await expect(dialog.getByLabel("Port")).toHaveValue("853");
+    await dialog.getByLabel("Name").fill("e2e resolver");
+    await dialog.getByLabel("Address").fill("192.0.2.53");
+    await dialog.getByLabel("Port").fill("8853");
+    await dialog.getByRole("button", { name: "Add Server" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 15_000 });
 
-    const dnssecToggle = page.getByTestId("dnssec-toggle");
-    await expect(dnssecToggle).toBeVisible();
-    await expect(dnssecToggle).toBeEnabled();
+    await page.reload();
+    const server = page.getByRole("row", { name: /e2e resolver/ });
+    await expect(server).toContainText("192.0.2.53", { timeout: 15_000 });
+    await expect(server).toContainText("8853");
+    await expect(server.getByRole("switch")).toBeChecked();
+    await page.screenshot({ path: "tests/screenshots/dns-security-server.png", fullPage: true });
 
-    await page.screenshot({
-      path: "tests/screenshots/dns-security-dnssec-toggle.png",
-    });
-  });
-
-  test("DoT toggle is visible and clickable", async ({ page }) => {
-    await expect(
-      page.getByRole("heading", { name: "DNS Security", level: 1 })
-    ).toBeVisible({ timeout: 15000 });
-
-    const dotToggle = page.getByTestId("dot-toggle");
-    await expect(dotToggle).toBeVisible();
-    await expect(dotToggle).toBeEnabled();
-
-    await page.screenshot({
-      path: "tests/screenshots/dns-security-dot-toggle.png",
-    });
-  });
-
-  test("Add Server button opens dialog", async ({ page }) => {
-    await expect(
-      page.getByRole("heading", { name: "DNS Security", level: 1 })
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.getByRole("button", { name: "Add Server" }).click();
-    await expect(page.locator('[role="dialog"]')).toBeVisible({
-      timeout: 5000,
-    });
-
-    // Dialog should have address and port fields
-    await expect(
-      page
-        .locator('[role="dialog"]')
-        .getByText("Add DoT Upstream Server", { exact: true })
-    ).toBeVisible();
-    await expect(page.locator("#dot-address")).toBeVisible();
-    await expect(page.locator("#dot-port")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/dns-security-add-server-dialog.png",
-    });
-  });
-
-  test("settings page shows DNS security tile in DNS · networking section", async ({
-    page,
-  }) => {
-    await page.goto("/settings");
-
-    await expect(
-      page.getByRole("heading", { name: "Settings", level: 1 })
-    ).toBeVisible({ timeout: 15000 });
-
-    // Literal-port labels from panopticon/project/settings.jsx (mesh).
-    // Tile title is now "DNS security" (lowercase 's' per design source);
-    // group label is "DNS · networking".
-    const tile = page.locator('[data-testid="settings-tile"][data-tile-id="dns-security"]');
-    await expect(tile).toBeVisible();
-    await expect(tile).toContainText("DNS security");
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-dns-security-card.png",
-      fullPage: true,
-    });
+    // The only plain button of the row deletes the server.
+    await server.getByRole("button").click();
+    await expect(page.getByText("Removed DoT server")).toBeVisible({ timeout: 15_000 });
+    await page.reload();
+    await expect(page.getByText("No DoT upstream servers configured")).toBeVisible({ timeout: 15_000 });
   });
 });

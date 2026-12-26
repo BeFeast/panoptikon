@@ -82,26 +82,41 @@ test.describe("Settings save/load — MikroTik and Xiaomi", () => {
     expect(await ipInput.inputValue()).not.toBe("");
   });
 
-  test("Xiaomi settings save non-default IP", async ({ page }) => {
-    await page.goto("/settings/xiaomi-mesh");
-    await expect(
-      page.getByRole("heading", { name: "Xiaomi Mesh", level: 1 }),
-    ).toBeVisible({ timeout: 15000 });
-
-    const enableSwitch = page.locator("#xiaomi-enabled");
-    const ipInput = page.locator("#xiaomi-ip");
-
-    await ipInput.fill("10.10.0.1");
-    await enableSwitch.click();
-
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Xiaomi Mesh settings saved.")).toBeVisible({
-      timeout: 10000,
+  test("Xiaomi password, proxy host and poll interval survive a reload; the switch goes off again", async ({ page }) => {
+    const cleared = await page.request.patch("/api/v1/settings", {
+      data: { xiaomi_mesh_enabled: true, xiaomi_mesh_ip: "192.0.2.1", xiaomi_mesh_password: "", xiaomi_mesh_proxy_host: "" },
     });
+    expect(cleared.ok()).toBeTruthy();
+    try {
+      await page.goto("/settings/xiaomi-mesh");
+      const enableSwitch = page.locator("#xiaomi-enabled");
+      const password = page.locator("#xiaomi-password");
+      const passwordLabel = page.locator('label[for="xiaomi-password"]');
+      await expect(enableSwitch).toBeChecked({ timeout: 15000 });
+      await expect(passwordLabel).not.toContainText("(saved)");
+      await expect(page.getByText("Password is required when integration is enabled.")).toBeVisible();
+      // Browsers must not put a saved login into these fields.
+      await expect(page.locator("#xiaomi-ip")).toHaveAttribute("autocomplete", "one-time-code");
+      await expect(password).toHaveAttribute("autocomplete", "new-password");
 
-    await page.reload();
+      await password.fill("e2e-password-roundtrip");
+      await page.locator("#xiaomi-proxy-host").fill("192.0.2.2:9199");
+      await page.locator("#xiaomi-poll-interval").fill("120");
+      await enableSwitch.click();
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText("Xiaomi Mesh settings saved.")).toBeVisible({ timeout: 15000 });
 
-    await expect(ipInput).toHaveValue("10.10.0.1");
+      await page.reload();
+      await expect(page.locator("#xiaomi-poll-interval")).toHaveValue("120", { timeout: 15000 });
+      await expect(page.locator("#xiaomi-proxy-host")).toHaveValue("192.0.2.2:9199");
+      await expect(enableSwitch).not.toBeChecked();
+      // The server never returns the password; the badge says that one is stored.
+      await expect(passwordLabel).toContainText("(saved)");
+      await expect(password).toHaveValue("");
+      await page.screenshot({ path: "tests/screenshots/settings-xiaomi-persisted.png" });
+    } finally {
+      await page.request.patch("/api/v1/settings", { data: { xiaomi_mesh_enabled: false, xiaomi_mesh_proxy_host: "" } });
+    }
   });
 
   test("MikroTik Test Connection works without saving first", async ({ page }) => {
