@@ -69,7 +69,7 @@ async function mockPfsenseApis(page: Page) {
           descr: "LAN",
           iface_type: "ethernet",
           status: "up",
-          ip_address: "192.168.1.1",
+          ip_address: "192.0.2.1",
           subnet: "24",
           mac: "00:11:22:33:44:55",
           mtu: 1500,

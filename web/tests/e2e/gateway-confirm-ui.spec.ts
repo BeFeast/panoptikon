@@ -34,7 +34,7 @@ test.describe("Gateway confirm UI", () => {
 
   test("a Gateway without the new fields: resources from the diff, Confirm enabled", async ({ authenticatedPage: page }) => {
     const gw = await openChange(page);
-    gw.patchPending({ state_diff: "+ nat.port_forwards[tcp 8443].target: 192.168.50.20\n~ firewall.log_drops: false -> true" });
+    gw.patchPending({ state_diff: "+ nat.port_forwards[tcp 8443].target: 192.0.2.20\n~ firewall.log_drops: false -> true" });
     await expect(banner(page).locator('[data-surface="nat"]')).toHaveText("NAT: TCP 8443 on WAN");
     await expect(banner(page).locator('[data-surface="firewall"]')).toHaveText("Firewall: log drops");
     await expect(page.getByTestId("change-management-touched")).toHaveCount(0);

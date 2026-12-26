@@ -7,8 +7,8 @@ const state = {
   firewall: { lan_to_wan_allowed: true, log_drops: true },
   nat: {
     port_forwards: [
-      { protocol: "tcp", external_port: 443, target: "192.168.50.20", target_port: 443, description: "proxy" },
-      { protocol: "udp", external_port: 51820, target: "192.168.50.30", target_port: 51820 },
+      { protocol: "tcp", external_port: 443, target: "192.0.2.20", target_port: 443, description: "proxy" },
+      { protocol: "udp", external_port: 51820, target: "192.0.2.30", target_port: 51820 },
     ],
   },
 };
@@ -23,16 +23,16 @@ describe("nft ruleset view", () => {
     expect(input.rules[0]).toMatchObject({ text: "ct state established,related", verdict: "accept", packets: 81234, comment: "replies" });
     expect(input.rules.map((r) => r.text)).toContain('iifname ppp0 limit rate 10/second burst 20 packets log prefix "pgw-drop "');
     const pre = parsed.chains.find((c) => c.name === "prerouting")!;
-    expect(pre.rules[0].text).toBe("iifname ppp0 tcp dport 443 dnat to 192.168.50.20:443");
+    expect(pre.rules[0].text).toBe("iifname ppp0 tcp dport 443 dnat to 192.0.2.20:443");
     const post = parsed.chains.find((c) => c.name === "postrouting")!;
-    expect(post.rules[0].text).toBe("oifname ppp0 ip saddr 192.168.50.0/24 masquerade random");
+    expect(post.rules[0].text).toBe("oifname ppp0 ip saddr 192.0.2.0/24 masquerade random");
   });
 
   it("derives WAN exposure from DNAT rules and WAN input accepts", () => {
     const e = wanExposure(parsed, "ppp0");
     expect(e.forwards).toEqual([
-      expect.objectContaining({ protocol: "tcp", port: "443", target: "192.168.50.20:443", comment: "proxy" }),
-      expect.objectContaining({ protocol: "udp", port: "51820", target: "192.168.50.30:51820" }),
+      expect.objectContaining({ protocol: "tcp", port: "443", target: "192.0.2.20:443", comment: "proxy" }),
+      expect.objectContaining({ protocol: "udp", port: "51820", target: "192.0.2.30:51820" }),
     ]);
     expect(e.inputAccepts).toHaveLength(0);
     expect(e.inputPolicy).toBe("drop");

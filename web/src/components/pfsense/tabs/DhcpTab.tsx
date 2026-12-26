@@ -33,6 +33,7 @@ import {
   createPfsenseDhcpStaticMapping,
   deletePfsenseDhcpStaticMapping,
 } from "@/lib/api";
+import { ErrorState } from "@/components/ErrorState";
 import { useData } from "@/hooks/useData";
 import type { PfsenseDhcpStaticMapping } from "@/lib/types";
 
@@ -40,9 +41,10 @@ import type { PfsenseDhcpStaticMapping } from "@/lib/types";
 
 function ActiveLeasesSection() {
   const fetcher = useCallback(() => fetchPfsenseDhcpLeases(), []);
-  const { data: leases, loading } = useData(fetcher);
+  const { data: leases, loading, error, reload } = useData(fetcher);
 
   if (loading) return <Skeleton className="h-48 w-full" />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
 
   return (
     <Card className="">
@@ -109,7 +111,7 @@ function ActiveLeasesSection() {
 
 function StaticMappingsSection() {
   const fetcher = useCallback(() => fetchPfsenseDhcpStaticMappings(), []);
-  const { data: mappings, loading, reload } = useData(fetcher);
+  const { data: mappings, loading, error, reload } = useData(fetcher);
 
   const [showCreate, setShowCreate] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<PfsenseDhcpStaticMapping | null>(null);
@@ -144,6 +146,7 @@ function StaticMappingsSection() {
   };
 
   if (loading) return <Skeleton className="h-48 w-full" />;
+  if (error) return <ErrorState message={error} onRetry={reload} />;
 
   return (
     <>

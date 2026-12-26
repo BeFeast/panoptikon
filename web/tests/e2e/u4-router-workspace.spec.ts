@@ -29,7 +29,7 @@ test.describe("U4 router workspace shell", () => {
       await toggle.click();
       await expect(toggle).toHaveAttribute("aria-checked", "true");
     }
-    await page.locator("#mt-url").fill("http://10.10.0.125");
+    await page.locator("#mt-url").fill("http://192.0.2.125");
     await page.locator("#mt-user").fill("admin");
     await page.locator("#mt-password").fill("admin");
     await page.getByRole("button", { name: "Save" }).click();

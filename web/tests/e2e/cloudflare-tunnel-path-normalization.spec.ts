@@ -11,7 +11,7 @@ const status = {
     {
       colo_name: "IAD",
       is_pending_reconnect: false,
-      origin_ip: "10.10.0.13",
+      origin_ip: "192.0.2.13",
       opened_at: "2026-05-22T00:00:00Z",
     },
   ],
@@ -20,13 +20,13 @@ const status = {
 async function mockCloudflareTunnelApis(page: Page, requests: unknown[]) {
   let routes = [
     {
-      hostname: "scribe.oklabs.uk",
-      service: "http://10.10.0.13:13120",
+      hostname: "app.example.com",
+      service: "http://192.0.2.13:13120",
       path: null,
     },
     {
-      hostname: "api.oklabs.uk",
-      service: "http://10.10.0.13:13120",
+      hostname: "api.example.com",
+      service: "http://192.0.2.13:13120",
       path: "/api",
     },
   ];
@@ -44,7 +44,7 @@ async function mockCloudflareTunnelApis(page: Page, requests: unknown[]) {
     };
     requests.push(body);
     routes = routes.map((item) =>
-      item.hostname === "scribe.oklabs.uk"
+      item.hostname === "app.example.com"
         ? { ...item, ...body, path: body.path ?? null }
         : item,
     );
@@ -92,7 +92,7 @@ test.describe("Cloudflare Tunnel path normalization", () => {
 
     const catchAllRow = page
       .locator("tbody tr")
-      .filter({ hasText: "scribe.oklabs.uk" });
+      .filter({ hasText: "app.example.com" });
     await expect(catchAllRow.locator("td").nth(2)).toHaveText("");
 
     await catchAllRow
@@ -109,8 +109,8 @@ test.describe("Cloudflare Tunnel path normalization", () => {
 
     await expect.poll(() => requests.length).toBe(1);
     expect(requests[0]).toEqual({
-      hostname: "scribe.oklabs.uk",
-      service: "http://10.10.0.13:13120",
+      hostname: "app.example.com",
+      service: "http://192.0.2.13:13120",
     });
   });
 
@@ -123,25 +123,25 @@ test.describe("Cloudflare Tunnel path normalization", () => {
 
     await page.goto("/cloudflare-tunnel/");
     await page.getByRole("button", { name: "Add Route" }).click();
-    await page.locator("#hostname").fill("root.oklabs.uk");
-    await page.locator("#service").fill("http://10.10.0.13:13120");
+    await page.locator("#hostname").fill("root.example.com");
+    await page.locator("#service").fill("http://192.0.2.13:13120");
     await page.locator("#path").fill(" / ");
     await page.getByRole("button", { name: "Add Route" }).click();
 
     await page.getByRole("button", { name: "Add Route" }).click();
-    await page.locator("#hostname").fill("api-v2.oklabs.uk");
-    await page.locator("#service").fill("http://10.10.0.13:13120");
+    await page.locator("#hostname").fill("api-v2.example.com");
+    await page.locator("#service").fill("http://192.0.2.13:13120");
     await page.locator("#path").fill(" ^/api ");
     await page.getByRole("button", { name: "Add Route" }).click();
 
     await expect.poll(() => requests.length).toBe(2);
     expect(requests[0]).toEqual({
-      hostname: "root.oklabs.uk",
-      service: "http://10.10.0.13:13120",
+      hostname: "root.example.com",
+      service: "http://192.0.2.13:13120",
     });
     expect(requests[1]).toEqual({
-      hostname: "api-v2.oklabs.uk",
-      service: "http://10.10.0.13:13120",
+      hostname: "api-v2.example.com",
+      service: "http://192.0.2.13:13120",
       path: "^/api",
     });
   });

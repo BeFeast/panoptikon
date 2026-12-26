@@ -26,7 +26,7 @@ test.describe("Ingress hosts page", () => {
 
   test("domain list renders after adding a host", async ({ page }) => {
     const domain = `e2e-${Date.now()}.example.com`;
-    await createCaddyHost(page, domain, "10.0.0.5", "8080");
+    await createCaddyHost(page, domain, "192.0.2.5", "8080");
     await page.goto("/caddy/");
     await expect(page.getByRole("link", { name: domain, exact: true })).toBeVisible({ timeout: 10000 });
     await page.screenshot({ path: "tests/screenshots/caddy-domain-list.png", fullPage: true });
@@ -34,7 +34,7 @@ test.describe("Ingress hosts page", () => {
 
   test("domain opens the host page; the external link opens the site (#436/#442)", async ({ page }) => {
     const domain = `link-test-${Date.now()}.example.com`;
-    await createCaddyHost(page, domain, "10.0.0.99", "443");
+    await createCaddyHost(page, domain, "192.0.2.99", "443");
     await page.goto("/caddy/");
     const link = page.getByRole("link", { name: domain, exact: true });
     await expect(link).toBeVisible({ timeout: 10000 });
@@ -48,7 +48,7 @@ test.describe("Ingress hosts page", () => {
   test("admin URL save and reload roundtrip (Caddy settings)", async ({ page }) => {
     await page.goto("/settings/caddy/");
     await expect(page.locator("#admin-url")).toBeVisible({ timeout: 15000 });
-    const testUrl = "http://192.168.1.100:2019";
+    const testUrl = "http://192.0.2.100:2019";
     await page.locator("#admin-url").fill(testUrl);
     const saveBtn = page.getByRole("button", { name: "Save", exact: true });
     await expect(saveBtn).toBeEnabled({ timeout: 3000 });
@@ -69,8 +69,8 @@ test.describe("Ingress hosts page", () => {
     const tag = Date.now();
     const d1 = `search-alpha-${tag}.example.com`;
     const d2 = `search-bravo-${tag}.example.com`;
-    await createCaddyHost(page, d1, "10.0.0.1", "80");
-    await createCaddyHost(page, d2, "10.0.0.2", "80");
+    await createCaddyHost(page, d1, "192.0.2.1", "80");
+    await createCaddyHost(page, d2, "192.0.2.2", "80");
     await page.goto("/caddy/");
     await searchHosts(page, `alpha-${tag}`);
     await expect(page.getByRole("link", { name: d1, exact: true })).toBeVisible();

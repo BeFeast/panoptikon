@@ -17,9 +17,11 @@ export default defineConfig({
   reporter: [["html", { outputFolder: "playwright-report", open: "never" }], ["list"]],
   use: {
     baseURL: process.env.PANOPTIKON_URL || "http://localhost:8080",
-    screenshot: "on",
-    video: "retain-on-failure",
-    trace: "retain-on-failure",
+    // Recording every test takes almost half of the time on a slow runner. The
+    // retry is recorded, so a test that fails once has a trace of its retry only.
+    screenshot: "only-on-failure",
+    video: "on-first-retry",
+    trace: "on-first-retry",
     headless: true,
   },
   projects: [

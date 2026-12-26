@@ -52,4 +52,4 @@ controller_url=$(cat "$scratch/controller-ready")
 
 cd "$repo/web"
 PANOPTIKON_URL="$controller_url" GATEWAY_E2E_URL="$gateway_url" GATEWAY_E2E_DIR="$scratch" \
-  bunx playwright test gateway-slice.spec.ts --workers="${GATEWAY_E2E_WORKERS:-1}" --retries=0 --reporter=list --output "$output_dir" "$@"
+  bunx playwright test gateway-slice.spec.ts --workers="${GATEWAY_E2E_WORKERS:-1}" --retries=0 --trace retain-on-failure --reporter=list --output "$output_dir" "$@"

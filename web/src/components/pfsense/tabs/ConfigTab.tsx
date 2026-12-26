@@ -30,6 +30,7 @@ import {
   restorePfsenseConfigBackup,
   fetchPfsenseAudit,
 } from "@/lib/api";
+import { ErrorState } from "@/components/ErrorState";
 import { useData } from "@/hooks/useData";
 import type { PfsenseConfigSnapshot, PfsenseConfigDiff } from "@/lib/types";
 
@@ -42,8 +43,8 @@ function formatBytes(bytes: number): string {
 export function ConfigTab() {
   const snapshotsFetcher = useCallback(() => fetchPfsenseConfigBackups(), []);
   const auditFetcher = useCallback(() => fetchPfsenseAudit(), []);
-  const { data: snapshots, loading: snapshotsLoading, reload: reloadSnapshots } = useData(snapshotsFetcher);
-  const { data: audit, loading: auditLoading } = useData(auditFetcher);
+  const { data: snapshots, loading: snapshotsLoading, error: snapshotsError, reload: reloadSnapshots } = useData(snapshotsFetcher);
+  const { data: audit, loading: auditLoading, error: auditError, reload: reloadAudit } = useData(auditFetcher);
 
   const [creating, setCreating] = useState(false);
   const [diffData, setDiffData] = useState<PfsenseConfigDiff | null>(null);
@@ -109,6 +110,8 @@ export function ConfigTab() {
         <CardContent>
           {snapshotsLoading ? (
             <Skeleton className="h-32 w-full" />
+          ) : snapshotsError ? (
+            <ErrorState message={snapshotsError} onRetry={reloadSnapshots} />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
@@ -177,6 +180,8 @@ export function ConfigTab() {
         <CardContent>
           {auditLoading ? (
             <Skeleton className="h-32 w-full" />
+          ) : auditError ? (
+            <ErrorState message={auditError} onRetry={reloadAudit} />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">

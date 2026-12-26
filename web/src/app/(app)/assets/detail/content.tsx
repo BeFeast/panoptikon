@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
@@ -48,6 +48,7 @@ import { useWsEvent } from "@/lib/ws";
 import { getDeviceIcon } from "@/lib/device-icons";
 import { getOsDisplay } from "@/lib/os-icons";
 import { ErrorState } from "@/components/ErrorState";
+import { RefreshFailedNote } from "@/components/RefreshFailedNote";
 import { toast } from "sonner";
 
 // ─── Types ────────────────────────────────────────────────
@@ -81,6 +82,9 @@ function AssetDetail({ id }: { id: string | null }) {
   const [linkedSshTarget, setLinkedSshTarget] = useState<SshTarget | null>(null);
   const [portScan, setPortScan] = useState<PortScanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadedAt, setLoadedAt] = useState<Date | null>(null);
+  const [partsStale, setPartsStale] = useState(false);
+  const loadedParts = useRef(new Set<string>());
   const [edit, setEdit] = useState<EditState>({ field: null, value: "" });
   const [saving, setSaving] = useState(false);
 
@@ -93,46 +97,44 @@ function AssetDetail({ id }: { id: string | null }) {
       ]);
       setDevice(dev);
       setSysinfo(sys);
+      setLoadedAt((prev) => prev ?? new Date());
       setError(null);
 
-      // A failed load of the parts below keeps what the page already shows.
-
-      // Load agent reports if agent is linked
-      if (dev.agent) {
+      // The parts below load on their own. A failed one keeps what the page
+      // already shows, and the note says so.
+      let stale = false;
+      const loadPart = async <T,>(key: string, fetcher: () => Promise<T>, show?: (value: T) => void) => {
         try {
-          const reports = await fetchAgentReports(dev.agent.id, 100);
-          setAgentReports(reports);
+          const value = await fetcher();
+          show?.(value);
+          loadedParts.current.add(key);
+          return value;
         } catch {
-          // Agent reports not available
+          if (loadedParts.current.has(key)) stale = true;
+          return undefined;
         }
+      };
+
+      const agent = dev.agent;
+      if (agent) {
+        await loadPart("agent reports", () => fetchAgentReports(agent.id, 100), setAgentReports);
       }
 
-      // Load cached port scan results (null means no scan yet)
-      try {
-        const scan = await fetchPortScan(id);
-        setPortScan(scan);
-      } catch {
-        // Port scan not available
-      }
+      // null means no scan yet
+      await loadPart("port scan", () => fetchPortScan(id), setPortScan);
 
       // Find SSH target linked by matching IP
-      try {
-        const sshTargets = await fetchSshTargets();
-        const match = sshTargets.find(
-          (t) => dev.ips.includes(t.host) || t.name === (dev.custom_name || dev.name || dev.hostname)
-        );
-        if (match) {
-          setLinkedSshTarget(match);
-          try {
-            const reports = await fetchSshTargetReports(match.id, 100);
-            setSshReports(reports);
-          } catch {
-            // SSH reports not available
-          }
-        }
-      } catch {
-        // SSH targets not available
+      const sshTargets = await loadPart("ssh targets", fetchSshTargets);
+      const match = sshTargets?.find(
+        (t) => dev.ips.includes(t.host) || t.name === (dev.custom_name || dev.name || dev.hostname)
+      );
+      if (match) {
+        setLinkedSshTarget(match);
+        await loadPart("ssh reports", () => fetchSshTargetReports(match.id, 100), setSshReports);
       }
+
+      setPartsStale(stale);
+      if (!stale) setLoadedAt(new Date());
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load asset");
     }
@@ -252,6 +254,8 @@ function AssetDetail({ id }: { id: string | null }) {
           cancelEdit={cancelEdit}
         />
       </div>
+
+      {loadedAt && (error || partsStale) && <RefreshFailedNote loadedAt={loadedAt} partial={!error} />}
 
       {/* Info Grid */}
       <InfoGrid

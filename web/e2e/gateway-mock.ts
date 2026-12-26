@@ -39,16 +39,16 @@ function baseState(): Json {
     source: { kind: "test" },
     system: { hostname: "gw-test", domain: "home.test" },
     wan: { pfsense_nic: "redacted", ppp_ifname: "ppp0", mtu: 1492, mss_clamp: true, pppoe: "<redacted:protected>" },
-    lan: { pfsense_nic: "redacted", address: "192.168.50.1", prefix: 24 },
+    lan: { pfsense_nic: "redacted", address: "192.0.2.1", prefix: 24 },
     firewall: { lan_to_wan_allowed: true, log_drops: false },
-    dhcp: { range_start: "192.168.50.100", range_end: "192.168.50.199", reservations: [{ mac: "02:00:00:00:00:10", ip: "192.168.50.10", hostname: "nas" }] },
-    dns: { host_overrides: [{ host: "nas", domain: "home.test", ips: ["192.168.50.10"] }], zones: [], custom_options: "<redacted:protected>" },
+    dhcp: { range_start: "192.0.2.100", range_end: "192.0.2.199", reservations: [{ mac: "02:00:00:00:00:10", ip: "192.0.2.10", hostname: "nas" }] },
+    dns: { host_overrides: [{ host: "nas", domain: "home.test", ips: ["192.0.2.10"] }], zones: [], custom_options: "<redacted:protected>" },
     nat: {
       outbound_mode: "automatic",
       outbound_mappings: [],
       port_forwards: [
-        { protocol: "tcp", external_port: 443, target: "192.168.50.20", target_port: 443, description: "reverse proxy" },
-        { protocol: "udp", external_port: 51820, target: "192.168.50.30", target_port: 51820, description: "VPN" },
+        { protocol: "tcp", external_port: 443, target: "192.0.2.20", target_port: 443, description: "reverse proxy" },
+        { protocol: "udp", external_port: 51820, target: "192.0.2.30", target_port: 51820, description: "VPN" },
       ],
       reflection: false,
     },
@@ -94,7 +94,7 @@ export function rulesetFor(state: Json) {
           rule("nat", "ip", "prerouting", [iif("ppp0"), m({ payload: { protocol: f.protocol, field: "dport" } }, f.external_port), counter(100 + f.external_port % 97), { dnat: { addr: f.target, port: f.target_port } }], f.description),
         ),
         { chain: { family: "ip", table: "nat", name: "postrouting", handle: 2, type: "nat", hook: "postrouting", prio: 100, policy: "accept" } },
-        rule("nat", "ip", "postrouting", [m({ meta: { key: "oifname" } }, "ppp0"), m({ payload: { protocol: "ip", field: "saddr" } }, { prefix: { addr: "192.168.50.0", len: 24 } }), { masquerade: { flags: ["random"] } }], "LAN outbound NAT"),
+        rule("nat", "ip", "postrouting", [m({ meta: { key: "oifname" } }, "ppp0"), m({ payload: { protocol: "ip", field: "saddr" } }, { prefix: { addr: "192.0.2.0", len: 24 } }), { masquerade: { flags: ["random"] } }], "LAN outbound NAT"),
       ],
     },
   };
@@ -137,9 +137,9 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
     gens.push({ generation: n, status, change_id: `chg-${n}`, created_at: t0 + n * 600, restored_from, etag: `"g${n}"`, has_desired_state: true, summary, state });
   };
   add("Import from config.xml", () => undefined);
-  add("Host override added: printer.home.test", (s) => (s.dns as { host_overrides: unknown[] }).host_overrides.push({ host: "printer", domain: "home.test", ips: ["192.168.50.40"] }));
-  add("Port forward added: tcp 8443", (s) => (s.nat as { port_forwards: unknown[] }).port_forwards.push({ protocol: "tcp", external_port: 8443, target: "192.168.50.20", target_port: 8443, description: "test" }));
-  add("Host override with no confirm", (s) => (s.dns as { host_overrides: unknown[] }).host_overrides.push({ host: "tmp", domain: "home.test", ips: ["192.168.50.41"] }), "rolled_back");
+  add("Host override added: printer.home.test", (s) => (s.dns as { host_overrides: unknown[] }).host_overrides.push({ host: "printer", domain: "home.test", ips: ["192.0.2.40"] }));
+  add("Port forward added: tcp 8443", (s) => (s.nat as { port_forwards: unknown[] }).port_forwards.push({ protocol: "tcp", external_port: 8443, target: "192.0.2.20", target_port: 8443, description: "test" }));
+  add("Host override with no confirm", (s) => (s.dns as { host_overrides: unknown[] }).host_overrides.push({ host: "tmp", domain: "home.test", ips: ["192.0.2.41"] }), "rolled_back");
   add("Port forward removed: tcp 8443", (s) => {
     const n = s.nat as { port_forwards: { external_port: number }[] };
     n.port_forwards = n.port_forwards.filter((f) => f.external_port !== 8443);
@@ -333,9 +333,9 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
         json: {
           entries: [
             { ip: "198.51.100.1", mac: "00:00:00:00:00:00", device: "ppp0", complete: true },
-            { ip: "192.168.50.10", mac: "02:00:00:00:00:10", device: "ens19", complete: true },
-            { ip: "192.168.50.20", mac: "02:00:00:00:00:20", device: "ens19", complete: true },
-            { ip: "192.168.50.77", mac: "00:00:00:00:00:00", device: "ens19", complete: false },
+            { ip: "192.0.2.10", mac: "02:00:00:00:00:10", device: "ens19", complete: true },
+            { ip: "192.0.2.20", mac: "02:00:00:00:00:20", device: "ens19", complete: true },
+            { ip: "192.0.2.77", mac: "00:00:00:00:00:00", device: "ens19", complete: false },
           ],
         },
       };
@@ -346,7 +346,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
           count: 1843, max: 65536,
           by_protocol: { tcp: 1124, udp: 682, icmp: 37 },
           by_state: { ESTABLISHED: 1013, TIME_WAIT: 405, UNREPLIED: 258, SYN_SENT: 18, other: 149 },
-          top_sources: [{ ip: "192.168.50.10", connections: 412 }, { ip: "192.168.50.20", connections: 231 }],
+          top_sources: [{ ip: "192.0.2.10", connections: 412 }, { ip: "192.0.2.20", connections: 231 }],
           top_destinations: [{ ip: "192.0.2.53", connections: 38 }, { ip: "198.51.100.80", connections: 112 }],
         },
       };
@@ -357,7 +357,7 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
       if (unit === "firewall") msgs = Array.from({ length: 30 }, (_, i) => [`pgw-drop IN=ppp0 OUT= SRC=192.0.2.${10 + i} DST=${WAN_IP} PROTO=TCP SPT=${40000 + i} DPT=${[23, 445, 3389, 22][i % 4]} SYN`, 5]);
       else if (unit === "panoptikon-gw-apply") msgs = [...gens.map((g): [string, number] => [`generation ${g.generation}: ${g.summary} · ${g.status.replace("_", " ")}`, g.status === "rolled_back" ? 4 : 6]), ...applyLog.map((l): [string, number] => [l, 6])];
       else if (unit === "ppp@wan") msgs = [["pppd 2.5.1 started by root, uid 0", 6], ["Using interface ppp0", 6], [`local  IP address ${WAN_IP}`, 6], ["remote IP address 198.51.100.1", 6]];
-      else if (unit === "dnsmasq") msgs = [["dnsmasq-dhcp: DHCPREQUEST(ens19) 192.168.50.10 02:00:00:00:00:10", 6], ["dnsmasq-dhcp: DHCPACK(ens19) 192.168.50.10 02:00:00:00:00:10 nas", 6]];
+      else if (unit === "dnsmasq") msgs = [["dnsmasq-dhcp: DHCPREQUEST(ens19) 192.0.2.10 02:00:00:00:00:10", 6], ["dnsmasq-dhcp: DHCPACK(ens19) 192.0.2.10 02:00:00:00:00:10 nas", 6]];
       else if (unit === "unbound") msgs = [["[598:0] info: start of service (unbound 1.17.1).", 6], ["[598:0] info: validation failure <dnssec-failed.org. A IN>", 4]];
       else msgs = [[`${unit}: started`, 6]];
       return { status: 200, json: { unit, lines: msgs.map(([message, priority], i) => ({ time_us: base + i * 60e6, unit, priority, message })) } };

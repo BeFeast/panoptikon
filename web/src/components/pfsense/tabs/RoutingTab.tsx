@@ -32,6 +32,7 @@ import {
   createPfsenseRoute,
   deletePfsenseRoute,
 } from "@/lib/api";
+import { ErrorState } from "@/components/ErrorState";
 import { useData } from "@/hooks/useData";
 import type { PfsenseRoute } from "@/lib/types";
 
@@ -61,8 +62,8 @@ function gatewayStatusBadge(status: string) {
 export function RoutingTab() {
   const gatewaysFetcher = useCallback(() => fetchPfsenseGateways(), []);
   const routesFetcher = useCallback(() => fetchPfsenseRoutes(), []);
-  const { data: gateways, loading: gatewaysLoading } = useData(gatewaysFetcher);
-  const { data: routes, loading: routesLoading, reload: reloadRoutes } = useData(routesFetcher);
+  const { data: gateways, loading: gatewaysLoading, error: gatewaysError, reload: reloadGateways } = useData(gatewaysFetcher);
+  const { data: routes, loading: routesLoading, error: routesError, reload: reloadRoutes } = useData(routesFetcher);
 
   const [showCreate, setShowCreate] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<PfsenseRoute | null>(null);
@@ -112,6 +113,8 @@ export function RoutingTab() {
         <CardContent>
           {gatewaysLoading ? (
             <Skeleton className="h-32 w-full" />
+          ) : gatewaysError ? (
+            <ErrorState message={gatewaysError} onRetry={reloadGateways} />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
@@ -168,6 +171,8 @@ export function RoutingTab() {
         <CardContent>
           {routesLoading ? (
             <Skeleton className="h-32 w-full" />
+          ) : routesError ? (
+            <ErrorState message={routesError} onRetry={reloadRoutes} />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">

@@ -102,14 +102,17 @@ export const test = base.extend<{ authenticatedPage: Page; noLeftoverChange: voi
   noLeftoverChange: [async ({ playwright, baseURL }, use, testInfo) => {
     if (testInfo.project.name === CONTROLLER_CHANGES_PROJECT) {
       const request = await playwright.request.newContext({ baseURL });
-      const status = await request.get("/api/v1/auth/status");
-      await expect(status).toBeOK();
-      // Before the initial setup there is no change and no password to sign in with.
-      if (!(await status.json()).needs_setup) {
-        await expect(await request.post("/api/v1/auth/login", { data: { password: PASSWORD } })).toBeOK();
-        await rollBackLeftoverChange(request);
+      try {
+        const status = await request.get("/api/v1/auth/status");
+        await expect(status).toBeOK();
+        // Before the initial setup there is no change and no password to sign in with.
+        if (!(await status.json()).needs_setup) {
+          await expect(await request.post("/api/v1/auth/login", { data: { password: PASSWORD } })).toBeOK();
+          await rollBackLeftoverChange(request);
+        }
+      } finally {
+        await request.dispose();
       }
-      await request.dispose();
     }
     await use();
   }, { auto: true }],
