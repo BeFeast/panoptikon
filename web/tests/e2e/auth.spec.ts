@@ -28,7 +28,7 @@ test.describe("Authentication", () => {
   });
 
   test("the right password opens the dashboard until logout", async ({ page }) => {
-    const dashboard = page.getByRole("heading", { name: "Dashboard", level: 1 });
+    const dashboard = page.getByTestId("dashboard-title");
     await page.goto("/login/");
     await page.locator("#password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign In" }).click();

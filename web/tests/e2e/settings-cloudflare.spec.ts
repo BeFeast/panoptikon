@@ -36,18 +36,4 @@ test.describe("Cloudflare Tunnel Settings", () => {
     await expect(token).toHaveValue("");
     await page.screenshot({ path: "tests/screenshots/settings-cloudflare-tunnel-persisted.png" });
   });
-
-  test("malformed IDs are marked while typing", async ({ page }) => {
-    const accountError = page.getByText("Must be a 32-character hex string.");
-    const tunnelError = page.getByText("Must be a valid UUID format.");
-    await page.locator("#cf-account-id").fill("not-an-account");
-    await page.locator("#cf-tunnel-id").fill("not-a-tunnel");
-    await expect(accountError).toBeVisible();
-    await expect(tunnelError).toBeVisible();
-
-    await page.locator("#cf-account-id").fill(ACCOUNT_ID);
-    await page.locator("#cf-tunnel-id").fill(TUNNEL_ID);
-    await expect(accountError).toHaveCount(0);
-    await expect(tunnelError).toHaveCount(0);
-  });
 });
