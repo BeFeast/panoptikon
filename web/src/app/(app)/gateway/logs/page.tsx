@@ -1,7 +1,7 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { Pause, Play, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -46,7 +46,6 @@ export default function GatewayLogsPage() {
 }
 
 function LogsView() {
-  const router = useRouter();
   const params = useSearchParams();
   const { data: status } = useGatewayStatus(30_000);
   const unitParam = params.get("unit") ?? "";
@@ -57,14 +56,14 @@ function LogsView() {
   const [live, setLive] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
 
-  const setParam = useCallback(
-    (key: string, value: string) => {
-      const next = new URLSearchParams(params.toString());
-      next.set(key, value);
-      router.replace(`/gateway/logs/?${next.toString()}`, { scroll: false });
-    },
-    [params, router],
-  );
+  // The address changes at once, and the next choice starts from it. A router
+  // navigation would end later: a reload or a second choice before that would
+  // lose this one.
+  const setParam = useCallback((key: string, value: string) => {
+    const next = new URLSearchParams(window.location.search);
+    next.set(key, value);
+    window.history.replaceState(null, "", `/gateway/logs/?${next.toString()}`);
+  }, []);
 
   const query = `/logs?unit=${encodeURIComponent(unit)}${since ? `&since=${encodeURIComponent(since)}` : ""}&lines=${lines}`;
   const { data, error, mutate, isLoading } = useApiFetch(`/api/v1/gateway${query}`, () => gatewayGet<{ unit: string; lines: LogLine[] }>(query), {
