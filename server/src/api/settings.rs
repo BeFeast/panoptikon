@@ -1214,8 +1214,8 @@ mod tests {
         config.scanner.subnets = vec!["127.0.0.1/32".into(), "127.0.0.2/32".into()];
         let state = AppState::new(pool, config);
 
-        // Blank, or stored before validation existed: the config file counts.
-        for stored in ["", "10.0.0.0/8", "nonsense"] {
+        // Stored before validation existed, or blank: the config file counts.
+        for stored in ["10.0.0.0/8", "nonsense", ""] {
             ok(upsert_setting(&state, "scan_subnets", stored).await);
             let shown = ok(get_settings(State(state.clone())).await).0;
             assert_eq!(
