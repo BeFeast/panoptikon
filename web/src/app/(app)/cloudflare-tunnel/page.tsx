@@ -110,6 +110,10 @@ function normalizePathMatcher(path: string): string | undefined {
   return trimmed;
 }
 
+function routeLabel(route: CloudflareTunnelRoute): string {
+  return route.path ? `${route.hostname} with path ${route.path}` : route.hostname;
+}
+
 function dnsBadgeClass(configured: boolean, status?: string): string {
   if (configured) return "border-[#4ade80]/30 bg-[#4ade80]/10 text-[#4ade80]";
   if (status === "conflict") return "border-[#fb7185]/30 bg-[#fb7185]/10 text-[#fb7185]";
@@ -138,7 +142,7 @@ export default function CloudflareTunnelPage() {
   const [routes, setRoutes] = useState<CloudflareTunnelRoute[]>([]);
   const [loading, setLoading] = useState(true);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<CloudflareTunnelRoute | null>(null);
   const [saving, setSaving] = useState(false);
 
   // Form state for add route dialog.
@@ -148,7 +152,7 @@ export default function CloudflareTunnelPage() {
 
   // Edit dialog state.
   const [editDialogOpen, setEditDialogOpen] = useState(false);
-  const [editOriginalHostname, setEditOriginalHostname] = useState("");
+  const [editTarget, setEditTarget] = useState<CloudflareTunnelRoute | null>(null);
   const [editHostname, setEditHostname] = useState("");
   const [editService, setEditService] = useState("");
   const [editPath, setEditPath] = useState("");
@@ -206,9 +210,9 @@ export default function CloudflareTunnelPage() {
   }, [formHostname, formService, formPath, load]);
 
   const handleDeleteRoute = useCallback(
-    async (hostname: string) => {
+    async (route: CloudflareTunnelRoute) => {
       try {
-        const result = await deleteCloudflareTunnelRoute(hostname);
+        const result = await deleteCloudflareTunnelRoute(route);
         if (result.success) {
           toast.success(result.message);
         } else {
@@ -226,7 +230,7 @@ export default function CloudflareTunnelPage() {
   );
 
   const openEditDialog = useCallback((route: CloudflareTunnelRoute) => {
-    setEditOriginalHostname(route.hostname);
+    setEditTarget(route);
     setEditHostname(route.hostname);
     setEditService(route.service);
     setEditPath(route.path || "");
@@ -234,17 +238,19 @@ export default function CloudflareTunnelPage() {
   }, []);
 
   const handleEditRoute = useCallback(async () => {
-    if (!editHostname || !editService) return;
+    if (!editTarget || !editHostname || !editService) return;
     setSaving(true);
     try {
       const body: UpdateCloudflareRouteRequest = {
         hostname: editHostname,
         service: editService,
       };
-      const normalizedPath = normalizePathMatcher(editPath);
+      // A path that was not touched stays exactly as it is.
+      const normalizedPath =
+        editPath === editTarget.path ? editPath : normalizePathMatcher(editPath);
       if (normalizedPath) body.path = normalizedPath;
       const result = await updateCloudflareTunnelRoute(
-        editOriginalHostname,
+        editTarget,
         body
       );
       if (result.success) {
@@ -261,7 +267,7 @@ export default function CloudflareTunnelPage() {
     } finally {
       setSaving(false);
     }
-  }, [editHostname, editService, editPath, editOriginalHostname, load]);
+  }, [editHostname, editService, editPath, editTarget, load]);
 
   if (loading && !status) {
     return (
@@ -511,8 +517,11 @@ export default function CloudflareTunnelPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {routes.map((route) => (
-                      <TableRow key={route.hostname} className="border-mesh-border-strong">
+                    {routes.map((route, index) => (
+                      <TableRow
+                        key={JSON.stringify([route.hostname, route.path, index])}
+                        className="border-mesh-border-strong"
+                      >
                         <TableCell className="max-w-[200px] font-medium text-mesh-text">
                           {route.service.startsWith("http") ? (
                             <TooltipProvider>
@@ -576,6 +585,7 @@ export default function CloudflareTunnelPage() {
                               variant="ghost"
                               size="icon"
                               className="h-8 w-8 text-mesh-text-dim hover:text-mesh-primary"
+                              aria-label={`Edit ${routeLabel(route)}`}
                               onClick={() => openEditDialog(route)}
                             >
                               <Pencil className="h-4 w-4" />
@@ -584,7 +594,8 @@ export default function CloudflareTunnelPage() {
                               variant="ghost"
                               size="icon"
                               className="h-8 w-8 text-mesh-text-dim hover:text-[#fb7185]"
-                              onClick={() => setDeleteTarget(route.hostname)}
+                              aria-label={`Remove ${routeLabel(route)}`}
+                              onClick={() => setDeleteTarget(route)}
                             >
                               <Trash2 className="h-4 w-4" />
                             </Button>
@@ -737,8 +748,17 @@ export default function CloudflareTunnelPage() {
               </AlertDialogTitle>
               <AlertDialogDescription>
                 Are you sure you want to remove the route for{" "}
-                <strong className="text-mesh-text">{deleteTarget}</strong>? This
-                will immediately update the tunnel configuration.
+                <strong className="text-mesh-text">{deleteTarget?.hostname}</strong>{" "}
+                {deleteTarget?.path ? (
+                  <>
+                    with path{" "}
+                    <strong className="break-all text-mesh-text">{deleteTarget.path}</strong>
+                  </>
+                ) : (
+                  "without a path"
+                )}
+                ? This will immediately update the tunnel configuration. Other
+                routes of this host and its DNS record stay.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
