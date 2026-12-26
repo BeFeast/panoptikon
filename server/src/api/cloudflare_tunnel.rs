@@ -1,15 +1,16 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::env;
+use serde_json::{json, Map, Value};
 use tracing::{error, info, warn};
 
 use super::{AppError, AppState};
 
 // ─── Cloudflare API base URL ────────────────────────────────
+#[cfg(not(test))]
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 
 // ─── DTOs ───────────────────────────────────────────────────
@@ -80,6 +81,17 @@ pub struct UpdateRouteRequest {
     pub path: Option<String>,
 }
 
+/// Names the rule to change together with the host name in the URL.
+///
+/// The path is a query value because it can hold slashes and regular expression
+/// characters. `path=` (empty) means the rule without a path. Without the
+/// parameter the host name alone has to be enough.
+#[derive(Debug, Deserialize)]
+pub struct RouteSelector {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
 /// Generic write response.
 #[derive(Debug, Serialize)]
 pub struct TunnelWriteResponse {
@@ -102,6 +114,7 @@ async fn get_setting(state: &AppState, key: &str) -> Option<String> {
 
 /// Cloudflare config required for API calls.
 struct CfConfig {
+    api_base: String,
     api_token: String,
     account_id: String,
     tunnel_id: String,
@@ -113,6 +126,7 @@ async fn load_cf_config(state: &AppState) -> Option<CfConfig> {
     let account_id = get_setting(state, "cloudflare_account_id").await?;
     let tunnel_id = get_setting(state, "cloudflare_tunnel_id").await?;
     Some(CfConfig {
+        api_base: cf_api_base(state).await,
         api_token,
         account_id,
         tunnel_id,
@@ -136,8 +150,22 @@ fn normalize_path_matcher(path: Option<String>) -> Option<String> {
     }
 }
 
-fn cf_api_base() -> String {
-    env::var("PANOPTIKON_CF_API_BASE").unwrap_or_else(|_| CF_API_BASE.to_string())
+#[cfg(not(test))]
+async fn cf_api_base(_state: &AppState) -> String {
+    std::env::var("PANOPTIKON_CF_API_BASE").unwrap_or_else(|_| CF_API_BASE.to_string())
+}
+
+/// Every test has its own fake API. Without one nothing is reached.
+#[cfg(test)]
+async fn cf_api_base(state: &AppState) -> String {
+    get_setting(state, "test_cloudflare_api_base")
+        .await
+        .unwrap_or_else(|| "http://127.0.0.1:1".to_string())
+}
+
+fn not_configured() -> AppError {
+    warn!("Cloudflare tunnel not configured");
+    AppError::Validation("Cloudflare tunnel not configured".into())
 }
 
 // ─── Handlers ───────────────────────────────────────────────
@@ -163,15 +191,8 @@ pub async fn status(State(state): State<AppState>) -> Json<TunnelStatus> {
     let client = cf_http_client();
 
     // Fetch tunnel details.
-    let tunnel_url = format!(
-        "{}/accounts/{}/cfd_tunnel/{}",
-        cf_api_base(),
-        config.account_id,
-        config.tunnel_id
-    );
-
     let tunnel_resp = client
-        .get(&tunnel_url)
+        .get(tunnel_url(&config))
         .bearer_auth(&config.api_token)
         .send()
         .await;
@@ -232,15 +253,8 @@ pub async fn status(State(state): State<AppState>) -> Json<TunnelStatus> {
 pub async fn list_routes(
     State(state): State<AppState>,
 ) -> Result<Json<TunnelRoutesResponse>, AppError> {
-    let config = load_cf_config(&state).await.ok_or_else(|| {
-        warn!("Cloudflare tunnel not configured");
-        AppError::Validation("Cloudflare tunnel not configured".into())
-    })?;
-
-    let routes = fetch_ingress_routes(&config).await.map_err(|e| {
-        error!("Failed to fetch tunnel routes: {e}");
-        AppError::Internal(e.to_string())
-    })?;
+    let config = load_cf_config(&state).await.ok_or_else(not_configured)?;
+    let routes = tunnel_routes(&fetch_tunnel_config(&config).await?);
     let routes = annotate_dns_status(&config, routes).await;
 
     Ok(Json(TunnelRoutesResponse { routes }))
@@ -248,232 +262,442 @@ pub async fn list_routes(
 
 /// POST /api/v1/cloudflare-tunnel/routes
 ///
-/// Add a new hostname route to the tunnel configuration.
+/// Add a route. A host can have several routes with different paths.
 pub async fn add_route(
     State(state): State<AppState>,
     Json(body): Json<AddRouteRequest>,
 ) -> Result<(StatusCode, Json<TunnelWriteResponse>), AppError> {
-    let config = load_cf_config(&state).await.ok_or_else(|| {
-        warn!("Cloudflare tunnel not configured");
-        AppError::Validation("Cloudflare tunnel not configured".into())
-    })?;
+    let new = RouteSpec::new(body.hostname, body.service, body.path);
+    let route = route_name(&new.hostname, new.path.as_deref());
+    write_change(state, RouteChange::Add(new)).await?;
 
-    // Fetch current configuration.
-    let mut routes = fetch_ingress_routes(&config).await.map_err(|e| {
-        error!("Failed to fetch tunnel config: {e}");
-        AppError::Internal(e.to_string())
-    })?;
-
-    // Check for duplicate hostname.
-    if routes
-        .iter()
-        .any(|r| r.hostname.eq_ignore_ascii_case(&body.hostname))
-    {
-        return Ok((
-            StatusCode::CONFLICT,
-            Json(TunnelWriteResponse {
-                success: false,
-                message: format!("Route for hostname '{}' already exists", body.hostname),
-            }),
-        ));
-    }
-
-    ensure_route_dns(&config, &body.hostname)
-        .await
-        .map_err(DnsEnsureError::into_app_error)?;
-
-    // Add new route.
-    routes.push(TunnelRoute {
-        hostname: body.hostname.clone(),
-        service: body.service.clone(),
-        path: normalize_path_matcher(body.path.clone()),
-        dns: None,
-    });
-
-    // Write back to Cloudflare.
-    write_ingress_routes(&config, &routes).await.map_err(|e| {
-        error!("Failed to update tunnel config: {e}");
-        AppError::Internal(e.to_string())
-    })?;
-
-    info!(
-        hostname = %body.hostname,
-        service = %body.service,
-        "Added Cloudflare Tunnel route"
-    );
-
+    info!(route = %route, "Added Cloudflare Tunnel route");
     Ok((
         StatusCode::CREATED,
         Json(TunnelWriteResponse {
             success: true,
-            message: format!("Route for '{}' added successfully", body.hostname),
+            message: format!("Route for {route} added successfully"),
         }),
     ))
 }
 
-/// DELETE /api/v1/cloudflare-tunnel/routes/:hostname
+/// DELETE /api/v1/cloudflare-tunnel/routes/:hostname?path=
 ///
-/// Remove a hostname route from the tunnel configuration.
+/// Remove one route. The DNS record stays: all paths of the host share it, and
+/// it can be older than the route.
 pub async fn delete_route(
     State(state): State<AppState>,
     Path(hostname): Path<String>,
+    Query(selector): Query<RouteSelector>,
 ) -> Result<Json<TunnelWriteResponse>, AppError> {
-    let config = load_cf_config(&state).await.ok_or_else(|| {
-        warn!("Cloudflare tunnel not configured");
-        AppError::Validation("Cloudflare tunnel not configured".into())
-    })?;
+    let target = RouteTarget {
+        hostname,
+        path: selector.path,
+    };
+    let route = target.name();
+    write_change(state, RouteChange::Remove(target)).await?;
 
-    // Fetch current configuration.
-    let mut routes = fetch_ingress_routes(&config).await.map_err(|e| {
-        error!("Failed to fetch tunnel config: {e}");
-        AppError::Internal(e.to_string())
-    })?;
-
-    let original_len = routes.len();
-    routes.retain(|r| !r.hostname.eq_ignore_ascii_case(&hostname));
-
-    if routes.len() == original_len {
-        return Ok(Json(TunnelWriteResponse {
-            success: false,
-            message: format!("No route found for hostname '{hostname}'"),
-        }));
-    }
-
-    // Write back to Cloudflare.
-    write_ingress_routes(&config, &routes).await.map_err(|e| {
-        error!("Failed to update tunnel config: {e}");
-        AppError::Internal(e.to_string())
-    })?;
-
-    info!(hostname = %hostname, "Removed Cloudflare Tunnel route");
-
+    info!(route = %route, "Removed Cloudflare Tunnel route");
     Ok(Json(TunnelWriteResponse {
         success: true,
-        message: format!("Route for '{hostname}' removed successfully"),
+        message: format!("Route for {route} removed successfully"),
     }))
 }
 
-/// PUT /api/v1/cloudflare-tunnel/routes/:hostname
+/// PUT /api/v1/cloudflare-tunnel/routes/:hostname?path=
 ///
-/// Update an existing hostname route in the tunnel configuration.
+/// Update one route. The URL names the route as it is now, the body holds the
+/// new values.
 pub async fn update_route(
     State(state): State<AppState>,
     Path(old_hostname): Path<String>,
+    Query(selector): Query<RouteSelector>,
     Json(body): Json<UpdateRouteRequest>,
 ) -> Result<Json<TunnelWriteResponse>, AppError> {
-    let config = load_cf_config(&state).await.ok_or_else(|| {
-        warn!("Cloudflare tunnel not configured");
-        AppError::Validation("Cloudflare tunnel not configured".into())
-    })?;
-
-    // Fetch current configuration.
-    let mut routes = fetch_ingress_routes(&config).await.map_err(|e| {
-        error!("Failed to fetch tunnel config: {e}");
-        AppError::Internal(e.to_string())
-    })?;
-
-    // Find the route to update.
-    let route_idx = routes
-        .iter()
-        .position(|r| r.hostname.eq_ignore_ascii_case(&old_hostname));
-
-    let Some(idx) = route_idx else {
-        return Ok(Json(TunnelWriteResponse {
-            success: false,
-            message: format!("No route found for hostname '{old_hostname}'"),
-        }));
+    let target = RouteTarget {
+        hostname: old_hostname,
+        path: selector.path,
     };
+    let old_route = target.name();
+    let new = RouteSpec::new(body.hostname, body.service, body.path);
+    let route = route_name(&new.hostname, new.path.as_deref());
+    write_change(state, RouteChange::Edit(target, new)).await?;
 
-    // If hostname is being changed, check the new hostname isn't already taken.
-    if !body.hostname.eq_ignore_ascii_case(&old_hostname)
-        && routes
-            .iter()
-            .any(|r| r.hostname.eq_ignore_ascii_case(&body.hostname))
-    {
-        return Ok(Json(TunnelWriteResponse {
-            success: false,
-            message: format!("Route for hostname '{}' already exists", body.hostname),
-        }));
-    }
-
-    ensure_route_dns(&config, &body.hostname)
-        .await
-        .map_err(DnsEnsureError::into_app_error)?;
-
-    // Update the route in place.
-    routes[idx] = TunnelRoute {
-        hostname: body.hostname.clone(),
-        service: body.service.clone(),
-        path: normalize_path_matcher(body.path.clone()),
-        dns: None,
-    };
-
-    // Write back to Cloudflare.
-    write_ingress_routes(&config, &routes).await.map_err(|e| {
-        error!("Failed to update tunnel config: {e}");
-        AppError::Internal(e.to_string())
-    })?;
-
-    info!(
-        old_hostname = %old_hostname,
-        hostname = %body.hostname,
-        service = %body.service,
-        "Updated Cloudflare Tunnel route"
-    );
-
+    info!(old_route = %old_route, route = %route, "Updated Cloudflare Tunnel route");
     Ok(Json(TunnelWriteResponse {
         success: true,
-        message: format!("Route for '{}' updated successfully", body.hostname),
+        message: format!("Route for {route} updated successfully"),
     }))
+}
+
+// ─── Changing the ingress rules ─────────────────────────────
+
+/// The `config` object of a tunnel exactly as Cloudflare returned it. Fields
+/// that Panoptikon does not know have to survive a write.
+type TunnelConfig = Map<String, Value>;
+
+/// The values Panoptikon sets in a rule.
+struct RouteSpec {
+    hostname: String,
+    service: String,
+    path: Option<String>,
+}
+
+impl RouteSpec {
+    fn new(hostname: String, service: String, path: Option<String>) -> Self {
+        Self {
+            hostname: hostname.trim().to_string(),
+            service,
+            path: normalize_path_matcher(path),
+        }
+    }
+}
+
+/// The rule a client chose. `path` is `None` when the client did not name one.
+struct RouteTarget {
+    hostname: String,
+    path: Option<String>,
+}
+
+impl RouteTarget {
+    fn name(&self) -> String {
+        route_name(
+            &self.hostname,
+            normalize_path_matcher(self.path.clone()).as_deref(),
+        )
+    }
+}
+
+enum RouteChange {
+    Add(RouteSpec),
+    Edit(RouteTarget, RouteSpec),
+    Remove(RouteTarget),
+}
+
+fn route_name(hostname: &str, path: Option<&str>) -> String {
+    match path {
+        Some(path) => format!("'{hostname}' with path '{path}'"),
+        None => format!("'{hostname}'"),
+    }
+}
+
+/// Host name of a rule. `None` for the catch-all rule.
+fn rule_host(rule: &Value) -> Option<&str> {
+    rule["hostname"].as_str().filter(|host| !host.is_empty())
+}
+
+fn rule_path(rule: &Value) -> Option<String> {
+    normalize_path_matcher(rule["path"].as_str().map(str::to_string))
+}
+
+fn is_rule(rule: &Value, hostname: &str, path: Option<&str>) -> bool {
+    rule_host(rule).is_some_and(|host| host.eq_ignore_ascii_case(hostname))
+        && rule_path(rule).as_deref() == path
+}
+
+/// Whether a rule for `rule_host` receives every request for `host`, as
+/// cloudflared matches them: `*.example.com` stands for all levels below.
+fn host_covers(rule_host: Option<&str>, host: &str) -> bool {
+    let Some(rule_host) = rule_host.filter(|host| *host != "*") else {
+        return true;
+    };
+    let (rule_host, host) = (rule_host.to_ascii_lowercase(), host.to_ascii_lowercase());
+    rule_host == host
+        || rule_host
+            .strip_prefix('*')
+            .is_some_and(|suffix| suffix.starts_with('.') && host.ends_with(suffix))
+}
+
+/// Where a rule for `host` has to stand: in front of the first rule without a
+/// path that takes all requests of the host. The first match wins, so behind it
+/// the rule would never match.
+fn position_for(rules: &[Value], host: &str) -> usize {
+    rules
+        .iter()
+        .position(|rule| rule_path(rule).is_none() && host_covers(rule_host(rule), host))
+        .unwrap_or(rules.len())
+}
+
+/// Index of the one rule the client chose.
+fn find_rule(rules: &[Value], target: &RouteTarget) -> Result<usize, AppError> {
+    let path = normalize_path_matcher(target.path.clone());
+    let mut found = rules.iter().enumerate().filter(|(_, rule)| {
+        if target.path.is_some() {
+            is_rule(rule, &target.hostname, path.as_deref())
+        } else {
+            rule_host(rule).is_some_and(|host| host.eq_ignore_ascii_case(&target.hostname))
+        }
+    });
+
+    let Some((index, _)) = found.next() else {
+        return Err(AppError::Conflict(format!(
+            "There is no route for {} any more. Nothing was changed.",
+            target.name()
+        )));
+    };
+    if found.next().is_some() {
+        return Err(AppError::Conflict(if target.path.is_some() {
+            format!(
+                "There are several identical routes for {}. Nothing was changed. Remove the extra one in the Cloudflare dashboard.",
+                target.name()
+            )
+        } else {
+            format!(
+                "'{}' has several routes. Nothing was changed. Name the path of the route in the `path` parameter.",
+                target.hostname
+            )
+        }));
+    }
+    Ok(index)
+}
+
+fn refuse_duplicate(rules: &[Value], new: &RouteSpec) -> Result<(), AppError> {
+    if rules
+        .iter()
+        .any(|rule| is_rule(rule, &new.hostname, new.path.as_deref()))
+    {
+        return Err(AppError::Conflict(format!(
+            "Route for {} already exists",
+            route_name(&new.hostname, new.path.as_deref())
+        )));
+    }
+    Ok(())
+}
+
+/// Make one change to the rules. All other rules keep their content and their
+/// order among themselves.
+fn change_rules(rules: &mut Vec<Value>, change: &RouteChange) -> Result<(), AppError> {
+    match change {
+        RouteChange::Add(new) => {
+            refuse_duplicate(rules, new)?;
+            // The last rule of a configuration has to be a catch-all rule.
+            if rules.is_empty() {
+                rules.push(json!({ "service": "http_status:404" }));
+            }
+            let mut rule = json!({ "hostname": new.hostname, "service": new.service });
+            if let Some(path) = &new.path {
+                rule["path"] = json!(path);
+            }
+            rules.insert(position_for(rules, &new.hostname), rule);
+        }
+        RouteChange::Edit(target, new) => {
+            let index = find_rule(rules, target)?;
+            let same_route = is_rule(&rules[index], &new.hostname, new.path.as_deref());
+            let mut rule = rules.remove(index);
+            refuse_duplicate(rules, new)?;
+
+            rule["hostname"] = json!(new.hostname);
+            rule["service"] = json!(new.service);
+            if rule_path(&rule) != new.path {
+                if let Some(path) = &new.path {
+                    rule["path"] = json!(path);
+                } else if let Some(fields) = rule.as_object_mut() {
+                    fields.remove("path");
+                }
+            }
+
+            // The rule keeps its place, unless its new host or path would hide
+            // it behind another rule or hide others behind it.
+            let position = position_for(rules, &new.hostname);
+            let hidden = position < index;
+            let hides_others = new.path.is_none()
+                && rules[index..position.max(index)].iter().any(|other| {
+                    rule_host(other).is_some_and(|host| host_covers(Some(&new.hostname), host))
+                });
+            let moves = !same_route && (hidden || hides_others);
+            rules.insert(if moves { position } else { index }, rule);
+        }
+        RouteChange::Remove(target) => {
+            rules.remove(find_rule(rules, target)?);
+        }
+    }
+    Ok(())
+}
+
+fn changed_config(
+    mut config: TunnelConfig,
+    change: &RouteChange,
+) -> Result<TunnelConfig, AppError> {
+    let mut rules = ingress_rules(&config).to_vec();
+    change_rules(&mut rules, change)?;
+    config.insert("ingress".to_string(), Value::Array(rules));
+    Ok(config)
+}
+
+/// Make one change to the tunnel configuration. Writes run one after another.
+///
+/// The work is a task of its own: when the client gives up, the lock is still
+/// held until Cloudflare has answered.
+async fn write_change(state: AppState, change: RouteChange) -> Result<(), AppError> {
+    tokio::spawn(async move {
+        let _writing = state.cloudflare_tunnel_lock.lock().await;
+        let config = load_cf_config(&state).await.ok_or_else(not_configured)?;
+
+        if let RouteChange::Add(new) | RouteChange::Edit(_, new) = &change {
+            // A change that will be refused must not touch DNS.
+            changed_config(fetch_tunnel_config(&config).await?, &change)?;
+            ensure_route_dns(&config, &new.hostname)
+                .await
+                .map_err(DnsEnsureError::into_app_error)?;
+        }
+
+        // Cloudflare has no conditional write. The configuration is read again
+        // right before the write, so that a change made in the dashboard in the
+        // meantime is kept.
+        let changed = changed_config(fetch_tunnel_config(&config).await?, &change)?;
+        put_tunnel_config(&config, changed).await
+    })
+    .await
+    .map_err(|e| {
+        error!("Cloudflare tunnel write stopped: {e}");
+        AppError::Internal("The tunnel configuration write stopped unexpectedly".into())
+    })?
 }
 
 // ─── Cloudflare API helpers ─────────────────────────────────
 
-/// Fetch the ingress routes from the Cloudflare Tunnel configuration.
-async fn fetch_ingress_routes(config: &CfConfig) -> anyhow::Result<Vec<TunnelRoute>> {
-    let client = cf_http_client();
-    let url = format!(
-        "{}/accounts/{}/cfd_tunnel/{}/configurations",
-        cf_api_base(),
-        config.account_id,
-        config.tunnel_id
-    );
+/// Error code of a tunnel for which no configuration was ever stored.
+const CF_NO_CONFIGURATION: i64 = 1055;
 
-    let resp = client
-        .get(&url)
+fn tunnel_url(config: &CfConfig) -> String {
+    format!(
+        "{}/accounts/{}/cfd_tunnel/{}",
+        config.api_base, config.account_id, config.tunnel_id
+    )
+}
+
+async fn get_json(config: &CfConfig, url: &str) -> Result<(StatusCode, Value), AppError> {
+    let failed = |e: reqwest::Error| {
+        error!("Failed to read the Cloudflare tunnel: {e}");
+        AppError::BadGateway("Unable to read the tunnel from Cloudflare".into())
+    };
+    let resp = cf_http_client()
+        .get(url)
         .bearer_auth(&config.api_token)
         .send()
-        .await?;
+        .await
+        .map_err(failed)?;
+    let status = resp.status();
+    Ok((status, resp.json().await.map_err(failed)?))
+}
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Cloudflare API returned HTTP {status}: {body}");
+fn cf_answer_error(status: StatusCode, body: &Value) -> String {
+    match body["errors"][0]["message"].as_str() {
+        Some(message) => format!("{message} (HTTP {status})"),
+        None => format!("HTTP {status}"),
+    }
+}
+
+/// Read the tunnel configuration. An answer that does not have the documented
+/// form is an error, because a write sends back what was read here.
+async fn fetch_tunnel_config(config: &CfConfig) -> Result<TunnelConfig, AppError> {
+    let url = format!("{}/configurations", tunnel_url(config));
+    let (status, mut body) = get_json(config, &url).await?;
+
+    if !status.is_success() || body["success"] != json!(true) {
+        if body["errors"][0]["code"].as_i64() == Some(CF_NO_CONFIGURATION)
+            && is_managed_at_cloudflare(config).await?
+        {
+            return Ok(TunnelConfig::new());
+        }
+        let message = cf_answer_error(status, &body);
+        error!("Cloudflare did not return the tunnel configuration: {message}");
+        return Err(AppError::BadGateway(format!(
+            "Cloudflare did not return the tunnel configuration: {message}"
+        )));
     }
 
-    let body: serde_json::Value = resp.json().await?;
-    let ingress = body["result"]["config"]["ingress"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    parse_tunnel_config(body["result"].take()).map_err(|problem| {
+        error!("Unexpected Cloudflare tunnel configuration: {problem}");
+        AppError::BadGateway(format!(
+            "Cloudflare returned a tunnel configuration that Panoptikon cannot read: {problem}"
+        ))
+    })
+}
 
-    let routes: Vec<TunnelRoute> = ingress
+/// A tunnel that is managed by a file on its origin also has no configuration at
+/// Cloudflare. Storing one there would replace the file.
+async fn is_managed_at_cloudflare(config: &CfConfig) -> Result<bool, AppError> {
+    let (status, body) = get_json(config, &tunnel_url(config)).await?;
+    Ok(status.is_success()
+        && body["success"] == json!(true)
+        && body["result"]["config_src"] == json!("cloudflare"))
+}
+
+/// Take `config` out of the result and check everything that Panoptikon reads.
+fn parse_tunnel_config(mut result: Value) -> Result<TunnelConfig, String> {
+    let config = match result.get_mut("config").map(Value::take) {
+        Some(Value::Object(config)) => config,
+        // A new tunnel.
+        Some(Value::Null) => return Ok(TunnelConfig::new()),
+        Some(_) => return Err("`config` is not an object".into()),
+        None => return Err("`config` is missing".into()),
+    };
+
+    let rules = match config.get("ingress") {
+        Some(Value::Array(rules)) => rules.as_slice(),
+        Some(_) => return Err("`ingress` is not a list".into()),
+        None => &[],
+    };
+    for (index, rule) in rules.iter().enumerate() {
+        let text =
+            |field: &str| matches!(rule.get(field), None | Some(Value::Null | Value::String(_)));
+        if !rule["service"].is_string() || !text("hostname") || !text("path") {
+            return Err(format!("rule {} has an unknown form", index + 1));
+        }
+    }
+    Ok(config)
+}
+
+fn ingress_rules(config: &TunnelConfig) -> &[Value] {
+    config
+        .get("ingress")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The rules that have a host name, for the table.
+fn tunnel_routes(config: &TunnelConfig) -> Vec<TunnelRoute> {
+    ingress_rules(config)
         .iter()
-        .filter_map(|entry| {
-            // Skip the catch-all rule (no hostname).
-            let hostname = entry["hostname"].as_str()?;
-            let service = entry["service"].as_str().unwrap_or("").to_string();
-            let path = normalize_path_matcher(entry["path"].as_str().map(|s| s.to_string()));
+        .filter_map(|rule| {
             Some(TunnelRoute {
-                hostname: hostname.to_string(),
-                service,
-                path,
+                hostname: rule_host(rule)?.to_string(),
+                service: rule["service"].as_str().unwrap_or_default().to_string(),
+                path: rule_path(rule),
                 dns: None,
             })
         })
-        .collect();
+        .collect()
+}
 
-    Ok(routes)
+/// Replace the tunnel configuration.
+async fn put_tunnel_config(config: &CfConfig, changed: TunnelConfig) -> Result<(), AppError> {
+    let unknown = |e: reqwest::Error| {
+        error!("No usable answer to the Cloudflare tunnel write: {e}");
+        AppError::BadGateway(
+            "Cloudflare did not confirm the change. It may have been made: reload the routes before you try again."
+                .into(),
+        )
+    };
+    let resp = cf_http_client()
+        .put(format!("{}/configurations", tunnel_url(config)))
+        .bearer_auth(&config.api_token)
+        .json(&json!({ "config": changed }))
+        .send()
+        .await
+        .map_err(unknown)?;
+    let status = resp.status();
+    let body: Value = resp.json().await.map_err(unknown)?;
+
+    if !status.is_success() || body["success"] != json!(true) {
+        let message = cf_answer_error(status, &body);
+        error!("Cloudflare refused the tunnel configuration: {message}");
+        return Err(AppError::BadGateway(format!(
+            "Cloudflare refused the tunnel configuration: {message}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -565,7 +789,7 @@ async fn find_managed_zone(
     config: &CfConfig,
     hostname: &str,
 ) -> Result<Option<CfZone>, DnsEnsureError> {
-    let url = format!("{}/zones", cf_api_base());
+    let url = format!("{}/zones", config.api_base);
 
     for name in hostname_zone_candidates(hostname) {
         let resp = client
@@ -608,7 +832,7 @@ async fn fetch_dns_records(
     zone: &CfZone,
     hostname: &str,
 ) -> Result<Vec<CfDnsRecord>, DnsEnsureError> {
-    let url = format!("{}/zones/{}/dns_records", cf_api_base(), zone.id);
+    let url = format!("{}/zones/{}/dns_records", config.api_base, zone.id);
     let resp = client
         .get(&url)
         .bearer_auth(&config.api_token)
@@ -771,7 +995,7 @@ async fn create_dns_record(
     hostname: &str,
     target: &str,
 ) -> Result<(), DnsEnsureError> {
-    let url = format!("{}/zones/{}/dns_records", cf_api_base(), zone.id);
+    let url = format!("{}/zones/{}/dns_records", config.api_base, zone.id);
     let body = serde_json::json!({
         "type": "CNAME",
         "name": hostname,
@@ -820,9 +1044,7 @@ async fn update_dns_record_to_proxied(
 ) -> Result<(), DnsEnsureError> {
     let url = format!(
         "{}/zones/{}/dns_records/{}",
-        cf_api_base(),
-        zone.id,
-        record.id
+        config.api_base, zone.id, record.id
     );
     let body = serde_json::json!({
         "type": "CNAME",
@@ -893,60 +1115,9 @@ async fn ensure_route_dns(config: &CfConfig, hostname: &str) -> Result<(), DnsEn
     )))
 }
 
-/// Write ingress routes back to the Cloudflare Tunnel configuration.
-///
-/// This rebuilds the full ingress array (user routes + catch-all) and PUTs
-/// it to the Cloudflare API.
-async fn write_ingress_routes(config: &CfConfig, routes: &[TunnelRoute]) -> anyhow::Result<()> {
-    let client = cf_http_client();
-    let url = format!(
-        "{}/accounts/{}/cfd_tunnel/{}/configurations",
-        cf_api_base(),
-        config.account_id,
-        config.tunnel_id
-    );
-
-    // Build ingress array: user routes + catch-all.
-    let mut ingress: Vec<serde_json::Value> = routes
-        .iter()
-        .map(|r| {
-            let mut entry = serde_json::json!({
-                "hostname": r.hostname,
-                "service": r.service,
-            });
-            if let Some(path) = normalize_path_matcher(r.path.clone()) {
-                entry["path"] = serde_json::json!(path);
-            }
-            entry
-        })
-        .collect();
-
-    // The catch-all rule must always be last.
-    ingress.push(serde_json::json!({
-        "service": "http_status:404"
-    }));
-
-    let body = serde_json::json!({
-        "config": {
-            "ingress": ingress
-        }
-    });
-
-    let resp = client
-        .put(&url)
-        .bearer_auth(&config.api_token)
-        .json(&body)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Cloudflare API returned HTTP {status}: {text}");
-    }
-
-    Ok(())
-}
+#[cfg(test)]
+#[path = "cloudflare_tunnel_write_tests.rs"]
+mod write_tests;
 
 #[cfg(test)]
 mod tests {

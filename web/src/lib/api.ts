@@ -2250,20 +2250,33 @@ export function addCloudflareTunnelRoute(
   );
 }
 
+/**
+ * One host can have several routes, so the path names the route too. It is a
+ * query value because it can hold slashes and regular expression characters;
+ * an empty value means the route without a path.
+ */
+function cloudflareTunnelRoutePath(
+  route: Pick<import("./types").CloudflareTunnelRoute, "hostname" | "path">
+): string {
+  const path = encodeURIComponent(route.path ?? "");
+  return `/api/v1/cloudflare-tunnel/routes/${encodeURIComponent(route.hostname)}?path=${path}`;
+}
+
 export function deleteCloudflareTunnelRoute(
-  hostname: string
+  route: Pick<import("./types").CloudflareTunnelRoute, "hostname" | "path">
 ): Promise<import("./types").CloudflareTunnelWriteResponse> {
-  return apiDelete(
-    `/api/v1/cloudflare-tunnel/routes/${encodeURIComponent(hostname)}`
-  ) as unknown as Promise<import("./types").CloudflareTunnelWriteResponse>;
+  return request<import("./types").CloudflareTunnelWriteResponse>(
+    cloudflareTunnelRoutePath(route),
+    { method: "DELETE" }
+  );
 }
 
 export function updateCloudflareTunnelRoute(
-  oldHostname: string,
+  route: Pick<import("./types").CloudflareTunnelRoute, "hostname" | "path">,
   body: import("./types").UpdateCloudflareRouteRequest
 ): Promise<import("./types").CloudflareTunnelWriteResponse> {
   return apiPut<import("./types").CloudflareTunnelWriteResponse>(
-    `/api/v1/cloudflare-tunnel/routes/${encodeURIComponent(oldHostname)}`,
+    cloudflareTunnelRoutePath(route),
     body
   );
 }
