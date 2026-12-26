@@ -193,7 +193,7 @@ async fn tls_that_cannot_work_leaves_the_state_as_it_is() {
 
 #[tokio::test]
 async fn a_change_is_confirmed_after_the_daemon_has_dialled_again() {
-    const APPROVER: &str = "secret of the approver";
+    const APPROVER: &str = "operator";
     let place = Place::new();
     let authority = Authority::new();
     let (core, device) = (
@@ -201,11 +201,10 @@ async fn a_change_is_confirmed_after_the_daemon_has_dialled_again() {
         authority.issue(Leaf::routerd()),
     );
     let remote = Remote::with(&core, &device).await;
+    place.enroll(APPROVER);
     let daemon = place.start(
         command(&place, &remote, &device, &core.pin)
-            .args(["--grants", "observe,plan,change,decide"])
-            .arg("--simulator-approver-file")
-            .arg(place.secret("approver", APPROVER)),
+            .args(["--grants", "observe,plan,change,decide"]),
     );
     let mut core = Core::remote(remote);
     // This returns when a second session shows the change.

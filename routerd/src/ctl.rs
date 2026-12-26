@@ -3,11 +3,19 @@
 //! ```text
 //! ctl --offline --state-dir DIR --runtime-dir DIR status [--json]
 //! ctl --offline --state-dir DIR --runtime-dir DIR resolve --keep lkg|running
+//! ctl --offline --state-dir DIR approver list
+//! ctl --offline --state-dir DIR approver enroll --public-key KEY
+//! ctl --offline --state-dir DIR approver remove --key-id ID
+//! ctl --offline --state-dir DIR device-key
 //! ```
 //!
 //! `status` only reads, takes no lock and works next to routerd and the guard. `resolve` is
 //! for the marker that a restore without the store leaves, see [`routerd_engine::taint`]. It
 //! works on the [simulated device](crate::shared_device) only, like everything here.
+//!
+//! `approver` is the only way to say whose signature confirms a change: no request of Core
+//! reaches these keys. `list` and `device-key` only read. The other two need the lock of the
+//! state directory, so routerd has to be stopped, and it uses the new list from its next start.
 //!
 //! It runs as the user of routerd, because the store takes no files of another user.
 //!
@@ -36,7 +44,8 @@ use routerd_engine::confirm::ConfirmRules;
 use routerd_engine::inspect::{inspect, Inspection, Unknown};
 use routerd_engine::store::{Event, TaintDecision};
 use routerd_engine::taint::{self, Keep, Refusal};
-use routerd_engine::Store;
+use routerd_engine::{PublicKey, Store};
+use routerd_protocol::common::Sha256;
 use rustix::process::{getpid, getppid, set_parent_process_death_signal, Pid, Signal};
 use serde_json::{json, Value};
 
@@ -44,7 +53,7 @@ use crate::device::simulated_adapter;
 use crate::files::Directory;
 use crate::process_host::ProcessHost;
 use crate::shared_device::SharedDevice;
-use crate::state::{open_store, StateDir};
+use crate::state::{open_store, read_approvers, read_device_key, StateDir};
 use crate::store_io::{Budget, OpenStore, Patience, StoreFiles};
 
 pub const STATUS_PATIENCE: Patience = Patience {
@@ -111,6 +120,37 @@ enum Action {
         #[arg(long, value_enum)]
         keep: Side,
     },
+    /// Show or change whose signature can confirm a change. Core cannot do this
+    #[command(subcommand)]
+    Approver(ApproverAction),
+    /// Show the public key that this device signs its plans with, and the ID of the key
+    DeviceKey,
+}
+
+#[derive(Debug, Subcommand)]
+enum ApproverAction {
+    /// Show the ID and the public key of each approver
+    List,
+    /// Accept approvals that are signed with this key. routerd has to be stopped
+    Enroll {
+        /// Ed25519 public key, 32 bytes in base64
+        #[arg(long, value_name = "KEY", value_parser = public_key)]
+        public_key: PublicKey,
+    },
+    /// Accept no more approvals that are signed with this key. routerd has to be stopped
+    Remove {
+        /// ID of the key, as `list` shows it
+        #[arg(long, value_name = "ID", value_parser = key_id)]
+        key_id: Sha256,
+    },
+}
+
+fn public_key(text: &str) -> Result<PublicKey, String> {
+    PublicKey::try_from(text.to_owned()).map_err(|error| error.message)
+}
+
+fn key_id(text: &str) -> Result<Sha256, String> {
+    Sha256::new(text).map_err(|_| "expected 64 lowercase hexadecimal digits".to_owned())
 }
 
 /// Work on a device without routerd. It knows the simulated device only and does not change
@@ -127,9 +167,10 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     state_dir: PathBuf,
 
-    /// Runtime directory that routerd shares with `panoptikon-guard`
+    /// Runtime directory that routerd shares with `panoptikon-guard`. `status` and `resolve`
+    /// need it
     #[arg(long, value_name = "DIR")]
-    runtime_dir: PathBuf,
+    runtime_dir: Option<PathBuf>,
 
     /// PID of the process that waits for the answer
     #[arg(long, hide = true)]
@@ -269,6 +310,66 @@ pub fn resolve(open: OpenStore, runtime: &Path, keep: Keep, patience: Patience) 
             "Generation {generation} is the last-known-good configuration and the device runs \
              it. Changes are accepted again.\n"
         ),
+        ..Answer::default()
+    })
+}
+
+const NO_APPROVER: &str = "No approver key is enrolled, so no signature can confirm a change.\n";
+
+fn approver(state: &Path, action: ApproverAction) -> Result<Answer> {
+    // First, because the other one creates a missing directory.
+    let directory = Directory::open(state).context("cannot use the state directory")?;
+    let output = match action {
+        ApproverAction::List => {
+            let approvers = read_approvers(&directory)?;
+            let mut text = String::new();
+            for key in approvers.keys() {
+                writeln!(text, "{} {key}", key.key_id())?;
+            }
+            if text.is_empty() {
+                text.push_str(NO_APPROVER);
+            }
+            text
+        }
+        ApproverAction::Enroll { public_key } => {
+            let state = StateDir::open(state)?;
+            let mut approvers = state.approvers()?;
+            let id = public_key.key_id().clone();
+            if approvers.enroll(public_key) {
+                state.keep_approvers(&approvers)?;
+                format!("Enrolled {id}. Compare this ID with the one that the signer shows.\n")
+            } else {
+                format!("{id} is enrolled already.\n")
+            }
+        }
+        ApproverAction::Remove { key_id } => {
+            let state = StateDir::open(state)?;
+            let mut approvers = state.approvers()?;
+            ensure!(
+                approvers.remove(&key_id),
+                "no approver has the key {key_id}"
+            );
+            state.keep_approvers(&approvers)?;
+            let mut text = format!("Removed {key_id}.\n");
+            if approvers.keys().len() == 0 {
+                text.push_str(NO_APPROVER);
+            }
+            text
+        }
+    };
+    Ok(Answer {
+        output,
+        ..Answer::default()
+    })
+}
+
+fn device_key(state: &Path) -> Result<Answer> {
+    let directory = Directory::open(state).context("cannot use the state directory")?;
+    let key = read_device_key(&directory)?
+        .context("this device has no key yet, routerd makes it at its first start")?;
+    let public = key.public();
+    Ok(Answer {
+        output: format!("{} {public}\n", public.key_id()),
         ..Answer::default()
     })
 }
@@ -440,11 +541,14 @@ fn text(found: &Inspection, routerd_running: Option<bool>) -> Result<String> {
 fn act(cli: Cli) -> Answer {
     let notes = Notes::default();
     let open = |alone| opener(cli.state_dir.clone(), alone, notes.clone());
+    let runtime = runtime(&cli);
     let result = match cli.action {
-        Action::Status { json } => status(open(false), &cli.runtime_dir, json),
+        Action::Status { json } => runtime.and_then(|dir| status(open(false), dir, json)),
         Action::Resolve { keep } => {
-            resolve(open(true), &cli.runtime_dir, keep.into(), RESOLVE_PATIENCE)
+            runtime.and_then(|dir| resolve(open(true), dir, keep.into(), RESOLVE_PATIENCE))
         }
+        Action::Approver(action) => approver(&cli.state_dir, action),
+        Action::DeviceKey => device_key(&cli.state_dir),
     };
     let mut answer = result.unwrap_or_else(|error| Answer {
         errors: format!("{error:#}\n"),
@@ -512,7 +616,7 @@ fn receive(command: &mut Command, limit: Duration) -> Result<Answer> {
     let result = answered.recv_timeout(limit).unwrap_or_else(|_| {
         Err(anyhow!(
             "no answer after {} s, gave up. A decision may be recorded in part, see `status`, \
-             and can be repeated",
+             and an approver may be stored or not, see `approver list`. Both can be repeated",
             limit.as_secs()
         ))
     });
@@ -534,15 +638,24 @@ pub fn end_with(parent: i32) -> Result<()> {
     Ok(())
 }
 
+fn runtime(cli: &Cli) -> Result<&Path> {
+    cli.runtime_dir
+        .as_deref()
+        .context("`status` and `resolve` need --runtime-dir")
+}
+
 fn check(cli: &Cli) -> Result<()> {
     ensure!(
         cli.offline,
         "only --offline works, the way through a running routerd is planned"
     );
     ensure!(
-        cli.state_dir != cli.runtime_dir,
+        cli.runtime_dir.as_ref() != Some(&cli.state_dir),
         "the state directory cannot be the runtime directory"
     );
+    if matches!(cli.action, Action::Status { .. } | Action::Resolve { .. }) {
+        runtime(cli)?;
+    }
     Ok(())
 }
 
@@ -561,7 +674,7 @@ pub fn main(arguments: Vec<OsString>) -> ExitCode {
     }
     let result = checked.and_then(|()| {
         let limit = match cli.action {
-            Action::Status { .. } => STATUS_LIMIT,
+            Action::Status { .. } | Action::Approver(_) | Action::DeviceKey => STATUS_LIMIT,
             Action::Resolve { .. } => RESOLVE_LIMIT,
         };
         // Not the path, which can be another program by now.
@@ -684,10 +797,27 @@ mod tests {
         for arguments in [
             "--state-dir /s --runtime-dir /r",
             "--offline --state-dir /s --runtime-dir /s",
+            "--offline --state-dir /s",
         ] {
             let cli = parse(&format!("{HIDDEN} 1 {arguments} status")).unwrap();
             assert!(check(&cli).is_err(), "{arguments}");
         }
+    }
+
+    #[test]
+    fn a_key_that_nobody_owns_cannot_be_enrolled() {
+        let key = |text: &str| {
+            parse(&format!(
+                "--state-dir /s approver enroll --public-key {text}"
+            ))
+        };
+        key("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").unwrap();
+        let neutral = format!("AQ{}=", "A".repeat(41));
+        for refused in [&neutral, "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo", "x"] {
+            assert!(key(refused).is_err(), "{refused}");
+        }
+        assert!(parse("--state-dir /s approver remove").is_err());
+        assert!(parse("--state-dir /s approver remove --key-id ABC").is_err());
     }
 
     /// Whoever has the lock can still change the store.

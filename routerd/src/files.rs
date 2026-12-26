@@ -41,6 +41,11 @@ fn open(parent: impl std::os::fd::AsFd, path: impl Arg, flags: OFlags) -> io::Re
 
 /// Look at what is open, not at the name, which could be something else by now.
 fn check(opened: File, is_directory: bool) -> io::Result<File> {
+    check_mode(opened, is_directory, 0o022)
+}
+
+/// `closed` are the permission bits that must not be set.
+fn check_mode(opened: File, is_directory: bool, closed: u32) -> io::Result<File> {
     let found = opened.metadata()?;
     let right_type = if is_directory {
         found.is_dir()
@@ -50,9 +55,9 @@ fn check(opened: File, is_directory: bool) -> io::Result<File> {
     if !right_type {
         return Err(unexpected("it has the wrong type"));
     }
-    if found.uid() != geteuid().as_raw() || found.mode() & 0o022 != 0 {
+    if found.uid() != geteuid().as_raw() || found.mode() & closed != 0 {
         return Err(unexpected(
-            "it has to be writable for this user and no other",
+            "it has to belong to this user and be closed for others",
         ));
     }
     Ok(opened)
@@ -168,8 +173,17 @@ impl Directory {
 
     /// Content of a file, `None` if there is none. What it returns is durable.
     pub fn read(&self, name: &str) -> io::Result<Option<String>> {
+        self.read_closed(name, 0o022)
+    }
+
+    /// The same for a private key: nobody else may be able to read it either.
+    pub fn read_secret(&self, name: &str) -> io::Result<Option<String>> {
+        self.read_closed(name, 0o077)
+    }
+
+    fn read_closed(&self, name: &str, closed: u32) -> io::Result<Option<String>> {
         let file = match open(&self.0, name, OFlags::RDONLY) {
-            Ok(file) => check(file, false)?,
+            Ok(file) => check_mode(file, false, closed)?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 self.sync()?;
                 return Ok(None);
@@ -257,6 +271,22 @@ mod tests {
         fs::set_permissions(path("directory"), Permissions::from_mode(0o777)).unwrap();
         assert!(directory.subdirectory("directory").is_err());
         assert!(directory.create_subdirectory("directory").is_err());
+    }
+
+    #[test]
+    fn a_secret_that_others_can_read_is_refused() {
+        let place = tempfile::tempdir().unwrap();
+        let directory = Directory::open(place.path()).unwrap();
+        assert_eq!(directory.read_secret("key").unwrap(), None);
+        directory.replace("key", b"secret").unwrap();
+        let read = || directory.read_secret("key");
+        assert_eq!(read().unwrap().as_deref(), Some("secret"));
+        for mode in [0o640, 0o604] {
+            let mode = Permissions::from_mode(mode);
+            fs::set_permissions(place.path().join("key"), mode).unwrap();
+            assert!(read().is_err());
+            assert!(directory.read("key").is_ok());
+        }
     }
 
     #[test]

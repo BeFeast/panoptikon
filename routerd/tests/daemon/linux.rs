@@ -1,6 +1,9 @@
 //! The host that runs the tests, which is only read.
 
 use routerd_core_client::snapshot::{BlockReason, Connection, WriteAccess};
+use routerd_engine::engine::signed_text;
+use routerd_engine::keys::plan_message;
+use routerd_engine::PublicKey;
 use routerd_protocol::capabilities::{Access, BackendKind, CapabilityReport};
 use routerd_protocol::results::ObservedState;
 use routerd_protocol::ErrorCode;
@@ -10,12 +13,12 @@ use crate::base::uuid;
 use crate::core::{stage_params, Core, RawCore};
 use crate::daemon::{is_ordinary_user, Daemon, Place};
 
-fn start(place: &Place, grants: &[&str]) -> Daemon {
+fn start(place: &Place, arguments: &[&str]) -> Daemon {
     place.start(
         place
             .local()
             .args(["--mode", "linux-readonly"])
-            .args(grants),
+            .args(arguments),
     )
 }
 
@@ -79,6 +82,25 @@ async fn the_host_is_read_and_every_change_is_unsupported() {
         before.get("open_transaction")
     );
     drop(core);
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn a_plan_has_the_signature_of_the_device() {
+    if !is_ordinary_user("linux::a_plan_has_the_signature_of_the_device") {
+        return;
+    }
+    let place = Place::new();
+    let state = place.path("state");
+    let daemon = start(&place, &["--state-dir", state.to_str().unwrap()]);
+    let plan = RawCore::connect(&place.socket()).await.plan().await;
+    let shown = place.ctl(&["device-key"]).output().unwrap().stdout;
+    let shown = String::from_utf8(shown).unwrap();
+    let (_, key) = shown.trim().split_once(' ').unwrap();
+    let key = PublicKey::try_from(key.to_owned()).unwrap();
+    let message = plan_message(&signed_text(&plan).unwrap());
+    key.verify(&message, &plan.device_signature.signature)
+        .unwrap();
     daemon.stop();
 }
 

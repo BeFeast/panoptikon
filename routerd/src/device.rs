@@ -4,15 +4,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
-use routerd_engine::confirm::{CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedSockets};
+use routerd_engine::confirm::{CommitConfirm, ConfirmRules, SimulatedSockets};
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::engine::report::TelemetryConfig;
 use routerd_engine::guard::IDLE_POLL;
 use routerd_engine::settle::{load, settle, SafeState};
 use routerd_engine::telemetry::{BufferLimits, SavedEvents};
 use routerd_engine::{
-    EngineConfig, Guard, History, Host, LocalPolicy, Profile, ReplayLimits, RouterdEngine, Session,
-    Shared, SimulatorAdapter, SimulatorSigner, Store, TelemetryStreams, WriteAdapter,
+    Approvers, DeviceSigner, EngineConfig, Guard, History, Host, LocalPolicy, Profile,
+    ReplayLimits, RouterdEngine, Session, Shared, SigningKey, SimulatorAdapter, Store,
+    TelemetryStreams, WriteAdapter,
 };
 use routerd_linux::{LinuxReadOnlyAdapter, Reading};
 use routerd_protocol::capabilities::CapabilityReport;
@@ -102,6 +103,12 @@ fn telemetry(saved: Option<SavedEvents>) -> TelemetryConfig {
     }
 }
 
+/// The keys in the state directory.
+pub struct Keys {
+    pub approvers: Approvers,
+    pub device: SigningKey,
+}
+
 /// The simulated device with nothing configured.
 pub fn simulated_adapter() -> Result<SimulatorAdapter> {
     let ports = PORTS
@@ -120,22 +127,18 @@ pub fn simulated_engine<A: WriteAdapter>(
     adapter: A,
     host: Box<dyn Host + Send>,
     id: &Uuid,
-    approver: Option<&str>,
+    keys: Keys,
     saved: Option<SavedEvents>,
 ) -> Result<RouterdEngine<A>> {
     let boot_id = host.boot_id();
     let store = Store::new(host);
-    let mut approvals = SimulatedApprovers::default();
-    if let Some(secret) = approver {
-        approvals.enroll(secret)?;
-    }
     let config = EngineConfig {
         store_epoch: store.epoch()?,
         boot_id,
         policy: LocalPolicy::default(),
         history: store.history()?,
         replay: ReplayLimits::default(),
-        signer: Box::new(SimulatorSigner),
+        signer: Box::new(keys.device),
     };
     let commit = CommitConfirm {
         store,
@@ -146,7 +149,7 @@ pub fn simulated_engine<A: WriteAdapter>(
             co_located: false,
             ..ConfirmRules::default()
         },
-        approvals: Box::new(approvals),
+        approvals: Box::new(keys.approvers),
         sockets: Box::new(SimulatedSockets::default()),
         challenges: Box::new(Challenges),
     };
@@ -164,7 +167,7 @@ impl Device<Shared<SimulatorAdapter>> {
     pub fn simulator(
         state: &StateDir,
         id: Uuid,
-        approver: Option<&str>,
+        keys: Keys,
         saved: Option<SavedEvents>,
     ) -> Result<Self> {
         let host = state.host()?;
@@ -185,7 +188,7 @@ impl Device<Shared<SimulatorAdapter>> {
         // It compares the device with the store. Changes are blocked until then.
         guard.poll();
 
-        let engine = simulated_engine(adapter, Box::new(host.routerd()), &id, approver, saved)?;
+        let engine = simulated_engine(adapter, Box::new(host.routerd()), &id, keys, saved)?;
         Ok(Self {
             engine,
             guard: Some(guard),
@@ -205,7 +208,7 @@ impl Device<SharedDevice> {
         state: &StateDir,
         runtime: &Path,
         id: Uuid,
-        approver: Option<&str>,
+        keys: Keys,
         saved: Option<SavedEvents>,
     ) -> Result<Self> {
         let store = state.existing_store()?;
@@ -218,7 +221,7 @@ impl Device<SharedDevice> {
         let boot_id = host.boot_id();
         let adapter = SharedDevice::open(simulated_adapter()?, runtime)?;
         Ok(Self {
-            engine: simulated_engine(adapter, Box::new(host), &id, approver, saved)?,
+            engine: simulated_engine(adapter, Box::new(host), &id, keys, saved)?,
             guard: None,
             can_change: true,
             clock: Clock::Host,
@@ -231,7 +234,11 @@ impl Device<SharedDevice> {
 
 impl Device<LinuxReadOnlyAdapter<Reading>> {
     /// The host this process runs on. There is no store, no guard and no write path.
-    pub fn linux_read_only(id: Uuid, reading: Reading) -> Result<Self> {
+    pub fn linux_read_only(
+        id: Uuid,
+        signer: Box<dyn DeviceSigner + Send + Sync>,
+        reading: Reading,
+    ) -> Result<Self> {
         let boot_id = clock::boot_id()?;
         let config = EngineConfig {
             // Without a store there is nothing that could be lost. A constant keeps Core
@@ -241,7 +248,7 @@ impl Device<LinuxReadOnlyAdapter<Reading>> {
             policy: LocalPolicy::default(),
             history: History::adopted(),
             replay: ReplayLimits::default(),
-            signer: Box::new(SimulatorSigner),
+            signer,
         };
         let mut engine = RouterdEngine::new(LinuxReadOnlyAdapter::new(reading), config)?;
         engine.enable_telemetry(telemetry(None))?;
@@ -448,7 +455,11 @@ mod tests {
     fn a_suspend_does_not_extend_the_confirm_window() {
         let place = tempfile::tempdir().unwrap();
         let state = StateDir::open(&place.path().join("state")).unwrap();
-        let mut device = Device::simulator(&state, uuid(0xd), None, None).unwrap();
+        let keys = Keys {
+            approvers: Approvers::default(),
+            device: state.device_key().unwrap(),
+        };
+        let mut device = Device::simulator(&state, uuid(0xd), keys, None).unwrap();
         let Clock::Simulated(host) = &device.clock else {
             panic!("a simulated device has its own clock");
         };

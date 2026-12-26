@@ -1,10 +1,12 @@
 //! The state directory, and the commit-confirm store in it.
 //!
 //! ```text
-//! lock          held while a daemon uses the directory
+//! lock            held while a daemon uses the directory
 //! device-id
-//! events.json   events that Core does not have yet, from the last clean stop
-//! store/        the store of the simulated device
+//! device-key      private key of the device, only for this user
+//! approvers.json  public keys of those who may approve a change, see `ctl`
+//! events.json     events that Core does not have yet, from the last clean stop
+//! store/          the store of the simulated device
 //! ```
 //!
 //! [`FileHost`] is the [`Host`] of a simulated device that is all in one process. Its files
@@ -21,18 +23,22 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use routerd_engine::host::{File, Host, Slot, StoreFault, Target};
 use routerd_engine::telemetry::SavedEvents;
-use routerd_engine::{History, Store};
+use routerd_engine::{Approvers, History, SigningKey, Store};
 use routerd_protocol::common::{Generation, Uuid};
 use routerd_protocol::Wire;
 
 use crate::clock;
 use crate::files::{target_of, Directory};
-use crate::random::new_uuid;
+use crate::random::{new_seed, new_uuid};
 
 const DEVICE_ID: &str = "device-id";
+const DEVICE_KEY: &str = "device-key";
+const APPROVERS: &str = "approvers.json";
 const EVENTS: &str = "events.json";
 const STORE: &str = "store";
 
@@ -41,6 +47,38 @@ pub(crate) fn open_store(state: &Path) -> io::Result<Directory> {
     Directory::open(state)?
         .subdirectory(STORE)?
         .ok_or_else(|| ErrorKind::NotFound.into())
+}
+
+/// The approvers in a state directory that another process may have open. A damaged list is
+/// an error: a start without it would quietly take the way to confirm from the operators.
+pub(crate) fn read_approvers(state: &Directory) -> Result<Approvers> {
+    let text = state
+        .read(APPROVERS)
+        .context("cannot read the approver keys")?;
+    text.map_or_else(
+        || Ok(Approvers::default()),
+        |text| {
+            // The reason could quote the file.
+            serde_json::from_str(&text)
+                .map_err(|_| anyhow!("{APPROVERS} is damaged, it was left as it is"))
+        },
+    )
+}
+
+/// The device key in a state directory that another process may have open. `None` before the
+/// first start of routerd.
+pub(crate) fn read_device_key(state: &Directory) -> Result<Option<SigningKey>> {
+    let text = state
+        .read_secret(DEVICE_KEY)
+        .context("cannot read the device key")?;
+    // No error may quote the file.
+    let damaged = || anyhow!("{DEVICE_KEY} is damaged, it was left as it is");
+    text.map(|text| {
+        let seed = STANDARD.decode(text.trim()).map_err(|_| damaged())?;
+        let seed: [u8; 32] = seed.try_into().map_err(|_| damaged())?;
+        SigningKey::from_seed(&seed).map_err(|_| damaged())
+    })
+    .transpose()
 }
 
 /// The state directory. Only one process can have it open.
@@ -106,6 +144,36 @@ impl StateDir {
                 .context("cannot store the device ID")?;
         }
         Ok(())
+    }
+
+    pub fn approvers(&self) -> Result<Approvers> {
+        read_approvers(&self.directory)
+    }
+
+    /// Store the approvers. Only `ctl` does this, never on behalf of Core.
+    pub(crate) fn keep_approvers(&self, approvers: &Approvers) -> Result<()> {
+        let mut text = serde_json::to_vec(approvers).context("cannot encode the approver keys")?;
+        text.push(b'\n');
+        self.directory
+            .replace(APPROVERS, &text)
+            .context("cannot store the approver keys")
+    }
+
+    /// The key of this device. The first call makes it. A damaged one is never replaced,
+    /// because a signer knows the device by it.
+    pub fn device_key(&self) -> Result<SigningKey> {
+        if let Some(key) = read_device_key(&self.directory)? {
+            return Ok(key);
+        }
+        let seed = new_seed().map_err(|_| anyhow!("the system has no randomness"))?;
+        let key = SigningKey::from_seed(&seed)?;
+        self.directory
+            .replace(
+                DEVICE_KEY,
+                format!("{}\n", STANDARD.encode(seed)).as_bytes(),
+            )
+            .context("cannot store the device key")?;
+        Ok(key)
     }
 
     /// The device with its store.
@@ -446,6 +514,7 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     use super::*;
+    use crate::base::approver;
 
     fn generation(n: u64) -> Generation {
         Generation::new(n).unwrap()
@@ -498,6 +567,56 @@ mod tests {
             assert_eq!(state.device_id(same).unwrap(), given);
         }
         assert!(state.device_id(Some(&other)).is_err());
+    }
+
+    #[test]
+    fn a_device_keeps_its_key_and_shows_it_to_nobody() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = StateDir::open(&path).unwrap();
+        assert!(read_device_key(&state.directory).unwrap().is_none());
+        let first = state.device_key().unwrap().public().clone();
+        assert_eq!(state.device_key().unwrap().public(), &first);
+        let file = path.join("device-key");
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let other = StateDir::open(&place.path().join("other")).unwrap();
+        assert_ne!(other.device_key().unwrap().public(), &first);
+
+        for damaged in ["", "precious", "cHJlY2lvdXM="] {
+            fs::write(&file, damaged).unwrap();
+            let error = format!("{:#}", state.device_key().err().unwrap());
+            assert!(error.contains("damaged"), "{error}");
+            assert!(!error.contains("cHJl") && !error.contains("precious"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+        }
+        fs::remove_file(&file).unwrap();
+        state.device_key().unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        assert!(state.device_key().is_err());
+    }
+
+    #[test]
+    fn a_damaged_list_of_approvers_is_an_error_and_is_kept() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = StateDir::open(&path).unwrap();
+        assert_eq!(state.approvers().unwrap(), Approvers::default());
+        let mut approvers = Approvers::default();
+        approvers.enroll(approver("operator").public().clone());
+        state.keep_approvers(&approvers).unwrap();
+        assert_eq!(state.approvers().unwrap(), approvers);
+
+        let file = path.join("approvers.json");
+        for damaged in ["", "{}", "{\"ed25519\":[\"x\"]}"] {
+            fs::write(&file, damaged).unwrap();
+            assert!(state.approvers().is_err(), "{damaged}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+        }
+        // Who can write this file can approve everything.
+        state.keep_approvers(&approvers).unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o620)).unwrap();
+        assert!(state.approvers().is_err());
     }
 
     #[test]

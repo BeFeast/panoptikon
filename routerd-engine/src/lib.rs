@@ -25,6 +25,9 @@
 //! Two more are for a person at the device and need no routerd: [`inspect`] only reads, and
 //! [`taint`] records which side is right when the store and the live state came apart.
 //!
+//! [`keys`] has the Ed25519 keys: those of the operators who may approve a change, and the
+//! one that the device signs its plans with.
+//!
 //! All of it runs on simulated devices so far: the [simulated host](simulated_host) of the
 //! tests, and the simulator mode of the daemon. Neither says anything about a real kernel.
 //!
@@ -57,6 +60,7 @@ pub mod guard;
 pub mod history;
 pub mod host;
 pub mod inspect;
+pub mod keys;
 mod net;
 pub mod policy;
 mod sections;
@@ -73,6 +77,7 @@ pub use engine::{DeviceSigner, EngineConfig, ReplayLimits, RouterdEngine};
 pub use guard::Guard;
 pub use history::{History, StoredGeneration};
 pub use host::Host;
+pub use keys::{Approvers, PublicKey, SigningKey};
 pub use policy::{LocalPolicy, ManagementPath};
 pub use routerd_protocol::results;
 pub use simulated_host::SimulatedHost;

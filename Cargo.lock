@@ -2596,6 +2596,8 @@ dependencies = [
 name = "routerd-engine"
 version = "0.6.224"
 dependencies = [
+ "base64 0.22.1",
+ "ring",
  "routerd-protocol",
  "serde",
  "serde_json",

@@ -13,13 +13,13 @@ use routerd_core_client::{
     TelemetryConfig,
 };
 use routerd_engine::canonical::digest;
-use routerd_engine::confirm::SimulatedApprovers;
-use routerd_protocol::common::{Actor, FrameLimit, RequestId, Uuid};
+use routerd_protocol::common::{Actor, Challenge, FrameLimit, RequestId, Uuid};
 use routerd_protocol::frame::{RequestEnvelope, Response};
 use routerd_protocol::handshake::SUPPORTED_PROTOCOLS;
+use routerd_protocol::telemetry::Status;
 use routerd_protocol::transaction::{
-    ApprovalPurpose, ApprovalStatement, ConfirmEvidence, ConfirmWindowSeconds, EvidenceType,
-    TransactionState, TransactionStatus,
+    Approval, ApprovalPurpose, ApprovalStatement, ConfirmEvidence, ConfirmWindowSeconds,
+    EvidenceType, PlanReport, TransactionState, TransactionStatus,
 };
 use routerd_protocol::{CoreFrame, RouterdFrame};
 use routerd_transport::unix::ConnectError;
@@ -27,13 +27,50 @@ use routerd_transport::{connect, Connection, CoreLink, Progress};
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout, Instant};
 
-use crate::base::{document, linux_json, source, uuid};
+use crate::base::{approver, document, linux_json, source, uuid};
 use crate::setup::{accepted, core_config, own, Remote};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
 fn actor() -> Actor {
     Actor::new("operator@example.test").unwrap()
+}
+
+/// What an approver has to sign. It has all of this from the device.
+fn statement(
+    purpose: ApprovalPurpose,
+    [device_id, boot_id, store_epoch]: [Uuid; 3],
+    transaction: &TransactionStatus,
+    challenge: &Option<Challenge>,
+) -> ApprovalStatement {
+    ApprovalStatement {
+        purpose,
+        device_id,
+        store_epoch,
+        boot_id,
+        transaction_id: transaction.transaction_id.clone(),
+        generation: transaction.generation,
+        base_generation: transaction.base_generation,
+        document_digest: transaction.document_digest.clone(),
+        plan_digest: transaction.plan_digest.clone().unwrap(),
+        challenge: challenge.clone().unwrap(),
+    }
+}
+
+/// The statement that confirms the change in a snapshot.
+pub fn confirm_statement(seen: &GatewaySessionSnapshot) -> ApprovalStatement {
+    let transaction = &seen.pending.as_ref().unwrap().transaction;
+    let ids = [
+        seen.device_id.clone().unwrap(),
+        seen.boot_id.clone().unwrap(),
+        seen.device.as_ref().unwrap().store_epoch.clone(),
+    ];
+    statement(
+        ApprovalPurpose::Confirm,
+        ids,
+        transaction,
+        &transaction.confirm_challenge,
+    )
 }
 
 /// How this Core and the daemon find each other.
@@ -213,27 +250,23 @@ impl Core {
     }
 
     /// Confirm the change that a snapshot shows, signed by an approver.
-    pub async fn confirm(&mut self, seen: &GatewaySessionSnapshot, secret: &str) -> Answer {
-        let transaction = seen.pending.as_ref().unwrap().transaction.clone();
-        // The approver has all of this from the device.
-        let statement = ApprovalStatement {
-            purpose: ApprovalPurpose::Confirm,
-            device_id: seen.device_id.clone().unwrap(),
-            store_epoch: seen.device.as_ref().unwrap().store_epoch.clone(),
-            boot_id: seen.boot_id.clone().unwrap(),
-            transaction_id: transaction.transaction_id.clone(),
-            generation: transaction.generation,
-            base_generation: transaction.base_generation,
-            document_digest: transaction.document_digest,
-            plan_digest: transaction.plan_digest.unwrap(),
-            challenge: transaction.confirm_challenge.unwrap(),
-        };
+    pub async fn confirm(&mut self, seen: &GatewaySessionSnapshot, name: &str) -> Answer {
+        let approval = approver(name).approve(&confirm_statement(seen)).unwrap();
+        self.confirm_with(seen, approval).await
+    }
+
+    pub async fn confirm_with(
+        &mut self,
+        seen: &GatewaySessionSnapshot,
+        approval: Approval,
+    ) -> Answer {
+        let transaction = &seen.pending.as_ref().unwrap().transaction;
         let request = ConfirmRequest {
-            transaction_id: transaction.transaction_id,
+            transaction_id: transaction.transaction_id.clone(),
             evidence: vec![ConfirmEvidence {
                 kind: EvidenceType::OperatorSigned,
                 policy_id: None,
-                approval: Some(SimulatedApprovers::sign(secret, &statement).unwrap()),
+                approval: Some(approval),
                 path: None,
             }],
             actor: actor(),
@@ -323,6 +356,41 @@ impl RawCore {
         let params = stage_params(id, &status["revision"]);
         let staged = self.ask("tx.stage", params).await;
         assert!(staged.error.is_none(), "{:?}", staged.error);
+    }
+
+    /// Plan the complete document.
+    pub async fn plan(&mut self) -> PlanReport {
+        let status = self.ask("status.get", json!({})).await.result.unwrap();
+        let mut params = stage_params(uuid(1), &status["revision"]);
+        params = json!({"expected": params["expected"], "desired": params["desired"]});
+        let planned = self.ask("config.plan", params).await;
+        planned.into_result().unwrap()
+    }
+
+    pub async fn transaction(&mut self, id: Uuid) -> TransactionStatus {
+        let found = self.ask("tx.get", json!({"transaction_id": id})).await;
+        found.into_result().unwrap()
+    }
+
+    /// What an approver has to sign for the step that this transaction waits for.
+    pub async fn statement(&mut self, transaction: &TransactionStatus) -> ApprovalStatement {
+        let (purpose, challenge) = match &transaction.confirm_challenge {
+            Some(_) => (ApprovalPurpose::Confirm, &transaction.confirm_challenge),
+            None => (ApprovalPurpose::Apply, &transaction.apply_challenge),
+        };
+        let status = self.ask("status.get", json!({})).await;
+        let status: Status = status.into_result().unwrap();
+        let agreement = self.link.negotiated().unwrap().agreement.clone();
+        statement(
+            purpose,
+            [
+                agreement.device_id,
+                agreement.boot_id,
+                status.revision.store_epoch,
+            ],
+            transaction,
+            challenge,
+        )
     }
 
     pub async fn ask(&mut self, op: &str, params: Value) -> Response {

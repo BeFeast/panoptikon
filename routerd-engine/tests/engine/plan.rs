@@ -2,11 +2,12 @@ use std::collections::BTreeSet;
 
 use routerd_engine::diff::ResourcePlan;
 use routerd_engine::engine::signed_text;
+use routerd_engine::keys::plan_message;
 use routerd_engine::{Adapter, Context, Link, LocalPolicy, Probe, Profile, RouterdEngine};
 use routerd_protocol::capabilities::Disruption;
 use routerd_protocol::common::ResourceKind;
 use routerd_protocol::desired_state::{DesiredState, Resources};
-use routerd_protocol::transaction::{ConfigPlan, RiskClass};
+use routerd_protocol::transaction::{ConfigPlan, DeviceSignature, PlanReport, RiskClass};
 use routerd_protocol::{ErrorCode, ProtocolError};
 use serde_json::{json, Value};
 
@@ -184,17 +185,25 @@ fn a_transaction_has_the_digest_of_its_plan() {
 
 #[test]
 fn the_signature_covers_the_report() {
-    let mut engine = linux();
+    let doc = document(&linux_json());
+    let mut device = device(Profile::Linux);
+    device.apply(&doc.resources).unwrap();
+    let mut config = config(lan_policy(), confirmed(&doc));
+    config.signer = Box::new(approver("the device"));
+    let mut engine = Engine::new(device, config).unwrap();
     let first = plan(&mut engine, &variant(1));
     let second = plan(&mut engine, &variant(2));
-    assert_ne!(first.device_signature, second.device_signature);
+    let key = approver("the device").public().clone();
+    let fits = |report: &PlanReport, signature: &DeviceSignature| {
+        let message = plan_message(&signed_text(report).unwrap());
+        signature.key_id == *key.key_id() && key.verify(&message, &signature.signature).is_ok()
+    };
+    assert!(fits(&first, &first.device_signature) && fits(&second, &second.device_signature));
+    assert!(!fits(&first, &second.device_signature));
     assert!(!signed_text(&first).unwrap().contains("device_signature"));
     let mut harmless = first.clone();
     harmless.affected.clear();
-    assert_ne!(
-        signed_text(&first).unwrap(),
-        signed_text(&harmless).unwrap()
-    );
+    assert!(!fits(&harmless, &first.device_signature));
 }
 
 #[test]

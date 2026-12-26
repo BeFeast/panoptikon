@@ -1,13 +1,16 @@
 //! A compromised Core: it can ask for everything and prove nothing.
 
-use routerd_engine::confirm::SimulatedApprovers;
+use routerd_engine::confirm::ConfirmRules;
 use routerd_engine::host::Target;
+use routerd_protocol::common::Text;
 use routerd_protocol::telemetry::WriteBlock;
 use routerd_protocol::transaction::{
-    Approval, ApprovalPurpose, ConfirmEvidence, EvidenceType, RiskClass, TransactionState,
+    Approval, ApprovalPurpose, ApprovalScheme, ConfirmEvidence, EvidenceType, RiskClass,
+    TransactionState,
 };
 use routerd_protocol::ErrorCode;
 
+use crate::base::approver;
 use crate::support::*;
 
 const TARGET: Target = Target::Linux;
@@ -47,23 +50,32 @@ fn core_cannot_confirm_without_an_approval() {
         .engine()
         .approval_statement(ApprovalPurpose::Confirm)
         .unwrap();
-    let mut forged = vec![
-        early,
-        SimulatedApprovers::sign("key of the attacker", &good).unwrap(),
-    ];
+    let mut forged = vec![early, approver("the attacker").approve(&good).unwrap()];
     // The right operator signed something else.
     let mut other = good.clone();
     other.device_id = uuid(0xdd);
-    forged.push(SimulatedApprovers::sign(OPERATOR, &other).unwrap());
+    forged.push(approver(OPERATOR).approve(&other).unwrap());
     let mut other = good.clone();
     other.boot_id = uuid(0xbb);
-    forged.push(SimulatedApprovers::sign(OPERATOR, &other).unwrap());
+    forged.push(approver(OPERATOR).approve(&other).unwrap());
     let mut other = good.clone();
     other.document_digest = other.plan_digest.clone();
-    forged.push(SimulatedApprovers::sign(OPERATOR, &other).unwrap());
+    forged.push(approver(OPERATOR).approve(&other).unwrap());
     let mut other = good.clone();
     other.purpose = ApprovalPurpose::Apply;
-    forged.push(SimulatedApprovers::sign(OPERATOR, &other).unwrap());
+    forged.push(approver(OPERATOR).approve(&other).unwrap());
+    let mut other = good.clone();
+    other.store_epoch = uuid(0xee);
+    forged.push(approver(OPERATOR).approve(&other).unwrap());
+    let mut other = good.clone();
+    other.plan_digest = other.document_digest.clone();
+    forged.push(approver(OPERATOR).approve(&other).unwrap());
+    // Passkeys are not verified yet, also if the signature would fit.
+    let mut passkey = approver(OPERATOR).approve(&good).unwrap();
+    passkey.scheme = ApprovalScheme::Webauthn;
+    passkey.authenticator_data = Some(Text::new("x").unwrap());
+    passkey.client_data = Some(Text::new("x").unwrap());
+    forged.push(passkey);
     // Under the name of the enrolled key.
     let mut renamed = forged[1].clone();
     renamed.key_id = forged[0].key_id.clone();
@@ -75,6 +87,8 @@ fn core_cannot_confirm_without_an_approval() {
         assert_eq!(e.code, ErrorCode::ApprovalInvalid);
     }
     assert_eq!(world.lkg(), 1);
+    world.confirm(&transaction).unwrap();
+    assert_eq!(world.lkg(), 2);
     world.converge();
     world.assert_at_rest();
 }
@@ -131,7 +145,7 @@ fn unconfirmed_changes_use_up_a_budget_that_survives_a_reboot() {
         .engine()
         .approval_statement(ApprovalPurpose::Apply)
         .unwrap();
-    params.approval = Some(SimulatedApprovers::sign("another key", &statement).unwrap());
+    params.approval = Some(approver("somebody else").approve(&statement).unwrap());
     let e = world.try_apply(&core(1), &params).unwrap_err();
     assert_eq!(e.code, ErrorCode::ApprovalInvalid);
 
@@ -148,6 +162,80 @@ fn unconfirmed_changes_use_up_a_budget_that_survives_a_reboot() {
     world.assert_at_rest();
     // Now the next one is free again.
     world.pending(104, &candidate(TARGET, 5));
+}
+
+/// Two changes that nobody confirmed, one that ends in some way, and another one that nobody
+/// confirms.
+#[test]
+fn only_an_operator_or_the_device_resets_the_budget() {
+    #[derive(Debug, PartialEq)]
+    enum Way {
+        /// The word of Core, for a change where the owner of the device accepts it.
+        Operator,
+        Signed,
+        Local,
+        Ctl,
+    }
+    for way in [Way::Operator, Way::Signed, Way::Local, Way::Ctl] {
+        let mut world = World::new(TARGET);
+        world.rules.trust_core_for_low_risk = true;
+        world.kill_routerd();
+        world.start_routerd().unwrap();
+        revert_one(&mut world, 100);
+        revert_one(&mut world, 101);
+        if way == Way::Ctl {
+            let now = world.now();
+            let e = world.engine().reset_exposure(&core(1), now).unwrap_err();
+            assert_eq!(e.code, ErrorCode::GrantMissing);
+            world.engine().reset_exposure(&local(), now).unwrap();
+        } else {
+            let transaction = world.pending(102, &low_risk(TARGET, 1));
+            let (auth, evidence) = match way {
+                Way::Operator => (core(1), evidence(&world, EvidenceType::Operator, None)),
+                Way::Local => (local(), evidence(&world, EvidenceType::Local, None)),
+                _ => (core(1), world.signed()),
+            };
+            let params = world.confirm_request(&transaction, evidence);
+            world.send_confirm(&auth, &params).unwrap();
+        }
+        world.converge();
+        revert_one(&mut world, 103);
+        // What is left of the count is on the disk.
+        world.host.cut_power();
+        world.converge();
+        let now = world.now();
+        let block = world.engine().status(now).unwrap().write_block;
+        let expected = (way == Way::Operator).then_some(WriteBlock::UnconfirmedBudget);
+        assert_eq!(block, expected, "{way:?}");
+    }
+}
+
+/// One hour in total, with a reboot in between.
+#[test]
+fn the_default_limits_are_three_changes_and_one_hour() {
+    let rules = ConfirmRules::default();
+    assert_eq!((rules.max_reverted, rules.max_pending), (3, secs(3600)));
+    let mut world = World::new(TARGET);
+    world.rules.max_reverted = 100;
+    world.kill_routerd();
+    world.start_routerd().unwrap();
+    let mut changes = 0;
+    loop {
+        let now = world.now();
+        match world.engine().status(now).unwrap().write_block {
+            None => {}
+            Some(block) => break assert_eq!(block, WriteBlock::UnconfirmedBudget),
+        }
+        changes += 1;
+        assert!(changes < 20, "there is no limit");
+        world.pending(100 + changes, &candidate(TARGET, changes));
+        world.tick(secs(WINDOW.into()));
+        if changes == 6 {
+            world.host.cut_power();
+            world.converge();
+        }
+    }
+    assert_eq!(changes, 3600 / u64::from(WINDOW));
 }
 
 #[test]

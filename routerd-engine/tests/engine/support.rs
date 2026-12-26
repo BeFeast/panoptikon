@@ -4,7 +4,7 @@ use std::time::Duration;
 use routerd_engine::canonical::digest;
 use routerd_engine::{
     EngineConfig, History, LocalPolicy, ManagementPath, Profile, ReplayLimits, RouterdEngine,
-    SimulatorAdapter, SimulatorSigner, StoredGeneration,
+    SigningKey, SimulatorAdapter, SimulatorSigner, StoredGeneration,
 };
 use routerd_protocol::common::{
     Actor, Generation, IfName, MacAddr, NonEmpty, Port, Prefix, SlotName, Uuid,
@@ -24,6 +24,13 @@ pub const START: Duration = Duration::from_secs(1000);
 
 pub fn uuid(n: u64) -> Uuid {
     Uuid::new(format!("00000000-0000-4000-8000-{n:012x}")).unwrap()
+}
+
+/// The key pair of an approver who is known by a word.
+pub fn approver(name: &str) -> SigningKey {
+    let mut seed = [0; 32];
+    seed.copy_from_slice(&digest(&name).unwrap().as_str().as_bytes()[..32]);
+    SigningKey::from_seed(&seed).unwrap()
 }
 
 pub fn generation(n: u64) -> Generation {

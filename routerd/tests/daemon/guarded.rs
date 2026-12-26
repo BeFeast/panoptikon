@@ -14,7 +14,7 @@ use crate::base::{document, linux_json, variant};
 use crate::core::{Core, RawCore};
 use crate::daemon::{is_ordinary_user, refused, Place};
 
-const APPROVER: &str = "secret of the approver";
+const APPROVER: &str = "operator";
 
 struct Guard(Child);
 
@@ -35,14 +35,8 @@ async fn a_separate_guard_reverts_and_a_restart_is_no_reboot() {
         .mode(0o700)
         .create(place.path("runtime"))
         .unwrap();
-    let command = || {
-        let mut command = place.guarded();
-        command
-            .arg("--simulator-approver-file")
-            .arg(place.secret("approver", APPROVER));
-        command
-    };
-    assert!(refused(&mut command()).contains("panoptikon-guard settle"));
+    place.enroll(APPROVER);
+    assert!(refused(&mut place.guarded()).contains("panoptikon-guard settle"));
     for step in ["settle", "net"] {
         assert!(place.guard(step).status().unwrap().success(), "{step}");
     }
@@ -59,7 +53,7 @@ async fn a_separate_guard_reverts_and_a_restart_is_no_reboot() {
         );
         sleep(Duration::from_millis(5)).await;
     }
-    let mut daemon = place.start(&mut command());
+    let mut daemon = place.start(&mut place.guarded());
     let mut core = Core::new(place.socket());
 
     // Nobody confirms.
@@ -72,7 +66,7 @@ async fn a_separate_guard_reverts_and_a_restart_is_no_reboot() {
     let before = core.change(101, &variant(1), 300).await;
     daemon.signal("KILL");
     assert!(!daemon.wait().success());
-    let daemon = place.start(&mut command());
+    let daemon = place.start(&mut place.guarded());
     let pending = loop {
         let pending = core.wait_for_confirm().await;
         // Core may not have noticed yet that the first daemon is gone.

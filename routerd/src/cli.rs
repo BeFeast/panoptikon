@@ -17,7 +17,7 @@ use routerd_transport::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
-/// Longest file with a certificate, a key or a secret.
+/// Longest file with a certificate or a key.
 const MAX_FILE: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -43,7 +43,7 @@ impl Mode {
 #[command(
     name = "panoptikon-routerd",
     version,
-    after_help = "`panoptikon-routerd ctl --help` is about looking at a device without the daemon."
+    after_help = "`panoptikon-routerd ctl --help` is about looking at a device and its keys without the daemon."
 )]
 pub struct Cli {
     #[arg(long, value_enum, default_value = "simulator")]
@@ -86,11 +86,6 @@ pub struct Cli {
     /// device certificate, or else a random one]
     #[arg(long, value_name = "UUID", value_parser = uuid)]
     pub device_id: Option<Uuid>,
-
-    /// File with the secret of a simulated approver. Without it no change can be
-    /// confirmed. Only for the simulator
-    #[arg(long, value_name = "FILE")]
-    pub simulator_approver_file: Option<PathBuf>,
 }
 
 /// The remote transport. routerd dials and Core listens, so there is no address to listen
@@ -159,7 +154,6 @@ pub enum DeviceConfig {
         runtime_dir: Option<PathBuf>,
         /// From the command line or the device certificate.
         device_id: Option<Uuid>,
-        approver: Option<String>,
     },
     LinuxReadOnly {
         /// Only for the device ID.
@@ -290,23 +284,8 @@ impl Cli {
                     .context("the simulator needs --state-dir for its store")?,
                 runtime_dir: self.runtime_dir,
                 device_id,
-                approver: self
-                    .simulator_approver_file
-                    .map(|path| -> Result<String> {
-                        let secret = read(&path, "approver secret", true)?;
-                        let secret = String::from_utf8(secret)
-                            .map_err(|_| anyhow::anyhow!("the approver secret is not text"))?;
-                        let secret = secret.trim();
-                        ensure!(!secret.is_empty(), "the approver secret is empty");
-                        Ok(secret.to_owned())
-                    })
-                    .transpose()?,
             },
             Mode::LinuxReadonly => {
-                ensure!(
-                    self.simulator_approver_file.is_none(),
-                    "--simulator-approver-file is only for the simulator"
-                );
                 ensure!(
                     self.runtime_dir.is_none(),
                     "--runtime-dir is only for the simulator"

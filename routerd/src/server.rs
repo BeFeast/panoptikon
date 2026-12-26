@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use routerd_engine::engine::commit::Progress;
-use routerd_engine::Session;
+use routerd_engine::{DeviceSigner, Session, SimulatorSigner};
 use routerd_linux::Reading;
 use routerd_protocol::capabilities::Access;
 use routerd_protocol::common::{Text, Uuid};
@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use crate::cli::{Config, DeviceConfig, Mode, RemoteConfig};
-use crate::device::{reads_host, Device, Platform};
+use crate::device::{reads_host, Device, Keys, Platform};
 use crate::random::new_uuid;
 use crate::reader::{HostReader, Worker};
 use crate::remote::{Arrival, Dialer, End};
@@ -473,6 +473,7 @@ async fn serve<A: Platform>(
 /// Serve the host as `read` shows it, until `stop`.
 pub async fn run_linux(
     id: Uuid,
+    signer: Box<dyn DeviceSigner + Send + Sync>,
     read: HostReader,
     links: Links,
     mut stop: Pin<&mut impl Future<Output = ()>>,
@@ -484,7 +485,7 @@ pub async fn run_linux(
         () = &mut stop => return Ok(()),
         reading = worker.next() => reading.context("the host does not answer")?,
     };
-    let device = Device::linux_read_only(id, reading)?;
+    let device = Device::linux_read_only(id, signer, reading)?;
     log_start(Mode::LinuxReadonly, &device, &links)?;
     serve(device, Some(worker), links, stop).await?;
     Ok(())
@@ -524,25 +525,28 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             state_dir,
             runtime_dir,
             device_id,
-            approver,
         } => {
             let state = StateDir::open(&state_dir)?;
             // If the file is not from here, nothing else is made next to it.
             let saved = state.events()?;
+            let approvers = state.approvers()?;
             let id = state.device_id(device_id.as_ref())?;
             let links = Links::open(local, remote).await?;
             state.keep_device_id(&id)?;
-            if approver.is_none() {
+            let keys = Keys {
+                device: state.device_key()?,
+                approvers,
+            };
+            if keys.approvers.keys().len() == 0 {
                 tracing::warn!("no approver is enrolled, so no change can be confirmed");
             }
-            let approver = approver.as_deref();
             match runtime_dir {
                 Some(runtime) => {
-                    let device = Device::guarded(&state, &runtime, id, approver, saved)?;
+                    let device = Device::guarded(&state, &runtime, id, keys, saved)?;
                     serve_simulator(&state, device, links, stop).await?;
                 }
                 None => {
-                    let device = Device::simulator(&state, id, approver, saved)?;
+                    let device = Device::simulator(&state, id, keys, saved)?;
                     serve_simulator(&state, device, links, stop).await?;
                 }
             }
@@ -558,10 +562,13 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
                 (None, None) => anyhow::bail!("the device has no ID"),
             };
             let links = Links::open(local, remote).await?;
+            // A key that ends with the process would tell nobody which device this is.
+            let mut signer: Box<dyn DeviceSigner + Send + Sync> = Box::new(SimulatorSigner);
             if let Some(state) = &state {
                 state.keep_device_id(&id)?;
+                signer = Box::new(state.device_key()?);
             }
-            run_linux(id, Arc::new(Reading::host), links, stop).await?;
+            run_linux(id, signer, Arc::new(Reading::host), links, stop).await?;
         }
     }
     tracing::info!("panoptikon-routerd has stopped");

@@ -4,18 +4,16 @@
 //! operator has, and it cannot be the console. For a high-risk change only those two
 //! count.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use routerd_protocol::common::{Challenge, Sha256, Uuid};
+use routerd_protocol::common::{Challenge, Uuid};
 use routerd_protocol::desired_state::Resources;
 use routerd_protocol::handshake::AuthContext;
-use routerd_protocol::transaction::{
-    Approval, ApprovalPurpose, ApprovalScheme, ApprovalStatement, PathEvidence, Signature,
-};
+use routerd_protocol::transaction::{Approval, ApprovalPurpose, ApprovalStatement, PathEvidence};
 use routerd_protocol::{ErrorCode, ProtocolError};
 
 use crate::canonical::{digest, to_canonical};
+use crate::keys::message;
 use crate::net::Net;
 use crate::policy::{LocalPolicy, ManagementPath};
 use crate::store::{millis, Exposure, Store};
@@ -100,10 +98,7 @@ pub fn signed_message(statement: &ApprovalStatement) -> Result<Vec<u8>, Protocol
         ApprovalPurpose::Confirm => "panoptikon-routerd/confirm/v1",
         ApprovalPurpose::Apply => "panoptikon-routerd/apply/v1",
     };
-    let mut message = domain.as_bytes().to_vec();
-    message.push(0);
-    message.extend(to_canonical(statement)?.into_bytes());
-    Ok(message)
+    Ok(message(domain, &to_canonical(statement)?))
 }
 
 fn carries(path: &ManagementPath, evidence: &PathEvidence) -> bool {
@@ -165,52 +160,6 @@ pub(crate) fn check_path(
         Ok(())
     } else {
         refuse("the change touches this management path, use another one or the console")
-    }
-}
-
-/// Approver keys for tests. The signature is a keyed digest and proves nothing outside
-/// of a simulation.
-#[derive(Debug, Clone, Default)]
-pub struct SimulatedApprovers {
-    keys: BTreeMap<Sha256, String>,
-}
-
-impl SimulatedApprovers {
-    /// Enroll a key and return its ID.
-    pub fn enroll(&mut self, secret: &str) -> Result<Sha256, ProtocolError> {
-        let key_id = digest(&secret)?;
-        self.keys.insert(key_id.clone(), secret.to_owned());
-        Ok(key_id)
-    }
-
-    fn signature(secret: &str, message: &[u8]) -> Result<Signature, ProtocolError> {
-        Signature::new(digest(&(secret, message))?.as_str())
-    }
-
-    /// Sign as the owner of `secret`, enrolled or not.
-    pub fn sign(secret: &str, statement: &ApprovalStatement) -> Result<Approval, ProtocolError> {
-        Ok(Approval {
-            key_id: digest(&secret)?,
-            scheme: ApprovalScheme::Ed25519,
-            signature: Self::signature(secret, &signed_message(statement)?)?,
-            authenticator_data: None,
-            client_data: None,
-        })
-    }
-}
-
-impl ApprovalVerifier for SimulatedApprovers {
-    fn verify(&self, message: &[u8], approval: &Approval) -> Result<(), ProtocolError> {
-        let refuse = |message: &str| Err(ProtocolError::new(ErrorCode::ApprovalInvalid, message));
-        let Some(secret) = self.keys.get(&approval.key_id) else {
-            return refuse("the approver key is not enrolled");
-        };
-        if approval.scheme != ApprovalScheme::Ed25519
-            || Self::signature(secret, message)? != approval.signature
-        {
-            return refuse("the signature does not fit this change");
-        }
-        Ok(())
     }
 }
 

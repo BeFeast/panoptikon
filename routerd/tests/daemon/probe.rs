@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use routerd::reader::{HostReader, BUDGET};
 use routerd::server::{run_linux, Links};
+use routerd_engine::SimulatorSigner;
 use routerd_linux::Reading;
 use routerd_protocol::capabilities::{Access, CapabilityReport};
 use routerd_protocol::handshake::CloseCode;
@@ -55,7 +56,10 @@ async fn run(
     let stop = pin!(async {
         let _ = stop.await;
     });
-    let (result, ()) = tokio::join!(run_linux(uuid(0xd), read, links, stop), core);
+    let (result, ()) = tokio::join!(
+        run_linux(uuid(0xd), Box::new(SimulatorSigner), read, links, stop),
+        core
+    );
     result.unwrap();
 }
 

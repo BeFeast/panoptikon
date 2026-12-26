@@ -9,8 +9,11 @@ description = "Unprivileged decision engine and simulator adapter for the planne
 name = "routerd_engine"
 path = "src/lib.rs"
 
-# Pure logic: no runtime, socket, netlink or process dependency belongs here.
+# Pure logic: no runtime, socket, netlink or process dependency belongs here. ring is the
+# one that rustls uses.
 [dependencies]
+base64 = "0.22"
+ring = { version = "0.17", default-features = false }
 routerd-protocol = { path = "../routerd-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
