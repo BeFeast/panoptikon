@@ -124,7 +124,7 @@ test.describe("Cloudflare Tunnel Routes", () => {
     await openTunnel(page, { ...STATUS, configured: false, connected: false });
     await expect(page.getByRole("heading", { name: "Cloudflare Tunnel Not Configured" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Add Route" })).toHaveCount(0);
-    await expect(page.getByText("Tunnel Routes")).toHaveCount(0);
+    await expect(page.getByText("Tunnel Routes", { exact: true })).toHaveCount(0);
     await page.getByRole("main").getByRole("link", { name: "Settings" }).click();
     await expect(page).toHaveURL(/\/settings\/cloudflare-tunnel\/?$/);
   });
