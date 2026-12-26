@@ -835,55 +835,6 @@ export interface AuditLogListResponse {
   per_page: number;
 }
 
-// ─── Config Backups ─────────────────────────────────────
-
-export interface ConfigBackupSummary {
-  id: number;
-  created_at: string;
-  label: string | null;
-  size_bytes: number;
-  created_by: string;
-}
-
-export interface ConfigBackup extends ConfigBackupSummary {
-  config_text: string;
-}
-
-export interface ConfigBackupListResponse {
-  items: ConfigBackupSummary[];
-  total: number;
-}
-
-export interface DiffLine {
-  tag: "add" | "remove" | "context";
-  content: string;
-}
-
-export interface ConfigDiffResponse {
-  current: string;
-  backup: string;
-  backup_label: string | null;
-  backup_created_at: string;
-  diff_lines: DiffLine[];
-  additions: number;
-  deletions: number;
-}
-
-export interface PendingChangesResponse {
-  has_changes: boolean;
-  diff_lines: DiffLine[];
-  additions: number;
-  deletions: number;
-  baseline: string;
-  candidate: string;
-}
-
-export interface ConfigActionResponse {
-  success: boolean;
-  message: string;
-  snapshot_id: number | null;
-}
-
 // ─── DNS Forwarding ─────────────────────────────────────
 
 export interface DnsForwardingConfig {

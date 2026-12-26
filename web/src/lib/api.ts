@@ -35,10 +35,6 @@ import type {
   CaddyAccessList,
   CaddyHostRevision,
   CaddyNpmImportReport,
-  ConfigActionResponse,
-  ConfigBackup,
-  ConfigBackupListResponse,
-  ConfigDiffResponse,
   CriticalDevice,
   DashboardStats,
   DbSizeData,
@@ -56,7 +52,6 @@ import type {
   NpmProxyHostRequest,
   NpmRedirectionHost,
   NpmStream,
-  PendingChangesResponse,
   SearchResponse,
   SettingsData,
   GatewayConnectionSettings,
@@ -602,58 +597,6 @@ export function saveTopologyPositions(positions: NodePosition[]): Promise<void> 
 
 export function deleteTopologyPositions(): Promise<void> {
   return apiDelete("/api/v1/topology/positions");
-}
-
-// ─── Config Backups ─────────────────────────────────────
-
-export function fetchConfigBackups(
-  page = 1,
-  perPage = 25
-): Promise<ConfigBackupListResponse> {
-  return apiGet<ConfigBackupListResponse>(
-    `/api/v1/config-backups?page=${page}&per_page=${perPage}`
-  );
-}
-
-export function fetchConfigBackup(id: number): Promise<ConfigBackup> {
-  return apiGet<ConfigBackup>(`/api/v1/config-backups/${id}`);
-}
-
-export function createConfigBackup(label?: string): Promise<ConfigBackup> {
-  return apiPost<ConfigBackup>("/api/v1/config-backups", { label: label || null });
-}
-
-export function deleteConfigBackup(id: number): Promise<void> {
-  return apiDelete(`/api/v1/config-backups/${id}`);
-}
-
-export function fetchCurrentConfig(): Promise<{ config_text: string }> {
-  return apiGet<{ config_text: string }>("/api/v1/config-backups/current");
-}
-
-export function fetchConfigDiff(id: number): Promise<ConfigDiffResponse> {
-  return apiGet<ConfigDiffResponse>(`/api/v1/config-backups/${id}/diff`);
-}
-
-export function fetchPendingChanges(): Promise<PendingChangesResponse> {
-  return apiGet<PendingChangesResponse>("/api/v1/config-backups/pending");
-}
-
-export function commitConfig(): Promise<ConfigActionResponse> {
-  return apiPost<ConfigActionResponse>("/api/v1/config-backups/commit");
-}
-
-export function discardConfig(): Promise<ConfigActionResponse> {
-  return apiPost<ConfigActionResponse>("/api/v1/config-backups/discard");
-}
-
-export function restoreConfigBackup(
-  id: number,
-  snapshotLabel?: string
-): Promise<ConfigActionResponse> {
-  return apiPost<ConfigActionResponse>(`/api/v1/config-backups/${id}/restore`, {
-    snapshot_label: snapshotLabel || null,
-  });
 }
 
 // ─── Nginx Proxy Manager ─────────────────────────────────

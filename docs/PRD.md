@@ -1198,7 +1198,7 @@ Full validation procedures with step-by-step commands are documented in [`docs/t
 - [x] **WebSocket:** Live updates to UI when device state changes
 - [x] **Settings page:** MikroTik connection (default), Caddy connection, Unbound
   connection, Cloudflare Tunnel, NPM connection, scanner config, webhook, data
-  retention, speedtest, audit log, config backup, password change
+  retention, speedtest, audit log, password change
 
 ### Milestone 2: Agents + Traffic + SSH ✅
 
