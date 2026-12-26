@@ -37,7 +37,9 @@ const expectOrder = (page: Page, comments: string[]) =>
 /** Drags a rule by its handle onto the place of another rule. */
 async function drag(page: Page, from: string, onto: string, ontoId: string) {
   const handle = rowWith(page, from).getByTitle("Drag to reorder");
-  await handle.scrollIntoViewIfNeeded();
+  // Near the edge of the window the page scrolls during the drag, and another rule
+  // comes below the pointer. In the middle it stays where it is.
+  await handle.evaluate((element) => element.scrollIntoView({ block: "center", behavior: "instant" }));
   const start = (await handle.boundingBox())!;
   const end = (await rowWith(page, onto).getByTitle("Drag to reorder").boundingBox())!;
   const middle = (box: typeof start) => [box.x + box.width / 2, box.y + box.height / 2] as const;
