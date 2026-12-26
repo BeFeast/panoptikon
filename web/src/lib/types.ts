@@ -2916,6 +2916,8 @@ export interface CloudflareTunnelRouteDns {
   record_type: string | null;
   proxied: boolean | null;
   target: string | null;
+  /** The wildcard record that gave this state, when the host has no own record. */
+  wildcard?: string;
 }
 
 export interface CloudflareTunnelRoutesResponse {

@@ -36,6 +36,8 @@ struct Fake {
     zones: Vec<(String, &'static str)>,
     /// Records by zone.
     records: HashMap<String, Vec<Value>>,
+    /// Set when another provider answers for the zones.
+    partial: bool,
     /// Faults by zone, or for the list of zones when the name is empty.
     faults: HashMap<String, Fault>,
     /// The fake never returns more than this at once. 0 stands for no limit.
@@ -126,7 +128,10 @@ async fn zones(State(fake): State<Arc<Fake>>, Query(params): Params) -> (StatusC
         .zones
         .iter()
         .filter(|(_, account)| params.get("account.id").is_none_or(|id| id == account))
-        .map(|(name, _)| json!({ "id": name, "name": name }))
+        .map(|(name, _)| {
+            let setup = if fake.partial { "partial" } else { "full" };
+            json!({ "id": name, "name": name, "type": setup })
+        })
         .collect();
     fake.page(zones, &params)
 }
@@ -437,4 +442,183 @@ fn names_are_compared_in_punycode() {
         assert_eq!(super::canonical_name(name), "xn--bcher-kva.example.com");
     }
     assert_eq!(super::canonical_name("*.Example.com"), "*.example.com");
+    let wildcard = super::canonical_name("*.b\u{fc}cher.example.com");
+    assert_eq!(wildcard, "*.xn--bcher-kva.example.com");
+}
+
+/// The DNS state of each host in the zone `example.com` with these records.
+async fn states_with<const N: usize>(records: Vec<Value>, hosts: [&str; N]) -> [Value; N] {
+    let mut fake = Fake::default().zone("example.com", records);
+    fake.hosts = hosts.map(String::from).to_vec();
+    let (fake, states) = list(fake).await;
+    // Wildcards need no other request.
+    assert_eq!(fake.count(""), 2);
+    hosts.map(|host| states[host].clone())
+}
+
+#[tokio::test]
+async fn a_wildcard_covers_hosts_without_a_record() {
+    let hosts = [
+        "app.example.com",
+        "Deep.App.example.com",
+        "*.dev.example.com",
+    ];
+    let states = states_with(vec![ready("*.example.com")], hosts).await;
+    for (host, dns) in hosts.iter().zip(states) {
+        let message = format!(
+            "The wildcard record *.example.com covers {host} with a proxied CNAME to {TARGET}."
+        );
+        let expected = json!({
+            "configured": true, "status": "configured", "message": message,
+            "zone_name": "example.com", "record_type": "CNAME", "proxied": true,
+            "target": TARGET, "wildcard": "*.example.com"
+        });
+        assert_eq!(dns, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_to_another_place_is_a_conflict() {
+    for (kind, content) in [
+        ("A", "192.0.2.8"),
+        ("AAAA", "2001:db8::8"),
+        ("CNAME", "other.cfargotunnel.com"),
+    ] {
+        let records = vec![
+            record("TXT", "*.example.com", "text", false),
+            record(kind, "*.example.com", content, true),
+        ];
+        let [dns] = states_with(records, ["app.example.com"]).await;
+        assert_eq!(dns["status"], "conflict", "{dns}");
+        assert_eq!(dns["configured"], false);
+        assert_eq!(dns["target"], content);
+        assert_eq!(dns["wildcard"], "*.example.com");
+        let message = dns["message"].as_str().unwrap();
+        assert!(message.contains("*.example.com covers app.example.com"));
+        assert!(message.contains(&format!("'{content}'")), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_to_the_tunnel_without_proxy_is_not_ready() {
+    let records = vec![record("CNAME", "*.example.com", TARGET, false)];
+    let [dns] = states_with(records, ["app.example.com"]).await;
+    assert_eq!(dns["status"], "unproxied", "{dns}");
+    assert_eq!(dns["configured"], false);
+    assert_eq!(dns["wildcard"], "*.example.com");
+}
+
+#[tokio::test]
+async fn a_record_of_the_host_wins_over_the_wildcard() {
+    let records = vec![
+        ready("*.example.com"),
+        record("A", "a.example.com", "192.0.2.8", true),
+        record("TXT", "text.example.com", "text", false),
+        record("CNAME", "open.example.com", TARGET, false),
+    ];
+    let hosts = ["a.example.com", "text.example.com", "open.example.com"];
+    let states = states_with(records, hosts).await;
+    for (dns, status) in states.iter().zip(["conflict", "conflict", "unproxied"]) {
+        assert_eq!(dns["status"], status, "{dns}");
+        assert_eq!(dns.get("wildcard"), None);
+    }
+
+    let records = vec![
+        record("A", "*.example.com", "192.0.2.8", true),
+        ready("app.example.com"),
+    ];
+    let [dns] = states_with(records, ["app.example.com"]).await;
+    assert_eq!(dns["status"], "configured", "{dns}");
+}
+
+#[tokio::test]
+async fn only_the_closest_wildcard_counts() {
+    let records = vec![
+        ready("*.example.com"),
+        record("A", "*.dev.example.com", "192.0.2.8", true),
+    ];
+    let hosts = ["a.dev.example.com", "b.a.dev.example.com", "a.example.com"];
+    let [near, deep, other] = states_with(records, hosts).await;
+    for dns in [near, deep] {
+        assert_eq!(dns["status"], "conflict", "{dns}");
+        assert_eq!(dns["wildcard"], "*.dev.example.com");
+    }
+    assert_eq!(other["wildcard"], "*.example.com");
+
+    // It is not skipped when it has no address.
+    let records = vec![
+        ready("*.example.com"),
+        record("TXT", "*.dev.example.com", "text", false),
+    ];
+    let [dns] = states_with(records, ["a.dev.example.com"]).await;
+    assert_eq!(dns["status"], "missing", "{dns}");
+}
+
+#[tokio::test]
+async fn an_existing_name_blocks_the_wildcard() {
+    let records = vec![
+        ready("*.example.com"),
+        record("TXT", "text.example.com", "text", false),
+        record("NS", "away.example.com", "ns.example.net", false),
+        // Makes `parent` exist too, and a literal asterisk is no wildcard.
+        record("TXT", "Long.Parent.example.com", "text", false),
+        ready("x.*.star.example.com"),
+    ];
+    let blocked = [
+        "a.text.example.com",
+        "b.a.text.example.com",
+        "a.away.example.com",
+        "parent.example.com",
+        "a.parent.example.com",
+        "a.long.parent.example.com",
+        "x.a.star.example.com",
+        // The zone itself, and a wildcard route above a name that exists.
+        "example.com",
+        "*.parent.example.com",
+    ];
+    for dns in states_with(records.clone(), blocked).await {
+        assert_eq!(dns["status"], "missing", "{dns}");
+        assert_eq!(dns["configured"], false);
+        assert_eq!(dns.get("wildcard"), None);
+    }
+    // Only whole labels count.
+    let covered = ["mytext.example.com", "a.xparent.example.com"];
+    for dns in states_with(records, covered).await {
+        assert_eq!(dns["status"], "configured", "{dns}");
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_of_another_zone_does_not_count() {
+    let fake = Fake::default()
+        .zone("example.com", vec![ready("*.example.com")])
+        .zone("dev.example.com", vec![])
+        .host("app.dev.example.com");
+    let (_, states) = list(fake).await;
+    assert_eq!(states["app.dev.example.com"]["status"], "missing");
+}
+
+#[tokio::test]
+async fn a_blocking_name_on_a_later_page_counts() {
+    let mut fake = Fake {
+        page_size: 1,
+        ..Fake::default()
+    };
+    let text = record("TXT", "dev.example.com", "text", false);
+    fake = fake.zone("example.com", vec![ready("*.example.com"), text]);
+    let (_, states) = list(fake.host("app.dev.example.com")).await;
+    assert_eq!(states["app.dev.example.com"]["status"], "missing");
+}
+
+#[tokio::test]
+async fn a_wildcard_does_not_count_when_another_provider_answers() {
+    let fake = Fake {
+        partial: true,
+        ..Fake::default()
+    };
+    let records = vec![ready("*.example.com"), ready("own.example.com")];
+    let fake = fake.zone("example.com", records);
+    let (_, states) = list(fake.host("app.example.com").host("own.example.com")).await;
+    assert_eq!(states["app.example.com"]["status"], "missing");
+    assert_eq!(states["own.example.com"]["status"], "configured");
 }

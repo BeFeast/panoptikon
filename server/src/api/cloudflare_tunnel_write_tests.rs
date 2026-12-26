@@ -31,7 +31,8 @@ struct Fake {
     dns: Mutex<Vec<String>>,
     /// Account that owns the zone `example.com`.
     zone_account: Mutex<&'static str>,
-    /// Records of every host. `None` stands for one proxied CNAME to the tunnel.
+    /// Records of the zone. `None` stands for one proxied CNAME to the tunnel for
+    /// every host.
     records: Mutex<Option<Value>>,
     /// Method and body of all DNS writes.
     dns_writes: Mutex<Vec<(Method, Value)>>,
@@ -96,7 +97,9 @@ async fn dns_records(State(fake): State<Arc<Fake>>, Query(query): Query<Name>) -
         .unwrap()
         .push(format!("records {}", query.name));
     let records = fake.records.lock().unwrap().clone();
-    let records = records.unwrap_or_else(|| cname(&query.name, true));
+    let mut records = records.unwrap_or_else(|| cname(&query.name, true));
+    let own = |record: &Value| record["name"] == query.name.as_str();
+    records.as_array_mut().unwrap().retain(own);
     Json(json!({ "success": true, "result": records }))
 }
 
@@ -870,6 +873,49 @@ async fn only_the_proxy_of_an_existing_record_is_switched_on() {
         *panoptikon.fake.dns_writes.lock().unwrap(),
         [(Method::PATCH, json!({ "proxied": true }))]
     );
+}
+
+#[tokio::test]
+async fn a_host_that_a_wildcard_covers_gets_its_own_record() {
+    let new = json!({ "hostname": "new.example.com", "service": "http://192.0.2.9" });
+    for (method, route) in [
+        (Method::POST, ""),
+        (Method::PUT, "/other.example.com?path="),
+        (Method::DELETE, "/other.example.com?path="),
+    ] {
+        let panoptikon = Panoptikon::with_config(full_config()).await;
+        *panoptikon.fake.records.lock().unwrap() = Some(cname("*.example.com", false));
+        let body = (method != Method::DELETE).then(|| new.clone());
+        let (status, answer) = panoptikon.send(method.clone(), route, body).await;
+        assert!(status.is_success(), "{answer}");
+        // The wildcard record is neither changed nor deleted.
+        let created = json!({
+            "type": "CNAME", "name": "new.example.com",
+            "content": "tunnel.cfargotunnel.com", "ttl": 1, "proxied": true
+        });
+        let expected = if method == Method::DELETE {
+            vec![]
+        } else {
+            vec![(Method::POST, created)]
+        };
+        assert_eq!(*panoptikon.fake.dns_writes.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_route_for_a_wildcard_host_does_not_change_its_record() {
+    let rule = json!({ "hostname": "*.example.com", "service": "http://192.0.2.9" });
+    let panoptikon = Panoptikon::with_config(full_config()).await;
+    *panoptikon.fake.records.lock().unwrap() = Some(cname("*.example.com", false));
+    let body = Some(rule.clone());
+    let message = refused(&panoptikon, Method::POST, "", body, StatusCode::CONFLICT).await;
+    assert!(message.contains("does not change wildcard records"));
+    assert_eq!(panoptikon.fake.dns_writes.lock().unwrap().len(), 0);
+    assert_eq!(panoptikon.writes(), Vec::<Value>::new());
+
+    *panoptikon.fake.records.lock().unwrap() = Some(cname("*.example.com", true));
+    assert_eq!(panoptikon.add(rule).await, StatusCode::CREATED);
+    assert_eq!(panoptikon.fake.dns_writes.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]
