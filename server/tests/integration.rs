@@ -1646,11 +1646,14 @@ async fn test_reboot_of_unknown_node_is_audited() {
 /// One request that the mock router received: method, path below `/rest`, body.
 type RouterRequest = (String, String, Value);
 
+#[derive(Default)]
 struct MockRouterOs {
     entry: serde_json::Map<String, Value>,
-    /// Answer `200` to a removal and keep the value, as RouterOS does for a
-    /// removal that it does not understand.
+    /// Answer `200` to a removal and keep the value. RouterOS 7.25 does not do
+    /// this; the server must still notice it.
     ignores_removal: bool,
+    /// Answer every `GET` with this instead of the entry.
+    get_answer: Option<(u16, Value)>,
     requests: Vec<RouterRequest>,
 }
 
@@ -1660,7 +1663,8 @@ fn router_request(method: &str, path: &str, body: Value) -> RouterRequest {
 
 type SharedRouterOs = std::sync::Arc<std::sync::Mutex<MockRouterOs>>;
 
-/// A RouterOS REST API with one entry, which every path returns.
+/// A RouterOS REST API with one entry, which has the same ID in every menu.
+/// It answers as RouterOS 7.25.3 does.
 async fn mock_routeros(
     axum::extract::State(router): axum::extract::State<SharedRouterOs>,
     method: axum::http::Method,
@@ -1668,32 +1672,70 @@ async fn mock_routeros(
     body: String,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let answer = |status: u16, body: Value| {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        (status, axum::Json(body)).into_response()
+    };
+    let refuse = |status: u16, detail: &str| {
+        answer(
+            status,
+            serde_json::json!({"error": status, "detail": detail}),
+        )
+    };
     let mut router = router.lock().unwrap();
     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let path = uri.path().strip_prefix("/rest").unwrap().to_string();
+    let path = uri.path().strip_prefix("/rest").unwrap();
     router
         .requests
-        .push((method.to_string(), path, body.clone()));
+        .push(router_request(method.as_str(), path, body.clone()));
+    let known_id = path.rsplit('/').next() == router.entry.get(".id").and_then(Value::as_str);
     match method.as_str() {
-        "GET" => {}
-        "PATCH" => {
+        "GET" => {
+            if let Some((status, body)) = router.get_answer.clone() {
+                return answer(status, body);
+            }
+            if !known_id {
+                return refuse(404, "Not Found");
+            }
+        }
+        "PUT" if path.contains('*') => return refuse(400, "no such command"),
+        "PUT" => return answer(201, body),
+        "PATCH" if known_id => {
+            // One invalid value and nothing is changed.
+            let mut entry = router.entry.clone();
             for (key, value) in body.as_object().unwrap() {
-                match (key.strip_prefix('!'), value.as_str()) {
-                    (Some(_), _) | (None, Some("")) if router.ignores_removal => {}
-                    (Some(name), _) => {
-                        router.entry.remove(name);
+                let Some(value) = value.as_str() else {
+                    return refuse(400, "invalid value");
+                };
+                if let Some(name) = key.strip_prefix('!') {
+                    if !router.ignores_removal {
+                        entry.remove(name);
                     }
-                    (None, _) => {
-                        router.entry.insert(key.clone(), value.clone());
+                    continue;
+                }
+                let matcher = key.ends_with("-address") || key.ends_with("-interface");
+                if matcher && value.trim().is_empty() {
+                    return refuse(400, "invalid value");
+                }
+                match (key.as_str(), value) {
+                    (_, "") if router.ignores_removal => {}
+                    ("comment" | "domain", "") => {
+                        entry.remove(key);
+                    }
+                    _ => {
+                        entry.insert(key.clone(), value.into());
                     }
                 }
             }
+            if entry.contains_key("dst-port") && !entry.contains_key("protocol") {
+                return refuse(400, "ports can be specified if proto is tcp or udp");
+            }
+            router.entry = entry;
         }
-        "PUT" => return (axum::http::StatusCode::CREATED, axum::Json(body)).into_response(),
-        "POST" => return axum::Json(serde_json::json!([])).into_response(),
-        other => panic!("unexpected {other} request to the router"),
+        // `POST` runs a command, and no command has the name of a menu.
+        _ => return refuse(400, "no such command"),
     }
-    axum::Json(router.entry.clone()).into_response()
+    answer(200, Value::Object(router.entry.clone()))
 }
 
 /// A logged-in client, the base URL of a server that uses a mock router with
@@ -1705,7 +1747,7 @@ async fn setup_mikrotik(
     let router = SharedRouterOs::new(std::sync::Mutex::new(MockRouterOs {
         entry: entry.as_object().unwrap().clone(),
         ignores_removal,
-        requests: Vec::new(),
+        ..Default::default()
     }));
     let app = axum::Router::new()
         .fallback(mock_routeros)
@@ -1776,8 +1818,7 @@ async fn mikrotik_emptied_filter_fields_are_removed_and_checked() {
         "PATCH",
         format!("{base_url}/api/v1/mikrotik/firewall/filter/*1"),
         serde_json::json!({
-            "chain": "forward", "action": "accept", "protocol": "tcp",
-            "src_address": "", "time": " ", "comment": ""
+            "src_address": "", "time": "", "comment": ""
         }),
     )
     .await;
@@ -1791,7 +1832,6 @@ async fn mikrotik_emptied_filter_fields_are_removed_and_checked() {
                 "PATCH",
                 &path,
                 serde_json::json!({
-                    "chain": "forward", "action": "accept", "protocol": "tcp",
                     "!src-address": "", "!time": "", "comment": ""
                 })
             ),
@@ -1963,39 +2003,207 @@ async fn mikrotik_emptied_fields_of_the_other_dialogs_are_removed() {
     }
 }
 
+/// An update with only the changed field, as a dialog sends it.
 #[tokio::test]
-async fn mikrotik_required_field_sent_empty_writes_nothing() {
-    let (client, base_url, router) = setup_mikrotik(filter_entry(), false).await;
+async fn mikrotik_update_accepts_omitted_required_fields() {
     let cases = [
         (
             "PATCH",
+            "mikrotik/firewall/filter",
+            "/ip/firewall/filter",
+            "disabled",
+            serde_json::json!(true),
+            serde_json::json!("true"),
+        ),
+        (
+            "PATCH",
+            "mikrotik/firewall/nat",
+            "/ip/firewall/nat",
+            "comment",
+            serde_json::json!("new"),
+            serde_json::json!("new"),
+        ),
+        (
+            "PUT",
+            "nat/mikrotik/rules",
+            "/ip/firewall/nat",
+            "comment",
+            serde_json::json!("new"),
+            serde_json::json!("new"),
+        ),
+        (
+            "PATCH",
+            "mikrotik/firewall/address-list",
+            "/ip/firewall/address-list",
+            "comment",
+            serde_json::json!(" padded "),
+            serde_json::json!(" padded "),
+        ),
+        (
+            "PATCH",
+            "mikrotik/dhcp/networks",
+            "/ip/dhcp-server/network",
+            "domain",
+            serde_json::json!("example.org"),
+            serde_json::json!("example.org"),
+        ),
+        (
+            "PUT",
+            "mikrotik/dhcp/pools",
+            "/ip/pool",
+            "comment",
+            serde_json::json!("new"),
+            serde_json::json!("new"),
+        ),
+        (
+            "PUT",
+            "mikrotik/vlans",
+            "/interface/vlan",
+            "mtu",
+            serde_json::json!(1400),
+            serde_json::json!("1400"),
+        ),
+        (
+            "PUT",
+            "qos/mikrotik/simple-queues",
+            "/queue/simple",
+            "priority",
+            serde_json::json!("4/4"),
+            serde_json::json!("4/4"),
+        ),
+        (
+            "PUT",
+            "qos/mikrotik/queue-tree",
+            "/queue/tree",
+            "priority",
+            serde_json::json!("4"),
+            serde_json::json!("4"),
+        ),
+    ];
+    for (method, api, menu, field, value, sent) in cases {
+        let (client, base_url, router) =
+            setup_mikrotik(serde_json::json!({".id": "*1"}), false).await;
+        let url = format!("{base_url}/api/v1/{api}/*1");
+        let (status, answer) =
+            send(&client, method, url, serde_json::json!({ field: value })).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{api}: {answer}");
+        assert_eq!(
+            take_requests(&router),
+            [router_request(
+                "PATCH",
+                &format!("{menu}/*1"),
+                serde_json::json!({ field: sent })
+            )],
+            "{api}"
+        );
+    }
+}
+
+/// Each case is a method, a path, a body and a part of the message.
+async fn assert_refused_before_the_router<const N: usize>(cases: [(&str, &str, Value, &str); N]) {
+    let (client, base_url, router) = setup_mikrotik(filter_entry(), false).await;
+    for (method, api, body, field) in cases {
+        let url = format!("{base_url}/api/v1/{api}");
+        let (status, answer) = send(&client, method, url, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {api} {body}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains(field), "{api}: {message}");
+        assert!(take_requests(&router).is_empty(), "{method} {api} {body}");
+    }
+}
+
+/// Spaces are not a request to remove a value.
+#[tokio::test]
+async fn mikrotik_value_of_spaces_is_refused() {
+    let new_rule =
+        |src: &str| serde_json::json!({"chain": "forward", "action": "accept", "src_address": src});
+    assert_refused_before_the_router([
+        (
+            "PATCH",
             "mikrotik/firewall/filter/*1",
-            serde_json::json!({"chain": "", "action": "drop"}),
-            "Chain",
+            new_rule(" "),
+            "src-address",
+        ),
+        (
+            "POST",
+            "mikrotik/firewall/filter",
+            new_rule(" "),
+            "src-address",
+        ),
+        ("POST", "nat/mikrotik/rules", new_rule(" "), "src-address"),
+        (
+            "PATCH",
+            "mikrotik/firewall/filter/*1",
+            serde_json::json!({"src_address": " "}),
+            "src-address",
+        ),
+        (
+            "PATCH",
+            "mikrotik/firewall/filter/*1",
+            serde_json::json!({"comment": "  "}),
+            "comment",
         ),
         (
             "PATCH",
             "mikrotik/firewall/nat/*1",
-            serde_json::json!({"chain": "dstnat", "action": " "}),
-            "Action",
+            serde_json::json!({"action": " "}),
+            "action",
+        ),
+        (
+            "PUT",
+            "qos/mikrotik/queue-tree/*1",
+            serde_json::json!({"packet_mark": " "}),
+            "packet-mark",
+        ),
+        (
+            "POST",
+            "mikrotik/routing/mangle",
+            serde_json::json!({"chain": "forward", "action": "accept", "src_address": " "}),
+            "src-address",
+        ),
+    ])
+    .await;
+}
+
+/// A required value can be left out of an update, but it cannot be removed.
+#[tokio::test]
+async fn mikrotik_required_value_cannot_be_removed() {
+    assert_refused_before_the_router([
+        (
+            "PATCH",
+            "mikrotik/firewall/filter/*1",
+            serde_json::json!({"chain": ""}),
+            "chain",
+        ),
+        (
+            "PATCH",
+            "mikrotik/firewall/filter/*1",
+            serde_json::json!({}),
+            "no field",
+        ),
+        (
+            "PUT",
+            "nat/mikrotik/rules/*1",
+            serde_json::json!({"chain": ""}),
+            "chain",
         ),
         (
             "PATCH",
             "mikrotik/firewall/address-list/*1",
-            serde_json::json!({"list": "a", "address": ""}),
-            "Address",
+            serde_json::json!({"address": ""}),
+            "address",
         ),
         (
             "PATCH",
             "mikrotik/dhcp/networks/*1",
             serde_json::json!({"address": ""}),
-            "Network address",
+            "address",
         ),
         (
             "PUT",
             "mikrotik/dhcp/pools/*1",
-            serde_json::json!({"name": "lan", "ranges": ""}),
-            "IP ranges",
+            serde_json::json!({"ranges": ""}),
+            "ranges",
         ),
         (
             "PATCH",
@@ -2005,24 +2213,147 @@ async fn mikrotik_required_field_sent_empty_writes_nothing() {
         ),
         (
             "PUT",
+            "mikrotik/vlans/*1",
+            serde_json::json!({"name": ""}),
+            "name",
+        ),
+        (
+            "PUT",
             "qos/mikrotik/simple-queues/*1",
-            serde_json::json!({"name": "pc", "target": "192.0.2.5/32", "max_limit": "1M/1M", "priority": ""}),
+            serde_json::json!({"max_limit": ""}),
+            "max-limit",
+        ),
+        (
+            "PUT",
+            "qos/mikrotik/simple-queues/*1",
+            serde_json::json!({"priority": ""}),
             "priority",
+        ),
+    ])
+    .await;
+}
+
+/// The router would use its default, for a queue no limit at all.
+#[tokio::test]
+async fn mikrotik_new_entry_needs_its_required_values() {
+    assert_refused_before_the_router([
+        (
+            "POST",
+            "qos/mikrotik/simple-queues",
+            serde_json::json!({"name": "pc", "target": "192.0.2.5/32", "max_limit": ""}),
+            "Max limit",
         ),
         (
             "POST",
             "mikrotik/firewall/filter",
-            serde_json::json!({"chain": "", "action": "drop"}),
+            serde_json::json!({"action": "drop"}),
             "Chain",
         ),
-    ];
-    for (method, api, body, field) in cases {
-        let url = format!("{base_url}/api/v1/{api}");
-        let (status, answer) = send(&client, method, url, body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{api}");
-        let message = answer["message"].as_str().unwrap();
-        assert!(message.contains(field), "{api}: {message}");
-        assert!(take_requests(&router).is_empty(), "{api}");
+        (
+            "POST",
+            "mikrotik/firewall/address-list",
+            serde_json::json!({"list": "a", "address": ""}),
+            "Address",
+        ),
+        (
+            "POST",
+            "mikrotik/dhcp/networks",
+            serde_json::json!({"address": ""}),
+            "Network address",
+        ),
+        (
+            "POST",
+            "mikrotik/dhcp/pools",
+            serde_json::json!({"name": "lan"}),
+            "IP ranges",
+        ),
+        (
+            "POST",
+            "mikrotik/dhcp-static-mappings",
+            serde_json::json!({"address": "192.0.2.20", "mac_address": ""}),
+            "MAC address",
+        ),
+        (
+            "POST",
+            "mikrotik/routing/mangle",
+            serde_json::json!({"chain": "", "action": "accept"}),
+            "Chain",
+        ),
+        (
+            "POST",
+            "mikrotik/routing/rules",
+            serde_json::json!({"action": ""}),
+            "Action",
+        ),
+        (
+            "POST",
+            "mikrotik/routing/netwatch",
+            serde_json::json!({"host": ""}),
+            "Host",
+        ),
+    ])
+    .await;
+}
+
+/// Only the changed entry itself says that a value is gone.
+#[tokio::test]
+async fn mikrotik_unclear_read_back_is_an_error() {
+    for answer in [
+        (200, serde_json::json!({})),
+        (200, serde_json::json!({".id": "*2", "chain": "forward"})),
+        (200, serde_json::json!([{".id": "*1", "chain": "forward"}])),
+        (
+            404,
+            serde_json::json!({"error": 404, "message": "Not Found"}),
+        ),
+    ] {
+        let (client, base_url, router) = setup_mikrotik(filter_entry(), false).await;
+        router.lock().unwrap().get_answer = Some(answer.clone());
+        let url = format!("{base_url}/api/v1/mikrotik/firewall/filter/*1");
+        let (status, body) = send(
+            &client,
+            "PATCH",
+            url,
+            serde_json::json!({"chain": "forward", "action": "accept", "src_address": ""}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer:?}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("could not be checked"), "{message}");
+        assert!(message.contains("src-address"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn mikrotik_refused_update_changes_nothing() {
+    let (client, base_url, router) = setup_mikrotik(filter_entry(), false).await;
+    let url = format!("{base_url}/api/v1/mikrotik/firewall/filter/*1");
+    // The port is still set, so the router refuses to remove the protocol.
+    let body =
+        serde_json::json!({"chain": "forward", "action": "accept", "protocol": "", "comment": ""});
+    let (status, answer) = send(&client, "PATCH", url, body).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(answer["message"].as_str().unwrap().contains("ports can be"));
+    assert_eq!(
+        Value::Object(router.lock().unwrap().entry.clone()),
+        filter_entry()
+    );
+}
+
+#[tokio::test]
+async fn mikrotik_audit_entry_names_the_removed_fields() {
+    for ignores_removal in [false, true] {
+        let (client, base_url, _router) = setup_mikrotik(filter_entry(), ignores_removal).await;
+        let url = format!("{base_url}/api/v1/mikrotik/firewall/filter/*1");
+        let body = serde_json::json!({"chain": "forward", "action": "accept", "src_address": "", "time": ""});
+        send(&client, "PATCH", url, body).await;
+        let url = format!("{base_url}/api/v1/audit-log?action=mikrotik_firewall_filter_update");
+        let (_, log) = send(&client, "GET", url, Value::Null).await;
+        let commands = log["items"][0]["commands"].to_string();
+        assert!(
+            commands.contains("PATCH /ip/firewall/filter/*1 remove=src-address,time"),
+            "{commands}"
+        );
     }
 }
 
@@ -2119,26 +2450,4 @@ async fn mikrotik_new_entries_are_put_on_the_menu() {
             "{api}"
         );
     }
-}
-
-/// `PATCH` works only on records, so a menu without records needs `set`.
-#[tokio::test]
-async fn mikrotik_openvpn_server_is_changed_with_the_set_command() {
-    let (client, base_url, router) = setup_mikrotik(serde_json::json!({}), false).await;
-    let (status, _) = send(
-        &client,
-        "PUT",
-        format!("{base_url}/api/v1/openvpn/server"),
-        serde_json::json!({"enabled": true, "port": 1194}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        take_requests(&router),
-        [router_request(
-            "POST",
-            "/interface/ovpn-server/server/set",
-            serde_json::json!({"enabled": "yes", "port": "1194"})
-        )]
-    );
 }

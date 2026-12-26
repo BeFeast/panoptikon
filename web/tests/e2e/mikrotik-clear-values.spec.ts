@@ -8,6 +8,8 @@ import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
 
 type Json = Record<string, unknown>;
 
+const SCHEDULE = "e.g. 08:00:00-17:00:00,mon,tue,wed,thu,fri";
+
 const STATUS = {
   configured: true, reachable: true, version: "7.20", uptime: "1d", cpu_load: "5", total_memory: "268435456",
   free_memory: "134217728", board_name: "test", architecture: "arm64", platform: "MikroTik",
@@ -37,8 +39,10 @@ const entries = () => ({
   vlan: { id: "*7", vlan_id: "20", name: "guest", interface: "bridge", mtu: "1400" } as Json,
 });
 
-/** `failure` is the message of a 502 answer to every write. */
-async function mockRouter(page: Page, failure?: string) {
+interface Failure { message: string; /** Fields that the router still changes. */ applied?: string[] }
+
+/** Answers from `data`, which a test can change to play another session. */
+async function mockRouter(page: Page, failure?: Failure) {
   const data = entries();
   const writes: { method: string; path: string; body: Json }[] = [];
   await page.route("**/api/v1/settings", (route) => route.fulfill({ json: { mikrotik_enabled: true } }));
@@ -48,10 +52,13 @@ async function mockRouter(page: Page, failure?: string) {
     if (request.method() !== "GET") {
       const body = request.postDataJSON() as Json;
       writes.push({ method: request.method(), path, body });
-      if (failure) return route.fulfill({ status: 502, json: { code: "bad_gateway", message: failure } });
-      const entry = Object.values(data).find((item) => path.endsWith(`/${item.id}`))!;
-      for (const [key, value] of Object.entries(body)) entry[key] = value === "" ? null : value;
-      return route.fulfill({ status: 204 });
+      const entry = Object.values(data).find((item) => path.endsWith(`/${item.id}`));
+      for (const [key, value] of Object.entries(body)) {
+        if (entry && (!failure || failure.applied?.includes(key))) entry[key] = value === "" ? null : value;
+      }
+      return failure
+        ? route.fulfill({ status: 502, json: { code: "bad_gateway", message: failure.message } })
+        : route.fulfill({ status: 204 });
     }
     const answers: Record<string, unknown> = {
       status: STATUS,
@@ -66,7 +73,7 @@ async function mockRouter(page: Page, failure?: string) {
       ? route.fulfill({ json: answers[path] })
       : route.fulfill({ status: 404, json: { code: "not_found", message: "not mocked" } });
   });
-  return writes;
+  return { data, writes };
 }
 
 async function openTab(page: Page, tab: string, subTab?: string) {
@@ -93,45 +100,100 @@ test.describe("MikroTik edit dialogs remove an emptied value", () => {
     await loginViaApi(page);
   });
 
-  test("filter rule: an emptied schedule and source are sent empty, the rest is kept", async ({ page }) => {
-    const writes = await mockRouter(page);
+  test("filter rule: an emptied schedule and source are sent empty, and nothing else is sent", async ({ page }) => {
+    const { writes } = await mockRouter(page);
     await openTab(page, "firewall");
     const dialog = await openEdit(page, "office hours", "Edit Filter Rule");
-    await dialog.getByPlaceholder("e.g. 08:00:00-17:00:00,mon,tue,wed,thu,fri").fill("");
+    await dialog.getByPlaceholder(SCHEDULE).fill("");
     await field(dialog, "Src Address").fill("");
     await dialog.getByRole("button", { name: "Update" }).click();
     await expect(page.getByText("Filter rule updated.")).toBeVisible();
     await expect(dialog).toHaveCount(0);
     await expect(row(page, "office hours")).not.toContainText("192.0.2.0/24");
     await page.screenshot({ path: "tests/screenshots/mikrotik-clear-filter.png" });
-    // Fields that never had a value are left out.
-    expect(writes).toEqual([{
-      method: "PATCH",
-      path: "firewall/filter/*1",
-      body: {
-        chain: "forward", action: "accept", protocol: "tcp", src_address: "", dst_port: "443",
-        comment: "office hours", disabled: false, time: "",
-      },
-    }]);
+    expect(writes).toEqual([{ method: "PATCH", path: "firewall/filter/*1", body: { src_address: "", time: "" } }]);
   });
 
-  test("filter rule: a value that the router keeps is an error, not a success", async ({ page }) => {
-    const failure = "MikroTik did not remove these values: time=8h-17h,mon,tue.";
-    const writes = await mockRouter(page, failure);
+  test("filter rule: a change made elsewhere after the dialog opened is kept", async ({ page }) => {
+    const { data, writes } = await mockRouter(page);
     await openTab(page, "firewall");
     const dialog = await openEdit(page, "office hours", "Edit Filter Rule");
-    await dialog.getByPlaceholder("e.g. 08:00:00-17:00:00,mon,tue,wed,thu,fri").fill("");
+    Object.assign(data.filter, { src_address: "192.0.2.10", action: "drop", disabled: true });
+    await dialog.getByPlaceholder(SCHEDULE).fill("");
     await dialog.getByRole("button", { name: "Update" }).click();
-    await expect(page.getByText(failure)).toBeVisible();
-    await expect(dialog).toBeVisible();
+    await expect(page.getByText("Filter rule updated.")).toBeVisible();
+    for (const text of ["192.0.2.10", "drop", "disabled"]) await expect(row(page, "office hours")).toContainText(text);
+    await page.screenshot({ path: "tests/screenshots/mikrotik-clear-two-sessions.png" });
+    expect(writes).toEqual([{ method: "PATCH", path: "firewall/filter/*1", body: { time: "" } }]);
+  });
+
+  test("filter rule: after a failure the page shows what the router has", async ({ page }) => {
+    const message = "MikroTik accepted the update, but kept these values: time=8h-17h,mon,tue";
+    const { writes } = await mockRouter(page, { message, applied: ["src_address"] });
+    await openTab(page, "firewall");
+    const dialog = await openEdit(page, "office hours", "Edit Filter Rule");
+    await dialog.getByPlaceholder(SCHEDULE).fill("");
+    await field(dialog, "Src Address").fill("");
+    await dialog.getByRole("button", { name: "Update" }).click();
+    await expect(page.getByText(message)).toBeVisible();
     await expect(page.getByText("Filter rule updated.")).toHaveCount(0);
     await page.screenshot({ path: "tests/screenshots/mikrotik-clear-filter-refused.png" });
-    expect(writes).toHaveLength(1);
-    expect(writes[0].body).toMatchObject({ time: "" });
+
+    // The draft stays open. The source is gone on the router, so the old value is a change now.
+    await expect(dialog.getByPlaceholder(SCHEDULE)).toHaveValue("");
+    await field(dialog, "Src Address").fill("192.0.2.0/24");
+    await dialog.getByRole("button", { name: "Update" }).click();
+    await expect.poll(() => writes.length).toBe(2);
+    expect(writes[1].body).toEqual({ src_address: "192.0.2.0/24", time: "" });
+
+    await field(dialog, "Src Address").fill("");
+    await dialog.getByRole("button", { name: "Update" }).click();
+    await expect.poll(() => writes.length).toBe(3);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(row(page, "office hours")).not.toContainText("192.0.2.0/24");
+    const next = await openEdit(page, "office hours", "Edit Filter Rule");
+    await expect(field(next, "Src Address")).toHaveValue("");
+    await expect(next.getByPlaceholder(SCHEDULE)).toHaveValue("8h-17h,mon,tue");
+  });
+
+  test("a value of spaces only is refused and nothing is sent", async ({ page }) => {
+    const { writes } = await mockRouter(page);
+    await openTab(page, "firewall");
+    const message = page.getByText('The field "src address" cannot be only spaces.');
+    const dialog = await openEdit(page, "office hours", "Edit Filter Rule");
+    await field(dialog, "Src Address").fill(" ");
+    await dialog.getByRole("button", { name: "Update" }).click();
+    await expect(message).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(message).toHaveCount(0, { timeout: 15_000 });
+
+    await page.getByRole("button", { name: "Add Rule", exact: true }).click();
+    const add = page.getByRole("dialog", { name: "Create Filter Rule" });
+    await field(add, "Src Address").fill(" ");
+    await add.getByRole("button", { name: "Create" }).click();
+    await expect(message).toBeVisible();
+    expect(writes).toEqual([]);
+  });
+
+  test("an untouched value is not sent, and a dialog without a change sends nothing", async ({ page }) => {
+    const { data, writes } = await mockRouter(page);
+    data.address.comment = " scanner ";
+    await openTab(page, "firewall");
+    const first = await openEdit(page, "scanner", "Edit Address List Entry");
+    await first.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Nothing was changed.")).toBeVisible();
+    await expect(first).toHaveCount(0);
+    expect(writes).toEqual([]);
+
+    const second = await openEdit(page, "scanner", "Edit Address List Entry");
+    await field(second, "Address").fill("198.51.100.8");
+    await second.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Address list entry updated.")).toBeVisible();
+    expect(writes).toEqual([{ method: "PATCH", path: "firewall/address-list/*3", body: { address: "198.51.100.8" } }]);
   });
 
   test("filter rule: a port that is still set stays visible without a protocol", async ({ page }) => {
-    const writes = await mockRouter(page);
+    const { writes } = await mockRouter(page);
     await openTab(page, "firewall");
     const dialog = await openEdit(page, "office hours", "Edit Filter Rule");
     await field(dialog, "Protocol").selectOption("");
@@ -139,11 +201,11 @@ test.describe("MikroTik edit dialogs remove an emptied value", () => {
     await field(dialog, "Dst Port").fill("");
     await dialog.getByRole("button", { name: "Update" }).click();
     await expect(page.getByText("Filter rule updated.")).toBeVisible();
-    expect(writes[0].body).toMatchObject({ protocol: "", dst_port: "", src_address: "192.0.2.0/24" });
+    expect(writes[0].body).toEqual({ protocol: "", dst_port: "" });
   });
 
   test("NAT rule and address list entry", async ({ page }) => {
-    const writes = await mockRouter(page);
+    const { writes } = await mockRouter(page);
     await openTab(page, "firewall");
     const nat = await openEdit(page, "web server", "Edit NAT Rule");
     await field(nat, "Dst Address").fill("");
@@ -157,24 +219,13 @@ test.describe("MikroTik edit dialogs remove an emptied value", () => {
     await expect(page.getByText("Address list entry updated.")).toBeVisible();
 
     expect(writes).toEqual([
-      {
-        method: "PATCH",
-        path: "firewall/nat/*2",
-        body: {
-          chain: "dstnat", action: "dst-nat", protocol: "tcp", dst_address: "", dst_port: "8443",
-          to_addresses: "192.0.2.10", to_ports: "", comment: "web server", disabled: false,
-        },
-      },
-      {
-        method: "PATCH",
-        path: "firewall/address-list/*3",
-        body: { list: "blocked", address: "198.51.100.7", comment: "" },
-      },
+      { method: "PATCH", path: "firewall/nat/*2", body: { dst_address: "", to_ports: "" } },
+      { method: "PATCH", path: "firewall/address-list/*3", body: { comment: "" } },
     ]);
   });
 
   test("DHCP network", async ({ page }) => {
-    const writes = await mockRouter(page);
+    const { writes } = await mockRouter(page);
     await openTab(page, "dhcp", "Networks");
     const dialog = await openEdit(page, "192.0.2.0/24", "Edit DHCP Network");
     await field(dialog, "Gateway").fill("");
@@ -185,12 +236,12 @@ test.describe("MikroTik edit dialogs remove an emptied value", () => {
     expect(writes).toEqual([{
       method: "PATCH",
       path: "dhcp/networks/*4",
-      body: { address: "192.0.2.0/24", gateway: "", dns_server: "192.0.2.53", domain: "" },
+      body: { gateway: "", domain: "" },
     }]);
   });
 
   test("IP pool", async ({ page }) => {
-    const writes = await mockRouter(page);
+    const { writes } = await mockRouter(page);
     await openTab(page, "dhcp", "IP Pools");
     const dialog = await openEdit(page, "lan-pool", "Edit IP Pool");
     await field(dialog, "Comment").fill("");
@@ -199,12 +250,12 @@ test.describe("MikroTik edit dialogs remove an emptied value", () => {
     expect(writes).toEqual([{
       method: "PUT",
       path: "dhcp/pools/*5",
-      body: { name: "lan-pool", ranges: "192.0.2.100-192.0.2.200", comment: "" },
+      body: { comment: "" },
     }]);
   });
 
   test("a required field that is emptied gives a message and no request", async ({ page }) => {
-    const writes = await mockRouter(page);
+    const { writes } = await mockRouter(page);
     await openTab(page, "firewall");
     const address = await openEdit(page, "scanner", "Edit Address List Entry");
     await field(address, "Address").fill("");
@@ -237,6 +288,40 @@ test.describe("MikroTik edit dialogs remove an emptied value", () => {
     expect(writes).toEqual([]);
   });
 
+  test("VLAN: only the changed name is sent", async ({ page }) => {
+    const { writes } = await mockRouter(page);
+    await openTab(page, "vlans");
+    const vlan = await openEdit(page, "guest", "Edit VLAN");
+    await vlan.getByLabel("Name").fill("visitors");
+    await vlan.getByRole("button", { name: "Save Changes" }).click();
+    await expect(page.getByText("VLAN visitors updated.")).toBeVisible();
+    expect(writes).toEqual([{ method: "PUT", path: "vlans/*7", body: { name: "visitors" } }]);
+  });
+
+  test("queue page: only the emptied comment is sent", async ({ page }) => {
+    const writes: Json[] = [];
+    const queue: Json = {
+      id: "*8", name: "pc-limit", target: "192.0.2.5/32", max_limit: "10M/10M", burst_limit: "0/0", burst_threshold: "0/0",
+      burst_time: "0s/0s", priority: "8/8", comment: "slow lane", disabled: false, parent: "none", bytes: "0/0",
+      packets: "0/0", rate: "0/0", packet_rate: "0/0", dynamic: false,
+    };
+    await page.route("**/api/v1/qos/summary", (route) => route.fulfill({
+      json: { mikrotik_available: true, mikrotik_simple_queue_count: 1, mikrotik_queue_tree_count: 0 },
+    }));
+    await page.route("**/api/v1/qos/mikrotik/queue-tree", (route) => route.fulfill({ json: [] }));
+    await page.route((url) => url.pathname.startsWith("/api/v1/qos/mikrotik/simple-queues"), (route) => {
+      if (route.request().method() === "GET") return route.fulfill({ json: [queue] });
+      writes.push(route.request().postDataJSON() as Json);
+      return route.fulfill({ status: 204 });
+    });
+    await page.goto("/qos/");
+    const dialog = await openEdit(page, "pc-limit", "Edit Simple Queue");
+    await dialog.locator("input").last().fill("");
+    await dialog.getByRole("button", { name: /Save|Update/ }).click();
+    await expect(page.getByText("Updated queue 'pc-limit'")).toBeVisible();
+    expect(writes).toEqual([{ comment: "" }]);
+  });
+
   test("NAT page", async ({ page }) => {
     const writes: Json[] = [];
     const rule = entries().nat;
@@ -253,9 +338,7 @@ test.describe("MikroTik edit dialogs remove an emptied value", () => {
     await dialog.getByPlaceholder("e.g. 203.0.113.10").fill("");
     await dialog.getByRole("button", { name: /Save|Update/ }).click();
     await expect(page.getByText("MikroTik NAT rule updated")).toBeVisible();
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toMatchObject({ dst_address: "", to_addresses: "192.0.2.10" });
-    // The page does not know this field, so it must not remove it.
-    expect(writes[0]).not.toHaveProperty("in_interface");
+    // The page does not know the in-interface, so it must not send it.
+    expect(writes).toEqual([{ dst_address: "" }]);
   });
 });
