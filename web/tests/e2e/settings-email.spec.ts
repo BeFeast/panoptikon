@@ -17,47 +17,42 @@ test.describe("Settings — Email Notifications (SMTP)", () => {
   });
 
   test("SMTP settings save and reload roundtrip", async ({ page }) => {
-    // Seed settings via API
-    const seedRes = await page.request.patch("/api/v1/settings", {
-      data: {
-        smtp_host: "smtp.e2etest.com",
-        smtp_port: 587,
-        smtp_username: "e2euser",
-        smtp_password: "e2epass",
-        smtp_from_email: "from@e2etest.com",
-        smtp_to_email: "to@e2etest.com",
-        smtp_tls_enabled: true,
-      },
-    });
-    expect(seedRes.ok()).toBeTruthy();
+    const cleared = {
+      smtp_host: "", smtp_port: 587, smtp_username: "", smtp_password: "",
+      smtp_from_email: "", smtp_to_email: "", smtp_tls_enabled: true,
+    };
+    expect((await page.request.patch("/api/v1/settings", { data: cleared })).ok()).toBeTruthy();
+    const values = {
+      "#smtp-host": "smtp.example.test",
+      "#smtp-port": "2525",
+      "#smtp-username": "e2euser",
+      "#smtp-from": "from@example.test",
+      "#smtp-to": "to@example.test",
+    };
+    const tls = page.getByLabel("TLS / STARTTLS");
+    const passwordLabel = page.locator('label[for="smtp-password"]');
 
-    // Verify via GET settings
-    const getRes = await page.request.get("/api/v1/settings");
-    const settings = await getRes.json();
-    expect(settings.smtp_host).toBe("smtp.e2etest.com");
-    expect(settings.smtp_port).toBe(587);
-    expect(settings.smtp_username).toBe("e2euser");
-    expect(settings.smtp_password_set).toBe(true);
-    expect(settings.smtp_from_email).toBe("from@e2etest.com");
-    expect(settings.smtp_to_email).toBe("to@e2etest.com");
-    expect(settings.smtp_tls_enabled).toBe(true);
+    try {
+      await page.goto("/settings/email");
+      await expect(page.locator("#smtp-host")).toHaveValue("", { timeout: 15000 });
+      await expect(passwordLabel).not.toContainText("(set)");
+      for (const [field, value] of Object.entries(values)) await page.locator(field).fill(value);
+      await page.locator("#smtp-password").fill("e2epass");
+      await tls.uncheck();
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByText("SMTP settings saved.")).toBeVisible({ timeout: 15000 });
 
-    // Load the page and verify fields
-    await page.goto("/settings/email");
-    await expect(
-      page.getByRole("heading", { name: "Email Notifications", level: 1 }),
-    ).toBeVisible({ timeout: 15000 });
-
-    await expect(page.locator("#smtp-host")).toHaveValue("smtp.e2etest.com");
-    await expect(page.locator("#smtp-port")).toHaveValue("587");
-    await expect(page.locator("#smtp-username")).toHaveValue("e2euser");
-    await expect(page.locator("#smtp-from")).toHaveValue("from@e2etest.com");
-    await expect(page.locator("#smtp-to")).toHaveValue("to@e2etest.com");
-
-    await page.screenshot({
-      path: "tests/screenshots/settings-email-loaded.png",
-      fullPage: true,
-    });
+      await page.reload();
+      await expect(page.locator("#smtp-host")).toHaveValue(values["#smtp-host"], { timeout: 15000 });
+      for (const [field, value] of Object.entries(values)) await expect(page.locator(field)).toHaveValue(value);
+      await expect(tls).not.toBeChecked();
+      // The server never returns the password.
+      await expect(passwordLabel).toContainText("(set)");
+      await expect(page.locator("#smtp-password")).toHaveValue("");
+      await page.screenshot({ path: "tests/screenshots/settings-email-loaded.png", fullPage: true });
+    } finally {
+      await page.request.patch("/api/v1/settings", { data: cleared });
+    }
   });
 
   test("SMTP settings are included in settings API response", async ({

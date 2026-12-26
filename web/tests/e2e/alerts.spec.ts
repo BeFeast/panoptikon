@@ -5,13 +5,6 @@ test.describe('Alerts page', () => {
     await login(page);
   });
 
-  test.skip('page loads with heading', async ({ page }) => {
-    await page.goto('/alerts/');
-    await page.waitForURL('**/alerts**', { timeout: 15000 });
-    await expect(page.locator('h1, [role="heading"]').filter({ hasText: /Alerts/i })).toBeVisible({ timeout: 30000 });
-    await page.screenshot({ path: 'tests/screenshots/alerts-page.png', fullPage: true });
-  });
-
   test('no duplicate agent_offline alerts within cooldown window', async ({ page }) => {
     // Navigate to alerts page.
     await page.goto('/alerts/');
