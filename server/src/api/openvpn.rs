@@ -378,6 +378,10 @@ pub async fn export_client_config(
         .unwrap_or("tcp")
         .to_lowercase()
         .replace("tcp", "tcp-client");
+    let dev = match server.mode.as_deref() {
+        Some("ethernet") => "tap",
+        _ => "tun",
+    };
     let cipher = server.cipher.as_deref().unwrap_or("aes256");
     let auth = server.auth.as_deref().unwrap_or("sha1");
 
@@ -390,7 +394,7 @@ pub async fn export_client_config(
 
     let config = format!(
         r#"client
-dev tun
+dev {dev}
 proto {protocol}
 remote {remote_host} {port}
 resolv-retry infinite

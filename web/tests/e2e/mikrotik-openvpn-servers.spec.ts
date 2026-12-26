@@ -81,8 +81,8 @@ test.describe("MikroTik OpenVPN servers", () => {
     await dialog.getByRole("button", { name: "Update" }).click();
     await expect(page.getByText("input does not match any value of certificate")).toBeVisible();
     await expect(dialog).toBeVisible();
-    expect(writes).toHaveLength(1);
-    expect(writes[0].body).toMatchObject({ certificate: "missing" });
+    // The refused port was never sent, so it is not part of this request.
+    expect(writes).toEqual([{ path: "servers/*1", body: { certificate: "missing" } }]);
   });
 
   test("the single server of an older version is shown read-only", async ({ page }) => {

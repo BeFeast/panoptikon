@@ -2676,10 +2676,41 @@ async fn mikrotik_openvpn_other_readers_accept_both_answers() {
     let export = "openvpn/export-config?remote_host=vpn.example.com";
     let (status, _) = test.send("GET", export, Value::Null).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, body) = test
-        .send("GET", &format!("{export}&server=*2"), Value::Null)
-        .await;
+    // "office" is in mode `ip`, "lab" in mode `ethernet`.
+    for (id, dev, port) in [("*1", "tun", 1194), ("*2", "tap", 1195)] {
+        let path = format!("{export}&server={id}");
+        let (status, body) = test.send("GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let config = body["config"].as_str().unwrap();
+        for line in [
+            format!("dev {dev}"),
+            format!("remote vpn.example.com {port}"),
+        ] {
+            assert!(config.lines().any(|l| l == line), "{line}: {config}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mikrotik_openvpn_status_without_a_server() {
+    let test = OvpnTest::new(serde_json::json!([])).await;
+    let (status, body) = test.send("GET", "vpn-status", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    let config = body["config"].as_str().unwrap();
-    assert!(config.contains("remote vpn.example.com 1195"), "{config}");
+    assert_eq!(body["openvpn_available"], false);
+    assert_eq!(body["interfaces"], serde_json::json!([]));
+}
+
+/// A session does not name its server, so the servers share one entry.
+#[tokio::test]
+async fn mikrotik_openvpn_status_with_several_enabled_servers() {
+    let mut servers = ovpn_records();
+    servers[1]["disabled"] = "false".into();
+    let test = OvpnTest::new(servers).await;
+    let (_, body) = test.send("GET", "vpn-status", Value::Null).await;
+    assert_eq!(body["openvpn_available"], true);
+    let interfaces = body["interfaces"].as_array().unwrap();
+    assert_eq!(interfaces.len(), 1);
+    assert_eq!(interfaces[0]["name"], "office, lab");
+    assert_eq!(interfaces[0]["port"], Value::Null);
+    assert_eq!(interfaces[0]["peers_total"], 1);
 }

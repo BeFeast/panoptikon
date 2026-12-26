@@ -49,6 +49,8 @@ const toForm = (server: OvpnServer): Form => ({
 interface OpenEdit {
   id: string;
   name: string;
+  /** The port when the dialog opened. */
+  port: string;
   form: Form;
   edit: EntryEdit<Form>;
 }
@@ -61,23 +63,24 @@ export function MikrotikOpenVpnServers() {
 
   const openEdit = (id: string, server: OvpnServer) => {
     const form = toForm(server);
-    setOpen({ id, name: server.name ?? id, form, edit: new EntryEdit(form) });
+    setOpen({ id, name: server.name ?? id, port: form.port, form, edit: new EntryEdit(form) });
   };
   const change = (part: Partial<Form>) => setOpen((now) => now && { ...now, form: { ...now.form, ...part } });
 
   const save = async () => {
     if (!open) return;
     const port = Number(open.form.port);
+    // Checked before changes(), which counts its fields as sent.
+    if (open.form.port !== open.port && !(Number.isInteger(port) && port >= 1 && port <= 65535)) {
+      toast.error("Port must be a number between 1 and 65535.");
+      return;
+    }
     setSaving(true);
     try {
       const changed = open.edit.changes(open.form);
       if (!changed) {
         toast.info("Nothing was changed.");
         setOpen(null);
-        return;
-      }
-      if ("port" in changed && !(Number.isInteger(port) && port >= 1 && port <= 65535)) {
-        toast.error("Port must be a number between 1 and 65535.");
         return;
       }
       const { port: portText, ...rest } = changed;
