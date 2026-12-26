@@ -67,6 +67,71 @@ fn extract_host(raw: &str) -> Option<String> {
     }
 }
 
+/// RouterOS cipher names and their OpenVPN names, strongest first.
+/// RouterOS 6 has the names without a mode.
+const CIPHERS: [(&str, &str); 11] = [
+    ("aes256-gcm", "AES-256-GCM"),
+    ("aes192-gcm", "AES-192-GCM"),
+    ("aes128-gcm", "AES-128-GCM"),
+    ("aes256-cbc", "AES-256-CBC"),
+    ("aes256", "AES-256-CBC"),
+    ("aes192-cbc", "AES-192-CBC"),
+    ("aes192", "AES-192-CBC"),
+    ("aes128-cbc", "AES-128-CBC"),
+    ("aes128", "AES-128-CBC"),
+    ("blowfish128", "BF-CBC"),
+    ("null", "none"),
+];
+
+/// RouterOS digest names and their OpenVPN names, strongest first.
+const DIGESTS: [(&str, &str); 6] = [
+    ("sha512", "SHA512"),
+    ("sha384", "SHA384"),
+    ("sha256", "SHA256"),
+    ("sha1", "SHA1"),
+    ("md5", "MD5"),
+    ("null", "none"),
+];
+
+/// Translate a RouterOS list such as `sha1,md5` to OpenVPN names, strongest first.
+fn openvpn_names(
+    field: &str,
+    routeros: &str,
+    known: &[(&str, &'static str)],
+) -> Result<Vec<&'static str>, AppError> {
+    let mut found = Vec::new();
+    for value in routeros.split(',').map(str::trim) {
+        let position = known.iter().position(|(name, _)| *name == value);
+        found.push(position.ok_or_else(|| {
+            AppError::UnprocessableEntity(format!(
+                "The OpenVPN server has the {field} value \"{value}\", which Panoptikon does not \
+                 know. No client configuration was made."
+            ))
+        })?);
+    }
+    found.sort_unstable();
+    let mut names: Vec<_> = found.into_iter().map(|i| known[i].1).collect();
+    names.dedup();
+    Ok(names)
+}
+
+/// The cipher and auth options of a client. RouterOS does not negotiate the
+/// cipher, so `data-ciphers-fallback` names the one the client uses.
+fn crypto_options(cipher: &str, auth: &str) -> Result<String, AppError> {
+    let mut ciphers = openvpn_names("cipher", cipher, &CIPHERS)?;
+    // OpenVPN refuses the whole file when its TLS library lacks one listed
+    // cipher, as OpenSSL 3 lacks Blowfish by default. A client needs only one,
+    // so Blowfish and no encryption stay out when the server allows AES.
+    let aes = ciphers.iter().filter(|c| c.starts_with("AES-")).count();
+    ciphers.truncate(aes.max(1));
+    let auth = openvpn_names("auth", auth, &DIGESTS)?[0];
+    Ok(format!(
+        "data-ciphers {}\ndata-ciphers-fallback {}\nauth {auth}",
+        ciphers.join(":"),
+        ciphers[0]
+    ))
+}
+
 // ── Response types ──────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
@@ -382,8 +447,10 @@ pub async fn export_client_config(
         Some("ethernet") => "tap",
         _ => "tun",
     };
-    let cipher = server.cipher.as_deref().unwrap_or("aes256");
-    let auth = server.auth.as_deref().unwrap_or("sha1");
+    let crypto = crypto_options(
+        server.cipher.as_deref().unwrap_or("aes256"),
+        server.auth.as_deref().unwrap_or("sha1"),
+    )?;
 
     // Use the MikroTik URL's host as the default remote host
     let mikrotik_url = get_setting(&state, "mikrotik_url")
@@ -401,8 +468,7 @@ resolv-retry infinite
 nobind
 persist-key
 persist-tun
-cipher {cipher}
-auth {auth}
+{crypto}
 verb 3
 
 # Paste your CA certificate between the tags below
@@ -424,4 +490,71 @@ verb 3
     );
 
     Ok(Json(OvpnClientConfigResponse { config }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_options_use_openvpn_names() {
+        for (cipher, auth, ciphers, first, digest) in [
+            // The values RouterOS 7.25.3 returns.
+            (
+                "blowfish128,aes128-cbc",
+                "sha1,md5,sha256,sha512",
+                "AES-128-CBC",
+                "AES-128-CBC",
+                "SHA512",
+            ),
+            (
+                "aes256-cbc",
+                "sha256",
+                "AES-256-CBC",
+                "AES-256-CBC",
+                "SHA256",
+            ),
+            // Strongest first, whatever the order of the router.
+            (
+                "aes128-cbc,aes192-cbc,aes256-cbc,aes128-gcm,aes192-gcm,aes256-gcm",
+                "md5,sha384,sha1",
+                "AES-256-GCM:AES-192-GCM:AES-128-GCM:AES-256-CBC:AES-192-CBC:AES-128-CBC",
+                "AES-256-GCM",
+                "SHA384",
+            ),
+            (
+                "aes128, aes256",
+                "sha1",
+                "AES-256-CBC:AES-128-CBC",
+                "AES-256-CBC",
+                "SHA1",
+            ),
+            ("blowfish128", "md5", "BF-CBC", "BF-CBC", "MD5"),
+            ("null,blowfish128", "null,md5", "BF-CBC", "BF-CBC", "MD5"),
+            ("null", "null", "none", "none", "none"),
+        ] {
+            assert_eq!(
+                crypto_options(cipher, auth).unwrap(),
+                format!("data-ciphers {ciphers}\ndata-ciphers-fallback {first}\nauth {digest}"),
+                "{cipher} {auth}"
+            );
+        }
+    }
+
+    #[test]
+    fn crypto_options_refuse_unknown_values() {
+        for (cipher, auth, field, value) in [
+            ("aes256-cbc,chacha20", "sha1", "cipher", "chacha20"),
+            ("aes256-cbc", "sha1,sha3", "auth", "sha3"),
+            ("", "sha1", "cipher", ""),
+        ] {
+            let Err(AppError::UnprocessableEntity(message)) = crypto_options(cipher, auth) else {
+                panic!("{cipher} {auth}: no error");
+            };
+            assert!(
+                message.contains(&format!("{field} value \"{value}\"")),
+                "{message}"
+            );
+        }
+    }
 }

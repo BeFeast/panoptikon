@@ -2691,6 +2691,48 @@ async fn mikrotik_openvpn_other_readers_accept_both_answers() {
     }
 }
 
+/// The values are the ones RouterOS 7.25.3 returns, and one it does not have.
+#[tokio::test]
+async fn mikrotik_openvpn_export_writes_openvpn_names() {
+    let mut servers = ovpn_records();
+    servers[0]["cipher"] = "blowfish128,aes128-cbc".into();
+    servers[0]["auth"] = "sha1,md5,sha256,sha512".into();
+    servers[1]["cipher"] = "aes256-cbc".into();
+    servers[1]["auth"] = "sha256".into();
+    let test = OvpnTest::new(servers.clone()).await;
+    let export = "openvpn/export-config?remote_host=vpn.example.com";
+    for (id, cipher, auth) in [
+        ("*1", "AES-128-CBC", "SHA512"),
+        ("*2", "AES-256-CBC", "SHA256"),
+    ] {
+        let path = format!("{export}&server={id}");
+        let (status, body) = test.send("GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let config = body["config"].as_str().unwrap();
+        let options: Vec<_> = config
+            .lines()
+            .filter(|l| l.contains("cipher") || l.starts_with("auth"))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                format!("data-ciphers {cipher}"),
+                format!("data-ciphers-fallback {cipher}"),
+                format!("auth {auth}"),
+            ]
+        );
+    }
+
+    servers[0]["cipher"] = "aes128-cbc,future-cipher".into();
+    let test = OvpnTest::new(servers).await;
+    let path = format!("{export}&server=*1");
+    let (status, body) = test.send("GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("future-cipher"), "{message}");
+    assert_eq!(body["config"], Value::Null);
+}
+
 #[tokio::test]
 async fn mikrotik_openvpn_status_without_a_server() {
     let test = OvpnTest::new(serde_json::json!([])).await;
