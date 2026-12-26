@@ -91,21 +91,17 @@ enum Removal {
     EmptyValue,
 }
 
-/// A required or default-only field was sent empty. Nothing was written.
+/// A write that is refused here, before any request to the router.
 #[derive(Debug)]
-pub struct FieldCannotBeEmpty(pub String);
+pub struct InvalidWrite(String);
 
-impl std::fmt::Display for FieldCannotBeEmpty {
+impl std::fmt::Display for InvalidWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} cannot be empty. Enter a value; nothing was changed.",
-            self.0
-        )
+        write!(f, "{}; nothing was changed", self.0)
     }
 }
 
-impl std::error::Error for FieldCannotBeEmpty {}
+impl std::error::Error for InvalidWrite {}
 
 /// How `field` of `menu` is removed. `None` for a field that always has a
 /// value, such as `chain` or `lease-time`.
@@ -123,8 +119,16 @@ fn removal(menu: &str, field: &str) -> Option<Removal> {
     }
 }
 
-fn is_empty(value: &Value) -> bool {
-    value.as_str().is_some_and(|v| v.trim().is_empty())
+/// Only a zero-length value asks for a removal. Spaces are more likely a
+/// mistake, and must not remove a restriction from a firewall rule.
+fn is_empty(field: &str, value: &Value) -> Result<bool, InvalidWrite> {
+    match value.as_str() {
+        Some("") => Ok(true),
+        Some(v) if v.trim().is_empty() => {
+            Err(InvalidWrite(format!("{field} cannot be only spaces")))
+        }
+        _ => Ok(false),
+    }
 }
 
 fn to_object<B: Serialize + ?Sized>(req: &B) -> Result<Map<String, Value>> {
@@ -144,11 +148,12 @@ fn write_body<B: Serialize + ?Sized>(menu: &str, req: &B) -> Result<WriteBody> {
     let mut body = Map::new();
     let mut removed = Vec::new();
     for (field, value) in to_object(req)? {
-        if !is_empty(&value) {
+        if !is_empty(&field, &value)? {
             body.insert(field, value);
             continue;
         }
-        let how = removal(menu, &field).ok_or_else(|| FieldCannotBeEmpty(field.clone()))?;
+        let how = removal(menu, &field)
+            .ok_or_else(|| InvalidWrite(format!("{field} cannot be empty")))?;
         let key = match how {
             Removal::Unset => format!("!{field}"),
             Removal::EmptyValue => field.clone(),
@@ -156,29 +161,37 @@ fn write_body<B: Serialize + ?Sized>(menu: &str, req: &B) -> Result<WriteBody> {
         body.insert(key, Value::from(""));
         removed.push((field, how));
     }
+    if body.is_empty() {
+        return Err(InvalidWrite("no field to change was sent".into()).into());
+    }
     Ok(WriteBody { body, removed })
 }
 
-/// The fields of `removed` that `entry` still has, as `name=value`.
-fn kept_values(entry: &Value, removed: &[(String, Removal)]) -> Result<Vec<String>> {
-    let entry = entry
-        .as_object()
-        .context("MikroTik did not return the changed entry, so the update could not be checked")?;
-    Ok(removed
-        .iter()
-        .filter_map(|(field, how)| {
-            let value = entry.get(field)?;
-            // An unset matcher is absent. RouterOS shows an empty matcher when
-            // it kept the property, so that is not a removal.
-            if *how == Removal::EmptyValue && is_empty(value) {
-                return None;
-            }
-            let shown = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_string);
-            Some(format!("{field}={shown}"))
-        })
-        .collect())
+/// Check an update without sending it, and name the fields that it removes.
+pub fn removed_fields<B: Serialize + ?Sized>(menu: &str, req: &B) -> Result<Vec<String>> {
+    let write = write_body(menu, req)?;
+    Ok(write.removed.into_iter().map(|(field, _)| field).collect())
+}
+
+/// The fields of `removed` that `entry` still has, as `name=value`. `None` if
+/// `entry` is not the entry `id`, so it says nothing about the fields.
+fn kept_values(entry: &Value, id: &str, removed: &[(String, Removal)]) -> Option<Vec<String>> {
+    let entry = entry.as_object()?;
+    if entry.get(".id")?.as_str()? != id {
+        return None;
+    }
+    let kept = removed.iter().filter_map(|(field, how)| {
+        let value = entry.get(field)?;
+        // An unset matcher is absent, never empty.
+        if *how == Removal::EmptyValue && value == "" {
+            return None;
+        }
+        let shown = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string);
+        Some(format!("{field}={shown}"))
+    });
+    Some(kept.collect())
 }
 
 /// A lightweight client for the MikroTik RouterOS REST API.
@@ -287,8 +300,12 @@ impl MikrotikClient {
     /// Create an entry: `PUT` on the menu is the console command `add`.
     /// Empty optional values are left out, so the router uses its defaults.
     async fn create<B: Serialize + ?Sized>(&self, menu: &str, req: &B) -> Result<()> {
-        let mut body = to_object(req)?;
-        body.retain(|_, value| !is_empty(value));
+        let mut body = Map::new();
+        for (field, value) in to_object(req)? {
+            if !is_empty(&field, &value)? {
+                body.insert(field, value);
+            }
+        }
         self.send_json(Method::PUT, menu, &body).await
     }
 
@@ -305,18 +322,19 @@ impl MikrotikClient {
             return Ok(());
         }
 
-        let names: Vec<&str> = removed.iter().map(|(field, _)| field.as_str()).collect();
-        let entry = self.get(&path).await.with_context(|| {
+        let unchecked = || {
+            let names: Vec<&str> = removed.iter().map(|(field, _)| field.as_str()).collect();
             format!(
                 "MikroTik accepted the update, but it could not be checked that these values \
                  were removed: {}",
                 names.join(", ")
             )
-        })?;
-        let kept = kept_values(&entry, &removed)?;
+        };
+        let entry = self.get(&path).await.with_context(unchecked)?;
+        let kept = kept_values(&entry, id, &removed).with_context(unchecked)?;
         if !kept.is_empty() {
             anyhow::bail!(
-                "MikroTik did not remove these values: {}. Other changes in this update were saved.",
+                "MikroTik accepted the update, but kept these values: {}",
                 kept.join(", ")
             );
         }
@@ -563,10 +581,7 @@ impl MikrotikClient {
 
     /// Update OpenVPN server settings.
     pub async fn update_ovpn_server(&self, req: &OvpnServerWriteRequest) -> Result<()> {
-        // `PATCH` works only on records; a menu without records is changed by
-        // its `set` command.
-        let body = write_body("/interface/ovpn-server/server", req)?.body;
-        self.send_json(Method::POST, "/interface/ovpn-server/server/set", &body)
+        self.send_json(Method::PATCH, "/interface/ovpn-server/server", req)
             .await
     }
 

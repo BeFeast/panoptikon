@@ -138,7 +138,7 @@ import {
   fetchMikrotikDynamicRouting,
   fetchMikrotikIpv6Nd,
 } from "@/lib/api";
-import { editedValue } from "@/lib/mikrotik-edit";
+import { EntryEdit, newEntry } from "@/lib/mikrotik-edit";
 import { formatBps } from "@/lib/format";
 import { useData } from "@/hooks/useData";
 import {
@@ -454,6 +454,7 @@ function VlansPanel({
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<MikrotikVlan | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<MikrotikVlan | null>(null);
+  const [edit, setEdit] = useState<EntryEdit<VlanFormState> | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -464,8 +465,10 @@ function VlansPanel({
   };
 
   const openEdit = (vlan: MikrotikVlan) => {
+    const opened = vlanToForm(vlan);
     setEditing(vlan);
-    setForm(vlanToForm(vlan));
+    setForm(opened);
+    setEdit(new EntryEdit(opened));
     setDialogOpen(true);
   };
 
@@ -485,6 +488,10 @@ function VlansPanel({
 
     let mtu: number | null = null;
     const mtuValue = form.mtu.trim();
+    if (form.mtu && !mtuValue) {
+      toast.error("MTU cannot be only spaces.");
+      return;
+    }
     if (mtuValue) {
       const parsedMtu = Number(mtuValue);
       if (!Number.isInteger(parsedMtu) || parsedMtu <= 0) {
@@ -511,8 +518,18 @@ function VlansPanel({
           toast.error("Missing VLAN id for update.");
           return;
         }
-        await updateMikrotikVlan(editing.id, payload);
-        toast.success(`VLAN ${name} updated.`);
+        const changed = edit?.changes(form);
+        if (changed) {
+          await updateMikrotikVlan(editing.id, {
+            ...("vlan_id" in changed && { vlan_id: vlanId }),
+            ...("name" in changed && { name }),
+            ...("interface" in changed && { interface: iface }),
+            ...("mtu" in changed && { mtu }),
+          });
+          toast.success(`VLAN ${name} updated.`);
+        } else {
+          toast.info("Nothing was changed.");
+        }
       } else {
         await createMikrotikVlan(payload);
         toast.success(`VLAN ${name} created.`);
@@ -524,6 +541,7 @@ function VlansPanel({
       setForm(EMPTY_VLAN_FORM);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed to save VLAN.");
+      if (editing) await reload();
     } finally {
       setSaving(false);
     }
@@ -1084,6 +1102,11 @@ function DhcpServersSection({ reload: parentReload }: { reload: () => Promise<vo
       toast.error("Lease time is required.");
       return;
     }
+    if (editLeaseTime === servers.data?.find((srv) => srv.id === editId)?.lease_time) {
+      toast.info("Nothing was changed.");
+      setEditId(null);
+      return;
+    }
     setSaving(true);
     try {
       await updateMikrotikDhcpServer(editId, { lease_time: editLeaseTime.trim() });
@@ -1093,12 +1116,13 @@ function DhcpServersSection({ reload: parentReload }: { reload: () => Promise<vo
       await parentReload();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed to update server");
+      await servers.reload();
     } finally {
       setSaving(false);
     }
   };
 
-  if (servers.loading) {
+  if (servers.loading && !servers.data) {
     return (
       <div className="space-y-2">
         {Array.from({ length: 2 }).map((_, i) => (
@@ -1198,6 +1222,7 @@ function DhcpNetworksSection() {
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState<MikrotikDhcpNetworkRequest>({ ...EMPTY_NETWORK_FORM });
   const [editId, setEditId] = useState<string | null>(null);
+  const [edit, setEdit] = useState<EntryEdit<MikrotikDhcpNetworkRequest> | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MikrotikDhcpNetwork | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1206,22 +1231,21 @@ function DhcpNetworksSection() {
       toast.error("Network address is required.");
       return;
     }
-    const original = editId ? networks.data?.find((n) => n.id === editId) : undefined;
-    const body: MikrotikDhcpNetworkRequest = {
-      address: form.address.trim(),
-      gateway: editedValue(form.gateway, original?.gateway),
-      dns_server: editedValue(form.dns_server, original?.dns_server),
-      domain: editedValue(form.domain, original?.domain),
-      ntp_server: editedValue(form.ntp_server, original?.ntp_server),
-      comment: editedValue(form.comment, original?.comment),
-    };
     setSaving(true);
     try {
-      if (editId) {
-        await updateMikrotikDhcpNetwork(editId, body);
+      if (editId && edit) {
+        const body = edit.changes(form);
+        if (body) {
+          await updateMikrotikDhcpNetwork(editId, body);
+        } else {
+          toast.info("Nothing was changed.");
+          setShowAdd(false);
+          setEditId(null);
+          return;
+        }
         toast.success("DHCP network updated");
       } else {
-        await createMikrotikDhcpNetwork(form);
+        await createMikrotikDhcpNetwork(newEntry(form));
         toast.success("DHCP network created");
       }
       setShowAdd(false);
@@ -1230,6 +1254,8 @@ function DhcpNetworksSection() {
       await networks.reload();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Operation failed");
+      // The router can have applied a part of the update.
+      if (editId) await networks.reload();
     } finally {
       setSaving(false);
     }
@@ -1237,14 +1263,16 @@ function DhcpNetworksSection() {
 
   const handleEdit = (n: MikrotikDhcpNetwork) => {
     setEditId(n.id);
-    setForm({
+    const opened = {
       address: n.address ?? "",
       gateway: n.gateway ?? "",
       dns_server: n.dns_server ?? "",
       domain: n.domain ?? "",
       ntp_server: n.ntp_server ?? "",
       comment: n.comment ?? "",
-    });
+    };
+    setForm(opened);
+    setEdit(new EntryEdit<MikrotikDhcpNetworkRequest>(opened));
     setShowAdd(true);
   };
 
@@ -1260,7 +1288,7 @@ function DhcpNetworksSection() {
     }
   };
 
-  if (networks.loading) {
+  if (networks.loading && !networks.data) {
     return (
       <div className="space-y-2">
         {Array.from({ length: 2 }).map((_, i) => (
@@ -1405,6 +1433,7 @@ function DhcpPoolsSection() {
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState<MikrotikIpPoolRequest>({ ...EMPTY_POOL_FORM });
   const [editId, setEditId] = useState<string | null>(null);
+  const [edit, setEdit] = useState<EntryEdit<MikrotikIpPoolRequest> | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MikrotikIpPool | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1413,19 +1442,21 @@ function DhcpPoolsSection() {
       toast.error("Pool name and IP ranges are required.");
       return;
     }
-    const original = editId ? pools.data?.find((p) => p.id === editId) : undefined;
-    const body: MikrotikIpPoolRequest = {
-      name: form.name.trim(),
-      ranges: form.ranges.trim(),
-      comment: editedValue(form.comment, original?.comment),
-    };
     setSaving(true);
     try {
-      if (editId) {
-        await updateMikrotikDhcpPool(editId, body);
+      if (editId && edit) {
+        const body = edit.changes(form);
+        if (body) {
+          await updateMikrotikDhcpPool(editId, body);
+        } else {
+          toast.info("Nothing was changed.");
+          setShowAdd(false);
+          setEditId(null);
+          return;
+        }
         toast.success("IP pool updated");
       } else {
-        await createMikrotikDhcpPool(form);
+        await createMikrotikDhcpPool(newEntry(form));
         toast.success("IP pool created");
       }
       setShowAdd(false);
@@ -1434,6 +1465,8 @@ function DhcpPoolsSection() {
       await pools.reload();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Operation failed");
+      // The router can have applied a part of the update.
+      if (editId) await pools.reload();
     } finally {
       setSaving(false);
     }
@@ -1441,7 +1474,9 @@ function DhcpPoolsSection() {
 
   const handleEdit = (p: MikrotikIpPool) => {
     setEditId(p.id);
-    setForm({ name: p.name ?? "", ranges: p.ranges ?? "", comment: p.comment ?? "" });
+    const opened = { name: p.name ?? "", ranges: p.ranges ?? "", comment: p.comment ?? "" };
+    setForm(opened);
+    setEdit(new EntryEdit<MikrotikIpPoolRequest>(opened));
     setShowAdd(true);
   };
 
@@ -1457,7 +1492,7 @@ function DhcpPoolsSection() {
     }
   };
 
-  if (pools.loading) {
+  if (pools.loading && !pools.data) {
     return (
       <div className="space-y-2">
         {Array.from({ length: 2 }).map((_, i) => (
@@ -1740,6 +1775,7 @@ function FirewallFilterDialog({
 }) {
   const isEdit = editRule !== null;
   const [form, setForm] = useState<MikrotikFirewallFilterRequest>({ ...EMPTY_FILTER_FORM });
+  const [edit, setEdit] = useState<EntryEdit<MikrotikFirewallFilterRequest> | null>(null);
   const [saving, setSaving] = useState(false);
   // A port that is still set stays visible: it has to be emptied before the protocol can go.
   const showPorts =
@@ -1748,8 +1784,11 @@ function FirewallFilterDialog({
   useEffect(() => {
     if (!open) return;
     if (editRule) {
-      setForm(filterRuleToForm(editRule));
+      const opened = filterRuleToForm(editRule);
+      setForm(opened);
+      setEdit(new EntryEdit(opened));
     } else {
+      setEdit(null);
       setForm({ ...EMPTY_FILTER_FORM });
     }
   }, [open, editRule]);
@@ -1761,29 +1800,25 @@ function FirewallFilterDialog({
     }
     setSaving(true);
     try {
-      const body: MikrotikFirewallFilterRequest = {
-        ...form,
-        protocol: editedValue(form.protocol, editRule?.protocol),
-        src_address: editedValue(form.src_address, editRule?.src_address),
-        dst_address: editedValue(form.dst_address, editRule?.dst_address),
-        src_port: editedValue(form.src_port, editRule?.src_port),
-        dst_port: editedValue(form.dst_port, editRule?.dst_port),
-        in_interface: editedValue(form.in_interface, editRule?.in_interface),
-        out_interface: editedValue(form.out_interface, editRule?.out_interface),
-        comment: editedValue(form.comment, editRule?.comment),
-        time: editedValue(form.time, editRule?.time),
-      };
-      if (isEdit && editRule?.id) {
+      if (edit && editRule?.id) {
+        const body = edit.changes(form);
+        if (!body) {
+          toast.info("Nothing was changed.");
+          onOpenChange(false);
+          return;
+        }
         await updateMikrotikFirewallFilter(editRule.id, body);
         toast.success("Filter rule updated.");
       } else {
-        await createMikrotikFirewallFilter(body);
+        await createMikrotikFirewallFilter(newEntry(form));
         toast.success("Filter rule created.");
       }
       onOpenChange(false);
       onSaved();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Save failed.");
+      // The router can have applied a part of the update.
+      if (edit) onSaved();
     } finally {
       setSaving(false);
     }
@@ -1941,6 +1976,7 @@ function FirewallNatDialog({
 }) {
   const isEdit = editRule !== null;
   const [form, setForm] = useState<MikrotikFirewallNatRequest>({ ...EMPTY_NAT_FORM });
+  const [edit, setEdit] = useState<EntryEdit<MikrotikFirewallNatRequest> | null>(null);
   const [saving, setSaving] = useState(false);
   // A port that is still set stays visible: it has to be emptied before the protocol can go.
   const showPorts =
@@ -1949,8 +1985,11 @@ function FirewallNatDialog({
   useEffect(() => {
     if (!open) return;
     if (editRule) {
-      setForm(natRuleToForm(editRule));
+      const opened = natRuleToForm(editRule);
+      setForm(opened);
+      setEdit(new EntryEdit(opened));
     } else {
+      setEdit(null);
       setForm({ ...EMPTY_NAT_FORM });
     }
   }, [open, editRule]);
@@ -1962,29 +2001,25 @@ function FirewallNatDialog({
     }
     setSaving(true);
     try {
-      const body: MikrotikFirewallNatRequest = {
-        ...form,
-        protocol: editedValue(form.protocol, editRule?.protocol),
-        src_address: editedValue(form.src_address, editRule?.src_address),
-        dst_address: editedValue(form.dst_address, editRule?.dst_address),
-        dst_port: editedValue(form.dst_port, editRule?.dst_port),
-        to_addresses: editedValue(form.to_addresses, editRule?.to_addresses),
-        to_ports: editedValue(form.to_ports, editRule?.to_ports),
-        in_interface: editedValue(form.in_interface, editRule?.in_interface),
-        out_interface: editedValue(form.out_interface, editRule?.out_interface),
-        comment: editedValue(form.comment, editRule?.comment),
-      };
-      if (isEdit && editRule?.id) {
+      if (edit && editRule?.id) {
+        const body = edit.changes(form);
+        if (!body) {
+          toast.info("Nothing was changed.");
+          onOpenChange(false);
+          return;
+        }
         await updateMikrotikFirewallNat(editRule.id, body);
         toast.success("NAT rule updated.");
       } else {
-        await createMikrotikFirewallNat(body);
+        await createMikrotikFirewallNat(newEntry(form));
         toast.success("NAT rule created.");
       }
       onOpenChange(false);
       onSaved();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Save failed.");
+      // The router can have applied a part of the update.
+      if (edit) onSaved();
     } finally {
       setSaving(false);
     }
@@ -2126,18 +2161,22 @@ function AddressListDialog({
   onSaved: () => void;
 }) {
   const [form, setForm] = useState<MikrotikAddressListRequest>({ list: "", address: "" });
+  const [edit, setEdit] = useState<EntryEdit<MikrotikAddressListRequest> | null>(null);
   const [saving, setSaving] = useState(false);
   const isEdit = editEntry !== null;
 
   useEffect(() => {
     if (open) {
       if (editEntry) {
-        setForm({
+        const opened = {
           list: editEntry.list ?? "",
           address: editEntry.address ?? "",
           comment: editEntry.comment ?? undefined,
-        });
+        };
+        setForm(opened);
+        setEdit(new EntryEdit<MikrotikAddressListRequest>(opened));
       } else {
+        setEdit(null);
         setForm({ list: "", address: "" });
       }
     }
@@ -2150,22 +2189,24 @@ function AddressListDialog({
     }
     setSaving(true);
     try {
-      const payload = {
-        list: form.list.trim(),
-        address: form.address.trim(),
-        comment: editedValue(form.comment, editEntry?.comment),
-      };
-      if (isEdit && editEntry.id) {
-        await updateMikrotikAddressList(editEntry.id, payload);
+      if (edit && editEntry?.id) {
+        const body = edit.changes(form);
+        if (!body) {
+          toast.info("Nothing was changed.");
+          onOpenChange(false);
+          return;
+        }
+        await updateMikrotikAddressList(editEntry.id, body);
         toast.success("Address list entry updated.");
       } else {
-        await createMikrotikAddressList(payload);
+        await createMikrotikAddressList(newEntry(form));
         toast.success("Address list entry added.");
       }
       onOpenChange(false);
       onSaved();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Save failed.");
+      if (edit) onSaved();
     } finally {
       setSaving(false);
     }
@@ -2535,7 +2576,8 @@ function FirewallPanel({
     }
   };
 
-  if (loading) {
+  // A reload keeps the table and an open dialog on the page.
+  if (loading && !data) {
     return (
       <Card className="">
         <CardHeader>

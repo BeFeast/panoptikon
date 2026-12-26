@@ -63,11 +63,13 @@ import {
   updateMikrotikQueueTree,
   updateMikrotikSimpleQueue,
 } from "@/lib/api";
-import { editedValue } from "@/lib/mikrotik-edit";
+import { EntryEdit, newEntry } from "@/lib/mikrotik-edit";
 import { cn } from "@/lib/utils";
 import type {
   MikrotikQueueTree,
+  MikrotikQueueTreeRequest,
   MikrotikSimpleQueue,
+  MikrotikSimpleQueueRequest,
   QosSummary,
 } from "@/lib/types";
 import { toast } from "sonner";
@@ -585,6 +587,7 @@ export default function QosPage() {
             }
           }}
           existing={editMtQueue}
+          onSaveFailed={loadMtQueues}
           onSaved={() => {
             setShowAddMtQueue(false);
             setEditMtQueue(null);
@@ -603,6 +606,7 @@ export default function QosPage() {
             }
           }}
           existing={editMtTree}
+          onSaveFailed={loadMtQueues}
           onSaved={() => {
             setShowAddMtTree(false);
             setEditMtTree(null);
@@ -733,11 +737,13 @@ function MikrotikQueueFormDialog({
   onOpenChange,
   existing,
   onSaved,
+  onSaveFailed,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   existing: MikrotikSimpleQueue | null;
   onSaved: () => void;
+  onSaveFailed: () => void;
 }) {
   const isEdit = existing !== null;
   const [name, setName] = useState("");
@@ -749,11 +755,23 @@ function MikrotikQueueFormDialog({
   const [priority, setPriority] = useState("");
   const [comment, setComment] = useState("");
   const [loading, setLoading] = useState(false);
+  const [edit, setEdit] = useState<EntryEdit<MikrotikSimpleQueueRequest> | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
+      setEdit(null);
       if (existing) {
+        setEdit(new EntryEdit<MikrotikSimpleQueueRequest>({
+          name: existing.name,
+          target: existing.target,
+          max_limit: existing.max_limit ?? "",
+          burst_limit: existing.burst_limit ?? "",
+          burst_threshold: existing.burst_threshold ?? "",
+          burst_time: existing.burst_time ?? "",
+          priority: existing.priority ?? "",
+          comment: existing.comment ?? "",
+        }));
         setName(existing.name);
         setTarget(existing.target);
         setMaxLimit(existing.max_limit ?? "");
@@ -795,27 +813,34 @@ function MikrotikQueueFormDialog({
 
     setLoading(true);
     try {
-      const body = {
-        name: name.trim(),
-        target: target.trim(),
-        max_limit: maxLimit.trim(),
-        burst_limit: editedValue(burstLimit, existing?.burst_limit),
-        burst_threshold: editedValue(burstThreshold, existing?.burst_threshold),
-        burst_time: editedValue(burstTime, existing?.burst_time),
-        priority: editedValue(priority, existing?.priority),
-        comment: editedValue(comment, existing?.comment),
+      const form: MikrotikSimpleQueueRequest = {
+        name,
+        target,
+        max_limit: maxLimit,
+        burst_limit: burstLimit,
+        burst_threshold: burstThreshold,
+        burst_time: burstTime,
+        priority,
+        comment,
       };
 
-      if (isEdit && existing?.id) {
+      if (edit && existing?.id) {
+        const body = edit.changes(form);
+        if (!body) {
+          toast.info("Nothing was changed.");
+          onOpenChange(false);
+          return;
+        }
         await updateMikrotikSimpleQueue(existing.id, body);
         toast.success(`Updated queue '${name.trim()}'`);
       } else {
-        await createMikrotikSimpleQueue(body);
+        await createMikrotikSimpleQueue(newEntry(form));
         toast.success(`Created queue '${name.trim()}'`);
       }
       onSaved();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Failed to save queue");
+      if (edit) onSaveFailed();
     } finally {
       setLoading(false);
     }
@@ -956,11 +981,13 @@ function QueueTreeFormDialog({
   onOpenChange,
   existing,
   onSaved,
+  onSaveFailed,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   existing: MikrotikQueueTree | null;
   onSaved: () => void;
+  onSaveFailed: () => void;
 }) {
   const isEdit = existing !== null;
   const [name, setName] = useState("");
@@ -973,11 +1000,24 @@ function QueueTreeFormDialog({
   const [burstTime, setBurstTime] = useState("");
   const [comment, setComment] = useState("");
   const [loading, setLoading] = useState(false);
+  const [edit, setEdit] = useState<EntryEdit<MikrotikQueueTreeRequest> | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
+      setEdit(null);
       if (existing) {
+        setEdit(new EntryEdit<MikrotikQueueTreeRequest>({
+          name: existing.name,
+          parent: existing.parent ?? "",
+          packet_mark: existing.packet_mark ?? "",
+          priority: existing.priority ?? "",
+          max_limit: existing.max_limit ?? "",
+          burst_limit: existing.burst_limit ?? "",
+          burst_threshold: existing.burst_threshold ?? "",
+          burst_time: existing.burst_time ?? "",
+          comment: existing.comment ?? "",
+        }));
         setName(existing.name);
         setParent(existing.parent ?? "");
         setPacketMark(existing.packet_mark ?? "");
@@ -1017,28 +1057,35 @@ function QueueTreeFormDialog({
 
     setLoading(true);
     try {
-      const body = {
-        name: name.trim(),
-        parent: parent.trim(),
-        packet_mark: editedValue(packetMark, existing?.packet_mark),
-        priority: editedValue(priority, existing?.priority),
-        max_limit: editedValue(maxLimit, existing?.max_limit),
-        burst_limit: editedValue(burstLimit, existing?.burst_limit),
-        burst_threshold: editedValue(burstThreshold, existing?.burst_threshold),
-        burst_time: editedValue(burstTime, existing?.burst_time),
-        comment: editedValue(comment, existing?.comment),
+      const form: MikrotikQueueTreeRequest = {
+        name,
+        parent,
+        packet_mark: packetMark,
+        priority,
+        max_limit: maxLimit,
+        burst_limit: burstLimit,
+        burst_threshold: burstThreshold,
+        burst_time: burstTime,
+        comment,
       };
 
-      if (isEdit && existing?.id) {
+      if (edit && existing?.id) {
+        const body = edit.changes(form);
+        if (!body) {
+          toast.info("Nothing was changed.");
+          onOpenChange(false);
+          return;
+        }
         await updateMikrotikQueueTree(existing.id, body);
         toast.success(`Updated tree entry '${name.trim()}'`);
       } else {
-        await createMikrotikQueueTree(body);
+        await createMikrotikQueueTree(newEntry(form));
         toast.success(`Created tree entry '${name.trim()}'`);
       }
       onSaved();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Failed to save queue tree entry");
+      if (edit) onSaveFailed();
     } finally {
       setLoading(false);
     }

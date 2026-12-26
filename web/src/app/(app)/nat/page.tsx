@@ -68,7 +68,7 @@ import {
   fetchNatSummary,
   updateMikrotikNatRule,
 } from "@/lib/api";
-import { editedValue } from "@/lib/mikrotik-edit";
+import { EntryEdit, newEntry } from "@/lib/mikrotik-edit";
 import { cn } from "@/lib/utils";
 import type {
   CreateMikrotikNatRuleRequest,
@@ -484,7 +484,7 @@ export default function NatPage() {
           preset={addPreset}
           onSave={async (data) => {
             try {
-              await createMikrotikNatRule(data);
+              await createMikrotikNatRule(data as CreateMikrotikNatRuleRequest);
               toast.success("MikroTik NAT rule created");
               loadMt();
               load();
@@ -513,6 +513,8 @@ export default function NatPage() {
               setEditMtRule(null);
             } catch (err) {
               toast.error(err instanceof Error ? err.message : "Failed to update rule");
+              // The router can have applied a part of the update.
+              loadMt();
             }
           }}
         />
@@ -602,6 +604,24 @@ function SummaryCard({
 
 /* ── NAT Rule Create/Edit Dialog ────────────────────────── */
 
+/** The fields that the dialog can show. The list does not return the in-interface. */
+function natRuleToForm(rule: MikrotikNatRuleWithId): CreateMikrotikNatRuleRequest {
+  return {
+    chain: rule.chain ?? "dstnat",
+    action: rule.action ?? "dst-nat",
+    protocol: rule.protocol ?? "",
+    src_address: rule.src_address ?? "",
+    dst_address: rule.dst_address ?? "",
+    dst_port: rule.dst_port ?? "",
+    to_addresses: rule.to_addresses ?? "",
+    to_ports: rule.to_ports ?? "",
+    in_interface: "",
+    out_interface: rule.out_interface ?? "",
+    comment: rule.comment ?? "",
+    disabled: rule.disabled,
+  };
+}
+
 function MikrotikNatDialog({
   open,
   onOpenChange,
@@ -613,9 +633,10 @@ function MikrotikNatDialog({
   onOpenChange: (open: boolean) => void;
   existing?: MikrotikNatRuleWithId | null;
   preset?: "dnat" | "snat" | "onetoone";
-  onSave: (data: CreateMikrotikNatRuleRequest) => Promise<void>;
+  onSave: (data: Partial<CreateMikrotikNatRuleRequest>) => Promise<void>;
 }) {
   const [saving, setSaving] = useState(false);
+  const [edit, setEdit] = useState<EntryEdit<CreateMikrotikNatRuleRequest> | null>(null);
   const [chain, setChain] = useState("dstnat");
   const [action, setAction] = useState("dst-nat");
   const [protocol, setProtocol] = useState("tcp");
@@ -631,6 +652,7 @@ function MikrotikNatDialog({
 
   useEffect(() => {
     if (open) {
+      setEdit(existing ? new EntryEdit(natRuleToForm(existing)) : null);
       if (existing) {
         setChain(existing.chain ?? "dstnat");
         setAction(existing.action ?? "dst-nat");
@@ -691,21 +713,29 @@ function MikrotikNatDialog({
     if (!chain || !action) return;
     setSaving(true);
     try {
-      await onSave({
+      const form: CreateMikrotikNatRuleRequest = {
         chain,
         action,
-        protocol: editedValue(protocol, existing?.protocol),
-        src_address: editedValue(srcAddress, existing?.src_address),
-        dst_address: editedValue(dstAddress, existing?.dst_address),
-        dst_port: editedValue(dstPort, existing?.dst_port),
-        to_addresses: editedValue(toAddresses, existing?.to_addresses),
-        to_ports: editedValue(toPorts, existing?.to_ports),
-        // The list does not return this field, so an empty input says nothing about it.
-        in_interface: inInterface.trim() || undefined,
-        out_interface: editedValue(outInterface, existing?.out_interface),
-        comment: editedValue(comment, existing?.comment),
+        protocol,
+        src_address: srcAddress,
+        dst_address: dstAddress,
+        dst_port: dstPort,
+        to_addresses: toAddresses,
+        to_ports: toPorts,
+        in_interface: inInterface,
+        out_interface: outInterface,
+        comment,
         disabled,
-      });
+      };
+      const body = edit ? edit.changes(form) : newEntry(form);
+      if (body) {
+        await onSave(body);
+      } else {
+        toast.info("Nothing was changed.");
+        onOpenChange(false);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save rule");
     } finally {
       setSaving(false);
     }

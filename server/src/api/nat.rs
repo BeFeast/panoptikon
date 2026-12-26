@@ -80,10 +80,11 @@ pub struct MikrotikNatRuleResponse {
     pub disabled: bool,
 }
 
+/// An update keeps every field that is left out. A new rule needs `chain` and `action`.
 #[derive(Debug, Deserialize)]
 pub struct CreateMikrotikNatRuleRequest {
-    pub chain: String,
-    pub action: String,
+    pub chain: Option<String>,
+    pub action: Option<String>,
     pub protocol: Option<String>,
     pub src_address: Option<String>,
     pub dst_address: Option<String>,
@@ -137,7 +138,10 @@ pub async fn mikrotik_create(
     State(state): State<AppState>,
     Json(body): Json<CreateMikrotikNatRuleRequest>,
 ) -> Result<StatusCode, AppError> {
-    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
+    require(&[
+        ("Chain", body.chain.as_deref()),
+        ("Action", body.action.as_deref()),
+    ])?;
     let Some(client) = mikrotik_client(&state).await else {
         return Err(AppError::ServiceUnavailable(
             "MikroTik not configured".into(),
@@ -163,7 +167,7 @@ pub async fn mikrotik_create(
 
     client.create_firewall_nat(&req).await.map_err(|e| {
         error!("Failed to create MikroTik NAT rule: {e}");
-        AppError::Internal(e.to_string())
+        write_error(e)
     })?;
 
     info!("MikroTik NAT rule created");
@@ -176,7 +180,6 @@ pub async fn mikrotik_update(
     Path(id): Path<String>,
     Json(body): Json<CreateMikrotikNatRuleRequest>,
 ) -> Result<StatusCode, AppError> {
-    require(&[("Chain", &body.chain), ("Action", &body.action)])?;
     let Some(client) = mikrotik_client(&state).await else {
         return Err(AppError::ServiceUnavailable(
             "MikroTik not configured".into(),
