@@ -26,6 +26,7 @@ import {
 import { fetchAgent, fetchAgentReports } from "@/lib/api";
 import { EmptyState } from "@/components/EmptyState";
 import { ErrorState } from "@/components/ErrorState";
+import { RefreshFailedNote } from "@/components/RefreshFailedNote";
 import type { Agent, AgentReport } from "@/lib/types";
 import { formatBytes, formatPercent, timeAgo } from "@/lib/format";
 import { useWsEvent } from "@/lib/ws";
@@ -42,6 +43,7 @@ function AgentDetail({ id }: { id: string | null }) {
   const [agent, setAgent] = useState<Agent | null>(null);
   const [reports, setReports] = useState<AgentReport[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadedAt, setLoadedAt] = useState<Date | null>(null);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -52,6 +54,7 @@ function AgentDetail({ id }: { id: string | null }) {
       ]);
       setAgent(a);
       setReports(r);
+      setLoadedAt(new Date());
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load agent");
@@ -144,6 +147,8 @@ function AgentDetail({ id }: { id: string | null }) {
           {agent.os_name && <> · {agent.os_name} {agent.os_version ?? ""}</>}
         </p>
       </div>
+
+      {error && loadedAt && <RefreshFailedNote loadedAt={loadedAt} />}
 
       {/* Hardware Info */}
       <HardwareInfoCard agent={agent} />
