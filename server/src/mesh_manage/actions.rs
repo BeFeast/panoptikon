@@ -2682,6 +2682,96 @@ mod tests {
         assert_eq!(count().await, 1, "alert once per episode");
     }
 
+    /// Severity and text of the only group of `kind`.
+    async fn group(m: &Mesh, kind: &str) -> (String, String) {
+        let groups = crate::api::alerts::load_alert_groups(&m.db, None)
+            .await
+            .unwrap()
+            .groups;
+        let g = groups.into_iter().find(|g| g.alert_type == kind).unwrap();
+        (g.severity, g.latest_message)
+    }
+
+    #[tokio::test]
+    async fn drift_ends_only_for_the_node_that_was_read_again() {
+        let m = mesh(false).await;
+        for sat in [&m.sat_a, &m.sat_b] {
+            sat.set_radio("wl0", "bandwidth", "80");
+        }
+        poll(&m).await;
+        poll(&m).await;
+
+        // A is fine again, B is not.
+        m.sat_a.set_radio("wl0", "bandwidth", "160");
+        poll(&m).await;
+        let (severity, text) = group(&m, "mesh_drift").await;
+        assert_eq!(severity, "WARNING");
+        assert!(text.contains(&m.sat_b.addr), "{text}");
+
+        // B does not answer: nothing says that its drift is over.
+        m.sat_b.set_radio("wl0", "bandwidth", "160");
+        m.sat_b.reject_path("xqnetwork/wifi_detail_all");
+        poll(&m).await;
+        assert_eq!(group(&m, "mesh_drift").await.0, "WARNING");
+    }
+
+    #[tokio::test]
+    async fn a_problem_ends_after_a_restart_and_a_new_one_opens_the_group() {
+        let m = mesh(false).await;
+        m.sat_a.set_radio("wl0", "bandwidth", "80");
+        poll(&m).await;
+        poll(&m).await;
+        assert_eq!(group(&m, "mesh_drift").await.0, "WARNING");
+
+        // The new process has no memory of the alert.
+        let fresh = restarted(m.macs.clone());
+        crate::mesh_manage::init(&m.db, &fresh).await;
+        let cfg = MeshConfig::load(&m.db).await;
+        m.sat_a.set_radio("wl0", "bandwidth", "160");
+        for _ in 0..2 {
+            poller::poll_once(&m.db, &fresh, &cfg).await.unwrap();
+        }
+        let (severity, text) = group(&m, "mesh_drift").await;
+        assert_eq!(severity, "INFO");
+        assert!(text.contains("back in the desired state"), "{text}");
+        let ends: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alerts WHERE type = 'mesh_drift' AND severity = 'INFO'",
+        )
+        .fetch_one(&m.db)
+        .await
+        .unwrap();
+        assert_eq!(ends, 1, "one report of the end");
+
+        m.sat_a.set_radio("wl0", "bandwidth", "80");
+        for _ in 0..2 {
+            poller::poll_once(&m.db, &fresh, &cfg).await.unwrap();
+        }
+        assert_eq!(group(&m, "mesh_drift").await.0, "WARNING");
+    }
+
+    #[tokio::test]
+    async fn returned_satellites_end_their_critical_alert() {
+        let m = mesh(false).await;
+        let addr = &m.sat_b.addr;
+        let sat_a = json!({"ip": m.sat_a.addr, "mac": "02:00:00:00:00:02", "link_type": "wired"});
+        let sat_b = json!({"ip": addr, "mac": "02:00:00:00:00:03", "link_type": "wired"});
+        m.primary
+            .set_topology(json!({"ip": m.primary.addr, "leafs": [sat_a.clone()]}));
+        poll(&m).await;
+        poll(&m).await;
+        assert_eq!(group(&m, "mesh_drift").await.0, "CRITICAL");
+
+        // An unreadable topology is no end.
+        m.primary.clear_topology();
+        poll(&m).await;
+        assert_eq!(group(&m, "mesh_drift").await.0, "CRITICAL");
+
+        m.primary
+            .set_topology(json!({"ip": m.primary.addr, "leafs": [sat_a, sat_b]}));
+        poll(&m).await;
+        assert_eq!(group(&m, "mesh_drift").await.0, "INFO");
+    }
+
     // ── Review r1 regressions ───────────────────────────────
 
     async fn wait_idle(m: &Mesh) {

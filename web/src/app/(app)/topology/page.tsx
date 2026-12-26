@@ -117,6 +117,16 @@ function getSubnet(ip: string): string {
 }
 
 /**
+ * The answer says that the router is the one of this subnet. A default gateway
+ * is known for its own subnet only. MikroTik (Lab) stands for all of them.
+ */
+function routerServes(router: TopologyRouter | null, subnet: string): boolean {
+  if (router?.router_type === "none") return false;
+  if (router?.router_type === "gateway") return getSubnet(router.gateway_ip ?? "") === subnet;
+  return true;
+}
+
+/**
  * Map a device into one of the source NodeKind glyphs. Falls back to a
  * generic circle so unknown vendors still render at the right scale.
  */
@@ -163,7 +173,7 @@ function buildGraph(
 ): { nodes: GraphNode[]; links: GraphLink[] } {
   const router: GraphNode = {
     id: "router",
-    label: topology.router.hostname || "router",
+    label: topology.router.router_type === "none" ? "router not known" : topology.router.hostname || "router",
     kind: "router",
     x: pinned.get("router")?.x ?? CX,
     y: pinned.get("router")?.y ?? CY,
@@ -195,8 +205,10 @@ function buildGraph(
     sortedSubnets.push(["unknown", subnetMap.get("unknown")!]);
   }
 
-  const nodes: GraphNode[] = [router, wan];
-  const links: GraphLink[] = [{ from: "wan", to: "router", kind: "uplink" }];
+  // A router that no source names is one neutral node without connections.
+  const known = topology.router.router_type !== "none";
+  const nodes: GraphNode[] = known ? [router, wan] : [router];
+  const links: GraphLink[] = known ? [{ from: "wan", to: "router", kind: "uplink" }] : [];
 
   sortedSubnets.forEach(([subnet, hosts], idx) => {
     const palette = CLUSTER_ANCHORS[idx % CLUSTER_ANCHORS.length];
@@ -214,12 +226,14 @@ function buildGraph(
       r: 11,
       color: palette.color,
     });
-    links.push({
-      from: "router",
-      to: subnetId,
-      kind: "trunk",
-      color: palette.color,
-    });
+    if (routerServes(topology.router, subnet)) {
+      links.push({
+        from: "router",
+        to: subnetId,
+        kind: "trunk",
+        color: palette.color,
+      });
+    }
 
     hosts.forEach((h, i) => {
       const angle = (i / hosts.length) * Math.PI * 2;
@@ -257,6 +271,8 @@ function buildGraph(
 // conflicting) is inlined as #2563eb.
 
 interface NodeGlyphProps {
+  /** The router that no source names. */
+  neutral?: boolean;
   kind: NodeKind;
   r?: number;
   color?: string;
@@ -266,6 +282,7 @@ function NodeGlyph({
   kind,
   r = 6,
   color = "var(--text-mute)",
+  neutral,
 }: NodeGlyphProps) {
   const stroke = 1;
   switch (kind) {
@@ -277,8 +294,8 @@ function NodeGlyph({
           width={r * 2}
           height={r * 2}
           rx={2}
-          fill="#2563eb"
-          stroke="var(--accent-cyan)"
+          fill={neutral ? "var(--surface-3)" : "#2563eb"}
+          stroke={neutral ? "var(--text-mute)" : "var(--accent-cyan)"}
           strokeWidth={1.5}
         />
       );
@@ -756,6 +773,7 @@ export default function TopologyPage() {
                       kind={n.kind}
                       r={n.r}
                       color={n.color || "var(--text-mute)"}
+                      neutral={n.id === "router" && graph?.router.router_type === "none"}
                     />
                     {n.kind === "router" && (
                       <text
@@ -1018,12 +1036,14 @@ function SidePanel({
 
   // WAN, the router and the subnet of the device; switches and access points
   // in between are not known here.
+  const routerKnown = routerServes(router, subnet);
   const path = [
-    { label: "WAN", color: "var(--accent-cyan)" },
-    {
-      label: router?.hostname || "router",
-      color: "#2563eb",
-    },
+    ...(routerKnown
+      ? [
+          { label: "WAN", color: "var(--accent-cyan)" },
+          { label: router?.hostname || "router", color: "#2563eb" },
+        ]
+      : []),
     {
       label: subnet,
       color: selectedNode.color || "var(--accent-cyan)",
@@ -1171,7 +1191,12 @@ function SidePanel({
         >
           Switches and access points in between are not known.
           <br />
-          uplink · {router?.router_type ?? "router"}
+          uplink ·{" "}
+          {!routerKnown
+            ? "not known"
+            : router?.router_type === "gateway"
+              ? `default gateway ${router.gateway_ip}`
+              : (router?.router_type ?? "router")}
           <br />
           subnet · {subnet}
         </div>

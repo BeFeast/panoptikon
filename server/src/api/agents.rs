@@ -696,6 +696,12 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, agent_id: Strin
         .execute(&state.db)
         .await;
 
+    if let Err(e) =
+        alerts::end_offline_alerts(&state.db, alerts::OfflineAlert::Agent, &agent_id, &now).await
+    {
+        error!(agent_id = %agent_id, "Failed to end offline alerts: {e}");
+    }
+
     // Register in hub.
     let mut cmd_rx = state.ws_hub.register_agent(&agent_id).await;
 
@@ -815,6 +821,10 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, agent_id: Strin
         .bind(&now)
         .execute(&state.db)
         .await;
+    } else if let Err(e) =
+        alerts::reopen_offline_alert(&state.db, alerts::OfflineAlert::Agent, &agent_id).await
+    {
+        error!(agent_id = %agent_id, "Failed to reopen the offline alert: {e}");
     }
 
     state.ws_hub.unregister_agent(&agent_id).await;

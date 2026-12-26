@@ -2714,3 +2714,111 @@ async fn mikrotik_openvpn_status_with_several_enabled_servers() {
     assert_eq!(interfaces[0]["port"], Value::Null);
     assert_eq!(interfaces[0]["peers_total"], 1);
 }
+
+/// The settings of the MikroTik stay; the Lab switch decides whether the
+/// topology asks and shows it.
+#[tokio::test]
+async fn topology_asks_the_lab_router_only_with_lab_on() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let router = axum::Router::new()
+        .route(
+            "/rest/system/resource",
+            axum::routing::get(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async {
+                    axum::Json(serde_json::json!({"board-name": "lab-router", "version": "7"}))
+                }
+            }),
+        )
+        .fallback(|| async { axum::Json(serde_json::json!([])) });
+    let (client, base_url) = connect_mikrotik(router).await;
+    let get_router = || async {
+        let resp = client
+            .get(format!("{base_url}/api/v1/topology/graph"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.json::<Value>().await.unwrap()["router"].clone()
+    };
+    let set = |body: Value| {
+        let request = client
+            .patch(format!("{base_url}/api/v1/settings"))
+            .json(&body);
+        async move { assert_eq!(request.send().await.unwrap().status(), StatusCode::OK) }
+    };
+
+    // Lab is off by default, and no other source names the router.
+    let shown = get_router().await;
+    assert_eq!(shown["router_type"], "none");
+    assert_eq!(shown["hostname"], Value::Null);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the Lab router was asked");
+
+    set(serde_json::json!({"ui_lab_enabled": true})).await;
+    let shown = get_router().await;
+    assert_eq!(shown["router_type"], "mikrotik");
+    assert_eq!(shown["hostname"], "lab-router");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    set(serde_json::json!({"ui_lab_enabled": false})).await;
+    assert_eq!(get_router().await["router_type"], "none");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// The offline alert of an agent ends when exactly this agent connects, and
+/// is a problem again when it leaves within the cooldown of new alerts.
+#[tokio::test]
+async fn agent_connection_ends_its_offline_alert() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (base_url, pool) = spawn_test_server().await;
+    for id in ["agent-a", "agent-b"] {
+        sqlx::query("INSERT INTO agents (id, name, api_key_hash) VALUES (?1, ?1, ?2)")
+            .bind(id)
+            .bind(bcrypt::hash(format!("key-{id}"), 4).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO alerts (id, type, agent_id, message, severity, created_at)
+             VALUES (?1, 'agent_offline', ?1, 'm', 'WARNING', datetime('now', '-1 minute'))",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let wait_for_open = |want: &'static [&'static str]| {
+        let pool = pool.clone();
+        async move {
+            let mut open: Vec<String> = Vec::new();
+            for _ in 0..500 {
+                open = sqlx::query_scalar(
+                    "SELECT id FROM alerts WHERE resolved_at IS NULL ORDER BY id",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                if open == want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("open alerts are {open:?}, expected {want:?}");
+        }
+    };
+
+    let mut request = format!("{}/api/v1/agent/ws", base_url.replace("http", "ws"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer key-agent-a".parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    wait_for_open(&["agent-b"]).await;
+    socket.close(None).await.unwrap();
+    wait_for_open(&["agent-a", "agent-b"]).await;
+}

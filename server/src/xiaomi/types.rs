@@ -51,6 +51,14 @@ where
     }))
 }
 
+/// A model without a sensor value sends `0`; a running router is warmer.
+fn de_temperature<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(de_opt_i32_from_any(deserializer)?.filter(|t| *t != 0))
+}
+
 // ── Wrapper: every MiWiFi response has `{ "code": 0, ... }` ──
 
 /// Generic MiWiFi API response wrapper.
@@ -193,7 +201,8 @@ pub struct SystemStatus {
     pub wan: Option<WanSpeed>,
     #[serde(default)]
     pub count: Option<DeviceCount>,
-    #[serde(default, deserialize_with = "de_opt_i32_from_any")]
+    /// Degrees Celsius.
+    #[serde(default, deserialize_with = "de_temperature")]
     pub temperature: Option<i32>,
     #[serde(
         default,
@@ -520,6 +529,19 @@ mod tests {
         assert_eq!(parsed.mem.and_then(|m| m.total), Some("256".to_string()));
         assert_eq!(parsed.cpu.and_then(|c| c.core), Some(4));
         assert_eq!(parsed.temperature, Some(46));
+    }
+
+    #[test]
+    fn temperature_zero_is_no_value() {
+        for (sent, want) in [
+            (serde_json::json!(0), None),
+            (serde_json::json!("0"), None),
+            (serde_json::json!(46), Some(46)),
+        ] {
+            let status: SystemStatus =
+                serde_json::from_value(serde_json::json!({ "temperature": sent })).unwrap();
+            assert_eq!(status.temperature, want);
+        }
     }
 
     #[test]

@@ -63,6 +63,14 @@ test.describe("Xiaomi router", () => {
     await expect(routerHeader(page)).toContainText("number of devices not known");
   });
 
+  test("the temperature tile has no degrees without a value", async ({ page }) => {
+    await mockRouter(page, "xiaomi", { status: NO_VALUES, "wifi-devices": [] });
+    await page.goto("/router/xiaomi/");
+    const tile = page.getByText("Temperature", { exact: true }).first().locator("xpath=following-sibling::div");
+    await expect(tile).toHaveText("—", { timeout: 20_000 });
+    await page.screenshot({ path: "tests/screenshots/xiaomi-temperature-unknown.png" });
+  });
+
   test("each band has one card, also when the router picks the channel", async ({ page }) => {
     await open(page, { "wifi-bands": [band("2.4GHz", "0"), band("5GHz", null), band("5GHz", "0")] });
     await expect(page.getByText(/^(2\.4|5|6) GHz$/)).toHaveText(["2.4 GHz", "5 GHz"]);
