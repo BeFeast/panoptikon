@@ -13,7 +13,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageTransition } from "@/components/PageTransition";
 import { GatewayApplyDialog, useChange } from "@/components/changes";
 import { setAddressParams } from "@/lib/address";
-import { apiGet, fetchDeviceEvents, type DeviceEvent } from "@/lib/api";
+import { sevFromAlert } from "@/lib/alerts";
+import { fetchAlertCounts, fetchAlerts, fetchDeviceEvents, type DeviceEvent } from "@/lib/api";
 import {
   catalogConflicts,
   catalogOwners,
@@ -26,7 +27,7 @@ import {
   type CatalogDevice,
 } from "@/lib/catalog";
 import type { GatewayPlan } from "@/lib/gateway-client";
-import type { Alert } from "@/lib/types";
+import type { Alert, AlertCounts } from "@/lib/types";
 import { Badge, GatewayNotice, PageHead, SeenCell, SourceBadges, Tags, cx } from "./Bits";
 import { catalogEdits, planNetworkChange, saveCatalogFields } from "./actions";
 import { useCatalog, type GatewayState } from "./useCatalog";
@@ -55,6 +56,7 @@ function Card({ title, right, children, testId }: { title: string; right?: React
   );
 }
 
+const ALERT_LIMIT = 200;
 const dash = <span className={s.mute}>—</span>;
 
 export function DeviceDetail({ id }: { id: string }) {
@@ -76,8 +78,12 @@ export function DeviceDetail({ id }: { id: string }) {
     if (here) setAddressParams({ id: newId });
   };
 
-  const alerts = useSWR(d?.deviceId ? `/api/v1/alerts?device_id=${d.deviceId}&limit=200` : null, (k: string) => apiGet<Alert[]>(k));
-  const openAlerts = (alerts.data ?? []).filter((a) => !a.acknowledged_at);
+  const deviceId = d?.deviceId;
+  const alerts = useSWR(deviceId ? `/api/v1/alerts?device_id=${deviceId}` : null, () => fetchAlerts(ALERT_LIMIT, undefined, undefined, undefined, deviceId));
+  // The server counts: the list has only the newest alerts.
+  const counts = useSWR(deviceId ? `/api/v1/alerts/counts?device_id=${deviceId}` : null, () => fetchAlertCounts(deviceId));
+  // Open problems. INFO alerts ("device online", "new device") are events, not problems.
+  const openAlerts = !deviceId ? 0 : counts.data && counts.data.critical + counts.data.warning;
 
   if (loading) {
     return (
@@ -168,7 +174,7 @@ export function DeviceDetail({ id }: { id: string }) {
             <TabsTrigger value="overview">Overview</TabsTrigger>
             <TabsTrigger value="network">Network</TabsTrigger>
             <TabsTrigger value="services">Services{d.forwards.length + d.ingress.length + d.mdns.length ? ` (${d.forwards.length + d.ingress.length + d.mdns.length})` : ""}</TabsTrigger>
-            <TabsTrigger value="alerts">Alerts{openAlerts.length ? ` (${openAlerts.length})` : ""}</TabsTrigger>
+            <TabsTrigger value="alerts">Alerts{openAlerts ? ` (${openAlerts})` : ""}</TabsTrigger>
             <TabsTrigger value="history">History</TabsTrigger>
           </TabsList>
           <TabsContent value="overview" className="mt-4">
@@ -181,7 +187,7 @@ export function DeviceDetail({ id }: { id: string }) {
             <ServicesTab d={d} />
           </TabsContent>
           <TabsContent value="alerts" className="mt-4">
-            <AlertsTab d={d} alerts={alerts.data} loading={alerts.isLoading} />
+            <AlertsTab d={d} alerts={alerts.data} counts={counts.data} loading={alerts.isLoading} />
           </TabsContent>
           <TabsContent value="history" className="mt-4">
             <HistoryTab d={d} />
@@ -203,7 +209,8 @@ function OverviewTab({
 }: {
   d: CatalogDevice;
   catalog: CatalogDevice[];
-  openAlerts: Alert[];
+  /** Undefined until the server has answered. */
+  openAlerts: number | undefined;
   onSaved: () => Promise<void>;
   onFollow: (id: string) => void;
 }) {
@@ -298,7 +305,7 @@ function OverviewTab({
               </>
             )}
             <dt>Open alerts</dt>
-            <dd>{openAlerts.length}</dd>
+            <dd>{openAlerts ?? dash}</dd>
           </dl>
         </Card>
       </div>
@@ -709,7 +716,25 @@ function ServicesTab({ d }: { d: CatalogDevice }) {
 
 const SEV_TONE: Record<string, string> = { CRITICAL: "b-bad", WARNING: "b-warn", INFO: "b-info" };
 
-function AlertsTab({ d, alerts, loading }: { d: CatalogDevice; alerts: Alert[] | undefined; loading: boolean }) {
+function AlertState({ alert: a }: { alert: Alert }) {
+  switch (sevFromAlert(a)) {
+    case "acknowledged":
+      return <span className={s.mute}>acknowledged</span>;
+    case "solved":
+      return <Badge tone="b-ok">solved</Badge>;
+    case "info":
+      return a.is_read ? "read" : "unread";
+    default:
+      return (
+        <>
+          <b>open</b>
+          {a.is_read && ", read"}
+        </>
+      );
+  }
+}
+
+function AlertsTab({ d, alerts, counts, loading }: { d: CatalogDevice; alerts: Alert[] | undefined; counts: AlertCounts | undefined; loading: boolean }) {
   if (!d.deviceId) {
     return (
       <Card title="Alerts">
@@ -721,11 +746,18 @@ function AlertsTab({ d, alerts, loading }: { d: CatalogDevice; alerts: Alert[] |
   }
   const byType = new Map<string, number>();
   for (const a of alerts ?? []) byType.set(a.type, (byType.get(a.type) ?? 0) + 1);
+  const loaded = alerts?.length ?? 0;
+  const limited = loaded >= ALERT_LIMIT && counts?.total !== loaded;
   return (
     <Card
       title="Alerts"
       right={
         <span className={s.chips} data-testid="device-alert-groups">
+          {limited && (
+            <span className={s.mute} style={{ fontSize: 12 }} data-testid="device-alerts-limited">
+              {counts ? `${counts.total} total, the` : "The"} list shows the latest {loaded}:
+            </span>
+          )}
           {[...byType.entries()].map(([t, n]) => (
             <Badge key={t} tone="b-off">
               {t.replace(/_/g, " ")} × {n}
@@ -737,7 +769,11 @@ function AlertsTab({ d, alerts, loading }: { d: CatalogDevice; alerts: Alert[] |
     >
       {loading ? (
         <Skeleton className="h-24 w-full" />
-      ) : !alerts?.length ? (
+      ) : !alerts ? (
+        <p className={s.dim} style={{ margin: 0, fontSize: 13 }}>
+          The alerts could not be loaded.
+        </p>
+      ) : !alerts.length ? (
         <p className={s.dim} style={{ margin: 0, fontSize: 13 }}>
           No alerts for this device.
         </p>
@@ -756,14 +792,16 @@ function AlertsTab({ d, alerts, loading }: { d: CatalogDevice; alerts: Alert[] |
               {alerts.map((a) => (
                 <tr key={a.id} data-testid="device-alert">
                   <td>
-                    <Badge tone={SEV_TONE[a.severity] ?? "b-off"}>{a.severity.toLowerCase()}</Badge>
+                    <Badge tone={a.resolved_at || a.acknowledged_at ? "b-off" : SEV_TONE[a.severity] ?? "b-off"}>{a.severity.toLowerCase()}</Badge>
                   </td>
                   <td>
                     <b>{a.message}</b>
                     <div className={s.alias}>{a.type.replace(/_/g, " ")}</div>
                   </td>
                   <td className={s.nowrap}>{fmtTime(a.created_at)}</td>
-                  <td>{a.acknowledged_at ? <span className={s.mute}>acknowledged</span> : a.is_read ? "read" : <b>open</b>}</td>
+                  <td data-testid="device-alert-state">
+                    <AlertState alert={a} />
+                  </td>
                 </tr>
               ))}
             </tbody>

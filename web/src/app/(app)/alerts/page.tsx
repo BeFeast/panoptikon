@@ -49,6 +49,7 @@ import {
   markAllAlertsRead,
   muteDevice,
 } from "@/lib/api";
+import { sevFromAlert, type SevKey } from "@/lib/alerts";
 import type { Alert, AlertCounts, Device } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
 import { useApiFetch } from "@/hooks/useApiFetch";
@@ -72,21 +73,6 @@ import { Button } from "@/components/ui/button";
 
 // ── Severity model ───────────────────────────────────────────────
 // Source `SevBadge` (alerts-login.jsx 24-41) + `SevIcon` 13-23.
-
-type SevKey = "critical" | "warning" | "info" | "solved" | "acknowledged";
-
-function sevFromAlert(alert: Alert): SevKey {
-  if (alert.acknowledged_at) return "acknowledged";
-  if (alert.resolved_at) return "solved";
-  switch (alert.severity) {
-    case "CRITICAL":
-      return "critical";
-    case "WARNING":
-      return "warning";
-    default:
-      return "info";
-  }
-}
 
 // Literal-port of `SevBadge` style table (alerts-login.jsx 26-31).
 const SEV_BADGE: Record<

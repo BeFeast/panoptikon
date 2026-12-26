@@ -10,6 +10,7 @@ import { useState, type ReactNode } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { formatBps, formatBytes, timeAgo } from "@/lib/format";
+import { sevFromAlert, type SevKey } from "@/lib/alerts";
 import type { Alert, MeshManageState } from "@/lib/types";
 import { MODULE_LABELS, type Change } from "@/lib/changes";
 import { ChangeDiffDialog, ChangeStatusPill, formatCountdown, HealthRegressions, useChangeCountdown, useConfirmGate, useOptionalChange } from "@/components/changes";
@@ -707,7 +708,7 @@ export function DecisionsCard({ items, ready }: { items: Decision[]; ready: bool
 
 // ─── Alerts ───────────────────────────────────────────────────────────
 
-const SEV: Record<Alert["severity"], "bad" | "warn" | "info"> = { CRITICAL: "bad", WARNING: "warn", INFO: "info" };
+const SEV: Record<SevKey, "bad" | "warn" | "info" | "ok" | "off"> = { critical: "bad", warning: "warn", info: "info", solved: "ok", acknowledged: "off" };
 
 export function AlertsCard({ alerts, unread }: { alerts: Loaded<Alert[]>; unread: number | null | undefined }) {
   return (
@@ -736,11 +737,14 @@ export function AlertsCard({ alerts, unread }: { alerts: Loaded<Alert[]>; unread
       ) : (
         <div className={s.list}>
           {alerts.slice(0, 5).map((a) => (
-            <div key={a.id} className={s.row} data-testid="alert-row">
-              <span className={cn(s.rowMark, s[`mark-${SEV[a.severity]}`])}>•</span>
+            <div key={a.id} className={s.row} data-testid="alert-row" data-severity={sevFromAlert(a)}>
+              <span className={cn(s.rowMark, s[`mark-${SEV[sevFromAlert(a)]}`])}>•</span>
               <div>
                 <span style={{ fontWeight: a.is_read ? 400 : 600 }}>{a.message}</span>
-                <div className={s.rowMeta}>{timeAgo(a.created_at)}</div>
+                <div className={s.rowMeta}>
+                  {timeAgo(a.created_at)}
+                  {a.resolved_at && !a.acknowledged_at && " · solved"}
+                </div>
               </div>
               <span />
             </div>

@@ -56,7 +56,7 @@ function when(iso: string): string {
 const COLLAPSED = 8;
 
 /**
- * Open alerts folded by type and device (server side, `/alerts/groups`):
+ * Alerts nobody has acknowledged, folded by type and device (server side, `/alerts/groups`):
  * "N alerts → M groups", one row per problem instead of one per event.
  */
 export function AlertGroupsCard({ revision = 0 }: { revision?: number }) {
@@ -72,7 +72,7 @@ export function AlertGroupsCard({ revision = 0 }: { revision?: number }) {
           Grouped
         </h3>
         <span className="font-mono text-[11px] text-mesh-text-mute" data-testid="alert-groups-summary">
-          {data ? `${data.total} open alert${data.total === 1 ? "" : "s"} → ${groups.length} group${groups.length === 1 ? "" : "s"} by type and device` : "· by type and device"}
+          {data ? `${data.total} alert${data.total === 1 ? "" : "s"} not acknowledged → ${groups.length} group${groups.length === 1 ? "" : "s"} by type and device` : "· by type and device"}
         </span>
       </div>
       {isLoading ? (

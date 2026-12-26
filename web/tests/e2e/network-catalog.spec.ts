@@ -1,6 +1,6 @@
 import { test, expect, login } from "../../e2e/fixtures";
 import { PRINTER, gatewayData, ingressHosts, mockGateway, randomDocMac, type CatalogDeviceRef } from "../../e2e/catalog-fixture";
-import type { Alert, Device } from "../../src/lib/types";
+import type { Alert, AlertCounts, Device } from "../../src/lib/types";
 import type { Page, Route } from "@playwright/test";
 
 /**
@@ -174,6 +174,62 @@ test.describe("Network catalog", () => {
     await setTheme(page, "light");
     await expect(page.getByTestId("page-title")).toHaveText(dev.name, { timeout: 15000 });
     await page.screenshot({ path: "tests/screenshots/catalog-device-overview-light.png", fullPage: true });
+  });
+
+  const openAlerts = (page: Page) => page.getByTestId("device-state").locator("dt", { hasText: "Open alerts" }).locator("+ dd");
+
+  /** Alerts of the device: the list the server sends and the numbers over all of them. */
+  async function openDeviceWithAlerts(page: Page, list: Partial<Alert>[], counts: AlertCounts | null) {
+    const dev = await createDevice(page);
+    await mockGateway(page, dev);
+    await isolate(page, dev);
+    const ofDevice = (r: Route) => new URL(r.request().url()).searchParams.get("device_id") === dev.id;
+    const alerts = list.map((a, n) => ({
+      id: `e2e-${n}`, type: "device_offline", device_id: dev.id, agent_id: null, message: `E2E alert ${n}`, details: null, is_read: false,
+      severity: "WARNING", acknowledged_at: null, acknowledged_by: null, created_at: "2026-12-04T10:00:00Z", resolved_at: null, ...a,
+    })) satisfies Alert[];
+    await page.route("**/api/v1/alerts?*", (r) => (ofDevice(r) ? r.fulfill({ json: alerts }) : r.fallback()));
+    await page.route(/\/api\/v1\/alerts\/counts/, (r) =>
+      !ofDevice(r) ? r.fallback() : counts ? r.fulfill({ json: counts }) : r.fulfill({ status: 500, json: { error: "e2e" } }));
+    await page.goto(`/network/devices/detail/?id=${dev.id}`);
+    await expect(page.getByTestId("page-title")).toHaveText(dev.name, { timeout: 15000 });
+  }
+
+  test("device page: a solved alert is not open", async ({ page }) => {
+    const over = "2026-12-04T11:00:00Z";
+    await openDeviceWithAlerts(
+      page,
+      [
+        { is_read: true },
+        { severity: "CRITICAL", resolved_at: over },
+        { type: "device_online", severity: "INFO" },
+        { severity: "CRITICAL", acknowledged_at: over },
+      ],
+      { total: 4, critical: 0, warning: 1, info: 1, solved: 1, acknowledged: 1 },
+    );
+    await expect(openAlerts(page)).toHaveText("1");
+    await page.getByRole("tab", { name: "Alerts (1)", exact: true }).click();
+    await expect(page.getByTestId("device-alert-state")).toHaveText(["open, read", "solved", "unread", "acknowledged"]);
+    await expect(page.getByTestId("device-alerts-limited")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/device-alerts-solved.png", fullPage: true });
+  });
+
+  test("device page: open alerts are counted beyond the list, and the cut is named", async ({ page }) => {
+    await openDeviceWithAlerts(page, Array.from({ length: 200 }, () => ({})), {
+      total: 1578, critical: 3, warning: 900, info: 600, solved: 70, acknowledged: 5,
+    });
+    await expect(openAlerts(page)).toHaveText("903");
+    await page.getByRole("tab", { name: "Alerts (903)", exact: true }).click();
+    await expect(page.getByTestId("device-alert")).toHaveCount(200);
+    await expect(page.getByTestId("device-alerts-limited")).toHaveText("1578 total, the list shows the latest 200:");
+    await page.screenshot({ path: "tests/screenshots/device-alerts-limited.png" });
+  });
+
+  test("device page: a number that the server did not give is not shown as zero", async ({ page }) => {
+    await openDeviceWithAlerts(page, [{}], null);
+    await expect(openAlerts(page)).toHaveText("—");
+    await page.getByRole("tab", { name: "Alerts", exact: true }).click();
+    await expect(page.getByTestId("device-alert")).toHaveCount(1);
   });
 
   test("Reserve IP opens the Gateway change flow and confirms", async ({ page }) => {
@@ -936,7 +992,7 @@ test.describe("Alerts grouping", () => {
     await page.goto("/alerts/");
     const card = page.getByTestId("alert-groups");
     await expect(card).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId("alert-groups-summary")).toHaveText("732 open alerts → 2 groups by type and device");
+    await expect(page.getByTestId("alert-groups-summary")).toHaveText("732 alerts not acknowledged → 2 groups by type and device");
     await expect(card.getByTestId("alert-group").first()).toHaveAttribute("data-count", "700");
     await expect(card.getByRole("link", { name: "nas" })).toHaveAttribute("href", /\/network\/devices\/detail\/\?id=d1&tab=alerts/);
     await page.screenshot({ path: "tests/screenshots/catalog-alert-groups-dark.png", fullPage: true });
