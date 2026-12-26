@@ -1,129 +1,74 @@
-import { test, expect, login } from "../../e2e/fixtures";
+import type { Page } from "@playwright/test";
+import { test, expect, loginViaApi } from "../../e2e/fixtures";
 
-/**
- * E2E tests for global search functionality (#627).
- *
- * Verifies:
- * - Search input is visible in the top bar
- * - Typing a query shows the search results dropdown
- * - Short queries (< 2 chars) do not trigger search
- * - Results dropdown closes on Escape
- */
-test.describe.skip("Global Search (#627)", () => {
+/** Search field of the sidebar. Opening a found device is in devices.spec.ts. */
+const FOUND = {
+  devices: [{ id: "d1", ip_address: "192.0.2.10", hostname: "core-switch", name: null, mac_address: "02:00:00:00:00:10", vendor: null, is_online: true }],
+  agents: [{ id: "a1", name: "build", hostname: "build-host", is_online: true }],
+  alerts: [],
+  ssh_targets: [{ id: "s1", name: "backup", host: "192.0.2.20", username: "ops", is_online: true }],
+  assets: [{ id: "x1", name: "Core rack", asset_type: "other", location: null, serial_number: null }],
+};
+
+const field = (page: Page) => page.getByRole("complementary").first().getByPlaceholder("Search");
+const noResults = (page: Page) => page.getByText(/^No results for/);
+
+test.describe("Sidebar search", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
+    await loginViaApi(page);
   });
 
-  test("search input is visible in the top bar", async ({ page }) => {
-    await page.goto("/dashboard");
-    await expect(
-      page.getByRole("heading", { name: "Dashboard", level: 1 }),
-    ).toBeVisible({ timeout: 10000 });
-
-    const searchInput = page.getByPlaceholder(/search devices/i);
-    await expect(searchInput).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/search-input-visible.png",
-    });
-  });
-
-  test("typing a query opens search results dropdown", async ({ page }) => {
-    await page.goto("/dashboard");
-    await expect(
-      page.getByRole("heading", { name: "Dashboard", level: 1 }),
-    ).toBeVisible({ timeout: 10000 });
-
-    const searchInput = page.getByPlaceholder(/search devices/i);
-    await searchInput.click();
-    // Type a search term that likely won't match anything in test DB
-    await searchInput.fill("test-search-query");
-
-    // Wait for the debounce (300ms) + API call
-    await page.waitForTimeout(500);
-
-    // The dropdown should appear — either with results or "No results" message
-    const dropdown = page.locator(".absolute.left-0.right-0.top-full");
-    await expect(dropdown).toBeVisible({ timeout: 3000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/search-dropdown-open.png",
-    });
-  });
-
-  test("short query does not open dropdown", async ({ page }) => {
-    await page.goto("/dashboard");
-    await expect(
-      page.getByRole("heading", { name: "Dashboard", level: 1 }),
-    ).toBeVisible({ timeout: 10000 });
-
-    const searchInput = page.getByPlaceholder(/search devices/i);
-    await searchInput.click();
-    await searchInput.fill("a"); // single char — too short
-
-    await page.waitForTimeout(500);
-
-    // Dropdown should NOT appear for single-character queries
-    const dropdown = page.locator(".absolute.left-0.right-0.top-full");
-    await expect(dropdown).not.toBeVisible();
-  });
-
-  test("Escape closes search dropdown", async ({ page }) => {
-    await page.goto("/dashboard");
-    await expect(
-      page.getByRole("heading", { name: "Dashboard", level: 1 }),
-    ).toBeVisible({ timeout: 10000 });
-
-    const searchInput = page.getByPlaceholder(/search devices/i);
-    await searchInput.click();
-    await searchInput.fill("test-query");
-
-    await page.waitForTimeout(500);
-
-    const dropdown = page.locator(".absolute.left-0.right-0.top-full");
-    await expect(dropdown).toBeVisible({ timeout: 3000 });
-
-    // Press Escape to close
-    await page.keyboard.press("Escape");
-    await expect(dropdown).not.toBeVisible({ timeout: 2000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/search-dropdown-closed.png",
-    });
-  });
-
-  test("search API returns valid response structure", async ({ page }) => {
-    await page.goto("/dashboard");
-    await expect(
-      page.getByRole("heading", { name: "Dashboard", level: 1 }),
-    ).toBeVisible({ timeout: 10000 });
-
-    // Intercept the search API call to verify response structure
-    const responsePromise = page.waitForResponse(
-      (resp) => resp.url().includes("/api/v1/search?q="),
-    );
-
-    const searchInput = page.getByPlaceholder(/search devices/i);
-    await searchInput.fill("test");
-
-    const response = await responsePromise;
+  test("the server answers with every kind of result; no match is said", async ({ page }) => {
+    await page.goto("/agents/");
+    const query = `none-${Date.now()}`;
+    const answer = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/v1/search");
+    await field(page).fill(query);
+    const response = await answer;
     expect(response.status()).toBe(200);
+    expect(await response.json()).toEqual({ devices: [], agents: [], alerts: [], ssh_targets: [], assets: [] });
+    await expect(noResults(page)).toContainText(query);
+    await page.screenshot({ path: "tests/screenshots/search-no-results.png" });
 
-    const body = await response.json();
-    // Verify the response has all expected fields (arrays)
-    expect(body).toHaveProperty("devices");
-    expect(body).toHaveProperty("agents");
-    expect(body).toHaveProperty("alerts");
-    expect(body).toHaveProperty("ssh_targets");
-    expect(body).toHaveProperty("assets");
-    expect(Array.isArray(body.devices)).toBe(true);
-    expect(Array.isArray(body.agents)).toBe(true);
-    expect(Array.isArray(body.alerts)).toBe(true);
-    expect(Array.isArray(body.ssh_targets)).toBe(true);
-    expect(Array.isArray(body.assets)).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(noResults(page)).toHaveCount(0);
+  });
 
-    await page.screenshot({
-      path: "tests/screenshots/search-api-response.png",
+  test("one character does not search", async ({ page }) => {
+    const queries: (string | null)[] = [];
+    await page.route("**/api/v1/search?*", (route) => {
+      queries.push(new URL(route.request().url()).searchParams.get("q"));
+      return route.fulfill({ json: { devices: [], agents: [], alerts: [], ssh_targets: [], assets: [] } });
     });
+    await page.goto("/agents/");
+    await expect(field(page)).toBeVisible({ timeout: 15_000 });
+
+    // The search waits for a pause in typing; the clock makes that pause.
+    await page.clock.install();
+    await field(page).fill("a");
+    await page.clock.runFor(2_000);
+    expect(queries).toEqual([]);
+    await expect(noResults(page)).toHaveCount(0);
+
+    await field(page).fill("ab");
+    await page.clock.runFor(2_000);
+    await expect(noResults(page)).toBeVisible();
+    expect(queries).toEqual(["ab"]);
+  });
+
+  test("results are grouped, and the keyboard opens one", async ({ page }) => {
+    await page.route("**/api/v1/search?*", (route) => route.fulfill({ json: FOUND }));
+    await page.goto("/settings/");
+    const sidebar = page.getByRole("complementary").first();
+    await field(page).fill("core");
+    for (const name of ["192.0.2.10", "build-host", "ops@192.0.2.20", "Core rack"]) {
+      await expect(sidebar.getByRole("button", { name, exact: true })).toBeVisible({ timeout: 15_000 });
+    }
+    await page.screenshot({ path: "tests/screenshots/search-results.png" });
+
+    // Device, then agent.
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/agents\/?$/, { timeout: 15_000 });
   });
 });

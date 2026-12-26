@@ -68,6 +68,7 @@ export default function SshHostsPage() {
   const load = useCallback(async () => {
     try {
       setTargets(await fetchSshTargets());
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load SSH hosts");
     }

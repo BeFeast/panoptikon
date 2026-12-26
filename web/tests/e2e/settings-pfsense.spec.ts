@@ -22,10 +22,7 @@ test.describe("pfSense Settings — save / reload roundtrip", () => {
     await expect(page.locator("#pf-port")).toBeVisible();
     await expect(page.locator("#pf-username")).toBeVisible();
 
-    await expect(page.locator("#pf-host")).toHaveAttribute(
-      "placeholder",
-      "10.10.0.1",
-    );
+    await expect(page.locator("#pf-host")).toHaveAttribute("placeholder", /^[\d.]+$/);
 
     await page.screenshot({
       path: "tests/screenshots/settings-pfsense-form.png",
@@ -35,7 +32,7 @@ test.describe("pfSense Settings — save / reload roundtrip", () => {
   test("save and reload persists host, port, username and password", async ({
     page,
   }) => {
-    const testHost = "10.10.0.99";
+    const testHost = "192.0.2.30";
     const testPort = "2222";
     const testUser = "e2e-pfsense";
 
@@ -86,19 +83,26 @@ test.describe("pfSense Settings — save / reload roundtrip", () => {
     });
   });
 
-  test("Test Connection button is present and clickable", async ({ page }) => {
-    await page.locator("#pf-host").fill("192.168.1.1");
+  test("Test Connection sends the unsaved values and reports a failure", async ({ page }) => {
+    // Mocked: the server would contact the router.
+    const bodies: unknown[] = [];
+    await page.route("**/api/v1/pfsense/test-connection", (route) => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill({ json: { configured: true, reachable: false, hostname: null, version: null } });
+    });
+    const toggle = page.locator("#pf-enabled");
+    const enabled = String(await toggle.getAttribute("aria-checked"));
+    await page.locator("#pf-host").fill("192.0.2.32");
     await page.locator("#pf-username").fill("admin");
+    await page.locator("#pf-password").fill("unsaved-pass");
+    await page.getByRole("button", { name: "Test Connection" }).click();
 
-    const testBtn = page.getByRole("button", { name: "Test Connection" });
-    await expect(testBtn).toBeEnabled();
-
-    await testBtn.click();
-
-    // Connection will fail in test env but the button should trigger a response
     await expect(
-      page.getByText(/Connected|unreachable|Failed|Error|refused/i),
-    ).toBeVisible({ timeout: 15000 });
+      page.getByText("pfSense configured but unreachable. Check host, port, and credentials."),
+    ).toBeVisible();
+    await expect(toggle).toHaveAttribute("aria-checked", enabled);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ host: "192.0.2.32", username: "admin", password: "unsaved-pass" });
   });
 
   test("successful connection test auto-enables the integration toggle", async ({
@@ -131,7 +135,7 @@ test.describe("pfSense Settings — save / reload roundtrip", () => {
       }),
     );
 
-    await page.locator("#pf-host").fill("10.10.0.1");
+    await page.locator("#pf-host").fill("192.0.2.31");
     await page.locator("#pf-username").fill("admin");
 
     await page.getByRole("button", { name: "Test Connection" }).click();

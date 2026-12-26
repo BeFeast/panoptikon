@@ -1,15 +1,10 @@
-import { labTest as test, expect, login } from "../../e2e/fixtures";
+import { test, expect, loginViaApi } from "../../e2e/fixtures";
 import type { Page } from "@playwright/test";
 
 /**
- * E2E tests for the Mesh topology page (/mesh).
- *
- * In a test environment no real Xiaomi router is available, so:
- *  - Without mocking the mesh page shows the error/unavailable state.
- *  - With route-level mocking we test the topology visualization.
- *
- * Settings roundtrip tests for the Xiaomi Mesh settings page are also
- * included to cover IP + password autofill edge cases (#462).
+ * Mesh client map (/mesh) and the Mesh tab of /topology. The E2E server has no
+ * Xiaomi router, so both answers are mocked. The names on the topology map are
+ * in mesh-topology-names.spec.ts.
  */
 
 // ── Mock data ────────────────────────────────────────────────
@@ -17,8 +12,8 @@ import type { Page } from "@playwright/test";
 const MOCK_TOPOLOGY = {
   nodes: [
     {
-      ip: "10.10.0.199",
-      mac: "AA:BB:CC:DD:EE:01",
+      ip: "192.0.2.1",
+      mac: "02:00:00:00:00:01",
       name: "Main Router",
       model: "AX9000",
       hardware: "RD15",
@@ -30,39 +25,39 @@ const MOCK_TOPOLOGY = {
       is_online: true,
     },
     {
-      ip: "10.10.0.200",
-      mac: "AA:BB:CC:DD:EE:02",
+      ip: "192.0.2.2",
+      mac: "02:00:00:00:00:02",
       name: "Living Room",
       model: "AX3000",
       hardware: "RD03",
       is_main: false,
       online_devices: 3,
       backhaul_type: "wired",
-      parent_mac: "AA:BB:CC:DD:EE:01",
+      parent_mac: "02:00:00:00:00:01",
       signal: 0,
       is_online: true,
     },
     {
-      ip: "10.10.0.201",
-      mac: "AA:BB:CC:DD:EE:03",
+      ip: "192.0.2.3",
+      mac: "02:00:00:00:00:03",
       name: "Bedroom",
       model: "AX3000",
       hardware: "RD03",
       is_main: false,
       online_devices: 2,
       backhaul_type: "wifi",
-      parent_mac: "AA:BB:CC:DD:EE:01",
+      parent_mac: "02:00:00:00:00:01",
       signal: 1,
       is_online: true,
     },
   ],
-  main_ip: "10.10.0.199",
+  main_ip: "192.0.2.1",
   total_devices: 13,
 };
 
 const MOCK_EMPTY_TOPOLOGY = {
   nodes: [],
-  main_ip: "10.10.0.199",
+  main_ip: "192.0.2.1",
   total_devices: 0,
 };
 
@@ -74,8 +69,8 @@ const MOCK_EMPTY_TOPOLOGY = {
 const MOCK_TOPOLOGY_4_NODES = {
   nodes: [
     {
-      ip: "10.10.0.199",
-      mac: "10.10.0.199",
+      ip: "192.0.2.1",
+      mac: "192.0.2.1",
       name: "OK Home",
       model: "",
       hardware: "RD15",
@@ -87,46 +82,46 @@ const MOCK_TOPOLOGY_4_NODES = {
       is_online: true,
     },
     {
-      ip: "10.10.0.52",
-      mac: "10.10.0.52",
+      ip: "192.0.2.52",
+      mac: "192.0.2.52",
       name: "Basement",
       model: "",
       hardware: "",
       is_main: false,
       online_devices: 5,
       backhaul_type: "wired",
-      parent_mac: "10.10.0.199",
+      parent_mac: "192.0.2.1",
       signal: 0,
       is_online: true,
     },
     {
-      ip: "10.10.0.54",
-      mac: "10.10.0.54",
+      ip: "192.0.2.54",
+      mac: "192.0.2.54",
       name: "Network Enclosure",
       model: "",
       hardware: "",
       is_main: false,
       online_devices: 4,
       backhaul_type: "wired",
-      parent_mac: "10.10.0.199",
+      parent_mac: "192.0.2.1",
       signal: 0,
       is_online: true,
     },
     {
-      ip: "10.10.0.53",
-      mac: "10.10.0.53",
+      ip: "192.0.2.53",
+      mac: "192.0.2.53",
       name: "Floor 2",
       model: "",
       hardware: "",
       is_main: false,
       online_devices: 8,
       backhaul_type: "wifi",
-      parent_mac: "10.10.0.199",
+      parent_mac: "192.0.2.1",
       signal: 1,
       is_online: true,
     },
   ],
-  main_ip: "10.10.0.199",
+  main_ip: "192.0.2.1",
   total_devices: 25,
 };
 
@@ -143,170 +138,71 @@ async function mockMeshTopology(page: Page, data: unknown) {
   );
 }
 
-/** Intercept the mesh topology API and return a service-unavailable error. */
-async function mockMeshTopologyError(page: Page) {
-  await page.route("**/api/v1/mesh/topology", (route) =>
-    route.fulfill({
-      status: 503,
-      contentType: "application/json",
-      body: JSON.stringify({
-        error: "Xiaomi mesh router at 10.10.0.199 is not reachable.",
-      }),
-    }),
-  );
-}
+const mapNode = (page: Page, name: string) => page.locator(".react-flow__node").filter({ hasText: name });
 
-// ── Mesh Page Tests ──────────────────────────────────────────
+test.describe("Mesh Page", () => {
+  test.beforeEach(({ page }) => loginViaApi(page));
 
-test.describe.skip("Mesh Page", () => {
-  test.beforeEach(async ({ page }) => {
-    await login(page);
-  });
-
-  test("page loads without errors when integration is disabled (error state)", async ({
-    page,
-  }) => {
-    // In test env with no real router, the API returns an error.
-    // The mesh page should show the "Mesh Topology Unavailable" card.
-    await page.goto("/mesh/");
-
-    await expect(
-      page.getByText("Mesh Topology Unavailable"),
-    ).toBeVisible({ timeout: 15000 });
-
-    // Verify the Settings link is present and points to xiaomi-mesh settings
-    // Scope to main content to avoid matching the sidebar nav "Settings" link
-    const settingsLink = page
-      .getByRole("main")
-      .getByRole("link", { name: "Settings" });
-    await expect(settingsLink).toBeVisible();
-    await expect(settingsLink).toHaveAttribute(
-      "href",
-      /\/settings\/xiaomi-mesh\/?/,
+  test("an unreachable router is explained, can be retried and leads to its settings", async ({ page }) => {
+    let reachable = false;
+    await page.route("**/api/v1/mesh/topology", (route) =>
+      reachable
+        ? route.fulfill({ json: MOCK_TOPOLOGY })
+        : route.fulfill({ status: 503, json: { message: "Xiaomi mesh router is not reachable." } }),
     );
+    await page.goto("/mesh/");
+    const failed = page.getByRole("heading", { name: "Mesh Topology Unavailable" });
+    await expect(failed).toBeVisible({ timeout: 15_000 });
+    await page.screenshot({ path: "tests/screenshots/mesh-unavailable.png" });
 
-    // Retry button should also be visible
-    await expect(
-      page.getByRole("button", { name: "Retry" }),
-    ).toBeVisible();
+    await page.getByRole("main").getByRole("link", { name: "Settings" }).click();
+    await expect(page).toHaveURL(/\/settings\/xiaomi-mesh\/?$/);
+    await expect(page.getByRole("heading", { name: "Xiaomi Mesh", level: 1 })).toBeVisible({ timeout: 15_000 });
 
-    await page.screenshot({
-      path: "tests/screenshots/mesh-unavailable.png",
-    });
+    await page.goto("/mesh/");
+    await expect(failed).toBeVisible({ timeout: 15_000 });
+    reachable = true;
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(mapNode(page, "Main Router")).toBeVisible({ timeout: 15_000 });
+    await expect(failed).toHaveCount(0);
   });
 
-  test("shows empty state when API returns no nodes", async ({ page }) => {
+  test("a mesh without nodes counts zero", async ({ page }) => {
     await mockMeshTopology(page, MOCK_EMPTY_TOPOLOGY);
     await page.goto("/mesh/");
-
-    // With zero nodes the ReactFlow canvas renders but the stats show 0
-    // The toolbar stats line should show "0 nodes"
-    await expect(page.getByText("0 nodes", { exact: true })).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/mesh-empty-state.png",
-    });
+    await expect(page.getByText("0 nodes", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("0 devices", { exact: true })).toBeVisible();
+    await expect(page.locator(".react-flow__node")).toHaveCount(0);
   });
 
-  test("shows mesh nodes when API returns topology data", async ({
-    page,
-  }) => {
+  test("nodes are counted, drawn and opened", async ({ page }) => {
     await mockMeshTopology(page, MOCK_TOPOLOGY);
     await page.goto("/mesh/");
-
-    // Stats toolbar should show correct counts
-    await expect(page.getByText("3 nodes", { exact: true })).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText("3 nodes", { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("3 online", { exact: true })).toBeVisible();
     await expect(page.getByText("13 devices", { exact: true })).toBeVisible();
+    for (const name of ["Main Router", "Living Room", "Bedroom"]) await expect(mapNode(page, name)).toBeVisible();
+    await page.screenshot({ path: "tests/screenshots/mesh-with-nodes.png" });
 
-    // All three node names should be rendered
-    await expect(page.getByText("Main Router")).toBeVisible();
-    await expect(page.getByText("Living Room")).toBeVisible();
-    await expect(page.getByText("Bedroom")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/mesh-with-nodes.png",
-    });
+    await mapNode(page, "Living Room").click();
+    const details = page.getByRole("dialog", { name: "Living Room" });
+    for (const text of ["192.0.2.2", "02:00:00:00:00:02", "Satellite", "Wired"]) {
+      await expect(details.getByText(text, { exact: true })).toBeVisible();
+    }
+    await page.screenshot({ path: "tests/screenshots/mesh-node-detail.png" });
+    await details.getByRole("button", { name: "Close" }).click();
+    await expect(details).toHaveCount(0);
   });
 
-  test("renders all 4 nodes when MAC falls back to IP (#474)", async ({
-    page,
-  }) => {
+  test("nodes known only by their address stay separate (#474)", async ({ page }) => {
     await mockMeshTopology(page, MOCK_TOPOLOGY_4_NODES);
     await page.goto("/mesh/");
-
-    // Stats toolbar should show correct counts
-    await expect(page.getByText("4 nodes", { exact: true })).toBeVisible({ timeout: 15000 });
-    await expect(page.getByText("4 online", { exact: true })).toBeVisible();
+    await expect(page.getByText("4 nodes", { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("25 devices", { exact: true })).toBeVisible();
-
-    // All four node names should be rendered as separate cards
-    await expect(page.getByText("OK Home")).toBeVisible();
-    await expect(page.getByText("Basement")).toBeVisible();
-    await expect(page.getByText("Network Enclosure")).toBeVisible();
-    await expect(page.getByText("Floor 2")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/mesh-4-nodes-ip-fallback.png",
-    });
-  });
-
-  test("node click opens detail panel", async ({ page }) => {
-    await mockMeshTopology(page, MOCK_TOPOLOGY);
-    await page.goto("/mesh/");
-
-    // Wait for nodes to render
-    await expect(page.getByText("Main Router")).toBeVisible({
-      timeout: 15000,
-    });
-
-    // Click on the "Living Room" node
-    await page.getByText("Living Room").click();
-
-    // Detail panel (Sheet) should open with node information
-    await expect(
-      page.locator('[role="dialog"]').getByText("Living Room"),
-    ).toBeVisible({ timeout: 5000 });
-    await expect(
-      page.locator('[role="dialog"]').getByText("10.10.0.200"),
-    ).toBeVisible();
-    await expect(
-      page.locator('[role="dialog"]').getByText("AA:BB:CC:DD:EE:02"),
-    ).toBeVisible();
-    await expect(
-      page.locator('[role="dialog"]').getByText("Satellite"),
-    ).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/mesh-node-detail.png",
-    });
-  });
-
-  test("error state shows Settings link navigating to xiaomi-mesh settings", async ({
-    page,
-  }) => {
-    await mockMeshTopologyError(page);
-    await page.goto("/mesh/");
-
-    await expect(
-      page.getByText("Mesh Topology Unavailable"),
-    ).toBeVisible({ timeout: 15000 });
-
-    // Click the Settings button (scoped to main content area)
-    await page
-      .getByRole("main")
-      .getByRole("link", { name: "Settings" })
-      .click();
-    await page.waitForURL(/\/settings\/xiaomi-mesh/, { timeout: 10000 });
-
-    // Verify we're on the xiaomi mesh settings page
-    await expect(
-      page.getByRole("heading", { name: "Xiaomi Mesh", level: 1 }),
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/mesh-settings-navigation.png",
-    });
+    for (const name of ["OK Home", "Basement", "Network Enclosure", "Floor 2"]) {
+      await expect(mapNode(page, name)).toBeVisible();
+    }
+    await page.screenshot({ path: "tests/screenshots/mesh-4-nodes-ip-fallback.png" });
   });
 });
 
@@ -323,7 +219,7 @@ const MOCK_XIAOMI_TOPOLOGY_BE3600 = {
       mac: null,
       name: "OK Home",
       locale: null,
-      ip: "10.10.0.199",
+      ip: "192.0.2.1",
       online: 8,
       hardware: "RD15",
       model: null,
@@ -332,7 +228,7 @@ const MOCK_XIAOMI_TOPOLOGY_BE3600 = {
       mac: null,
       name: "Basement",
       locale: null,
-      ip: "10.10.0.52",
+      ip: "192.0.2.52",
       online: 5,
       hardware: null,
       model: null,
@@ -341,7 +237,7 @@ const MOCK_XIAOMI_TOPOLOGY_BE3600 = {
       mac: null,
       name: "Network Enclosure",
       locale: null,
-      ip: "10.10.0.54",
+      ip: "192.0.2.54",
       online: 4,
       hardware: null,
       model: null,
@@ -350,7 +246,7 @@ const MOCK_XIAOMI_TOPOLOGY_BE3600 = {
       mac: null,
       name: "Floor 2",
       locale: null,
-      ip: "10.10.0.53",
+      ip: "192.0.2.53",
       online: 8,
       hardware: null,
       model: null,
@@ -391,61 +287,29 @@ async function mockXiaomiEnabled(page: Page) {
   });
 }
 
-test.describe.skip("Xiaomi Topology Page — BE3600 satellite nodes (#473)", () => {
-  test.beforeEach(async ({ page }) => {
-    await login(page);
+test.describe("Mesh tab of the topology page", () => {
+  const openMeshTab = async (page: Page, topology: unknown) => {
+    await loginViaApi(page);
+    await mockXiaomiEnabled(page);
+    await mockXiaomiTopology(page, topology);
+    await page.goto("/topology/");
+    await page.getByTestId("topology-tab-mesh").click({ timeout: 15_000 });
+    return page.getByTestId("xiaomi-mesh-topology");
+  };
+
+  test("satellites count as nodes, with their devices (#473)", async ({ page }) => {
+    const mesh = await openMeshTab(page, MOCK_XIAOMI_TOPOLOGY_BE3600);
+    await expect(mesh.getByText("Mesh Nodes", { exact: true }).locator("..")).toContainText("4", { timeout: 15_000 });
+    await expect(mesh.getByText("Online Devices", { exact: true }).locator("..")).toContainText("25");
+    for (const address of ["192.0.2.1", "192.0.2.52", "192.0.2.53", "192.0.2.54"]) {
+      await expect(mesh.getByText(address, { exact: true }).first()).toBeVisible();
+    }
+    await page.screenshot({ path: "tests/screenshots/xiaomi-be3600-mesh-nodes.png", fullPage: true });
   });
 
-  test("shows correct mesh node count for BE3600 with leafs promoted to nodes", async ({
-    page,
-  }) => {
-    // /xiaomi/ now redirects to /router/xiaomi/ which requires xiaomi_mesh_enabled.
-    // Mock settings so the Mesh Topology tab is available (#491).
-    await mockXiaomiEnabled(page);
-    await mockXiaomiTopology(page, MOCK_XIAOMI_TOPOLOGY_BE3600);
-    await page.goto("/router/xiaomi/");
-
-    // Switch to the Mesh Topology tab where XiaomiMeshTopology is rendered
-    await page.getByRole("tab", { name: "Mesh Topology" }).click();
-
-    // "Mesh Nodes" stat card should show 4 (1 main + 3 satellites).
-    // Use getByText with exact:true to avoid matching the "Network mesh nodes from..." subtitle.
-    const meshNodesCard = page.getByText("Mesh Nodes", { exact: true }).locator("..");
-    await expect(meshNodesCard).toBeVisible({ timeout: 15000 });
-    await expect(meshNodesCard.getByText("4")).toBeVisible();
-
-    // "Online Devices" stat card should show 25 (8+5+4+8)
-    const onlineDevicesCard = page.locator("text=Online Devices").locator("..");
-    await expect(onlineDevicesCard).toBeVisible();
-    await expect(onlineDevicesCard.getByText("25")).toBeVisible();
-
-    // All node names should be visible as cards
-    await expect(page.getByText("OK Home")).toBeVisible();
-    await expect(page.getByText("Basement")).toBeVisible();
-    await expect(page.getByText("Network Enclosure")).toBeVisible();
-    await expect(page.getByText("Floor 2")).toBeVisible();
-
-    await page.screenshot({
-      path: "tests/screenshots/xiaomi-be3600-mesh-nodes.png",
-    });
-  });
-
-  test("empty state when no mesh nodes or leafs", async ({ page }) => {
-    // Mock settings so the Mesh Topology tab is available (#491).
-    await mockXiaomiEnabled(page);
-    await mockXiaomiTopology(page, { nodes: [], leafs: [] });
-    await page.goto("/router/xiaomi/");
-
-    // Switch to the Mesh Topology tab
-    await page.getByRole("tab", { name: "Mesh Topology" }).click();
-
-    // Should show empty state message
-    await expect(
-      page.getByText("No mesh nodes found"),
-    ).toBeVisible({ timeout: 15000 });
-
-    await page.screenshot({
-      path: "tests/screenshots/xiaomi-empty-state.png",
-    });
+  test("a mesh without nodes says so", async ({ page }) => {
+    const mesh = await openMeshTab(page, { nodes: [], leafs: [] });
+    await expect(mesh.getByText(/No mesh nodes found/)).toBeVisible({ timeout: 15_000 });
+    await expect(mesh.getByTestId("mesh-topology-svg")).toHaveCount(0);
   });
 });
