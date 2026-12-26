@@ -256,7 +256,7 @@ export default function XiaomiMeshSettingsPage() {
                         ? "border-[#fb7185]/40"
                         : undefined
                   }
-                  placeholder="10.10.0.199"
+                  placeholder="192.0.2.2"
                 />
                 {ipValidation === "valid" && (
                   <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
@@ -289,7 +289,7 @@ export default function XiaomiMeshSettingsPage() {
                 value={proxyHost}
                 onChange={(e) => setProxyHost(e.target.value)}
                 autoComplete="one-time-code"
-                placeholder="e.g. 10.10.0.14:9199"
+                placeholder="e.g. 192.0.2.14:9199"
               />
               <p className="text-xs text-mesh-text-mute">
                 If the router blocks direct access, enter a proxy host (IP:port)

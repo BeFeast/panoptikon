@@ -94,7 +94,7 @@ test.describe("Services page (Caddy + MikroTik)", () => {
     await expect(deployBtn).toBeDisabled();
 
     // Fill IP — still disabled
-    await page.getByPlaceholder("10.10.0.50").fill("192.0.2.100");
+    await page.getByPlaceholder("192.0.2.50").fill("192.0.2.100");
     await expect(deployBtn).toBeDisabled();
 
     // Fill port — still disabled (no domain)
@@ -102,7 +102,7 @@ test.describe("Services page (Caddy + MikroTik)", () => {
     await expect(deployBtn).toBeDisabled();
 
     // Fill domain — now enabled
-    await page.getByPlaceholder("myapp.oklabs.uk").fill("test.example.com");
+    await page.getByPlaceholder("app.example.com").fill("test.example.com");
     await expect(deployBtn).toBeEnabled();
 
     await page.screenshot({
