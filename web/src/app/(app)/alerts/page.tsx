@@ -42,12 +42,13 @@ import {
   deleteAlert,
   deleteAllAlerts,
   fetchAlerts,
+  fetchDevice,
   markAlertRead,
   markAlertUnread,
   markAllAlertsRead,
   muteDevice,
 } from "@/lib/api";
-import type { Alert } from "@/lib/types";
+import type { Alert, Device } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
 import { useApiFetch } from "@/hooks/useApiFetch";
 import { useWsEvent } from "@/lib/ws";
@@ -222,12 +223,17 @@ export default function AlertsPage() {
   );
 }
 
+/** The page loads the newest alerts only and has no paging. */
+const ALERT_LIMIT = 200;
+
 type ViewFilter = "All" | "Open" | "Ack";
 
 function AlertsPageInner() {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  // Set by the links of other pages, e.g. "Filter alerts" on the topology page.
+  const deviceId = searchParams.get("device");
 
   // Read initial filter from URL (?filter=open|ack).
   const initialFilter = ((): ViewFilter => {
@@ -245,13 +251,42 @@ function AlertsPageInner() {
   const [clearAllOpen, setClearAllOpen] = useState(false);
 
   const { data: alerts, error, mutate, isLoading } = useApiFetch<Alert[]>(
-    "/api/v1/alerts?all",
+    deviceId ? `/api/v1/alerts?device=${deviceId}` : "/api/v1/alerts?all",
     async () => {
-      const data = await fetchAlerts(200);
+      const data = await fetchAlerts(ALERT_LIMIT, undefined, undefined, undefined, deviceId);
       return Array.isArray(data) ? data : [];
     },
     { refreshInterval: 30_000 },
   );
+
+  const { data: device } = useApiFetch<Device>(
+    deviceId ? `/api/v1/devices/${deviceId}` : null,
+    () => fetchDevice(deviceId!),
+  );
+  const limited = (alerts?.length ?? 0) >= ALERT_LIMIT;
+
+  const showAllDevices = () => {
+    const sp = new URLSearchParams(searchParams.toString());
+    sp.delete("device");
+    const qs = sp.toString();
+    setSelectedId(null);
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
+  const deviceFilter = deviceId ? (
+    <div
+      className="mesh-card"
+      data-testid="alerts-device-filter"
+      style={{ padding: "8px 14px", display: "flex", alignItems: "center", flexWrap: "wrap", gap: 12 }}
+    >
+      <span className="t-small">
+        Only alerts of{" "}
+        <b>{device ? device.custom_name || device.hostname || device.name || device.ips[0] || device.mac : deviceId}</b>
+      </span>
+      <button type="button" className="btn btn-sm" onClick={showAllDevices}>
+        Show all devices
+      </button>
+    </div>
+  ) : null;
 
   // Refresh on alert-related WS events.
   useWsEvent(
@@ -461,8 +496,9 @@ function AlertsPageInner() {
             onMarkAllRead={undefined}
             onClearAll={undefined}
           />
+          {deviceFilter}
           <EmptyState
-            title="All clear!"
+            title={deviceId ? "No alerts for this device" : "All clear!"}
             message="No active alerts. New events from devices, agents, or rules will show up here."
             action={
               <Button asChild variant="outline" size="sm">
@@ -492,13 +528,17 @@ function AlertsPageInner() {
       >
         <PageHeader
           buckets={buckets}
+          limited={limited}
+          // Both act on the alerts of every device.
           onMarkAllRead={
-            buckets.open > 0 && (alerts ?? []).some((a) => !a.is_read)
+            !deviceId && buckets.open > 0 && (alerts ?? []).some((a) => !a.is_read)
               ? handleMarkAllRead
               : undefined
           }
-          onClearAll={buckets.all > 0 ? () => setClearAllOpen(true) : undefined}
+          onClearAll={!deviceId && buckets.all > 0 ? () => setClearAllOpen(true) : undefined}
         />
+
+        {deviceFilter}
 
         {/* Severity bucket KPIs — source 79-93 */}
         <div
@@ -559,7 +599,8 @@ function AlertsPageInner() {
           ))}
         </div>
 
-        <AlertGroupsCard revision={(alerts ?? []).length} />
+        {/* Groups cover every device. */}
+        {!deviceId && <AlertGroupsCard revision={(alerts ?? []).length} />}
 
         {/* Two-pane: list + detail — source 96-216 */}
         <div
@@ -843,7 +884,10 @@ function AlertsPageInner() {
           <DialogHeader>
             <DialogTitle>Delete all alerts</DialogTitle>
             <DialogDescription>
-              Delete all {buckets.all} alerts? This cannot be undone.
+              {limited
+                ? "Delete all alerts, also the older ones that are not shown?"
+                : `Delete all ${buckets.all} alerts?`}{" "}
+              This cannot be undone.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -879,6 +923,7 @@ function PageHeader({
   onMarkAllRead,
   onClearAll,
   disabled,
+  limited,
 }: {
   buckets: {
     critical: number;
@@ -891,6 +936,8 @@ function PageHeader({
   onMarkAllRead?: () => void;
   onClearAll?: () => void;
   disabled?: boolean;
+  /** Older alerts may exist that are not loaded. */
+  limited?: boolean;
 }) {
   // Compatibility: existing alerts-severity test asserts "N critical",
   // "N warning", "N info" text — keep those phrases visible in subtitle.
@@ -927,7 +974,7 @@ function PageHeader({
             "—"
           ) : (
             <>
-              {buckets.all} total · {" "}
+              {limited ? `latest ${buckets.all} alerts, older ones are not shown` : `${buckets.all} total`} · {" "}
               <span
                 style={{
                   color: buckets.critical > 0 ? "#fb7185" : undefined,

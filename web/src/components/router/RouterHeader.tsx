@@ -26,20 +26,8 @@ import { Fragment, type CSSProperties } from "react";
 import {
   type LucideIcon,
   Router as RouterIcon,
-  RefreshCcw,
-  Server,
-  TerminalSquare,
 } from "lucide-react";
 import { StatusDot } from "@/components/mesh/StatusDot";
-
-export type RouterHeaderAction = {
-  label: string;
-  icon: LucideIcon;
-  /** Primary CTA receives the .btn.btn-primary recipe. */
-  primary?: boolean;
-  onClick?: () => void;
-  href?: string;
-};
 
 export type RouterHeaderMeta = {
   /** Visible label, e.g. "RouterOS 7.16" or "uptime 14d 6h 22m". */
@@ -61,8 +49,6 @@ export type RouterHeaderProps = {
   statusLabel?: string;
   /** Mono-font metadata row under the title. */
   meta?: RouterHeaderMeta[];
-  /** Action buttons rendered on the far right (matches design's btn row). */
-  actions?: RouterHeaderAction[];
 };
 
 const FAINT: CSSProperties = { color: "var(--text-faint)" };
@@ -74,7 +60,6 @@ export function RouterHeader({
   connected,
   statusLabel,
   meta,
-  actions,
 }: RouterHeaderProps) {
   const pillLabel = statusLabel ?? (connected ? "CONNECTED" : "OFFLINE");
   const pillBg = connected ? "rgba(74,222,128,0.10)" : "rgba(251,113,133,0.10)";
@@ -169,43 +154,6 @@ export function RouterHeader({
           </div>
         )}
       </div>
-      {actions && actions.length > 0 && (
-        <div style={{ display: "flex", gap: 6 }}>
-          {actions.map((a) => (
-            <ActionButton key={a.label} action={a} />
-          ))}
-        </div>
-      )}
     </div>
   );
 }
-
-function ActionButton({ action }: { action: RouterHeaderAction }) {
-  const Icon = action.icon;
-  const className = action.primary ? "btn btn-primary" : "btn";
-  if (action.href) {
-    return (
-      <a href={action.href} className={className}>
-        <Icon size={12} />
-        <span>{action.label}</span>
-      </a>
-    );
-  }
-  return (
-    <button
-      type="button"
-      onClick={action.onClick}
-      className={className}
-    >
-      <Icon size={12} />
-      <span>{action.label}</span>
-    </button>
-  );
-}
-
-/** Default action set matching router-header.jsx (Reboot · Backup · Open terminal). */
-export const DEFAULT_ROUTER_ACTIONS: RouterHeaderAction[] = [
-  { label: "Reboot", icon: RefreshCcw },
-  { label: "Backup", icon: Server },
-  { label: "Open terminal", icon: TerminalSquare, primary: true },
-];

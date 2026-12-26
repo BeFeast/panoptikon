@@ -208,7 +208,7 @@ export function SystemStats({ status }: { status: XiaomiStatus }) {
 
 // ── WAN Info Section ─────────────────────────────────────
 
-function WanInfoSection({ wan }: { wan: XiaomiWanInfo }) {
+export function WanInfoSection({ wan }: { wan: XiaomiWanInfo }) {
   const dnsServers = wan.dns?.split(",").map((d) => d.trim()) ?? [];
 
   return (
@@ -311,7 +311,7 @@ function toBandDisplayLabel(
   return index === 0 ? "2.4 GHz" : "5 GHz";
 }
 
-function WifiBandsSection({
+export function WifiBandsSection({
   bands,
   wifiDevices,
 }: {
@@ -439,7 +439,7 @@ function WifiBandsSection({
 
 // ── Firmware Section ─────────────────────────────────────
 
-function FirmwareSection({ firmware }: { firmware: XiaomiFirmware }) {
+export function FirmwareSection({ firmware }: { firmware: XiaomiFirmware }) {
   return (
     <Card>
       <CardHeader className="pb-3">

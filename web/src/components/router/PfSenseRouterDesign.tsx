@@ -10,7 +10,7 @@
  */
 
 import { useCallback, useMemo } from "react";
-import { Shield, RefreshCcw, Save, TerminalSquare } from "lucide-react";
+import { Shield } from "lucide-react";
 import { useData } from "@/hooks/useData";
 import {
   fetchPfsenseStatus,
@@ -20,9 +20,7 @@ import {
 } from "@/lib/api";
 import {
   RouterPage,
-  type RouterInterfaceRow,
   type RouterStatRow,
-  DEFAULT_ROUTER_FOOTER_ACTIONS,
 } from "@/components/router/RouterPage";
 import type { RouterTab } from "@/components/router/RouterTabs";
 import type { RouterHeaderMeta } from "@/components/router/RouterHeader";
@@ -45,21 +43,6 @@ const PFSENSE_TABS: RouterTab[] = [
   { id: "routing", label: "Routing" },
   { id: "config", label: "Config" },
 ];
-
-const HEADER_ACTIONS = [
-  { label: "Reload", icon: RefreshCcw },
-  { label: "Backup", icon: Save },
-  { label: "Open shell", icon: TerminalSquare, primary: true },
-];
-
-function ifaceTypeFromPfsense(t: string | null | undefined): string {
-  if (!t) return "—";
-  const lower = t.toLowerCase();
-  if (lower.includes("bridge")) return "bridge";
-  if (lower.includes("vlan")) return "vlan";
-  if (lower.includes("wg") || lower.includes("wireguard")) return "wireguard";
-  return lower.startsWith("eth") ? "ethernet" : lower;
-}
 
 export default function PfSenseRouterDesign({
   activeTab,
@@ -126,24 +109,6 @@ export default function PfSenseRouterDesign({
     ];
   }, [status.data, interfaces.data, rules.data, leases.data]);
 
-  const ifaceRows: RouterInterfaceRow[] = useMemo(() => {
-    return (interfaces.data ?? []).map((it) => ({
-      name: it.descr ?? it.name,
-      type: ifaceTypeFromPfsense(it.iface_type),
-      running: (it.status ?? "").toLowerCase() === "up",
-      ip: it.ip_address ?? "—",
-      role: it.descr ?? it.name,
-      mac: it.mac ?? "—",
-      mtu: it.mtu != null ? String(it.mtu) : "—",
-      rx: null, // pfSense API does not expose per-interface byte counters
-      tx: null,
-    }));
-  }, [interfaces.data]);
-
-  const totalIfaces = ifaceRows.length;
-  const runningIfaces = ifaceRows.filter((r) => r.running).length;
-  const downIfaces = ifaceRows.filter((r) => r.running === false).length;
-
   const connected = !!status.data?.reachable;
   const title = status.data?.hostname
     ? `pfSense · ${status.data.hostname}`
@@ -175,28 +140,16 @@ export default function PfSenseRouterDesign({
       headerIcon={Shield}
       headerIconColor="#2563eb"
       headerMeta={headerMeta}
-      headerActions={HEADER_ACTIONS}
       stats={stats}
       tabs={PFSENSE_TABS}
       activeTab={activeTab}
       onTabChange={onTabChange}
-      interfaces={ifaceRows}
-      interfacesTotalsLabel={
-        totalIfaces > 0
-          ? `${totalIfaces} total · ${runningIfaces} up · ${downIfaces} down`
-          : interfaces.loading
-            ? "loading…"
-            : "no data"
-      }
-      interfacesEmpty={interfaces.loading ? "Loading…" : undefined}
+      loading={status.loading}
       tabContent={tabContent}
-      footer={{
-        snapshotLabel: connected ? "Live pfSense state" : "pfSense state not available",
-        driftLabel: status.data?.domain
-          ? `domain · ${status.data.domain}`
-          : undefined,
-        actions: DEFAULT_ROUTER_FOOTER_ACTIONS,
-      }}
+      footer={[
+        connected ? "Live pfSense state" : "pfSense state not available",
+        ...(status.data?.domain ? [`domain · ${status.data.domain}`] : []),
+      ]}
     />
   );
 }

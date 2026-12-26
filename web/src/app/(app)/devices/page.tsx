@@ -57,6 +57,7 @@ import {
 import type { DeviceEvent, PortScanResult } from "@/lib/api";
 import type { Device } from "@/lib/types";
 import { timeAgo } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { useWsEvent } from "@/lib/ws";
 
 import { AddAssetDialog } from "./AddAssetDialog";
@@ -199,6 +200,10 @@ function FilterChip({
 // ─────────────────────────────────────────────────────────────────────────
 // Page
 // ─────────────────────────────────────────────────────────────────────────
+/** Below 1024 px a row has two lines: name and status, and the address below. */
+const ROW_GRID =
+  "grid grid-cols-[22px_1.4fr_1fr_1.2fr_84px_28px] max-lg:grid-cols-[22px_minmax(0,1fr)_auto_16px]";
+
 type Filter = "all" | "online" | "offline" | "unknown";
 
 /**
@@ -493,9 +498,8 @@ export default function DevicesPage() {
         <div className="mesh-card" data-testid="devices-table-card" style={{ padding: 0, overflow: "hidden" }}>
           {/* Column header */}
           <div
+            className={`${ROW_GRID} max-lg:hidden`}
             style={{
-              display: "grid",
-              gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 84px 28px",
               padding: "8px 12px",
               font: "600 9.5px var(--font-sans)",
               letterSpacing: "0.08em",
@@ -594,12 +598,10 @@ function DeviceRow({
       data-testid="device-row"
       data-device-row
       onClick={onSelect}
-      className={selected ? "selected-rail" : undefined}
+      className={cn(ROW_GRID, "max-lg:gap-x-2", selected && "selected-rail")}
       style={{
         position: "relative",
-        display: "grid",
         width: "100%",
-        gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 84px 28px",
         padding: "8px 12px",
         alignItems: "center",
         borderBottom: isLast ? "none" : "var(--hairline) solid rgba(96,144,212,0.20)",
@@ -628,7 +630,10 @@ function DeviceRow({
       <span style={{ display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-mute)" }}>
         <TypeGlyph size={13} />
       </span>
-      <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+      <span
+        className="max-lg:col-start-2 max-lg:row-start-1"
+        style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}
+      >
         <span
           style={{
             color: "var(--text)",
@@ -656,19 +661,25 @@ function DeviceRow({
           </span>
         ) : null}
       </span>
-      <span className="mono" style={{ color: "var(--text-dim)", fontSize: 11.5 }}>
+      <span
+        className="mono max-lg:col-start-2 max-lg:row-start-2"
+        style={{ color: "var(--text-dim)", fontSize: 11.5, minWidth: 0, overflowWrap: "anywhere" }}
+      >
         {primaryIp}
       </span>
-      <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
+      <span className="flex min-w-0 flex-col gap-px max-lg:hidden">
         <span className="mono" style={{ color: "var(--text-dim)", fontSize: 11 }}>
           {d.mac}
         </span>
         <span style={{ color: "var(--text-mute)", fontSize: 10.5 }}>{vendor}</span>
       </span>
-      <span>
+      <span className="max-lg:col-start-3 max-lg:row-span-2 max-lg:row-start-1">
         <StatusBadge status={status} />
       </span>
-      <span style={{ color: "var(--text-mute)", display: "flex", justifyContent: "flex-end" }}>
+      <span
+        className="max-lg:col-start-4 max-lg:row-span-2 max-lg:row-start-1"
+        style={{ color: "var(--text-mute)", display: "flex", justifyContent: "flex-end" }}
+      >
         <ChevronRight size={12} />
       </span>
     </button>

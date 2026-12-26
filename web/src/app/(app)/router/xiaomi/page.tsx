@@ -22,7 +22,6 @@ const XIAOMI_TAB_IDS = [
   "wifi",
   "wan",
   "lan",
-  "devices",
 ] as const;
 type XiaomiTab = (typeof XIAOMI_TAB_IDS)[number];
 

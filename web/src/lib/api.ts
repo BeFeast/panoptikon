@@ -249,12 +249,14 @@ export function fetchAlerts(
   limit = 50,
   status?: "active" | "acknowledged" | "all",
   severity?: "INFO" | "WARNING" | "CRITICAL",
-  alertType?: Alert["type"]
+  alertType?: Alert["type"],
+  deviceId?: string | null
 ): Promise<Alert[]> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (status) params.set("status", status);
   if (severity) params.set("severity", severity);
   if (alertType) params.set("type", alertType);
+  if (deviceId) params.set("device_id", deviceId);
   return apiGet<Alert[]>(`/api/v1/alerts?${params}`);
 }
 

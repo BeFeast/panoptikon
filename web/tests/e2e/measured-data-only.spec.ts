@@ -1,5 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
 import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
+import { EMPTY_ROUTER_STATUS, openRouter } from "../../e2e/router-mock";
 
 /** Pages without measured data show an empty state and draw no curve (#1076). */
 
@@ -7,54 +8,28 @@ import { labTest as test, expect, loginViaApi } from "../../e2e/fixtures";
 const curves = (area: Locator) => area.locator("svg linearGradient");
 
 test.describe("Router pages", () => {
-  const nothing = {
-    configured: true, reachable: false, version: null, uptime: null, cpu_load: null, total_memory: null,
-    free_memory: null, board_name: null, architecture: null, platform: null, hostname: null, domain: null,
-    cpu_usage: null, memory_total: null, memory_used: null, cpu_cores: null, cpu_freq: null, mem_usage: null,
-    mem_total: null, mem_type: null, temperature: null, wan_download: null, wan_upload: null,
-    devices_online: null, devices_total: null,
-  };
-
-  async function openRouter(page: Page, vendor: string, answers: Record<string, unknown>) {
-    const settings = await (await page.request.get("/api/v1/settings")).json();
-    await page.route("**/api/v1/settings", (route) => route.fulfill({
-      json: { ...settings, mikrotik_enabled: true, pfsense_enabled: true, xiaomi_mesh_enabled: true },
-    }));
-    await page.route(`**/api/v1/${vendor}/**`, (route) => {
-      const path = new URL(route.request().url()).pathname.split(`/api/v1/${vendor}/`)[1];
-      return path in answers
-        ? route.fulfill({ json: answers[path] })
-        : route.fulfill({ status: 503, json: { code: "service_unavailable", message: "router not reachable" } });
-    });
-    await page.goto(`/router/${vendor}/`);
-    const router = page.getByTestId("router-page");
-    await expect(router).toBeVisible({ timeout: 15_000 });
-    return router;
-  }
-
   test.beforeEach(async ({ page }) => {
     await loginViaApi(page);
   });
 
   for (const vendor of ["mikrotik", "pfsense", "xiaomi"]) {
     test(`${vendor} without an answer shows no values and no curve`, async ({ page }) => {
-      const router = await openRouter(page, vendor, { status: nothing });
+      const { router } = await openRouter(page, vendor, { status: EMPTY_ROUTER_STATUS });
       await expect(router.getByText("OFFLINE", { exact: true })).toBeVisible();
       const cpu = router.locator(".card").filter({ has: page.getByText("CPU", { exact: true }) });
       await expect(cpu).toHaveText("CPU—%");
       await expect(curves(router)).toHaveCount(0);
       await expect(router).not.toContainText(/Live \w+ state/);
-      if (vendor !== "pfsense") {
-        await expect(router.getByTestId("router-panel-interfaces")).toContainText("No interface data.");
-      }
+      // pfSense shows its own table of empty values.
+      if (vendor !== "pfsense") await expect(router.getByRole("tabpanel")).toHaveText(/No data from the router\./);
       await page.screenshot({ path: `tests/screenshots/router-no-data-${vendor}.png`, fullPage: true });
     });
   }
 
   test("mikrotik shows what the router reports, without a history", async ({ page }) => {
     const iface = { ip_address: null, mtu: "1500", disabled: false, comment: null };
-    const router = await openRouter(page, "mikrotik", {
-      status: { ...nothing, reachable: true, cpu_load: "7", total_memory: "1000000000", free_memory: "400000000" },
+    const { router } = await openRouter(page, "mikrotik", {
+      status: { ...EMPTY_ROUTER_STATUS, reachable: true, cpu_load: "7", total_memory: "1000000000", free_memory: "400000000" },
       interfaces: [
         { ...iface, name: "ether1", iface_type: "ether", mac: "02:00:00:00:03:01", running: true, rx_bytes: "2500000000", tx_bytes: "1500000000" },
         { ...iface, name: "pppoe-out1", iface_type: "pppoe-out", mac: null, running: false, rx_bytes: null, tx_bytes: null },
@@ -71,16 +46,17 @@ test.describe("Router pages", () => {
     await page.screenshot({ path: "tests/screenshots/router-data-mikrotik.png", fullPage: true });
   });
 
-  test("xiaomi does not call an interface up when the router does not say so", async ({ page }) => {
-    const router = await openRouter(page, "xiaomi", {
-      status: { ...nothing, reachable: true, wan_download: "2048" },
-      "wan-info": { ip: "198.51.100.7", gateway: null, dns: null, wan_type: "dhcp", mask: null, ipv6_status: null },
-    });
-    const panel = router.getByTestId("router-panel-interfaces");
-    await expect(panel).toContainText("198.51.100.7");
-    await expect(panel).toContainText("1 total · 0 up · 0 down");
-    await expect(panel.getByText("UP", { exact: true })).toHaveCount(0);
-    await expect(panel).not.toContainText("RX GB");
+  test("xiaomi shows shares as percent and only the link states it reports", async ({ page }) => {
+    const { router } = await openRouter(page, "xiaomi", {
+      status: { ...EMPTY_ROUTER_STATUS, reachable: true, cpu_load: 0.25, wan_download: "2048" },
+      "lan-info": { ip: "192.0.2.1", mask: "255.255.255.0", ports: [
+        { port: 1, link_status: "up", speed: "1000" }, { port: 2, link_status: null, speed: null },
+      ] },
+    }, "#lan");
+    const panel = router.getByTestId("router-panel-lan");
+    await expect(panel).toContainText("192.0.2.1 / 255.255.255.0");
+    await expect(panel.getByTestId("router-panel-row")).toHaveText(["UPlan11000", "—lan2—"]);
+    await expect(router).toContainText("CPU25%");
     await expect(router).toContainText("2.0 KB/s");
   });
 });
@@ -114,6 +90,7 @@ test.describe("Topology", () => {
     await expect(curves(panel)).toHaveCount(0);
     await expect(panel).toContainText("No traffic data in the last hour.");
     await expect(panel).not.toContainText(/Mbps|hops|port/);
+    await expect(panel).toContainText("Switches and access points in between are not known.");
     // The colours belong to subnets, not to roles nobody assigned.
     await expect(page.getByTestId("topology-legend")).toHaveText("192.0.2.0/24");
     await expect(page.getByTestId("topology-canvas")).not.toContainText(/ticks|\/16/);
@@ -169,6 +146,26 @@ test.describe("Alerts", () => {
     await expect(root.getByRole("tab", { name: "Ack" })).toBeVisible();
     await page.screenshot({ path: "tests/screenshots/alerts-no-curve.png", fullPage: true });
   });
+});
+
+test("the alerts page says when it shows only the latest 200", async ({ page }) => {
+  await loginViaApi(page);
+  let count = 199;
+  await page.route("**/api/v1/alerts?*", (route) => route.fulfill({
+    json: Array.from({ length: count }, (_, i) => ({
+      id: `e2e-${String(i).padStart(4, "0")}-alert`, type: "new_device", device_id: null, agent_id: null, message: "E2E device",
+      details: null, is_read: true, severity: "INFO", acknowledged_at: null, acknowledged_by: null, created_at: new Date().toISOString(),
+    })),
+  }));
+  const root = page.getByTestId("alerts-root");
+  await page.goto("/alerts/");
+  await expect(root).toContainText("199 total", { timeout: 15_000 });
+  count = 200;
+  await page.reload();
+  await expect(root).toContainText("latest 200 alerts, older ones are not shown", { timeout: 15_000 });
+  await expect(root).not.toContainText("200 total");
+  await page.getByTestId("alerts-clear-all").click();
+  await expect(page.getByRole("dialog")).toContainText("also the older ones that are not shown");
 });
 
 test.describe("Login and status pill", () => {

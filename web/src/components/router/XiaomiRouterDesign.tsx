@@ -1,31 +1,36 @@
 "use client";
 
 /**
- * XiaomiRouterDesign — Xiaomi vendor wrapper for the literal-port
- * RouterPage. Xiaomi MiWiFi exposes neither pf-style firewall rules nor
- * DHCP leases via the public API, so the firewall + DHCP panels are
- * suppressed (the design source's `firewall` and `dhcp` slots become
- * optional in RouterPage). The interfaces table is populated from the
- * mesh topology (root + child node uplinks), preserving the design's
- * Interfaces panel chrome.
+ * XiaomiRouterDesign — Xiaomi wrapper of RouterPage. Every tab shows one part
+ * of what the MiWiFi API returns. It has no firewall rules, DHCP leases or
+ * interface counters, so there is nothing about them.
  */
 
 import { useCallback, useMemo } from "react";
-import { Network, RefreshCcw, Save } from "lucide-react";
+import { Network } from "lucide-react";
 import { useData } from "@/hooks/useData";
 import {
   fetchXiaomiStatus,
-  fetchXiaomiTopology,
   fetchXiaomiWanInfo,
   fetchXiaomiLanInfo,
+  fetchXiaomiWifiBands,
+  fetchXiaomiWifiDevices,
+  fetchXiaomiFirmware,
 } from "@/lib/api";
-import { formatBytes } from "@/lib/format";
-import { meshNodeLabel } from "@/lib/mesh-labels";
+import {
+  FirmwareSection,
+  SystemStats,
+  WanInfoSection,
+  WifiBandsSection,
+  formatSpeed,
+} from "@/components/XiaomiRouter";
+import XiaomiMeshTopology from "@/components/XiaomiMeshTopology";
 import {
   RouterPage,
-  type RouterInterfaceRow,
   type RouterStatRow,
+  stateBadge,
 } from "@/components/router/RouterPage";
+import { Mono, RouterPanel, emptyText } from "@/components/router/RouterPanel";
 import type { RouterTab } from "@/components/router/RouterTabs";
 import type { RouterHeaderMeta } from "@/components/router/RouterHeader";
 
@@ -35,19 +40,54 @@ const XIAOMI_TABS: RouterTab[] = [
   { id: "wifi", label: "Wi-Fi" },
   { id: "wan", label: "WAN" },
   { id: "lan", label: "LAN" },
-  { id: "devices", label: "Devices" },
 ];
 
-/** MiWiFi reports bytes per second as a numeric string. */
-function formatSpeed(value: string | null | undefined): string {
-  const n = value ? Number(value) : NaN;
-  return Number.isFinite(n) ? `${formatBytes(n)}/s` : "—";
+/** MiWiFi reports a share between 0 and 1. */
+function percent(share: number | null | undefined): string {
+  return share == null ? "—" : Math.round(share * 100).toString();
 }
 
-const HEADER_ACTIONS = [
-  { label: "Refresh", icon: RefreshCcw },
-  { label: "Backup", icon: Save },
-];
+function WifiTab() {
+  const bands = useData(useCallback(() => fetchXiaomiWifiBands(), []));
+  const clients = useData(useCallback(() => fetchXiaomiWifiDevices(), []));
+  if (!bands.data) {
+    return (
+      <div className="card t-small" style={{ padding: 24, color: "var(--text-mute)" }}>
+        {emptyText(bands, "No Wi-Fi bands.")}
+      </div>
+    );
+  }
+  return <WifiBandsSection bands={bands.data} wifiDevices={clients.data ?? []} />;
+}
+
+function linkState(status: string | null): boolean | null {
+  const value = status?.toLowerCase() ?? "";
+  if (value === "up" || value === "1") return true;
+  return value === "down" || value === "0" ? false : null;
+}
+
+function LanTab() {
+  const lan = useData(useCallback(() => fetchXiaomiLanInfo(), []));
+  const address = [lan.data?.ip, lan.data?.mask].filter(Boolean).join(" / ");
+  return (
+    <RouterPanel
+      id="lan"
+      title="LAN ports"
+      label={address || undefined}
+      grid="80px 1fr 1fr"
+      head={["State", "Port", "Speed"]}
+      empty={emptyText(lan, "The router reports no ports.")}
+      rows={(lan.data?.ports ?? []).map((p, i) => ({
+        key: String(p.port ?? i),
+        cells: [
+          stateBadge(linkState(p.link_status)),
+          `lan${p.port ?? ""}`,
+          <Mono key="speed">{p.speed}</Mono>,
+        ],
+      }))}
+    />
+  );
+}
 
 export default function XiaomiRouterDesign({
   activeTab,
@@ -57,9 +97,8 @@ export default function XiaomiRouterDesign({
   onTabChange: (id: string) => void;
 }) {
   const status = useData(useCallback(() => fetchXiaomiStatus(), []));
-  const topology = useData(useCallback(() => fetchXiaomiTopology(), []));
   const wan = useData(useCallback(() => fetchXiaomiWanInfo(), []));
-  const lan = useData(useCallback(() => fetchXiaomiLanInfo(), []));
+  const firmware = useData(useCallback(() => fetchXiaomiFirmware(), []));
 
   const headerMeta: RouterHeaderMeta[] = useMemo(() => {
     const meta: RouterHeaderMeta[] = [];
@@ -78,13 +117,13 @@ export default function XiaomiRouterDesign({
     return [
       {
         k: "CPU",
-        v: status.data?.cpu_load?.toString() ?? "—",
+        v: percent(status.data?.cpu_load),
         u: "%",
         color: "var(--accent-cyan)",
       },
       {
         k: "Memory",
-        v: status.data?.mem_usage?.toString() ?? "—",
+        v: percent(status.data?.mem_usage),
         u: "%",
         color: "var(--accent-violet)",
       },
@@ -115,67 +154,6 @@ export default function XiaomiRouterDesign({
     ];
   }, [status.data]);
 
-  const ifaceRows: RouterInterfaceRow[] = useMemo(() => {
-    const rows: RouterInterfaceRow[] = [];
-    if (lan.data) {
-      rows.push({
-        name: "lan",
-        type: "bridge",
-        running: null,
-        ip: lan.data.ip ?? "—",
-        role: "LAN",
-        mac: "—",
-        mtu: "—",
-        rx: null,
-        tx: null,
-      });
-      for (const port of lan.data.ports ?? []) {
-        rows.push({
-          name: `lan${port.port ?? ""}`,
-          type: "ethernet",
-          running: (port.link_status ?? "").toLowerCase() === "up",
-          ip: "—",
-          role: port.speed ?? "—",
-          mac: "—",
-          mtu: "—",
-          rx: null,
-          tx: null,
-        });
-      }
-    }
-    if (wan.data) {
-      rows.unshift({
-        name: "wan",
-        type: "ethernet",
-        running: null,
-        ip: wan.data.ip ?? "—",
-        role: "WAN",
-        mac: "—",
-        mtu: "—",
-        rx: null,
-        tx: null,
-      });
-    }
-    for (const node of topology.data?.nodes ?? []) {
-      rows.push({
-        name: meshNodeLabel(node),
-        type: "mesh",
-        running: !!node.online,
-        ip: node.ip ?? "—",
-        role: node.hardware ?? node.model ?? "—",
-        mac: node.mac ?? "—",
-        mtu: "—",
-        rx: null,
-        tx: null,
-      });
-    }
-    return rows;
-  }, [lan.data, wan.data, topology.data]);
-
-  const totalIfaces = ifaceRows.length;
-  const runningIfaces = ifaceRows.filter((r) => r.running).length;
-  const downIfaces = ifaceRows.filter((r) => r.running === false).length;
-
   const connected = !!status.data?.reachable;
   const title = "Xiaomi Mesh";
 
@@ -187,24 +165,23 @@ export default function XiaomiRouterDesign({
       headerIcon={Network}
       headerIconColor="#fbbf24"
       headerMeta={headerMeta}
-      headerActions={HEADER_ACTIONS}
       stats={stats}
       tabs={XIAOMI_TABS}
       activeTab={activeTab}
       onTabChange={onTabChange}
-      interfaces={ifaceRows}
-      interfacesTotalsLabel={
-        totalIfaces > 0
-          ? `${totalIfaces} total · ${runningIfaces} up · ${downIfaces} down`
-          : topology.loading || lan.loading || wan.loading
-            ? "loading…"
-            : "no data"
-      }
-      interfacesEmpty={
-        topology.loading || lan.loading || wan.loading ? "Loading…" : undefined
-      }
-      // Xiaomi has no firewall / DHCP panels in the API surface.
-      // The design source's `firewall` and `dhcp` slots stay collapsed.
+      loading={status.loading || wan.loading}
+      tabContent={{
+        system: status.data?.reachable ? (
+          <>
+            <SystemStats status={status.data} />
+            {firmware.data?.reachable && <FirmwareSection firmware={firmware.data} />}
+          </>
+        ) : null,
+        mesh: <XiaomiMeshTopology />,
+        wifi: <WifiTab />,
+        wan: wan.data ? <WanInfoSection wan={wan.data} /> : null,
+        lan: <LanTab />,
+      }}
     />
   );
 }

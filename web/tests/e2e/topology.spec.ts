@@ -150,27 +150,70 @@ test.describe('Topology — literal port of topology.jsx', () => {
     });
   });
 
-  test.skip('selecting an SVG node updates the side panel', async ({ page }) => {
-    await expect(page.getByTestId('topology-canvas').locator('svg').first()).toBeVisible({
-      timeout: 10_000,
-    });
-
-    // The side panel defaults to the first online device with an IP — assert
-    // the resulting header text is one of the seeded host labels.
+  test('the side panel opens the selected device', async ({ page }) => {
     const panel = page.getByTestId('topology-side-panel');
-    await expect(panel.getByText(/desktop-01|nas-01/)).toBeVisible();
-
-    // Mac + IP detail line is rendered.
-    await expect(panel.getByText(/AA:BB:CC:DD:EE:0/)).toBeVisible();
+    await expect(panel.getByRole('heading', { name: 'desktop-01' })).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('topology-canvas').getByText('nas-01', { exact: true }).click();
+    await expect(panel.getByRole('heading', { name: 'nas-01' })).toBeVisible();
+    await expect(panel.getByRole('button')).toHaveText(['Open device', 'Filter alerts']);
+    await page.route('**/api/v1/devices', (route) => route.fulfill({
+      json: MOCK_GRAPH.devices.map((d) => ({ ...d, is_known: true, is_favorite: false, notes: null })),
+    }));
+    await panel.getByRole('button', { name: 'Open device' }).click();
+    await expect(page.getByTestId('device-drawer').getByRole('heading', { name: 'nas', level: 1 })).toBeVisible({ timeout: 15_000 });
   });
 
-  test.skip('header trace button navigates to the device workspace', async ({
-    page,
-  }) => {
-    await expect(page.getByTestId('topology-canvas').locator('svg').first()).toBeVisible({
-      timeout: 10_000,
+  test('Filter alerts shows only the alerts of the device, until all are shown again', async ({ page }) => {
+    const alert = {
+      id: '0b000001-0000-4000-8000-000000000000', type: 'device_offline', device_id: 'dev-ccc', agent_id: null,
+      message: 'nas-01 went offline', details: null, is_read: false, severity: 'WARNING',
+      acknowledged_at: null, acknowledged_by: null, created_at: new Date().toISOString(),
+    };
+    const all = [alert, { ...alert, id: '0b000002-0000-4000-8000-000000000000', type: 'new_device', device_id: 'dev-aaa' }];
+    // As the server does it: the parameter is `device_id`.
+    await page.route('**/api/v1/alerts?*', (route) => {
+      const id = new URL(route.request().url()).searchParams.get('device_id');
+      return route.fulfill({ json: id ? all.filter((a) => a.device_id === id) : all });
     });
-    await page.getByTestId('topology-trace').click();
-    await expect(page).toHaveURL(/\/devices\?selected=/, { timeout: 10_000 });
+    await page.route('**/api/v1/devices/dev-ccc', (route) => route.fulfill({ json: MOCK_GRAPH.devices[2] }));
+
+    await page.getByTestId('topology-canvas').getByText('nas-01', { exact: true }).click({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Filter alerts' }).click();
+    const rows = page.getByTestId('alert-row');
+    const filter = page.getByTestId('alerts-device-filter');
+    await expect(filter).toContainText('Only alerts of nas', { timeout: 15_000 });
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('device · offline');
+    // These act on the alerts of every device.
+    await expect(page.getByTestId('alerts-clear-all')).toHaveCount(0);
+    await expect(page.getByTestId('alerts-mark-all-read')).toHaveCount(0);
+    await page.screenshot({ path: 'tests/screenshots/alerts-one-device.png', fullPage: true });
+
+    await page.getByRole('tab', { name: 'Open' }).click();
+    await expect(page).toHaveURL(/device=dev-ccc&filter=open$/);
+    await page.reload();
+    await expect(rows).toHaveCount(1, { timeout: 15_000 });
+    await filter.getByRole('button', { name: 'Show all devices' }).click();
+    await expect(rows).toHaveCount(2);
+    await expect(filter).toHaveCount(0);
+    await expect(page).toHaveURL(/\/alerts\/?\?filter=open$/);
+    await expect(page.getByTestId('alerts-clear-all')).toBeVisible();
+  });
+
+  test('Reset layout is there only for saved positions, and deletes them', async ({ page }) => {
+    const reset = page.getByRole('button', { name: 'Reset layout' });
+    await expect(page.getByTestId('topology-side-panel')).toBeVisible({ timeout: 15_000 });
+    await expect(reset).toHaveCount(0);
+
+    let positions = [{ node_id: 'router', x: 100, y: 100, pinned: true }];
+    await page.route('**/api/v1/topology/graph', (route) => route.fulfill({ json: { ...MOCK_GRAPH, positions } }));
+    await page.route('**/api/v1/topology/positions', (route) => {
+      if (route.request().method() === 'DELETE') positions = [];
+      return route.fulfill({ status: 204 });
+    });
+    await page.reload();
+    await reset.click({ timeout: 15_000 });
+    await expect(reset).toHaveCount(0);
+    expect(positions).toEqual([]);
   });
 });
