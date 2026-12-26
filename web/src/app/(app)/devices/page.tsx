@@ -15,7 +15,8 @@
 //    and consumed via CSS vars without translation to Tailwind utilities.
 // ─────────────────────────────────────────────────────────────────────────
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import {
   ArrowDown,
   ChevronRight,
@@ -235,6 +236,45 @@ function FilterChip({
 // ─────────────────────────────────────────────────────────────────────────
 type Filter = "all" | "online" | "offline" | "unknown" | "warning";
 
+/**
+ * Opens the device named by ?selected= (or ?id=), each time a link sets it.
+ * A component of its own, because useSearchParams needs a Suspense boundary in
+ * the static export and the page itself should stay prerendered.
+ */
+function DeviceFromUrl({
+  devices,
+  onOpen,
+  onMissing,
+}: {
+  devices: Device[] | null;
+  onOpen: (id: string) => void;
+  onMissing: () => void;
+}) {
+  const params = useSearchParams();
+  const requested = params.get("selected") ?? params.get("id");
+
+  const open = useEffectEvent((id: string) => {
+    if (!devices?.some((d) => d.id === id)) return;
+    onOpen(id);
+    // Consumed, so a closed drawer stays closed and the same link works again.
+    // Next.js follows this call only without its own history state in it.
+    window.history.replaceState(null, "", "/devices");
+  });
+  useEffect(() => {
+    if (requested) open(requested);
+  }, [requested, devices]);
+
+  // The search may know a device that is newer than the loaded list.
+  const refresh = useEffectEvent((id: string) => {
+    if (devices && !devices.some((d) => d.id === id)) onMissing();
+  });
+  useEffect(() => {
+    if (requested) refresh(requested);
+  }, [requested]);
+
+  return null;
+}
+
 export default function DevicesPage() {
   const [devices, setDevices] = useState<Device[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -243,7 +283,6 @@ export default function DevicesPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
-  const selectedUrlConsumed = useRef(false);
 
   const load = useCallback(async () => {
     try {
@@ -259,20 +298,6 @@ export default function DevicesPage() {
     const id = setInterval(load, 15_000);
     return () => clearInterval(id);
   }, [load]);
-
-  // Consume ?selected= / ?id= once (use window.location to avoid CSR
-  // bailout on a server-rendered page).
-  useEffect(() => {
-    if (selectedUrlConsumed.current || !devices) return;
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const sel = params.get("selected") ?? params.get("id");
-    if (sel && devices.some((d) => d.id === sel)) {
-      setSelectedId(sel);
-      selectedUrlConsumed.current = true;
-      window.history.replaceState(window.history.state, "", "/devices");
-    }
-  }, [devices]);
 
   // Live updates via WS
   const devicesRef = useRef(devices);
@@ -597,8 +622,13 @@ export default function DevicesPage() {
 
       <AddAssetDialog open={addOpen} onOpenChange={setAddOpen} onCreated={load} />
 
+      <Suspense fallback={null}>
+        <DeviceFromUrl devices={devices} onOpen={setSelectedId} onMissing={load} />
+      </Suspense>
+
       {selectedDevice ? (
         <DeviceDetailDrawer
+          key={selectedDevice.id}
           device={selectedDevice}
           onClose={() => setSelectedId(null)}
           onUpdate={load}
