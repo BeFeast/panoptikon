@@ -33,7 +33,6 @@ import {
   Router,
   Search,
   Server,
-  SlidersHorizontal,
   Tag as TagIcon,
   Tv,
   Wifi,
@@ -65,23 +64,6 @@ import { AddAssetDialog } from "./AddAssetDialog";
 // ─────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────
-function deriveVlan(ip: string): string {
-  const seg = ip.split(".")[2];
-  if (!seg) return "trusted";
-  const num = parseInt(seg, 10);
-  if (Number.isNaN(num)) return "trusted";
-  if (num >= 6 && num <= 7) return "iot";
-  if (num === 0) return "mgmt";
-  return "trusted";
-}
-
-function vlanColor(vlan: string): string {
-  if (vlan === "trusted") return "#4ade80";
-  if (vlan === "iot") return "#818cf8";
-  if (vlan === "guest") return "#fbbf24";
-  return "#38bdf8";
-}
-
 function devicePrimaryTitle(d: Device): string {
   return (
     d.custom_name?.trim() ||
@@ -217,7 +199,7 @@ function FilterChip({
 // ─────────────────────────────────────────────────────────────────────────
 // Page
 // ─────────────────────────────────────────────────────────────────────────
-type Filter = "all" | "online" | "offline" | "unknown" | "warning";
+type Filter = "all" | "online" | "offline" | "unknown";
 
 /**
  * Opens the device named by ?selected= (or ?id=), each time a link sets it.
@@ -307,7 +289,6 @@ export default function DevicesPage() {
       online: devices.filter((d) => d.is_online).length,
       offline: devices.filter((d) => !d.is_online && d.is_known).length,
       unknown: devices.filter((d) => !d.is_known).length,
-      warning: devices.filter((d) => !d.is_online && d.is_known).length, // placeholder until severity surfaces
     };
   }, [devices]);
 
@@ -317,7 +298,6 @@ export default function DevicesPage() {
     if (filter === "online") list = list.filter((d) => d.is_online);
     else if (filter === "offline") list = list.filter((d) => !d.is_online && d.is_known);
     else if (filter === "unknown") list = list.filter((d) => !d.is_known);
-    else if (filter === "warning") list = list.filter((d) => !d.is_online && d.is_known);
 
     if (search.trim()) {
       const q = search.toLowerCase();
@@ -367,13 +347,13 @@ export default function DevicesPage() {
             Devices
           </h1>
           <div className="t-small mono" style={{ color: "var(--text-mute)" }}>
-            <span style={{ color: "#4ade80" }}>● {counts?.online ?? 0} online</span>
+            <span style={{ color: "#4ade80" }}>● {counts?.online ?? "—"} online</span>
             <span style={{ color: "var(--text-faint)", margin: "0 8px" }}>·</span>
-            <span style={{ color: "#fbbf24" }}>◐ {counts?.unknown ?? 0} new</span>
+            <span style={{ color: "#fbbf24" }}>◐ {counts?.unknown ?? "—"} new</span>
             <span style={{ color: "var(--text-faint)", margin: "0 8px" }}>·</span>
-            <span style={{ color: "#fb7185" }}>○ {counts?.offline ?? 0} offline</span>
+            <span style={{ color: "#fb7185" }}>○ {counts?.offline ?? "—"} offline</span>
             <span style={{ color: "var(--text-faint)", margin: "0 8px" }}>·</span>
-            <span>{counts?.all ?? 0} known total</span>
+            <span>{counts?.all ?? "—"} known total</span>
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -432,7 +412,7 @@ export default function DevicesPage() {
             data-testid="devices-query-input"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="vlan:iot rx:>10"
+            placeholder="Name, IP, MAC or vendor"
             aria-label="Search devices"
             style={{
               flex: 1,
@@ -479,34 +459,12 @@ export default function DevicesPage() {
             testId="filter-chip-offline"
           />
           <FilterChip
-            label="Warning"
-            count={counts?.warning}
-            active={filter === "warning"}
-            onClick={() => setFilter("warning")}
-            testId="filter-chip-warning"
-          />
-          <FilterChip
             label="New"
             count={counts?.unknown}
             active={filter === "unknown"}
             onClick={() => setFilter("unknown")}
             testId="filter-chip-unknown"
           />
-        </div>
-        <div style={{ flex: 1 }} />
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            font: "500 11px var(--font-mono)",
-            color: "var(--text-mute)",
-          }}
-        >
-          <SlidersHorizontal size={12} />
-          <span>density · compact</span>
-          <span style={{ color: "var(--text-faint)" }}>·</span>
-          <span>group · vlan</span>
         </div>
       </div>
 
@@ -537,7 +495,7 @@ export default function DevicesPage() {
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 100px 28px",
+              gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 84px 28px",
               padding: "8px 12px",
               font: "600 9.5px var(--font-sans)",
               letterSpacing: "0.08em",
@@ -553,11 +511,7 @@ export default function DevicesPage() {
             </span>
             <span>IP</span>
             <span>MAC · Vendor</span>
-            <span>VLAN</span>
-            <span style={{ textAlign: "right" }}>RX GB</span>
-            <span style={{ textAlign: "right" }}>TX GB</span>
-            <span style={{ textAlign: "right" }}>Mbps</span>
-            <span style={{ paddingLeft: 16 }}>Status</span>
+            <span>Status</span>
             <span />
           </div>
 
@@ -585,18 +539,7 @@ export default function DevicesPage() {
             }}
           >
             <div>
-              {filtered?.length ?? 0} of {counts?.all ?? 0} · grouped by vlan
-            </div>
-            <div style={{ display: "flex", gap: 12 }}>
-              <span>
-                rx Σ <span style={{ color: "var(--text)" }}>—</span> GB
-              </span>
-              <span>
-                tx Σ <span style={{ color: "var(--text)" }}>—</span> GB
-              </span>
-              <span>
-                now <span style={{ color: "#38bdf8" }}>—</span> Mbps
-              </span>
+              {filtered?.length ?? 0} of {counts?.all ?? 0}
             </div>
           </div>
         </div>
@@ -636,7 +579,6 @@ function DeviceRow({
 }) {
   const TypeGlyph = deviceTypeIcon(d);
   const primaryIp = (d.ips ?? [])[0] ?? "—";
-  const vlan = deriveVlan(primaryIp);
   const vendor = d.custom_vendor ?? d.vendor ?? "—";
   const status: "online" | "offline" | "warning" | "inactive" = d.is_online
     ? "online"
@@ -644,10 +586,6 @@ function DeviceRow({
       ? "offline"
       : "warning";
   const rowBg = selected ? "var(--surface-2)" : "transparent";
-  // TODO BACKEND: per-device 24h totals + current mbps
-  const rxGb = "—";
-  const txGb = "—";
-  const mbps = "—";
   const isNew = !d.is_known;
 
   return (
@@ -661,7 +599,7 @@ function DeviceRow({
         position: "relative",
         display: "grid",
         width: "100%",
-        gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 0.9fr 60px 70px 70px 100px 28px",
+        gridTemplateColumns: "22px 1.4fr 1fr 1.2fr 84px 28px",
         padding: "8px 12px",
         alignItems: "center",
         borderBottom: isLast ? "none" : "var(--hairline) solid rgba(96,144,212,0.20)",
@@ -727,22 +665,7 @@ function DeviceRow({
         </span>
         <span style={{ color: "var(--text-mute)", fontSize: 10.5 }}>{vendor}</span>
       </span>
-      <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-        <span style={{ width: 4, height: 12, background: vlanColor(vlan), borderRadius: 1 }} />
-        <span className="mono" style={{ color: "var(--text-dim)", fontSize: 11 }}>
-          {vlan}
-        </span>
-      </span>
-      <span className="mono" style={{ textAlign: "right", color: "var(--text)" }}>
-        {rxGb}
-      </span>
-      <span className="mono" style={{ textAlign: "right", color: "var(--text-dim)" }}>
-        {txGb}
-      </span>
-      <span className="mono" style={{ textAlign: "right", color: "var(--text)" }}>
-        {mbps}
-      </span>
-      <span style={{ paddingLeft: 16 }}>
+      <span>
         <StatusBadge status={status} />
       </span>
       <span style={{ color: "var(--text-mute)", display: "flex", justifyContent: "flex-end" }}>
@@ -863,7 +786,6 @@ function DeviceDetail({
   const [waking, setWaking] = useState(false);
   const TypeGlyph = deviceTypeIcon(device);
   const primaryIp = (device.ips ?? [])[0] ?? "—";
-  const vlan = deriveVlan(primaryIp);
   const title = devicePrimaryTitle(device);
   const vendor = device.custom_vendor ?? device.vendor;
   const osLabel = device.custom_os ?? device.os_family;
@@ -1022,7 +944,7 @@ function DeviceDetail({
                 }}
               >
                 <PinIcon size={10} />
-                pinned · core
+                pinned
               </span>
             ) : null}
           </div>
@@ -1043,8 +965,6 @@ function DeviceDetail({
             <span style={{ color: "var(--text-mute)" }}>
               {vendor ?? "Unknown vendor"} · {osDisplay}
             </span>
-            <span style={{ color: "var(--text-faint)" }}>·</span>
-            <span style={{ color: "#38bdf8" }}>vlan: {vlan}</span>
             <span style={{ color: "var(--text-faint)" }}>·</span>
             <span style={{ color: "var(--text-mute)" }}>
               first seen {timeAgo(device.first_seen_at)}
@@ -1195,65 +1115,7 @@ function OverviewBody({
 
   return (
     <>
-      {/* Body — 2 cols */}
-      <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
-        <DeviceTrafficChart deviceId={device.id} />
-
-        {/* Path */}
-        <div className="mesh-card" style={{ padding: 14 }}>
-          <h3 className="t-h3" style={{ marginBottom: 10 }}>
-            Path · WAN → device
-          </h3>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {[
-              { node: "WAN", meta: "external", color: "#38bdf8" as const, last: false },
-              { node: "Router", meta: "gateway · LAN", color: "#2563eb" as const, last: false },
-              { node: "Switch / AP", meta: "uplink", color: "#38bdf8" as const, last: false },
-              {
-                node: `${devicePrimaryTitle(device)} (this device)`,
-                meta: `${(device.ips ?? [])[0] ?? "—"} · current`,
-                color: "#4ade80" as const,
-                last: true,
-              },
-            ].map((h) => (
-              <div key={h.node} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <div
-                  style={{
-                    width: 14,
-                    height: 14,
-                    borderRadius: 2,
-                    background: h.color,
-                    opacity: h.last ? 1 : 0.4,
-                    position: "relative",
-                  }}
-                >
-                  {h.last ? (
-                    <span
-                      style={{
-                        position: "absolute",
-                        inset: 2,
-                        background: "var(--surface-1)",
-                        borderRadius: 1,
-                      }}
-                    />
-                  ) : null}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div style={{ font: "500 12px var(--font-sans)", color: "var(--text)" }}>
-                    {h.node}
-                  </div>
-                  <div
-                    className="mono"
-                    style={{ font: "400 10px var(--font-mono)", color: "var(--text-mute)" }}
-                  >
-                    {h.meta}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
+      <DeviceTrafficChart deviceId={device.id} />
 
       {/* Ports + Recent events row */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
