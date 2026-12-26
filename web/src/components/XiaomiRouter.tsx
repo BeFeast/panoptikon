@@ -34,6 +34,7 @@ import type {
   XiaomiWifiDevice,
   XiaomiFirmware,
 } from "@/lib/types";
+import { ErrorState } from "@/components/ErrorState";
 import {
   RouterWorkspaceHeader,
   RouterWorkspaceState,
@@ -594,7 +595,9 @@ export default function XiaomiRouter() {
         <Skeleton className="h-48 w-full" />
       ) : wan.data ? (
         <WanInfoSection wan={wan.data} />
-      ) : null}
+      ) : (
+        <ErrorState message={`WAN info: ${wan.error ?? "no data"}`} onRetry={wan.reload} />
+      )}
 
       {/* WiFi Bands */}
       {bands.loading || wifiDevices.loading ? (
@@ -604,14 +607,18 @@ export default function XiaomiRouter() {
           bands={bands.data}
           wifiDevices={wifiDevices.data ?? []}
         />
-      ) : null}
+      ) : (
+        <ErrorState message={`WiFi bands: ${bands.error ?? "no data"}`} onRetry={bands.reload} />
+      )}
 
       {/* Firmware */}
       {firmware.loading ? (
         <Skeleton className="h-48 w-full" />
       ) : firmware.data?.reachable ? (
         <FirmwareSection firmware={firmware.data} />
-      ) : null}
+      ) : (
+        <ErrorState message={`Firmware: ${firmware.error ?? "the router did not answer"}`} onRetry={firmware.reload} />
+      )}
     </div>
   );
 }

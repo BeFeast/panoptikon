@@ -32,14 +32,15 @@ import {
   createPfsenseDnsOverride,
   deletePfsenseDnsOverride,
 } from "@/lib/api";
+import { ErrorState } from "@/components/ErrorState";
 import { useData } from "@/hooks/useData";
 import type { PfsenseDnsOverride } from "@/lib/types";
 
 export function DnsTab() {
   const configFetcher = useCallback(() => fetchPfsenseDnsConfig(), []);
   const overridesFetcher = useCallback(() => fetchPfsenseDnsOverrides(), []);
-  const { data: config, loading: configLoading } = useData(configFetcher);
-  const { data: overrides, loading: overridesLoading, reload: reloadOverrides } = useData(overridesFetcher);
+  const { data: config, loading: configLoading, error: configError, reload: reloadConfig } = useData(configFetcher);
+  const { data: overrides, loading: overridesLoading, error: overridesError, reload: reloadOverrides } = useData(overridesFetcher);
   const resolverEnabled = config?.resolver_enabled ?? false;
   const servers = config?.servers ?? [];
 
@@ -88,6 +89,8 @@ export function DnsTab() {
         <CardContent>
           {configLoading ? (
             <Skeleton className="h-24 w-full" />
+          ) : configError ? (
+            <ErrorState message={configError} onRetry={reloadConfig} />
           ) : config ? (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
@@ -137,6 +140,8 @@ export function DnsTab() {
         <CardContent>
           {overridesLoading ? (
             <Skeleton className="h-32 w-full" />
+          ) : overridesError ? (
+            <ErrorState message={overridesError} onRetry={reloadOverrides} />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
