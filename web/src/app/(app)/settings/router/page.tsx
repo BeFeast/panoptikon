@@ -163,7 +163,7 @@ function MikrotikPanel() {
                     ? "border-[#fb7185]/40"
                     : ""
               }`}
-              placeholder="http://10.10.0.125"
+              placeholder="http://192.0.2.1"
             />
             {urlValid === "valid" && (
               <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 animate-check-scale">
