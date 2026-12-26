@@ -32,7 +32,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { RouterSelector } from "@/components/RouterSelector";
 import {
   RouterHeader,
-  type RouterHeaderAction,
   type RouterHeaderMeta,
 } from "@/components/router/RouterHeader";
 
@@ -153,8 +152,7 @@ export function RouterWorkspaceHeader({
         meta={flatMeta}
       />
       {/* If caller passed legacy `actions` as ReactNode, render a secondary
-          row beneath. New callers should pass RouterHeaderAction[] directly
-          via the RouterHeader component instead. */}
+          row beneath. */}
       {actions && (
         <div
           className="card"
@@ -280,7 +278,6 @@ export function RouterWorkspaceState({
 // Re-export the new RouterHeader primitive for new callers.
 export {
   RouterHeader,
-  type RouterHeaderAction,
   type RouterHeaderMeta,
 } from "@/components/router/RouterHeader";
 

@@ -80,10 +80,9 @@ function formatUptime(seconds: string | null): string {
   return `${mins}m`;
 }
 
-function formatSpeed(bytesPerSec: string | null): string {
-  if (!bytesPerSec) return "0 B/s";
-  const n = parseFloat(bytesPerSec);
-  if (isNaN(n) || n === 0) return "0 B/s";
+export function formatSpeed(bytesPerSec: string | null | undefined): string {
+  const n = bytesPerSec ? parseFloat(bytesPerSec) : NaN;
+  if (isNaN(n)) return "\u2014";
   return `${formatBytes(n)}/s`;
 }
 
@@ -101,9 +100,10 @@ function tempColor(temp: number): string {
 
 // ── System Stats Section ─────────────────────────────────
 
-function SystemStats({ status }: { status: XiaomiStatus }) {
-  const cpuLoad = status.cpu_load ? Math.round(status.cpu_load * 100) : 0;
-  const memUsage = status.mem_usage ? Math.round(status.mem_usage * 100) : 0;
+export function SystemStats({ status }: { status: XiaomiStatus }) {
+  const percent = (share: number | null) => (share == null ? null : Math.round(share * 100));
+  const cpuLoad = percent(status.cpu_load);
+  const memUsage = percent(status.mem_usage);
 
   return (
     <Card>
@@ -120,12 +120,12 @@ function SystemStats({ status }: { status: XiaomiStatus }) {
             <span className="text-mesh-text-dim">
               CPU ({status.cpu_cores ?? "?"}-core @ {status.cpu_freq ?? "?"})
             </span>
-            <span className="font-mono text-mesh-text">{cpuLoad}%</span>
+            <span className="font-mono text-mesh-text">{cpuLoad == null ? "\u2014" : `${cpuLoad}%`}</span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-mesh-surface-1">
             <div
-              className={`h-full rounded-full transition-all ${progressColor(cpuLoad)}`}
-              style={{ width: `${cpuLoad}%` }}
+              className={`h-full rounded-full transition-all ${progressColor(cpuLoad ?? 0)}`}
+              style={{ width: `${cpuLoad ?? 0}%` }}
             />
           </div>
         </div>
@@ -136,12 +136,12 @@ function SystemStats({ status }: { status: XiaomiStatus }) {
             <span className="text-mesh-text-dim">
               RAM ({status.mem_total ?? "?"} {status.mem_type ?? ""})
             </span>
-            <span className="font-mono text-mesh-text">{memUsage}%</span>
+            <span className="font-mono text-mesh-text">{memUsage == null ? "\u2014" : `${memUsage}%`}</span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-mesh-surface-1">
             <div
-              className={`h-full rounded-full transition-all ${progressColor(memUsage)}`}
-              style={{ width: `${memUsage}%` }}
+              className={`h-full rounded-full transition-all ${progressColor(memUsage ?? 0)}`}
+              style={{ width: `${memUsage ?? 0}%` }}
             />
           </div>
         </div>
@@ -178,9 +178,9 @@ function SystemStats({ status }: { status: XiaomiStatus }) {
               Devices Online
             </div>
             <p className="mt-1.5 text-lg font-semibold text-mesh-text">
-              {status.devices_online ?? 0}
+              {status.devices_online ?? "\u2014"}
               <span className="ml-1 text-sm font-normal text-mesh-text-mute">
-                / {status.devices_total ?? 0}
+                / {status.devices_total ?? "\u2014"}
               </span>
             </p>
           </div>
@@ -207,7 +207,7 @@ function SystemStats({ status }: { status: XiaomiStatus }) {
 
 // ── WAN Info Section ─────────────────────────────────────
 
-function WanInfoSection({ wan }: { wan: XiaomiWanInfo }) {
+export function WanInfoSection({ wan }: { wan: XiaomiWanInfo }) {
   const dnsServers = wan.dns?.split(",").map((d) => d.trim()) ?? [];
 
   return (
@@ -310,7 +310,7 @@ function toBandDisplayLabel(
   return index === 0 ? "2.4 GHz" : "5 GHz";
 }
 
-function WifiBandsSection({
+export function WifiBandsSection({
   bands,
   wifiDevices,
 }: {
@@ -444,7 +444,7 @@ function WifiBandsSection({
 
 // ── Firmware Section ─────────────────────────────────────
 
-function FirmwareSection({ firmware }: { firmware: XiaomiFirmware }) {
+export function FirmwareSection({ firmware }: { firmware: XiaomiFirmware }) {
   return (
     <Card>
       <CardHeader className="pb-3">

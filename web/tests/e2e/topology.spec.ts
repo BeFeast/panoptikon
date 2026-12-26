@@ -150,27 +150,33 @@ test.describe('Topology — literal port of topology.jsx', () => {
     });
   });
 
-  test.skip('selecting an SVG node updates the side panel', async ({ page }) => {
-    await expect(page.getByTestId('topology-canvas').locator('svg').first()).toBeVisible({
-      timeout: 10_000,
-    });
-
-    // The side panel defaults to the first online device with an IP — assert
-    // the resulting header text is one of the seeded host labels.
+  test('the side panel opens the selected device', async ({ page }) => {
     const panel = page.getByTestId('topology-side-panel');
-    await expect(panel.getByText(/desktop-01|nas-01/)).toBeVisible();
-
-    // Mac + IP detail line is rendered.
-    await expect(panel.getByText(/AA:BB:CC:DD:EE:0/)).toBeVisible();
+    await expect(panel.getByRole('heading', { name: 'desktop-01' })).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('topology-canvas').locator('svg g').filter({ hasText: 'nas-01' }).click();
+    await expect(panel.getByRole('heading', { name: 'nas-01' })).toBeVisible();
+    await expect(panel.getByRole('button')).toHaveText(['Open device', 'Filter alerts']);
+    await page.route('**/api/v1/devices', (route) => route.fulfill({
+      json: MOCK_GRAPH.devices.map((d) => ({ ...d, is_known: true, is_favorite: false, notes: null })),
+    }));
+    await panel.getByRole('button', { name: 'Open device' }).click();
+    await expect(page.getByTestId('device-drawer').getByRole('heading', { name: 'nas', level: 1 })).toBeVisible({ timeout: 15_000 });
   });
 
-  test.skip('header trace button navigates to the device workspace', async ({
-    page,
-  }) => {
-    await expect(page.getByTestId('topology-canvas').locator('svg').first()).toBeVisible({
-      timeout: 10_000,
+  test('Reset layout is there only for saved positions, and deletes them', async ({ page }) => {
+    const reset = page.getByRole('button', { name: 'Reset layout' });
+    await expect(page.getByTestId('topology-side-panel')).toBeVisible({ timeout: 15_000 });
+    await expect(reset).toHaveCount(0);
+
+    let positions = [{ node_id: 'router', x: 100, y: 100, pinned: true }];
+    await page.route('**/api/v1/topology/graph', (route) => route.fulfill({ json: { ...MOCK_GRAPH, positions } }));
+    await page.route('**/api/v1/topology/positions', (route) => {
+      if (route.request().method() === 'DELETE') positions = [];
+      return route.fulfill({ status: 204 });
     });
-    await page.getByTestId('topology-trace').click();
-    await expect(page).toHaveURL(/\/devices\?selected=/, { timeout: 10_000 });
+    await page.reload();
+    await reset.click({ timeout: 15_000 });
+    await expect(reset).toHaveCount(0);
+    expect(positions).toEqual([]);
   });
 });

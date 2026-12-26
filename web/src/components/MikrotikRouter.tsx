@@ -223,7 +223,7 @@ function StatusHeader({ status }: { status: MikrotikStatus }) {
 
 // ── System Tab ────────────────────────────────────────────
 
-function SystemTab({ status }: { status: MikrotikStatus }) {
+export function SystemTab({ status }: { status: MikrotikStatus }) {
   const memUsed =
     status.free_memory && status.total_memory
       ? String(parseInt(status.total_memory) - parseInt(status.free_memory))
@@ -778,7 +778,7 @@ function VlansPanel({
 
 // ── Routes Table ──────────────────────────────────────────
 
-function RoutesTable({
+export function RoutesTable({
   data,
   loading,
   error,
@@ -3035,7 +3035,7 @@ function FirewallPanel({
 
 // ── DNS Panel ─────────────────────────────────────────────
 
-function DnsPanel({
+export function DnsPanel({
   data,
   loading,
   error,
@@ -3117,7 +3117,7 @@ function DnsPanel({
 
 // ── WireGuard Panel ───────────────────────────────────────
 
-function WireGuardPanel({
+export function WireGuardPanel({
   data,
   loading,
   error,

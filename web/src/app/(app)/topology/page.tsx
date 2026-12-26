@@ -553,12 +553,6 @@ export default function TopologyPage() {
     await load(true);
   };
 
-  const tracePath = () => {
-    if (selectedDevice) {
-      router.push(`/devices?selected=${selectedDevice.id}`);
-    }
-  };
-
   return (
     <PageTransition>
       <div
@@ -567,8 +561,8 @@ export default function TopologyPage() {
       >
         <Header
           stats={stats}
-          onResetLayout={resetLayout}
-          onTrace={tracePath}
+          // Only positions saved earlier can be reset.
+          onResetLayout={graph?.positions.length ? resetLayout : undefined}
         />
 
         {/* Tab switcher — Subnets (literal port of topology.jsx) vs Mesh
@@ -863,40 +857,6 @@ export default function TopologyPage() {
               </div>
             )}
 
-            {/* Zoom controls — verbatim from source */}
-            <div
-              style={{
-                position: "absolute",
-                bottom: 12,
-                right: 12,
-                display: "flex",
-                flexDirection: "column",
-                background: "rgba(6,15,37,0.85)",
-                border: "var(--hairline) solid rgba(96,144,212,0.20)",
-                borderRadius: "var(--radius-sm)",
-                backdropFilter: "blur(8px)",
-              }}
-            >
-              <button
-                className="btn btn-ghost"
-                style={{ height: 24, padding: "0 8px", border: 0 }}
-              >
-                <Icon name="plus" size={11} />
-              </button>
-              <div
-                style={{
-                  height: 1,
-                  background: "rgba(96,144,212,0.20)",
-                }}
-              />
-              <button
-                className="btn btn-ghost"
-                style={{ height: 24, padding: "0 8px", border: 0 }}
-              >
-                <span style={{ font: "500 11px var(--font-mono)" }}>1×</span>
-              </button>
-            </div>
-
             {/* Empty state overlay (kept inside the graph card per design IA) */}
             {graph && graph.devices.length === 0 && (
               <div
@@ -926,7 +886,6 @@ export default function TopologyPage() {
             device={selectedDevice}
             router={graph?.router ?? null}
             selectedNode={selected ?? null}
-            onTrace={tracePath}
             onOpenDetail={() =>
               selectedDevice && router.push(`/devices?selected=${selectedDevice.id}`)
             }
@@ -947,12 +906,10 @@ export default function TopologyPage() {
 function Header({
   stats,
   onResetLayout,
-  onTrace,
 }: {
   /** Absent while nothing is loaded. */
   stats?: { subnets: number; nodes: number; edges: number };
   onResetLayout?: () => void;
-  onTrace?: () => void;
 }) {
   return (
     <div
@@ -982,34 +939,17 @@ function Header({
         </div>
       </div>
       <div style={{ display: "flex", gap: 8 }}>
-        <button
-          type="button"
-          className="btn"
-          onClick={onResetLayout}
-          data-testid="topology-reset-layout"
-        >
-          <Icon name="filter" size={12} />
-          <span>vlan: all</span>
-          <Icon name="chevron-down" size={11} />
-        </button>
-        <button
-          type="button"
-          className="btn"
-          onClick={onResetLayout}
-          data-testid="topology-layout"
-        >
-          <Icon name="sliders" size={12} />
-          <span>layout</span>
-        </button>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={onTrace}
-          data-testid="topology-trace"
-        >
-          <Icon name="cmd" size={12} />
-          <span>Trace path</span>
-        </button>
+        {onResetLayout && (
+          <button
+            type="button"
+            className="btn"
+            onClick={onResetLayout}
+            data-testid="topology-reset-layout"
+          >
+            <Icon name="sliders" size={12} />
+            <span>Reset layout</span>
+          </button>
+        )}
       </div>
     </div>
   );
@@ -1021,14 +961,12 @@ function SidePanel({
   device,
   router,
   selectedNode,
-  onTrace,
   onOpenDetail,
   onFilterAlerts,
 }: {
   device: TopologyDevice | null;
   router: TopologyRouter | null;
   selectedNode: GraphNode | null;
-  onTrace: () => void;
   onOpenDetail: () => void;
   onFilterAlerts: () => void;
 }) {
@@ -1100,8 +1038,6 @@ function SidePanel({
     .map((s) => s.trim())
     .filter(Boolean);
 
-  // Tags — real custom tags split on comma. "+ add" stays as a chip slot
-  // mirroring the source even though edit lives on the device detail page.
   const tags = (device.tags ?? "")
     .split(",")
     .map((t) => t.trim())
@@ -1313,20 +1249,6 @@ function SidePanel({
               </span>
             ))
           )}
-          <span
-            style={{
-              padding: "2px 7px",
-              background: "transparent",
-              border: "var(--hairline) dashed rgba(96,144,212,0.20)",
-              borderRadius: "var(--radius-sm)",
-              font: "500 10.5px var(--font-sans)",
-              color: "var(--text-mute)",
-              cursor: "pointer",
-            }}
-            onClick={onOpenDetail}
-          >
-            + add
-          </span>
         </div>
 
         <div
@@ -1337,19 +1259,10 @@ function SidePanel({
             type="button"
             className="btn"
             style={{ width: "100%", justifyContent: "flex-start" }}
-            onClick={onTrace}
-          >
-            <Icon name="cmd" size={12} />
-            <span>Trace path from here</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            style={{ width: "100%", justifyContent: "flex-start" }}
             onClick={onOpenDetail}
           >
             <Icon name="log" size={12} />
-            <span>Open detail view</span>
+            <span>Open device</span>
           </button>
           <button
             type="button"

@@ -180,12 +180,6 @@ export default function LoginPage() {
                 >
                   Password
                 </label>
-                <button
-                  type="button"
-                  className="font-mono text-[16px] font-semibold text-[#2f73ff] transition-colors hover:text-[#6ea1ff] max-md:text-sm"
-                >
-                  reset key
-                </button>
               </div>
               <div className="relative">
                 <input
