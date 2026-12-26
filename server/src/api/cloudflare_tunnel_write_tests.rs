@@ -116,6 +116,58 @@ async fn write_dns(
     Json(json!({ "success": true, "result": cname("written", true)[0] }))
 }
 
+/// A state with one admin session whose Cloudflare API is at `base`.
+pub(super) async fn state_for(base: &str) -> AppState {
+    let pool = crate::db::init(":memory:").await.unwrap();
+    for (key, value) in [
+        ("test_cloudflare_api_base", base),
+        ("cloudflare_api_token", "token"),
+        ("cloudflare_account_id", "account"),
+        ("cloudflare_tunnel_id", "tunnel"),
+    ] {
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+            .bind(key)
+            .bind(value)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES ('u', 'admin-u', 'x', 'admin')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions (token, expires_at, user_id) VALUES ('s', datetime('now', '+3600 seconds'), 'u')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    AppState::new(pool, crate::config::AppConfig::default())
+}
+
+/// `route` is what follows `/cloudflare-tunnel/routes`.
+pub(super) async fn send(
+    app: &Router,
+    method: Method,
+    route: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("/api/v1/cloudflare-tunnel/routes{route}"))
+        .header("cookie", "panoptikon_session=s")
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .unwrap();
+    let response = app.clone().call(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 struct Panoptikon {
     fake: Arc<Fake>,
     state: AppState,
@@ -163,29 +215,7 @@ impl Panoptikon {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
 
-        let pool = crate::db::init(":memory:").await.unwrap();
-        for (key, value) in [
-            ("test_cloudflare_api_base", base.as_str()),
-            ("cloudflare_api_token", "token"),
-            ("cloudflare_account_id", "account"),
-            ("cloudflare_tunnel_id", "tunnel"),
-        ] {
-            sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
-                .bind(key)
-                .bind(value)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES ('u', 'admin-u', 'x', 'admin')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO sessions (token, expires_at, user_id) VALUES ('s', datetime('now', '+3600 seconds'), 'u')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let state = AppState::new(pool, crate::config::AppConfig::default());
+        let state = state_for(&base).await;
         Self {
             fake,
             app: crate::api::router(state.clone()),
@@ -195,22 +225,7 @@ impl Panoptikon {
 
     /// `route` is what follows `/cloudflare-tunnel/routes`.
     async fn send(&self, method: Method, route: &str, body: Option<Value>) -> (StatusCode, Value) {
-        let request = Request::builder()
-            .method(method)
-            .uri(format!("/api/v1/cloudflare-tunnel/routes{route}"))
-            .header("cookie", "panoptikon_session=s")
-            .header("content-type", "application/json")
-            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
-            .unwrap();
-        let response = self.app.clone().call(request).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
-            .await
-            .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
+        send(&self.app, method, route, body).await
     }
 
     async fn add(&self, body: Value) -> StatusCode {
