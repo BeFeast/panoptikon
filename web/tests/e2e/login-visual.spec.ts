@@ -43,14 +43,14 @@ test.describe("Login page visual upgrade", () => {
     );
     expect(borderColor).toBe("rgb(44, 77, 128)");
 
-    await expect(page.getByText(/core\.lan/)).toBeVisible();
+    await expect(page.getByText(new URL(page.url()).hostname)).toBeVisible();
     await expect(page.locator("#password")).toBeVisible();
     await expect(page.getByRole("button", { name: /Sign in/i })).toBeVisible();
     // Continue with SSO is rendered only when authStatus.sso_enabled is true (default: false).
     await expect(
       page.getByRole("button", { name: "Continue with SSO" }),
     ).toHaveCount(0);
-    await expect(page.getByText("all systems healthy")).toBeVisible();
+    await expect(page.getByText("server reachable")).toBeVisible();
 
     const eyeToggle = page.locator('button[aria-label="Show password"]');
     await expect(eyeToggle).toBeVisible();

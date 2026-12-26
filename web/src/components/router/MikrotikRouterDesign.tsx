@@ -28,7 +28,6 @@ import {
   type RouterDhcpRow,
   type RouterInterfaceRow,
   type RouterStatRow,
-  gen,
   DEFAULT_ROUTER_FOOTER_ACTIONS,
 } from "@/components/router/RouterPage";
 import type { RouterTab } from "@/components/router/RouterTabs";
@@ -52,21 +51,27 @@ const HEADER_ACTIONS = [
   { label: "Open terminal", icon: TerminalSquare, primary: true },
 ];
 
-function parseBytesString(value: string | null | undefined): number {
+function parseBytesString(value: string | null | undefined): number | null {
   // RouterOS reports byte counters as numeric strings. Convert to GB.
-  if (!value) return 0;
+  if (!value) return null;
   const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
+  if (!Number.isFinite(n)) return null;
   return n / 1_000_000_000;
 }
 
+/** Sum of the counters that are there, null when there is none. */
+function sumCounters(values: (number | null)[]): number | null {
+  const known = values.filter((v) => v !== null);
+  return known.length > 0 ? known.reduce((a, b) => a + b, 0) : null;
+}
+
 function ifaceTypeFromOs(t: string | null | undefined): string {
-  if (!t) return "ethernet";
+  if (!t) return "—";
   const lower = t.toLowerCase();
   if (lower.includes("bridge")) return "bridge";
   if (lower.includes("vlan")) return "vlan";
   if (lower.includes("wg") || lower.includes("wireguard")) return "wireguard";
-  return "ethernet";
+  return lower.startsWith("eth") ? "ethernet" : lower;
 }
 
 function actionFromOs(a: string | null | undefined): string {
@@ -98,65 +103,50 @@ export default function MikrotikRouterDesign({
   }, [status.data]);
 
   const stats: RouterStatRow[] = useMemo(() => {
-    const cpu = Number(status.data?.cpu_load ?? 0) || 0;
-    const mem = (() => {
-      const total = Number(status.data?.total_memory ?? 0);
-      const free = Number(status.data?.free_memory ?? 0);
-      if (!Number.isFinite(total) || !Number.isFinite(free)) return 0;
-      return Math.max(0, Math.round((total - free) / 1_000_000));
-    })();
-    const totalRx = (interfaces.data ?? []).reduce(
-      (sum, it) => sum + parseBytesString(it.rx_bytes),
-      0,
-    );
-    const totalTx = (interfaces.data ?? []).reduce(
-      (sum, it) => sum + parseBytesString(it.tx_bytes),
-      0,
-    );
-    const sessions = (firewall.data?.filter_rules.length ?? 0) +
-      (firewall.data?.nat_rules.length ?? 0);
+    const total = status.data?.total_memory;
+    const free = status.data?.free_memory;
+    const mem = total && free ? Math.round((Number(total) - Number(free)) / 1_000_000) : null;
+    const rx = sumCounters((interfaces.data ?? []).map((it) => parseBytesString(it.rx_bytes)));
+    const tx = sumCounters((interfaces.data ?? []).map((it) => parseBytesString(it.tx_bytes)));
+    const rules = firewall.data
+      ? firewall.data.filter_rules.length + firewall.data.nat_rules.length
+      : null;
 
     return [
       {
         k: "CPU",
-        v: cpu.toString(),
+        v: status.data?.cpu_load ?? "—",
         u: "%",
-        spark: gen(28, Math.max(cpu, 8), 8),
         color: "var(--accent-cyan)",
       },
       {
         k: "Memory",
-        v: mem.toString(),
+        v: mem?.toString() ?? "—",
         u: "MB",
-        spark: gen(28, Math.max(mem, 64), 10),
         color: "var(--accent-violet)",
       },
       {
         k: "Uptime",
         v: status.data?.uptime ?? "—",
         u: "",
-        spark: gen(28, 50, 4),
         color: "#fbbf24",
       },
       {
-        k: "WAN · RX",
-        v: totalRx.toFixed(0),
+        k: "RX · all interfaces",
+        v: rx?.toFixed(0) ?? "—",
         u: "GB",
-        spark: gen(28, Math.max(totalRx, 100), 60),
         color: "#38bdf8",
       },
       {
-        k: "WAN · TX",
-        v: totalTx.toFixed(0),
+        k: "TX · all interfaces",
+        v: tx?.toFixed(0) ?? "—",
         u: "GB",
-        spark: gen(28, Math.max(totalTx, 40), 30),
         color: "var(--accent-violet)",
       },
       {
         k: "Rules",
-        v: sessions.toString(),
+        v: rules?.toString() ?? "—",
         u: "FW",
-        spark: gen(28, Math.max(sessions, 10), 6),
         color: "var(--text)",
       },
     ];
@@ -202,7 +192,7 @@ export default function MikrotikRouterDesign({
 
   const totalIfaces = ifaceRows.length;
   const runningIfaces = ifaceRows.filter((r) => r.running).length;
-  const downIfaces = totalIfaces - runningIfaces;
+  const downIfaces = ifaceRows.filter((r) => r.running === false).length;
   const staticLeases = dhcpRows.filter((r) => r.static).length;
   const disabledRules = fwRows.filter((r) => !r.enabled).length;
 
@@ -215,6 +205,7 @@ export default function MikrotikRouterDesign({
     <RouterPage
       headerTitle={title}
       headerConnected={connected}
+      headerStatusLabel={status.loading && !status.data ? "CHECKING" : undefined}
       headerIcon={RouterIcon}
       headerMeta={headerMeta}
       headerActions={HEADER_ACTIONS}
@@ -230,6 +221,7 @@ export default function MikrotikRouterDesign({
             ? "loading…"
             : "no data"
       }
+      interfacesEmpty={interfaces.loading ? "Loading…" : undefined}
       firewall={{
         rules: fwRows,
         label:
@@ -237,7 +229,9 @@ export default function MikrotikRouterDesign({
             ? `${fwRows.length} rules · ${disabledRules} disabled`
             : firewall.loading
               ? "loading…"
-              : "no rules",
+              : firewall.data
+                ? "no rules"
+                : "no data",
       }}
       dhcp={{
         leases: dhcpRows,
@@ -246,10 +240,12 @@ export default function MikrotikRouterDesign({
             ? `${dhcpRows.length} · ${staticLeases} static`
             : dhcp.loading
               ? "loading…"
-              : "no leases",
+              : dhcp.data
+                ? "no leases"
+                : "no data",
       }}
       footer={{
-        snapshotLabel: "Live RouterOS state",
+        snapshotLabel: connected ? "Live RouterOS state" : "RouterOS state not available",
         driftLabel: status.data?.platform
           ? `platform · ${status.data.platform}`
           : undefined,

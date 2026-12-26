@@ -112,13 +112,15 @@ test.describe("Devices page with a fixed inventory", () => {
       return route.fulfill({ json: measured ? hours : [] });
     });
     const curves = drawer(page).locator(".recharts-area-curve");
-    await expect(page.getByTestId("devices-table-card").getByText("24h")).toHaveCount(0);
+    // Only columns that have data, and nothing about VLANs, which are not known.
+    await expect(page.getByTestId("devices-table-card")).not.toContainText(/24h|GB|Mbps|vlan|grouped/i);
+    await expect(page.getByTestId("query-bar")).not.toContainText(/vlan|warning/i);
 
     await rows(page).filter({ hasText: NAS.mac }).click();
     await expect(drawer(page).getByText("No traffic data for this device in the last hour.")).toBeVisible();
     // Every traffic curve in this app is filled with a gradient; the icons are not.
     await expect(page.getByTestId("devices-root").locator("svg linearGradient")).toHaveCount(0);
-    await expect(drawer(page)).not.toContainText(/buckets|points|Mbps/);
+    await expect(drawer(page)).not.toContainText(/buckets|points|Mbps|vlan|WAN|Path/);
     await page.screenshot({ path: "tests/screenshots/devices-traffic-empty.png", fullPage: true });
     await page.keyboard.press("Escape");
 

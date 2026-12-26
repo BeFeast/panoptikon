@@ -17,7 +17,7 @@ test.describe("Login page rebrand", () => {
     await expect(page.getByRole("button", { name: "reset key" })).toBeVisible();
     // Continue with SSO is only rendered when authStatus.sso_enabled is true (default: false).
     await expect(page.getByRole("button", { name: "Continue with SSO" })).toHaveCount(0);
-    await expect(page.getByText("all systems healthy")).toBeVisible();
+    await expect(page.getByText("server reachable")).toBeVisible();
 
     await page.screenshot({
       path: "tests/screenshots/login-rebrand.png",

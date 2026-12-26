@@ -6,12 +6,12 @@ import type { Alert } from '../../src/lib/types';
  *
  * Surface contract per design source:
  *  - "Operations" eyebrow + "Alerts" h1 + mono subtitle with bucket counts.
- *  - 4 severity bucket KPI cards (critical / warning / info / resolved) each
- *    with a colored rail + count + inline Spark.
- *  - 2-pane layout: left list (segmented All/Open/Ack/Resolved tabs) + right
+ *  - 4 severity bucket KPI cards (critical / warning / info / acknowledged)
+ *    each with a colored rail + count.
+ *  - 2-pane layout: left list (segmented All/Open/Ack tabs) + right
  *    inline detail pane.
  *  - Row click sets the right pane selection (no off-canvas drawer).
- *  - Segment selection persists via `?filter=open|ack|resolved` URL param.
+ *  - Segment selection persists via `?filter=open|ack` URL param.
  */
 test.describe('Alerts mesh layout (U6 — literal port)', () => {
   test.beforeEach(async ({ page }) => {
@@ -43,7 +43,7 @@ test.describe('Alerts mesh layout (U6 — literal port)', () => {
     });
   });
 
-  test('segmented filter (All/Open/Ack/Resolved) round-trips through URL', async ({
+  test('segmented filter (All/Open/Ack) round-trips through URL', async ({
     page,
   }) => {
     await page.goto('/alerts/');
@@ -60,12 +60,10 @@ test.describe('Alerts mesh layout (U6 — literal port)', () => {
 
     const openTab = page.getByRole('tab', { name: 'Open' });
     const ackTab = page.getByRole('tab', { name: 'Ack' });
-    const resolvedTab = page.getByRole('tab', { name: 'Resolved' });
 
     await expect(allTab).toBeVisible();
     await expect(openTab).toBeVisible();
     await expect(ackTab).toBeVisible();
-    await expect(resolvedTab).toBeVisible();
 
     // Switch to Open -> URL gains ?filter=open
     await openTab.click();

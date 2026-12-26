@@ -19,12 +19,12 @@ import {
   fetchXiaomiWanInfo,
   fetchXiaomiLanInfo,
 } from "@/lib/api";
+import { formatBytes } from "@/lib/format";
 import { meshNodeLabel } from "@/lib/mesh-labels";
 import {
   RouterPage,
   type RouterInterfaceRow,
   type RouterStatRow,
-  gen,
 } from "@/components/router/RouterPage";
 import type { RouterTab } from "@/components/router/RouterTabs";
 import type { RouterHeaderMeta } from "@/components/router/RouterHeader";
@@ -37,6 +37,12 @@ const XIAOMI_TABS: RouterTab[] = [
   { id: "lan", label: "LAN" },
   { id: "devices", label: "Devices" },
 ];
+
+/** MiWiFi reports bytes per second as a numeric string. */
+function formatSpeed(value: string | null | undefined): string {
+  const n = value ? Number(value) : NaN;
+  return Number.isFinite(n) ? `${formatBytes(n)}/s` : "—";
+}
 
 const HEADER_ACTIONS = [
   { label: "Refresh", icon: RefreshCcw },
@@ -67,55 +73,43 @@ export default function XiaomiRouterDesign({
   }, [status.data, wan.data]);
 
   const stats: RouterStatRow[] = useMemo(() => {
-    const cpu = Number(status.data?.cpu_load ?? 0) || 0;
-    const mem = Number(status.data?.mem_usage ?? 0) || 0;
-    const temp = Number(status.data?.temperature ?? 0) || 0;
-    const onlineCount = status.data?.devices_online ?? 0;
     const totalCount = status.data?.devices_total ?? 0;
-    const wanDown = status.data?.wan_download ?? "—";
-    const wanUp = status.data?.wan_upload ?? "—";
 
     return [
       {
         k: "CPU",
-        v: cpu.toString(),
+        v: status.data?.cpu_load?.toString() ?? "—",
         u: "%",
-        spark: gen(28, Math.max(cpu, 8), 6),
         color: "var(--accent-cyan)",
       },
       {
         k: "Memory",
-        v: mem.toString(),
+        v: status.data?.mem_usage?.toString() ?? "—",
         u: "%",
-        spark: gen(28, Math.max(mem, 30), 8),
         color: "var(--accent-violet)",
       },
       {
         k: "Temperature",
-        v: temp.toString(),
+        v: status.data?.temperature?.toString() ?? "—",
         u: "°C",
-        spark: gen(28, Math.max(temp, 35), 4),
         color: "#fbbf24",
       },
       {
         k: "Devices online",
-        v: onlineCount.toString(),
+        v: status.data?.devices_online?.toString() ?? "—",
         u: totalCount > 0 ? `of ${totalCount}` : "",
-        spark: gen(28, Math.max(onlineCount, 8), 3),
         color: "#38bdf8",
       },
       {
         k: "WAN · RX",
-        v: wanDown,
+        v: formatSpeed(status.data?.wan_download),
         u: "",
-        spark: gen(28, 200, 120),
         color: "var(--accent-violet)",
       },
       {
         k: "WAN · TX",
-        v: wanUp,
+        v: formatSpeed(status.data?.wan_upload),
         u: "",
-        spark: gen(28, 60, 38),
         color: "var(--text)",
       },
     ];
@@ -127,13 +121,13 @@ export default function XiaomiRouterDesign({
       rows.push({
         name: "lan",
         type: "bridge",
-        running: true,
+        running: null,
         ip: lan.data.ip ?? "—",
         role: "LAN",
         mac: "—",
         mtu: "—",
-        rx: 0,
-        tx: 0,
+        rx: null,
+        tx: null,
       });
       for (const port of lan.data.ports ?? []) {
         rows.push({
@@ -144,8 +138,8 @@ export default function XiaomiRouterDesign({
           role: port.speed ?? "—",
           mac: "—",
           mtu: "—",
-          rx: 0,
-          tx: 0,
+          rx: null,
+          tx: null,
         });
       }
     }
@@ -153,26 +147,26 @@ export default function XiaomiRouterDesign({
       rows.unshift({
         name: "wan",
         type: "ethernet",
-        running: true,
+        running: null,
         ip: wan.data.ip ?? "—",
         role: "WAN",
         mac: "—",
         mtu: "—",
-        rx: 0,
-        tx: 0,
+        rx: null,
+        tx: null,
       });
     }
     for (const node of topology.data?.nodes ?? []) {
       rows.push({
         name: meshNodeLabel(node),
-        type: "bridge",
+        type: "mesh",
         running: !!node.online,
         ip: node.ip ?? "—",
         role: node.hardware ?? node.model ?? "—",
         mac: node.mac ?? "—",
         mtu: "—",
-        rx: 0,
-        tx: 0,
+        rx: null,
+        tx: null,
       });
     }
     return rows;
@@ -180,7 +174,7 @@ export default function XiaomiRouterDesign({
 
   const totalIfaces = ifaceRows.length;
   const runningIfaces = ifaceRows.filter((r) => r.running).length;
-  const downIfaces = totalIfaces - runningIfaces;
+  const downIfaces = ifaceRows.filter((r) => r.running === false).length;
 
   const connected = !!status.data?.reachable;
   const title = "Xiaomi Mesh";
@@ -189,6 +183,7 @@ export default function XiaomiRouterDesign({
     <RouterPage
       headerTitle={title}
       headerConnected={connected}
+      headerStatusLabel={status.loading && !status.data ? "CHECKING" : undefined}
       headerIcon={Network}
       headerIconColor="#fbbf24"
       headerMeta={headerMeta}
@@ -204,6 +199,9 @@ export default function XiaomiRouterDesign({
           : topology.loading || lan.loading || wan.loading
             ? "loading…"
             : "no data"
+      }
+      interfacesEmpty={
+        topology.loading || lan.loading || wan.loading ? "Loading…" : undefined
       }
       // Xiaomi has no firewall / DHCP panels in the API surface.
       // The design source's `firewall` and `dhcp` slots stay collapsed.

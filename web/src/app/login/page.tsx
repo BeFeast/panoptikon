@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Command, Eye, EyeOff, Lock } from "lucide-react";
 import { fetchAuthStatus, login } from "@/lib/api";
 import { BrandMark } from "@/components/brand/BrandMark";
+import { formatUptime } from "@/lib/format";
 import type { AuthStatus } from "@/lib/types";
 
 function NetworkBackdrop() {
@@ -71,6 +72,8 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [ready, setReady] = useState(false);
   const [version, setVersion] = useState<string | null>(null);
+  const [uptime, setUptime] = useState<number | null>(null);
+  const [host, setHost] = useState("");
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
 
   useEffect(() => {
@@ -92,7 +95,9 @@ export default function LoginPage() {
     fetch("/api/v1/version")
       .then((r) => r.json())
       .then((data) => {
+        setHost(window.location.hostname);
         if (data.version) setVersion(data.version);
+        if (typeof data.uptime_seconds === "number") setUptime(data.uptime_seconds);
       })
       .catch(() => {});
   }, []);
@@ -135,7 +140,12 @@ export default function LoginPage() {
             Panoptikon
           </h1>
           <p className="mt-3 font-mono text-[16px] leading-none tracking-[0.12em] text-[#6580a8] max-md:text-sm">
-            core.lan <span className="px-3">·</span> v{version ?? "0.6.103"}
+            {host || "\u00a0"}
+            {version && (
+              <>
+                <span className="px-3">·</span>v{version}
+              </>
+            )}
           </p>
         </div>
 
@@ -239,15 +249,17 @@ export default function LoginPage() {
           </form>
         )}
 
-        <div className="mt-5 border-t border-[#1d3760] pt-4 font-mono text-[16px] text-[#637ea8] max-md:mt-6 max-md:text-sm">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <span className="h-3 w-3 rounded-full bg-[#46e27f] shadow-[0_0_16px_rgba(70,226,127,0.55)]" />
-              <span>all systems healthy</span>
+        {uptime !== null && (
+          <div className="mt-5 border-t border-[#1d3760] pt-4 font-mono text-[16px] text-[#637ea8] max-md:mt-6 max-md:text-sm">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <span className="h-3 w-3 rounded-full bg-[#46e27f] shadow-[0_0_16px_rgba(70,226,127,0.55)]" />
+                <span>server reachable</span>
+              </div>
+              <span>{formatUptime(uptime)} up</span>
             </div>
-            <span>14d 6h up</span>
           </div>
-        </div>
+        )}
       </section>
     </main>
   );

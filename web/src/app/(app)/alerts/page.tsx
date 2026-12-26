@@ -54,7 +54,6 @@ import { useWsEvent } from "@/lib/ws";
 import { PageTransition } from "@/components/PageTransition";
 import { AlertGroupsCard } from "@/components/catalog/AlertGroupsCard";
 import { HelpTooltip } from "@/components/HelpTooltip";
-import { Spark } from "@/components/mesh";
 import { EmptyState } from "@/components/mesh/state/EmptyState";
 import { ErrorState } from "@/components/mesh/state/ErrorState";
 import { LoadingState } from "@/components/mesh/state/LoadingState";
@@ -72,10 +71,10 @@ import { Button } from "@/components/ui/button";
 // ── Severity model ───────────────────────────────────────────────
 // Source `SevBadge` (alerts-login.jsx 24-41) + `SevIcon` 13-23.
 
-type SevKey = "critical" | "warning" | "info" | "resolved";
+type SevKey = "critical" | "warning" | "info" | "acknowledged";
 
 function sevFromAlert(alert: Alert): SevKey {
-  if (alert.acknowledged_at) return "resolved";
+  if (alert.acknowledged_at) return "acknowledged";
   switch (alert.severity) {
     case "CRITICAL":
       return "critical";
@@ -109,11 +108,11 @@ const SEV_BADGE: Record<
     border: "rgba(56,189,248,0.30)",
     label: "INFO",
   },
-  resolved: {
+  acknowledged: {
     bg: "var(--surface-2)",
     color: "var(--text-mute)",
     border: "var(--border)",
-    label: "RESOLVED",
+    label: "ACKNOWLEDGED",
   },
 };
 
@@ -122,7 +121,7 @@ const SEV_COLOR: Record<SevKey, string> = {
   critical: "#fb7185", // var(--status-offline) in source
   warning: "#fbbf24", // var(--status-warning)
   info: "#38bdf8", // var(--status-info)
-  resolved: "#4ade80", // var(--status-online)
+  acknowledged: "#4ade80", // var(--status-online)
 };
 
 function SevBadge({ sev }: { sev: SevKey }) {
@@ -223,19 +222,19 @@ export default function AlertsPage() {
   );
 }
 
-type ViewFilter = "All" | "Open" | "Ack" | "Resolved";
+type ViewFilter = "All" | "Open" | "Ack";
 
 function AlertsPageInner() {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
-  // Read initial filter from URL (?filter=open|ack|resolved).
+  // Read initial filter from URL (?filter=open|ack).
   const initialFilter = ((): ViewFilter => {
     const q = searchParams.get("filter");
     if (q === "open") return "Open";
-    if (q === "ack") return "Ack";
-    if (q === "resolved") return "Resolved";
+    // Older links may still say "resolved"; the server knows only acknowledged.
+    if (q === "ack" || q === "resolved") return "Ack";
     return "All";
   })();
   const [view, setView] = useState<ViewFilter>(initialFilter);
@@ -277,7 +276,6 @@ function AlertsPageInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
 
-  // Bucket counts — design header: "4 open · 1 acknowledged · 18 resolved · 24h".
   const buckets = useMemo(() => {
     const list = alerts ?? [];
     const open = list.filter((a) => !a.acknowledged_at);
@@ -286,7 +284,7 @@ function AlertsPageInner() {
       critical: open.filter((a) => a.severity === "CRITICAL").length,
       warning: open.filter((a) => a.severity === "WARNING").length,
       info: open.filter((a) => a.severity === "INFO").length,
-      resolved: ack.length, // backend collapses resolved/ack into acknowledged_at.
+      acknowledged: ack.length,
       open: open.length,
       all: list.length,
     };
@@ -296,7 +294,7 @@ function AlertsPageInner() {
   const filtered = useMemo(() => {
     const list = alerts ?? [];
     if (view === "Open") return list.filter((a) => !a.acknowledged_at);
-    if (view === "Ack" || view === "Resolved")
+    if (view === "Ack")
       return list.filter((a) => !!a.acknowledged_at);
     return list;
   }, [alerts, view]);
@@ -516,7 +514,7 @@ function AlertsPageInner() {
               { sev: "critical", count: buckets.critical, color: "#fb7185" },
               { sev: "warning", count: buckets.warning, color: "#fbbf24" },
               { sev: "info", count: buckets.info, color: "#38bdf8" },
-              { sev: "resolved", count: buckets.resolved, color: "#4ade80" },
+              { sev: "acknowledged", count: buckets.acknowledged, color: "#4ade80" },
             ] as const
           ).map((b) => (
             <div
@@ -557,12 +555,6 @@ function AlertsPageInner() {
                   {b.count}
                 </div>
               </div>
-              <Spark
-                data={sparkSeed(b.count)}
-                width={64}
-                height={28}
-                color={b.color}
-              />
             </div>
           ))}
         </div>
@@ -595,7 +587,7 @@ function AlertsPageInner() {
                 }}
               >
                 <h3 className="t-h3" style={{ margin: 0 }}>
-                  Open alerts
+                  Alerts
                 </h3>
                 <span
                   style={{
@@ -603,7 +595,7 @@ function AlertsPageInner() {
                     color: "var(--text-mute)",
                   }}
                 >
-                  · chronological
+                  · newest first
                 </span>
               </div>
               <div
@@ -618,7 +610,7 @@ function AlertsPageInner() {
                   border: "var(--hairline) solid rgba(96,144,212,0.20)",
                 }}
               >
-                {(["All", "Open", "Ack", "Resolved"] as ViewFilter[]).map(
+                {(["All", "Open", "Ack"] as ViewFilter[]).map(
                   (r) => {
                     const active = view === r;
                     return (
@@ -892,7 +884,7 @@ function PageHeader({
     critical: number;
     warning: number;
     info: number;
-    resolved: number;
+    acknowledged: number;
     open: number;
     all: number;
   };
@@ -900,7 +892,6 @@ function PageHeader({
   onClearAll?: () => void;
   disabled?: boolean;
 }) {
-  // Source subtitle: "4 open · 1 acknowledged · 18 resolved · 24h".
   // Compatibility: existing alerts-severity test asserts "N critical",
   // "N warning", "N info" text — keep those phrases visible in subtitle.
   return (
@@ -932,32 +923,38 @@ function PageHeader({
           className="t-small mono"
           style={{ color: "var(--text-mute)" }}
         >
-          {buckets.all} total · {" "}
-          <span
-            style={{
-              color: buckets.critical > 0 ? "#fb7185" : undefined,
-            }}
-          >
-            {buckets.critical} critical
-          </span>
-          {" · "}
-          <span
-            style={{
-              color: buckets.warning > 0 ? "#fbbf24" : undefined,
-            }}
-          >
-            {buckets.warning} warning
-          </span>
-          {" · "}
-          <span
-            style={{
-              color: buckets.info > 0 ? "#38bdf8" : undefined,
-            }}
-          >
-            {buckets.info} info
-          </span>
-          {" · "}
-          {buckets.resolved} acknowledged
+          {disabled ? (
+            "—"
+          ) : (
+            <>
+              {buckets.all} total · {" "}
+              <span
+                style={{
+                  color: buckets.critical > 0 ? "#fb7185" : undefined,
+                }}
+              >
+                {buckets.critical} critical
+              </span>
+              {" · "}
+              <span
+                style={{
+                  color: buckets.warning > 0 ? "#fbbf24" : undefined,
+                }}
+              >
+                {buckets.warning} warning
+              </span>
+              {" · "}
+              <span
+                style={{
+                  color: buckets.info > 0 ? "#38bdf8" : undefined,
+                }}
+              >
+                {buckets.info} info
+              </span>
+              {" · "}
+              {buckets.acknowledged} acknowledged
+            </>
+          )}
         </div>
       </div>
       <div style={{ display: "flex", gap: 8 }}>
@@ -970,7 +967,7 @@ function PageHeader({
             onClick={onMarkAllRead}
           >
             <CheckCheck size={12} />
-            <span>Ack all</span>
+            <span>Mark all read</span>
           </button>
         )}
         <a className="btn" href="/settings/alert-rules">
@@ -1024,24 +1021,7 @@ function AlertDetail({
   const fired = new Date(alert.created_at);
   const firedStr = `${fired.toISOString().slice(11, 19)} UTC`;
 
-  // Pull lines for the "live metric / history" block from `alert.details`
-  // when present; otherwise show a placeholder hint.
   const detailLines = (alert.details ?? "").split("\n").slice(0, 6);
-
-  // Spark data — derive from alert.details (if numeric) or use a fallback
-  // descending curve to indicate a stalled / spiking metric.
-  const sparkData = useMemo(() => {
-    const nums = (alert.details ?? "").match(/\d+(\.\d+)?/g);
-    if (nums && nums.length >= 4) {
-      return nums.slice(0, 30).map((n) => Number(n));
-    }
-    // Default shape from source: heartbeat-then-drop for critical/warning,
-    // gentle rise for info/resolved.
-    if (sev === "critical" || sev === "warning") {
-      return [2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 0, 0, 0];
-    }
-    return [1, 1, 2, 2, 3, 3, 3, 4, 3, 4, 5, 4, 5, 5];
-  }, [alert.details, sev]);
 
   return (
     <>
@@ -1154,7 +1134,7 @@ function AlertDetail({
         ))}
       </div>
 
-      {/* Live metric — source 175-196 */}
+      {/* What was recorded with the alert */}
       <div
         style={{
           padding: "12px 14px",
@@ -1170,7 +1150,7 @@ function AlertDetail({
             marginBottom: 8,
           }}
         >
-          <span className="t-h3">Event signal · last window</span>
+          <span className="t-h3">Details</span>
           <span
             className="mono"
             style={{
@@ -1178,27 +1158,8 @@ function AlertDetail({
               font: "500 11px var(--font-mono)",
             }}
           >
-            {sev === "resolved"
-              ? "recovered"
-              : alert.acknowledged_at
-                ? "acknowledged"
-                : "active"}
+            {alert.acknowledged_at ? "acknowledged" : "not acknowledged"}
           </span>
-        </div>
-        <div
-          style={{
-            background: "var(--surface-2)",
-            borderRadius: "var(--radius)",
-            border: "var(--hairline) solid rgba(96,144,212,0.20)",
-            padding: 10,
-          }}
-        >
-          <Spark
-            data={sparkData}
-            width={400}
-            height={50}
-            color={SEV_COLOR[sev]}
-          />
         </div>
         <div
           style={{
@@ -1288,14 +1249,3 @@ function AlertDetail({
     </>
   );
 }
-
-// ── Helpers ─────────────────────────────────────────────────────
-
-// Build a tiny synthetic spark series from a bucket count so the layout
-// stays stable when the backend doesn't ship per-bucket history yet.
-// Source uses `[3,2,4,2,5,3,4,6,3,2,5,4,3,5,b.count]` — port the shape
-// and just substitute the trailing data point.
-function sparkSeed(count: number): number[] {
-  return [3, 2, 4, 2, 5, 3, 4, 6, 3, 2, 5, 4, 3, 5, Math.max(0, count)];
-}
-

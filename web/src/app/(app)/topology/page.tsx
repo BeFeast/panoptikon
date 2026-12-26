@@ -43,6 +43,8 @@ import { ErrorState as MeshErrorState } from "@/components/mesh/state/ErrorState
 import { StatusDot } from "@/components/mesh/StatusDot";
 import { Spark } from "@/components/mesh/Spark";
 import { Icon } from "@/components/mesh/Icon";
+import { useDeviceTraffic } from "@/hooks/useDeviceTraffic";
+import { formatBps } from "@/lib/format";
 import { useWsEvent } from "@/lib/ws";
 import { Network } from "lucide-react";
 
@@ -502,17 +504,6 @@ export default function TopologyPage() {
     };
   }, [graph]);
 
-  // Spark series — derive from selected device traffic when present.
-  const spark = useMemo(() => {
-    const base = selectedDevice
-      ? ((selectedDevice.rx_bps ?? 0) + (selectedDevice.tx_bps ?? 0)) / 1_000_000
-      : 0;
-    return Array.from(
-      { length: 30 },
-      (_, i) => Math.max(0, base * 1.2 + Math.sin(i / 2 + tick / 60) * (base / 4 || 20)),
-    );
-  }, [selectedDevice, tick]);
-
   // ── Loading / error short-circuit. Header is identical to the loaded
   // surface so the layout doesn't jump on first paint.
   if (loading) {
@@ -522,7 +513,7 @@ export default function TopologyPage() {
           style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12, height: "100%" }}
           data-testid="topology-root"
         >
-          <Header stats={{ subnets: 0, nodes: 0, edges: 0 }} />
+          <Header />
           <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
             <LoadingState
               title="Building topology"
@@ -543,7 +534,7 @@ export default function TopologyPage() {
           style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12, height: "100%" }}
           data-testid="topology-root"
         >
-          <Header stats={{ subnets: 0, nodes: 0, edges: 0 }} />
+          <Header />
           <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
             <MeshErrorState
               title="Couldn't load topology"
@@ -675,22 +666,8 @@ export default function TopologyPage() {
                 color: "var(--text-faint)",
               }}
             >
-              {graph && graph.devices[0]?.ips[0]
-                ? `${graph.devices[0].ips[0].split(".").slice(0, 2).join(".")}.0.0/16 · ${stats.subnets} of ${stats.subnets} subnets`
-                : `10.0.0.0/16 · ${stats.subnets} subnets`}
+              {stats.subnets} subnet{stats.subnets === 1 ? "" : "s"}
             </div>
-            <div
-              style={{
-                position: "absolute",
-                top: 8,
-                right: 10,
-                font: "400 10px var(--font-mono)",
-                color: "var(--text-faint)",
-              }}
-            >
-              zoom 1.00× · {Math.floor(tick / 10)} ticks
-            </div>
-
             {built && (
               <svg
                 viewBox={`0 0 ${W} ${H}`}
@@ -838,52 +815,53 @@ export default function TopologyPage() {
               </svg>
             )}
 
-            {/* Legend — verbatim from source */}
-            <div
-              style={{
-                position: "absolute",
-                bottom: 12,
-                left: 12,
-                display: "flex",
-                gap: 10,
-                padding: "6px 10px",
-                background: "rgba(6,15,37,0.85)",
-                border: "var(--hairline) solid rgba(96,144,212,0.20)",
-                borderRadius: "var(--radius-sm)",
-                font: "500 10px var(--font-mono)",
-                color: "var(--text-dim)",
-                backdropFilter: "blur(8px)",
-              }}
-            >
-              {(
-                [
-                  ["mgmt", "var(--accent-cyan)"],
-                  ["trusted", "var(--status-online)"],
-                  ["iot", "var(--accent-violet)"],
-                  ["guest", "var(--status-warning)"],
-                ] as Array<[string, string]>
-              ).map(([l, c]) => (
-                <span
-                  key={l}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 5,
-                  }}
-                >
-                  <span
-                    style={{
-                      width: 8,
-                      height: 8,
-                      background: c,
-                      borderRadius: 1,
-                      transform: "rotate(45deg)",
-                    }}
-                  />
-                  {l}
-                </span>
-              ))}
-            </div>
+            {/* Legend: the colour of each subnet cluster */}
+            {built && built.nodes.some((n) => n.kind === "subnet") && (
+              <div
+                data-testid="topology-legend"
+                style={{
+                  position: "absolute",
+                  bottom: 12,
+                  left: 12,
+                  right: 72,
+                  width: "fit-content",
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 10,
+                  padding: "6px 10px",
+                  background: "rgba(6,15,37,0.85)",
+                  border: "var(--hairline) solid rgba(96,144,212,0.20)",
+                  borderRadius: "var(--radius-sm)",
+                  font: "500 10px var(--font-mono)",
+                  color: "var(--text-dim)",
+                  backdropFilter: "blur(8px)",
+                }}
+              >
+                {built.nodes
+                  .filter((n) => n.kind === "subnet")
+                  .map((n) => (
+                    <span
+                      key={n.id}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          background: n.color,
+                          borderRadius: 1,
+                          transform: "rotate(45deg)",
+                        }}
+                      />
+                      {n.label}
+                    </span>
+                  ))}
+              </div>
+            )}
 
             {/* Zoom controls — verbatim from source */}
             <div
@@ -948,7 +926,6 @@ export default function TopologyPage() {
             device={selectedDevice}
             router={graph?.router ?? null}
             selectedNode={selected ?? null}
-            spark={spark}
             onTrace={tracePath}
             onOpenDetail={() =>
               selectedDevice && router.push(`/devices?selected=${selectedDevice.id}`)
@@ -972,7 +949,8 @@ function Header({
   onResetLayout,
   onTrace,
 }: {
-  stats: { subnets: number; nodes: number; edges: number };
+  /** Absent while nothing is loaded. */
+  stats?: { subnets: number; nodes: number; edges: number };
   onResetLayout?: () => void;
   onTrace?: () => void;
 }) {
@@ -993,16 +971,14 @@ function Header({
           className="t-small mono"
           style={{ color: "var(--text-mute)" }}
         >
-          <span>
-            {stats.subnets} subnet{stats.subnets === 1 ? "" : "s"} ·{" "}
-            {stats.nodes} nodes ·
-          </span>
-          <span style={{ color: "var(--accent-cyan)" }}>
-            {" "}
-            {stats.edges} active edges
-          </span>
-          <span style={{ color: "var(--text-faint)", margin: "0 8px" }}>·</span>
-          <span>auto-layout · force-directed</span>
+          {stats ? (
+            <>
+              {stats.subnets} subnet{stats.subnets === 1 ? "" : "s"} · {stats.nodes} nodes ·{" "}
+              <span style={{ color: "var(--accent-cyan)" }}>{stats.edges} online</span>
+            </>
+          ) : (
+            "—"
+          )}
         </div>
       </div>
       <div style={{ display: "flex", gap: 8 }}>
@@ -1045,7 +1021,6 @@ function SidePanel({
   device,
   router,
   selectedNode,
-  spark,
   onTrace,
   onOpenDetail,
   onFilterAlerts,
@@ -1053,7 +1028,6 @@ function SidePanel({
   device: TopologyDevice | null;
   router: TopologyRouter | null;
   selectedNode: GraphNode | null;
-  spark: number[];
   onTrace: () => void;
   onOpenDetail: () => void;
   onFilterAlerts: () => void;
@@ -1095,8 +1069,6 @@ function SidePanel({
   const vendor =
     device.custom_vendor || device.vendor || device.device_brand || "—";
   const isOnline = device.is_online;
-  const liveBps = (device.rx_bps ?? 0) + (device.tx_bps ?? 0);
-  const liveMbps = (liveBps / 1_000_000).toFixed(0);
 
   const statusColor = isOnline ? "#4ade80" : "#fb7185";
   const statusBg = isOnline
@@ -1106,8 +1078,8 @@ function SidePanel({
     ? "rgba(74,222,128,0.30)"
     : "rgba(251,113,133,0.30)";
 
-  // Path = WAN → router → subnet → device. The hop colours mirror the
-  // source `Path · 2 hops` panel — last hop matches the subnet cluster.
+  // WAN, the router and the subnet of the device; switches and access points
+  // in between are not known here.
   const path = [
     { label: "WAN", color: "var(--accent-cyan)" },
     {
@@ -1124,28 +1096,9 @@ function SidePanel({
     },
   ];
 
-  // Open ports — derived from mDNS service hints when present, with a
-  // sane fallback so the layout still renders the chip strip.
-  const portChips: Array<[string, string, string]> =
-    (device.mdns_services?.split(",") ?? [])
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 4)
-      .map((svc) => {
-        const lower = svc.toLowerCase();
-        if (lower.includes("ssh")) return ["22", "ssh", "#4ade80"];
-        if (lower.includes("smb")) return ["445", "smb", "#38bdf8"];
-        if (lower.includes("nfs")) return ["2049", "nfs", "#38bdf8"];
-        if (lower.includes("plex")) return ["32400", "plex", "var(--accent-violet)"];
-        if (lower.includes("http")) return ["80", "http", "#38bdf8"];
-        return ["—", lower.slice(0, 10), "var(--text-mute)"];
-      });
-  const ports =
-    portChips.length > 0
-      ? portChips
-      : ([["—", "no services", "var(--text-mute)"]] as Array<
-          [string, string, string]
-        >);
+  const services = (device.mdns_services?.split(",") ?? [])
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   // Tags — real custom tags split on comma. "+ add" stays as a chip slot
   // mirroring the source even though edit lives on the device detail page.
@@ -1220,34 +1173,7 @@ function SidePanel({
         </div>
       </div>
 
-      {/* Live traffic */}
-      <div
-        style={{
-          padding: "12px 14px",
-          borderBottom: "var(--hairline) solid rgba(96,144,212,0.20)",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: 6,
-          }}
-        >
-          <span className="t-micro">Live · last 60s</span>
-          <span
-            className="mono"
-            style={{
-              font: "500 11px var(--font-mono)",
-              color: "#38bdf8",
-            }}
-          >
-            {liveMbps} Mbps
-          </span>
-        </div>
-        <Spark data={spark} width={290} height={36} color="#38bdf8" />
-      </div>
+      <TrafficBlock key={device.id} deviceId={device.id} />
 
       {/* Path */}
       <div
@@ -1257,7 +1183,7 @@ function SidePanel({
         }}
       >
         <div className="t-micro" style={{ marginBottom: 8 }}>
-          Path · {path.length - 1} hops
+          Path
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           {path.map((h, i, arr) => (
@@ -1313,7 +1239,7 @@ function SidePanel({
         </div>
       </div>
 
-      {/* Open ports */}
+      {/* Announced services */}
       <div
         style={{
           padding: "12px 14px",
@@ -1321,29 +1247,30 @@ function SidePanel({
         }}
       >
         <div className="t-micro" style={{ marginBottom: 8 }}>
-          Listening · {ports.length} {ports.length === 1 ? "port" : "ports"}
+          Announced services (mDNS)
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-          {ports.map(([port, name, c], i) => (
-            <span
-              key={`${port}-${i}`}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                padding: "2px 6px",
-                background: "var(--surface-2)",
-                borderRadius: 2,
-                font: "500 10.5px var(--font-mono)",
-                color: "var(--text-dim)",
-              }}
-            >
-              <span className="mono" style={{ color: c }}>
-                {port}
-              </span>
-              <span style={{ color: "var(--text-mute)" }}>{name}</span>
+          {services.length === 0 ? (
+            <span style={{ font: "400 11px var(--font-sans)", color: "var(--text-mute)" }}>
+              none
             </span>
-          ))}
+          ) : (
+            services.map((name, i) => (
+              <span
+                key={`${name}-${i}`}
+                className="mono"
+                style={{
+                  padding: "2px 6px",
+                  background: "var(--surface-2)",
+                  borderRadius: 2,
+                  font: "500 10.5px var(--font-mono)",
+                  color: "var(--text-dim)",
+                }}
+              >
+                {name}
+              </span>
+            ))
+          )}
         </div>
       </div>
 
@@ -1435,6 +1362,52 @@ function SidePanel({
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Measured traffic of the selected device in the last hour, or a line that says there is none. */
+function TrafficBlock({ deviceId }: { deviceId: string }) {
+  const { data, failed } = useDeviceTraffic(deviceId, "1h");
+  const total = (data ?? []).map((p) => p.rx_bps + p.tx_bps);
+
+  return (
+    <div
+      data-testid="topology-traffic"
+      style={{
+        padding: "12px 14px",
+        borderBottom: "var(--hairline) solid rgba(96,144,212,0.20)",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          marginBottom: 6,
+        }}
+      >
+        <span className="t-micro">Traffic · last hour</span>
+        {total.length > 0 && (
+          <span
+            className="mono"
+            style={{ font: "500 11px var(--font-mono)", color: "#38bdf8" }}
+          >
+            latest {formatBps(total[total.length - 1])}
+          </span>
+        )}
+      </div>
+      {total.length > 1 ? (
+        <Spark data={total} width={290} height={36} color="#38bdf8" />
+      ) : total.length === 0 ? (
+        <span style={{ font: "400 11px var(--font-sans)", color: "var(--text-mute)" }}>
+          {failed
+            ? "Traffic data could not be loaded."
+            : data === null
+              ? "Loading…"
+              : "No traffic data in the last hour."}
+        </span>
+      ) : null}
     </div>
   );
 }
