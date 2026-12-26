@@ -599,6 +599,11 @@ export default function CloudflareTunnelPage() {
                               </TooltipContent>
                             </Tooltip>
                           </TooltipProvider>
+                          {route.dns?.wildcard && (
+                            <p className="mt-1 text-xs text-mesh-text-dim">
+                              by wildcard {route.dns.wildcard}
+                            </p>
+                          )}
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center gap-1">

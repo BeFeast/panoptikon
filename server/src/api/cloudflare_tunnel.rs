@@ -5,7 +5,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::{
     sync::{Mutex, MutexGuard, Semaphore},
     task::JoinSet,
@@ -61,6 +64,9 @@ pub struct TunnelRouteDns {
     pub record_type: Option<String>,
     pub proxied: Option<bool>,
     pub target: Option<String>,
+    /// The wildcard record that gave this state, when the host has no own record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wildcard: Option<String>,
 }
 
 /// Response for the routes endpoint.
@@ -915,6 +921,9 @@ struct CfApiError {
 struct CfZone {
     id: String,
     name: String,
+    /// `full` when Cloudflare is the DNS provider of the zone.
+    #[serde(rename = "type", default)]
+    setup: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1076,6 +1085,7 @@ fn dns_status_from_records(
             record_type: None,
             proxied: None,
             target: Some(target.to_string()),
+            wildcard: None,
         };
     }
 
@@ -1093,6 +1103,7 @@ fn dns_status_from_records(
             record_type: Some(record.record_type.clone()),
             proxied: Some(proxied),
             target: Some(record.content.clone()),
+            wildcard: None,
         };
     }
 
@@ -1108,7 +1119,50 @@ fn dns_status_from_records(
         record_type: Some(record.record_type.clone()),
         proxied: record.proxied,
         target: Some(record.content.clone()),
+        wildcard: None,
     }
+}
+
+/// The state of a host that only a wildcard record answers for. `None` when the
+/// wildcard has no address, for example only a TXT record.
+fn dns_status_from_wildcard(
+    hostname: &str,
+    zone: &CfZone,
+    target: &str,
+    records: &[CfDnsRecord],
+) -> Option<TunnelRouteDns> {
+    let to_tunnel = matching_cname(records, target);
+    let record = to_tunnel.or_else(|| {
+        records
+            .iter()
+            .find(|record| matches!(record.record_type.as_str(), "A" | "AAAA" | "CNAME"))
+    })?;
+    let (wildcard, kind, content) = (&record.name, &record.record_type, &record.content);
+    let proxied = record.proxied.unwrap_or(false);
+    let (status, message) = match (to_tunnel, proxied) {
+        (Some(_), true) => (
+            "configured",
+            format!("The wildcard record {wildcard} covers {hostname} with a proxied CNAME to {target}."),
+        ),
+        (Some(_), false) => (
+            "unproxied",
+            format!("The wildcard record {wildcard} covers {hostname} and points to {target}, but it is not proxied. Create a proxied CNAME for {hostname} to {target}."),
+        ),
+        (None, _) => (
+            "conflict",
+            format!("The wildcard record {wildcard} covers {hostname} with a {kind} record pointing to '{content}'. Create a proxied CNAME for {hostname} to {target}."),
+        ),
+    };
+    Some(TunnelRouteDns {
+        configured: status == "configured",
+        status: status.to_string(),
+        message,
+        zone_name: Some(zone.name.clone()),
+        record_type: Some(kind.clone()),
+        proxied: record.proxied,
+        target: Some(content.clone()),
+        wildcard: Some(wildcard.clone()),
+    })
 }
 
 /// How long the DNS states of the route list may take in all. The routes are
@@ -1234,8 +1288,60 @@ fn canonical_name(name: &str) -> String {
         .unwrap_or(name)
 }
 
-/// Records of one zone by canonical name, or why they could not be read.
-type ZoneRecords = Result<HashMap<String, Vec<CfDnsRecord>>, ListError>;
+/// All records of one zone.
+struct ZoneNames {
+    /// Records of any type by canonical name.
+    records: HashMap<String, Vec<CfDnsRecord>>,
+    /// Every name that exists: the zone itself, names with a record, and names
+    /// that only have a longer name with a record below them (RFC 4592, 2.2.3).
+    existing: HashSet<String>,
+}
+
+impl ZoneNames {
+    fn new(zone: &CfZone, all: Vec<CfDnsRecord>) -> Self {
+        let mut records: HashMap<String, Vec<CfDnsRecord>> = HashMap::new();
+        let mut existing = HashSet::from([canonical_name(&zone.name)]);
+        for record in all {
+            let name = canonical_name(&record.name);
+            let mut rest = Some(name.as_str());
+            while let Some(name) = rest.filter(|name| !existing.contains(*name)) {
+                existing.insert(name.to_string());
+                rest = name.split_once('.').map(|(_, parent)| parent);
+            }
+            records.entry(name).or_default().push(record);
+        }
+        Self { records, existing }
+    }
+
+    fn of_host(&self, host: &str) -> &[CfDnsRecord] {
+        self.records.get(host).map_or(&[], Vec::as_slice)
+    }
+
+    /// Records of the wildcard that answers for a host. Only the one directly
+    /// below the closest existing name counts, and there is no search for
+    /// another one further up (RFC 4592, 3.3.1). A host that exists itself has
+    /// none.
+    ///
+    /// The standard nameservers of Cloudflare are less strict: a name without
+    /// records of its own does not block the wildcard there. The API does not
+    /// tell reliably which ones answer, so the strict rule counts.
+    fn of_wildcard(&self, host: &str) -> &[CfDnsRecord] {
+        let mut name = host;
+        while !self.existing.contains(name) {
+            let Some((_, parent)) = name.split_once('.') else {
+                break;
+            };
+            if self.existing.contains(parent) {
+                return self.of_host(&format!("*.{parent}"));
+            }
+            name = parent;
+        }
+        &[]
+    }
+}
+
+/// Records of one zone, or why they could not be read.
+type ZoneRecords = Result<ZoneNames, ListError>;
 
 /// Read the records of the zones, a few zones at a time. Zones that are not done
 /// at the deadline get the time limit as their result.
@@ -1265,17 +1371,8 @@ async fn fetch_zone_records(
                 // The zones that still wait must not ask.
                 places.close();
             }
-            let by_name = records.map(|records| {
-                let mut by_name: HashMap<String, Vec<CfDnsRecord>> = HashMap::new();
-                for record in records {
-                    by_name
-                        .entry(canonical_name(&record.name))
-                        .or_default()
-                        .push(record);
-                }
-                by_name
-            });
-            (zone.id, by_name)
+            let names = records.map(|records| ZoneNames::new(&zone, records));
+            (zone.id, names)
         });
     }
     while let Ok(Some(done)) = timeout_at(deadline, running.join_next()).await {
@@ -1298,6 +1395,7 @@ fn unknown_dns(zone_name: Option<String>, target: &str, message: String) -> Tunn
         record_type: None,
         proxied: None,
         target: Some(target.to_string()),
+        wildcard: None,
     }
 }
 
@@ -1367,12 +1465,21 @@ async fn annotate_dns_status(config: &CfConfig, mut routes: Vec<TunnelRoute>) ->
                 record_type: None,
                 proxied: None,
                 target: Some(target.clone()),
+                wildcard: None,
             },
             Some(zone) => match &records[&zone.id] {
-                Ok(by_name) => {
-                    let of_host = by_name.get(&canonical_name(hostname));
-                    let of_host = of_host.map_or(&[][..], Vec::as_slice);
-                    dns_status_from_records(hostname, zone, &target, of_host)
+                Ok(names) => {
+                    let name = canonical_name(hostname);
+                    // Elsewhere other nameservers answer, with names that are
+                    // not in this list.
+                    let by_wildcard = if zone.setup.as_deref() == Some("full") {
+                        dns_status_from_wildcard(hostname, zone, &target, names.of_wildcard(&name))
+                    } else {
+                        None
+                    };
+                    by_wildcard.unwrap_or_else(|| {
+                        dns_status_from_records(hostname, zone, &target, names.of_host(&name))
+                    })
                 }
                 Err(e) => {
                     let reason = e.reason(&format!(" for '{}'", zone.name));
@@ -1510,6 +1617,13 @@ async fn ensure_route_dns(
         if record.proxied.unwrap_or(false) {
             return Ok(None);
         }
+        // A wildcard record also answers for hosts that are not on this tunnel.
+        if record.name.starts_with("*.") {
+            return Err(DnsEnsureError::Conflict(format!(
+                "The wildcard record {} points to the tunnel, but it is not proxied. Panoptikon does not change wildcard records. The tunnel was not changed. Switch on the proxy in the Cloudflare dashboard.",
+                record.name
+            )));
+        }
         update_dns_record_to_proxied(&client, config, &zone, record, hostname).await?;
         return Ok(Some(format!(
             "The DNS record of '{hostname}' was switched to proxied before that and stays so."
@@ -1539,6 +1653,7 @@ mod tests {
         CfZone {
             id: "zone-1".to_string(),
             name: "oklabs.uk".to_string(),
+            setup: Some("full".to_string()),
         }
     }
 
