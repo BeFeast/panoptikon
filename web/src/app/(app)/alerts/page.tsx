@@ -1081,14 +1081,14 @@ function AlertDetail({
           {alert.device_id ? (
             <a
               className="btn btn-sm btn-primary"
-              href={`/devices?focus=${alert.device_id}`}
+              href={`/devices?selected=${alert.device_id}`}
             >
               <span>Investigate</span>
             </a>
           ) : alert.agent_id ? (
             <a
               className="btn btn-sm btn-primary"
-              href={`/agents?focus=${alert.agent_id}`}
+              href={`/agents/detail?id=${alert.agent_id}`}
             >
               <span>Investigate</span>
             </a>

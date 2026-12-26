@@ -53,6 +53,38 @@ test.describe('Alerts page', () => {
     await page.screenshot({ path: 'tests/screenshots/alerts-no-duplicates.png', fullPage: true });
   });
 
+  test('Investigate opens the device or the agent of the alert', async ({ page }) => {
+    const now = new Date().toISOString();
+    const alert = {
+      type: 'agent_offline', device_id: null, agent_id: null, details: null, is_read: false,
+      severity: 'WARNING', acknowledged_at: null, acknowledged_by: null, created_at: now,
+    };
+    const device = {
+      id: 'e2e-alert-device', mac: '02:00:00:00:02:01', hostname: 'alert-device', name: null, vendor: null,
+      icon: 'device', notes: null, is_favorite: false, is_known: true, is_online: false, ips: ['192.0.2.41'],
+      first_seen_at: now, last_seen_at: now,
+    };
+    const agent = {
+      id: 'e2e-alert-agent', name: 'alert-agent', hostname: null, os_name: null, os_version: null,
+      platform: null, version: null, is_online: false, last_report_at: null, created_at: now,
+    };
+    await page.route('**/api/v1/alerts?*', (route) => route.fulfill({ json: [
+      { ...alert, id: 'e2e-alert-1', type: 'device_offline', device_id: device.id, message: 'gone' },
+      { ...alert, id: 'e2e-alert-2', agent_id: agent.id, message: 'gone' },
+    ] }));
+    await page.route('**/api/v1/devices', (route) => route.fulfill({ json: [device] }));
+    await page.route(`**/api/v1/agents/${agent.id}`, (route) => route.fulfill({ json: agent }));
+    await page.route(`**/api/v1/agents/${agent.id}/reports*`, (route) => route.fulfill({ json: [] }));
+
+    for (const [title, name] of [['device · offline', 'alert-device'], ['agent · offline', 'alert-agent']]) {
+      await page.goto('/alerts/');
+      await page.getByTestId('alert-row').filter({ hasText: title }).click({ timeout: 15000 });
+      await page.getByRole('link', { name: 'Investigate' }).click();
+      await expect(page.getByRole('heading', { name, level: 1, exact: true })).toBeVisible({ timeout: 15000 });
+      await page.screenshot({ path: `tests/screenshots/alerts-investigate-${name}.png` });
+    }
+  });
+
   test('agent offline alert shows agent name not raw UUID', async ({ page }) => {
     const agentName = `e2e-alert-agent-${Date.now()}`;
 
