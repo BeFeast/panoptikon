@@ -101,10 +101,15 @@ async function openImport(page: import("@playwright/test").Page) {
 test.describe("Import from NPM", () => {
   test.beforeEach(async ({ page }) => {
     await login(page);
+    // The Controller has one pending slot, and the controller-changes specs use
+    // it at the same time. Their change must not block Apply here.
+    await page.route("**/api/v1/changes/pending", (route: Route) =>
+      route.fulfill({ json: { change: null, server_time: new Date().toISOString() } }),
+    );
   });
 
   test("dry run preview, then import", async ({ page }) => {
-    test.slow(); // On a busy runner the whole flow takes longer than 30 s.
+    test.slow(); // The whole flow is long for a busy runner.
     const bodies: unknown[] = [];
     let imported = false;
     let showReport = () => {};
