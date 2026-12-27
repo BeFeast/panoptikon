@@ -81,7 +81,7 @@ pub(crate) mod fault {
         Write,
         Sync,
         Rename,
-        /// The new file has its name already.
+        /// The new file or directory has its name already.
         SyncDirectory,
     }
 
@@ -108,7 +108,7 @@ pub(crate) mod fault {
         NEXT.get().is_none()
     }
 
-    pub(super) fn reach(name: &str, step: Step) -> io::Result<()> {
+    pub fn reach(name: &str, step: Step) -> io::Result<()> {
         match NEXT.get() {
             Some((at, when, how)) if at == name && when == step => {
                 NEXT.set(None);

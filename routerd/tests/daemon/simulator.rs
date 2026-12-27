@@ -1,5 +1,8 @@
 //! Whole changes on the simulated device, and what is left of them after a restart.
 
+use std::fs::{DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
 use routerd_core_client::manager::Answer;
 use routerd_core_client::CoreEvent;
 use routerd_engine::PublicKey;
@@ -12,6 +15,7 @@ use serde_json::{json, Value};
 use crate::base::{approver, document, generation, linux_json, variant};
 use crate::core::{Core, RawCore};
 use crate::daemon::{is_ordinary_user, refused, Place};
+use crate::setup::own;
 
 pub const APPROVER: &str = "operator";
 
@@ -115,9 +119,16 @@ async fn the_keys_of_a_device_change_only_on_the_device() {
     let other = approver("somebody else").public().to_string();
     let enroll = ["approver", "enroll", "--public-key", &other];
     let remove = ["approver", "remove", "--key-id", own.key_id().as_str()];
-    for change in [&enroll, &remove] {
+    let files = || {
+        ["identity.json", "device-key", "approvers.json"]
+            .map(|name| std::fs::read(place.path("state").join(name)).unwrap())
+    };
+    let before = files();
+    for change in [&enroll[..], &remove, &["new-device-key"]] {
         assert!(refused(&mut place.ctl(change)).contains("another process uses"));
+        assert_eq!(files(), before, "{change:?}");
     }
+    assert_eq!(printed(&["device-key"]), shown);
     let line = format!("{} {own}\n", own.key_id());
     assert_eq!(printed(&["approver", "list"]), line);
     daemon.stop();
@@ -164,6 +175,82 @@ async fn the_keys_of_a_device_change_only_on_the_device() {
     std::fs::remove_dir_all(place.path("state")).unwrap();
     assert!(refused(&mut place.ctl(&enroll)).contains("cannot use the state directory"));
     assert!(!place.path("state").exists());
+}
+
+/// A restore that has everything of a clean stop but the record of the identity.
+#[tokio::test]
+async fn a_device_that_has_lost_only_its_record_gets_no_new_id() {
+    if !is_ordinary_user("simulator::a_device_that_has_lost_only_its_record_gets_no_new_id") {
+        return;
+    }
+    let place = Place::new();
+    let nameless = || {
+        let mut command = place.without_id();
+        command
+            .arg("--unix-socket")
+            .arg(place.socket())
+            .args(["--allowed-peer-uid", &own().uid.to_string()])
+            .arg("--state-dir")
+            .arg(place.path("state"));
+        command
+    };
+    place.start(&mut nameless()).stop();
+    let names = ["identity.json", "device-key", "events.json"];
+    let [record, key, events] = names.map(|name| place.path("state").join(name));
+    let read = |path| std::fs::read_to_string(path).unwrap();
+    let kept = [&record, &key, &events].map(read);
+
+    std::fs::remove_file(&record).unwrap();
+    for _ in 0..2 {
+        for command in [
+            &mut nameless(),
+            &mut place.ctl(&["device-key"]),
+            &mut place.ctl(&["new-device-key"]),
+        ] {
+            let text = refused(command);
+            assert!(text.contains("identity.json is missing"), "{text}");
+        }
+        assert!(!record.exists());
+        assert_eq!([&key, &events].map(read), kept[1..]);
+    }
+
+    // The ID that Core knows brings back the same record.
+    let id: Value = serde_json::from_str(&kept[0]).unwrap();
+    let id = id["device_id"].as_str().unwrap();
+    place.start(nameless().args(["--device-id", id])).stop();
+    assert_eq!([&record, &key].map(read), kept[..2]);
+    // And so does the file.
+    std::fs::remove_file(&record).unwrap();
+    place.secret("state/identity.json", &kept[0]);
+    place.start(&mut nameless()).stop();
+    assert_eq!([&record, &key].map(read), kept[..2]);
+}
+
+/// Then nobody could make the entry of a new state directory durable.
+#[tokio::test]
+async fn nothing_is_created_below_a_directory_that_cannot_be_read() {
+    if !is_ordinary_user("simulator::nothing_is_created_below_a_directory_that_cannot_be_read") {
+        return;
+    }
+    let place = Place::new();
+    let above = place.path("above");
+    let state = above.join("state");
+    std::fs::create_dir(&above).unwrap();
+    let mode = |mode| std::fs::set_permissions(&above, Permissions::from_mode(mode)).unwrap();
+    let simulator = || {
+        let mut command = place.local();
+        command.arg("--state-dir").arg(&state);
+        command
+    };
+    mode(0o300);
+    let text = refused(&mut simulator());
+    assert!(text.contains("cannot create the state directory"), "{text}");
+    assert!(!state.exists());
+
+    // Whoever makes it there has to make it durable too.
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    place.start(&mut simulator()).stop();
+    mode(0o700);
 }
 
 /// Startup, a look and both changes.

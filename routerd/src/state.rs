@@ -39,6 +39,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::clock;
+#[cfg(test)]
+use crate::files::fault;
 use crate::files::{target_of, Directory};
 use crate::random::{new_seed, new_uuid};
 
@@ -50,6 +52,9 @@ const DEVICE_KEY: &str = "device-key";
 const APPROVERS: &str = "approvers.json";
 const EVENTS: &str = "events.json";
 const STORE: &str = "store";
+/// Name of the directory above the state directory for [`fault`].
+#[cfg(test)]
+const ABOVE: &str = "..";
 /// The files that are replaced as a whole.
 const RECORDS: [&str; 4] = [IDENTITY, DEVICE_KEY, APPROVERS, EVENTS];
 
@@ -135,12 +140,35 @@ fn recorded_seed(state: &Directory, record: &IdentityRecord) -> Result<[u8; 32]>
     Ok(seed)
 }
 
+/// Whether a directory without a record is from a device that had one. Events are stored only
+/// by a routerd that has stored its identity before. The key alone can be from an interrupted
+/// first start, the store from the settle step of the guard, and the approvers from `ctl`.
+fn has_lost_record(state: &Directory) -> Result<bool> {
+    let names = state.names().context("cannot read the state directory")?;
+    let has = |wanted| names.iter().any(|name| name == wanted);
+    // A directory with the old ID has a way of its own.
+    Ok(has(EVENTS) && !has(OLD_DEVICE_ID))
+}
+
+fn lost_record() -> anyhow::Error {
+    anyhow!(
+        "{IDENTITY} is missing, but this device was initialized: restore the file. If only this \
+         file is lost, a start with --device-id and the ID that Core knows makes it again. To \
+         start as a new device, use an empty state directory"
+    )
+}
+
 /// The device key in a state directory that another process may have open. `None` before the
 /// first start of routerd.
 pub(crate) fn read_device_key(state: &Directory) -> Result<Option<SigningKey>> {
-    read_record(state)?
-        .map(|record| Ok(SigningKey::from_seed(&recorded_seed(state, &record)?)?))
-        .transpose()
+    let Some(record) = read_record(state)? else {
+        if has_lost_record(state)? {
+            return Err(lost_record());
+        }
+        return Ok(None);
+    };
+    let seed = recorded_seed(state, &record)?;
+    Ok(Some(SigningKey::from_seed(&seed)?))
 }
 
 /// The ID and the key of a device.
@@ -152,12 +180,40 @@ pub struct DeviceIdentity {
     recorded: bool,
 }
 
-/// Make the entry of a directory durable in the one above it.
-fn sync_parent(path: &Path) -> io::Result<()> {
-    let parent = path
+/// Make the state directory if it is missing, and make its entry in the directory above durable.
+///
+/// An existing one can be from a start that could not sync the entry, so it is synced every
+/// time. The one exception is a directory above that this user may not read. Nothing is
+/// created there, so whoever made the state directory has to have made it durable.
+fn create_durably(path: &Path) -> Result<()> {
+    let above = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
-    fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
+    let above = match fs::File::open(above.unwrap_or(Path::new("."))) {
+        Ok(above) => above,
+        Err(error)
+            if error.kind() == ErrorKind::PermissionDenied && path.symlink_metadata().is_ok() =>
+        {
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).context(
+                "cannot create the state directory: the directory above it cannot be opened",
+            );
+        }
+    };
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+            return Err(error).context("cannot create the state directory");
+        }
+        _ => {}
+    }
+    let sync = || {
+        #[cfg(test)]
+        fault::reach(ABOVE, fault::Step::SyncDirectory)?;
+        above.sync_all()
+    };
+    sync().context("cannot store the state directory")
 }
 
 /// The state directory. Only one process can have it open.
@@ -170,14 +226,7 @@ pub struct StateDir {
 impl StateDir {
     /// Creates the directory, but not the ones above it.
     pub fn open(path: &Path) -> Result<Self> {
-        let created = DirBuilder::new().mode(0o700).create(path);
-        let synced = sync_parent(path);
-        match created {
-            Ok(()) => synced.context("cannot store the state directory")?,
-            // Whoever made it may not let this user read the directory above.
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).context("cannot create the state directory"),
-        }
+        create_durably(path)?;
         let directory = Directory::open(path).context("cannot use the state directory")?;
         let lock = directory
             .lock_file("lock")
@@ -211,6 +260,9 @@ impl StateDir {
     /// An initialized device has its recorded ID and key, and anything else is an error: a
     /// signer knows the device by its key. A new one gets the `given` ID, or else a random
     /// one, and the key that an interrupted first start has left, or else a new one.
+    ///
+    /// If the record is lost and that can be told, it is made again only for the `given` ID
+    /// and the key that is still there.
     pub fn identity(&self, given: Option<&Uuid>) -> Result<DeviceIdentity> {
         let record = read_record(&self.directory)?;
         let (id, seed) = match &record {
@@ -224,7 +276,11 @@ impl StateDir {
                     "this device has an ID and no record of its key: if it is from before \
                      there were device keys, use `ctl --offline new-device-key`"
                 );
-                let seed = match read_seed(&self.directory)? {
+                let seed = read_seed(&self.directory)?;
+                if has_lost_record(&self.directory)? && (given.is_none() || seed.is_none()) {
+                    return Err(lost_record());
+                }
+                let seed = match seed {
                     Some(seed) => seed,
                     None => new_seed().map_err(|_| anyhow!("the system has no randomness"))?,
                 };
@@ -281,6 +337,7 @@ impl StateDir {
     pub(crate) fn replace_device_key(&self) -> Result<SigningKey> {
         let id = match read_record(&self.directory)? {
             Some(record) => record.device_id,
+            None if has_lost_record(&self.directory)? => return Err(lost_record()),
             None => self
                 .old_device_id()?
                 .context("this device has no key yet, routerd makes it at its first start")?,
@@ -648,9 +705,11 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::time::Instant;
 
+    use serde_json::json;
+
     use super::*;
     use crate::base::approver;
-    use crate::files::fault::{self, How, Step};
+    use crate::files::fault::{How, Step};
 
     fn generation(n: u64) -> Generation {
         Generation::new(n).unwrap()
@@ -883,6 +942,85 @@ mod tests {
             assert!(third.recorded);
             assert_eq!(third.id, second.id);
             assert_eq!(third.key.public(), second.key.public());
+        }
+    }
+
+    fn save_no_events(state: &StateDir) {
+        let stream = json!({"stream_id": new_uuid(), "acked": 0, "last_seq": 0, "events": []});
+        let events: SavedEvents = serde_json::from_value(stream).unwrap();
+        state.save_events(&events).unwrap();
+    }
+
+    #[test]
+    fn a_lost_record_is_made_again_only_for_a_given_id_and_the_same_key() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let (state, first) = initialized(&path);
+        save_no_events(&state);
+        let key = fs::read_to_string(path.join(DEVICE_KEY)).unwrap();
+        fs::remove_file(path.join(IDENTITY)).unwrap();
+        for _ in 0..2 {
+            assert!(refusal(&state).contains("was initialized"));
+            let changed = state.replace_device_key().err().unwrap();
+            assert!(format!("{changed:#}").contains("was initialized"));
+            let shown = read_device_key(&state.directory).err().unwrap();
+            assert!(format!("{shown:#}").contains("was initialized"));
+            assert!(!path.join(IDENTITY).exists());
+            assert_eq!(fs::read_to_string(path.join(DEVICE_KEY)).unwrap(), key);
+        }
+
+        // With an ID, but it would need another key.
+        fs::remove_file(path.join(DEVICE_KEY)).unwrap();
+        for given in [None, Some(&first.id)] {
+            let error = state.identity(given).err().unwrap();
+            assert!(format!("{error:#}").contains("was initialized"));
+        }
+        assert!(!path.join(DEVICE_KEY).exists());
+
+        state.directory.replace(DEVICE_KEY, key.as_bytes()).unwrap();
+        let found = state.identity(Some(&first.id)).unwrap();
+        state.keep_identity(&found).unwrap();
+        let found = state.identity(None).unwrap();
+        assert!(found.recorded);
+        assert_eq!(
+            (&found.id, found.key.public()),
+            (&first.id, first.key.public())
+        );
+    }
+
+    /// The settle step and `ctl` can both come before the first start.
+    #[test]
+    fn a_store_and_approvers_do_not_make_a_device_initialized() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = open(&path);
+        state.store().unwrap();
+        state.keep_approvers(&Approvers::default()).unwrap();
+        let first = state.identity(None).unwrap();
+        interrupt(IDENTITY, Step::Write, How::Fail, || {
+            state.keep_identity(&first)
+        });
+        let second = state.identity(None).unwrap();
+        assert_eq!(second.key.public(), first.key.public());
+        state.keep_identity(&second).unwrap();
+        assert_eq!(state.identity(None).unwrap().id, second.id);
+    }
+
+    /// Not with the helper that opens again after an error, because it would hide these.
+    #[test]
+    fn a_new_state_directory_is_used_only_when_its_entry_is_durable() {
+        for how in [How::Fail, How::Die] {
+            let place = tempfile::tempdir().unwrap();
+            let path = place.path().join("state");
+            for how in [how, How::Fail] {
+                interrupt(ABOVE, Step::SyncDirectory, how, || {
+                    StateDir::open(&path).map(drop)
+                });
+                assert!(path.exists(), "it was made before the sync");
+                assert!(!path.join("lock").exists());
+            }
+            let state = StateDir::open(&path).unwrap();
+            state.keep_identity(&state.identity(None).unwrap()).unwrap();
         }
     }
 
