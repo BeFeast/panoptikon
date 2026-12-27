@@ -22,13 +22,14 @@ use routerd_protocol::common::{Actor, Ip, Port, ResourceKind};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::handshake::{AuthContext, Principal};
 use routerd_protocol::transaction::{
-    Approval, ApprovalPurpose, ConfigApply, ConfigConfirm, ConfirmEvidence, ConfirmWindowSeconds,
-    EvidenceType, PathEvidence, TransactionState, TransactionStatus,
+    Approval, ApprovalPurpose, ConfigApply, ConfigConfirm, ConfigPlan, ConfirmEvidence,
+    ConfirmWindowSeconds, EvidenceType, PathEvidence, PlanReport, TransactionState,
+    TransactionStatus,
 };
 use routerd_protocol::{ProtocolError, Wire};
 use serde_json::{json, Value};
 
-use crate::base::{approver, confirmed, device, lan_policy, linux_json, openwrt_json};
+use crate::base::{approver, confirmed, device, lan_policy, linux_json, openwrt_json, source};
 pub use crate::base::{core, document, generation, revert_request, stage_request, uuid, Random};
 
 pub type Live = Shared<SimulatorAdapter>;
@@ -428,6 +429,17 @@ impl World {
     pub fn tick(&mut self, time: Duration) -> (Option<Report>, Option<Progress>) {
         self.host.advance(time);
         (self.poll_guard(), self.poll_routerd())
+    }
+
+    /// Ask for a plan against the current revision.
+    pub fn plan(&mut self, doc: &Value) -> Result<PlanReport, ProtocolError> {
+        let now = self.now();
+        let engine = self.engine();
+        let params = ConfigPlan {
+            expected: engine.revision(),
+            desired: source(&document(doc)),
+        };
+        engine.plan(&core(1), &params, now)
     }
 
     pub fn try_stage(&mut self, id: u64, doc: &Value) -> Result<TransactionStatus, ProtocolError> {

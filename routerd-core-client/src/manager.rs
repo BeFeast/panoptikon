@@ -751,7 +751,8 @@ impl CoreSessionManager {
     }
 
     /// `config.plan` for the current revision. It changes nothing and is possible while
-    /// changes are blocked. The newest valid plan of a session can be staged.
+    /// changes are blocked, for example because of a drift. The device refuses it while a change
+    /// is applied and not decided, or if it does not know what it runs. The newest valid plan of a session can be staged.
     pub fn plan(&mut self, desired: DesiredSource, now: Duration) -> Result<RequestId, Refused> {
         self.tick(now);
         let (_, status) = self.reconciled()?;

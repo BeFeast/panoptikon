@@ -585,7 +585,7 @@ impl ProtocolError {
     }
 
     /// Put `prefix` in front of every path, after a check on a nested value.
-    pub(crate) fn within(mut self, prefix: &str) -> Self {
+    pub fn within(mut self, prefix: &str) -> Self {
         for detail in &mut self.details {
             if let Some(path) = &mut detail.path {
                 path.insert_str(0, prefix);

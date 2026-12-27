@@ -383,6 +383,23 @@ impl<A: Adapter> RouterdEngine<A> {
         }
     }
 
+    /// Refuse a plan while the device can run a configuration that nobody has confirmed: from the
+    /// apply to the decision, and after it if the guard could not go back.
+    pub(super) fn check_settled(&self) -> Result<(), ProtocolError> {
+        let pending = |t: &&TransactionStatus| t.state == TransactionState::AppliedPending;
+        if let Some(open) = self.open().filter(pending) {
+            return refuse(
+                ErrorCode::TransactionOpen,
+                format!("transaction {} is applied", open.transaction_id),
+            );
+        }
+        match self.write_block() {
+            // These say nothing about what the device runs.
+            None | Some(WriteBlock::NotAdopted | WriteBlock::UnconfirmedBudget) => Ok(()),
+            Some(_) => self.check_writable(),
+        }
+    }
+
     pub(super) fn accepted_evidence(&self, low_risk: bool) -> Vec<EvidenceType> {
         let mut accepted = vec![EvidenceType::Local, EvidenceType::OperatorSigned];
         let trusts = |writes: &Writes<A>| writes.commit.rules.trust_core_for_low_risk;
@@ -695,9 +712,7 @@ impl<A: Adapter> RouterdEngine<A> {
                 "the device lost a capability since the plan",
             );
         }
-        if evaluation.plan_digest != params.plan_digest {
-            return refuse(ErrorCode::PlanChanged, "the device changed since the plan");
-        }
+        // A finding and a drift change the digest too, and their errors say more.
         if let Some(finding) = evaluation.findings.into_iter().next() {
             return Err(finding);
         }
@@ -707,6 +722,9 @@ impl<A: Adapter> RouterdEngine<A> {
                 ErrorCode::DriftDetected,
                 "the device was changed outside of routerd since the stage",
             );
+        }
+        if evaluation.plan_digest != params.plan_digest {
+            return refuse(ErrorCode::PlanChanged, "the device changed since the plan");
         }
         Ok(())
     }

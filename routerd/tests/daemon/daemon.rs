@@ -17,6 +17,7 @@ use crate::setup::own;
 
 const BINARY: &str = "ROUTERD_TEST_BINARY";
 const GUARD: &str = "ROUTERD_TEST_GUARD";
+const SIGNER: &str = "ROUTERD_TEST_SIGNER";
 const PATIENCE: Duration = Duration::from_secs(30);
 
 fn binary() -> PathBuf {
@@ -29,6 +30,13 @@ fn binary() -> PathBuf {
 fn guard_binary() -> PathBuf {
     std::env::var_os(GUARD).map_or_else(
         || env!("CARGO_BIN_EXE_panoptikon-guard").into(),
+        PathBuf::from,
+    )
+}
+
+pub fn signer_binary() -> PathBuf {
+    std::env::var_os(SIGNER).map_or_else(
+        || env!("CARGO_BIN_EXE_panoptikon-signer").into(),
         PathBuf::from,
     )
 }
@@ -54,12 +62,14 @@ pub fn is_ordinary_user(test: &str) -> bool {
     let tests = copy(std::env::current_exe().unwrap(), "tests");
     let daemon = copy(binary(), "daemon");
     let guard = copy(guard_binary(), "guard");
+    let signer = copy(signer_binary(), "signer");
     chown(home.path(), Some(USER), Some(USER)).unwrap();
     let output = Command::new(tests)
         .args(["--exact", test])
         .env("TMPDIR", home.path())
         .env(BINARY, daemon)
         .env(GUARD, guard)
+        .env(SIGNER, signer)
         .current_dir(home.path())
         .uid(USER)
         .gid(USER)

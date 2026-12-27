@@ -1,13 +1,16 @@
 use std::collections::BTreeSet;
 
+use routerd_engine::canonical::digest;
 use routerd_engine::diff::ResourcePlan;
-use routerd_engine::engine::signed_text;
+use routerd_engine::engine::{signed_text, PlanContent};
 use routerd_engine::keys::plan_message;
 use routerd_engine::{Adapter, Context, Link, LocalPolicy, Probe, Profile, RouterdEngine};
 use routerd_protocol::capabilities::Disruption;
-use routerd_protocol::common::ResourceKind;
+use routerd_protocol::common::{ResourceKind, Text};
 use routerd_protocol::desired_state::{DesiredState, Resources};
-use routerd_protocol::transaction::{ConfigPlan, DeviceSignature, PlanReport, RiskClass};
+use routerd_protocol::transaction::{
+    ConfigPlan, DeviceSignature, ExternalEffect, PlanReport, RiskClass,
+};
 use routerd_protocol::{ErrorCode, ProtocolError};
 use serde_json::{json, Value};
 
@@ -169,6 +172,42 @@ fn the_digest_covers_revision_document_and_capabilities() {
             .map(|report| report.plan_digest)
             .collect();
     assert_eq!(digests.len(), 4);
+}
+
+/// An operator decides by these, so another one of them is another plan.
+#[test]
+fn the_digest_covers_everything_that_a_plan_says_about_the_change() {
+    let doc = variant(1);
+    let report = plan(&mut linux(), &doc);
+    let document_digest = digest(&document(&doc)).unwrap();
+    let of = |report: &PlanReport| {
+        let content = PlanContent::of(report, &document_digest);
+        content.digest().unwrap()
+    };
+    assert_eq!(of(&report), report.plan_digest);
+    type Edit = fn(&mut PlanReport);
+    let edits: [Edit; 8] = [
+        |r| r.affected.clear(),
+        |r| r.affected[0].summary = None,
+        |r| r.affected[0].disruption = Disruption::Link,
+        |r| r.risk = RiskClass::High,
+        |r| r.management_touched = true,
+        |r| {
+            r.external_effects.push(ExternalEffect {
+                resource: r.affected[0].resource.clone(),
+                summary: "x".to_owned(),
+            })
+        },
+        |r| r.state_diff = Some(Text::new("x").unwrap()),
+        |r| r.base.head_generation = generation(9),
+    ];
+    let mut digests = std::collections::BTreeSet::from([report.plan_digest.clone()]);
+    for edit in edits {
+        let mut other = report.clone();
+        edit(&mut other);
+        digests.insert(of(&other));
+    }
+    assert_eq!(digests.len(), 9);
 }
 
 #[test]

@@ -1,13 +1,14 @@
 //! A compromised Core: it can ask for everything and prove nothing.
 
 use routerd_engine::confirm::{signed_message, ConfirmRules};
+use routerd_engine::engine::PlanContent;
 use routerd_engine::host::Target;
 use routerd_engine::Passkey;
 use routerd_protocol::common::Text;
 use routerd_protocol::telemetry::WriteBlock;
 use routerd_protocol::transaction::{
-    Approval, ApprovalPurpose, ApprovalScheme, ConfirmEvidence, EvidenceType, RiskClass,
-    TransactionState,
+    Approval, ApprovalPurpose, ApprovalScheme, ConfirmEvidence, EvidenceType, PlanReport,
+    RiskClass, TransactionState,
 };
 use routerd_protocol::ErrorCode;
 
@@ -93,6 +94,92 @@ fn core_cannot_confirm_without_an_approval() {
     assert_eq!(world.lkg(), 2);
     world.converge();
     world.assert_at_rest();
+}
+
+/// The document of [`candidate`] with one more change of low risk.
+fn with_a_host(target: Target) -> serde_json::Value {
+    let mut doc = candidate(target, 1);
+    let hosts = &mut doc["resources"]["dns.resolver"]["host_overrides"];
+    hosts[0]["addresses"] = serde_json::json!(["192.0.2.99"]);
+    doc
+}
+
+fn names(plan: &PlanReport) -> Vec<&str> {
+    plan.affected.iter().map(|a| a.resource.as_str()).collect()
+}
+
+/// Core applies the harmful part of a document without an approval. A plan for all of it would
+/// then show the harmless rest only, signed by the device, and an operator would confirm that.
+#[test]
+fn there_is_no_plan_against_a_change_that_nobody_has_confirmed() {
+    for target in [Target::Linux, Target::OpenWrt] {
+        let mut world = World::new(target);
+        let (hidden, all) = (candidate(target, 1), with_a_host(target));
+        let refused = |world: &mut World, when: &str| {
+            for doc in [&all, &hidden] {
+                let e = world.plan(doc).expect_err(when);
+                assert_eq!(e.code, ErrorCode::TransactionOpen, "{when}");
+            }
+        };
+        let transaction = world.stage(100, &hidden);
+        // Nothing has changed on the device yet.
+        assert!(names(&world.plan(&all).unwrap()).contains(&"firewall.filter"));
+        let params = world.apply_request(&transaction);
+        world.try_apply(&core(1), &params).unwrap();
+        refused(&mut world, "before the first step");
+        world.finish_apply();
+        assert!(world.runs(&hidden));
+        refused(&mut world, "after the last step");
+        let now = world.now();
+        world
+            .engine()
+            .revert(&core(1), &revert_request(100, 2), now)
+            .unwrap();
+        refused(&mut world, "before the guard has reverted it");
+        world.converge();
+        assert!(world.runs(&base_doc(target)));
+
+        let plan = world.plan(&all).unwrap();
+        assert_eq!(plan.risk, RiskClass::High);
+        for resource in ["firewall.filter", "firewall.nat", "dhcp.v4", "dns.resolver"] {
+            assert!(names(&plan).contains(&resource), "{resource}");
+        }
+        let staged = world.stage(101, &all);
+        assert_eq!(staged.plan_digest, Some(plan.plan_digest));
+    }
+}
+
+/// The second defense, without the first one: somebody else has put the harmful part on the
+/// device. The signed plan for all of the document is harmless and true at that moment.
+#[test]
+fn a_plan_from_another_state_of_the_device_is_not_the_plan_of_the_change() {
+    for target in [Target::Linux, Target::OpenWrt] {
+        let mut world = World::new(target);
+        let all = with_a_host(target);
+        let running = world.live.lock().running().clone();
+        let hidden = document(&candidate(target, 1)).resources;
+        *world.live.lock().running_mut() = hidden;
+        let harmless = world.plan(&all).unwrap();
+        assert!(harmless.valid && !harmless.no_change && !harmless.management_touched);
+        assert_eq!(harmless.risk, RiskClass::Low);
+        assert_eq!(names(&harmless), ["dns.resolver"]);
+
+        *world.live.lock().running_mut() = running;
+        let staged = world.stage(100, &all);
+        assert_eq!(staged.risk, Some(RiskClass::High));
+        let honest = PlanReport {
+            plan_digest: staged.plan_digest.clone().unwrap(),
+            ..harmless.clone()
+        };
+        let digest = |plan: &PlanReport| {
+            let content = PlanContent::of(plan, &staged.document_digest);
+            content.digest().unwrap()
+        };
+        // The base, the document and the capabilities are the same ones.
+        assert_eq!(digest(&harmless), harmless.plan_digest);
+        assert_ne!(digest(&honest), honest.plan_digest);
+        assert_ne!(Some(harmless.plan_digest), staged.plan_digest);
+    }
 }
 
 /// The two kinds of key are worth the same, and a passkey is held to the same statement.
