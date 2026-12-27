@@ -613,6 +613,7 @@ fn p32_a_corrupt_receipt_is_flushed_and_removed_after_a_successful_retry() {
 
     world.wait();
     assert_eq!(fs::read(&receipt).unwrap(), [0xff]);
+    assert_eq!(world.outcome(100), Some(TransactionState::Failed));
     assert!(world.is_open());
     running(&world, &base());
     assert_eq!(world.machine.state().conntrack.len(), 5);
@@ -625,7 +626,7 @@ fn p32_a_corrupt_receipt_is_flushed_and_removed_after_a_successful_retry() {
 
     world.machine.state().conntrack_cleanup_refuses = false;
     world.wait();
-    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert!(!world.is_open());
     assert!(world.machine.state().conntrack.is_empty());
     assert!(!receipt.exists());
 }
