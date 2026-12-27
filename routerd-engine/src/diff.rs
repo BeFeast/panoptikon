@@ -116,7 +116,8 @@ impl ResourcePlan {
     }
 }
 
-/// Names the changed fields. Values stay out of the text, which may end up in a log.
+/// Names the changed fields. Values stay out of the text, which may end up in a log. They are in
+/// the [`state_diff`](crate::state_diff).
 fn changed_fields(before: Option<&Value>, after: Option<&Value>) -> String {
     let (Some(Value::Object(before)), Some(Value::Object(after))) = (before, after) else {
         return "changed".to_owned();

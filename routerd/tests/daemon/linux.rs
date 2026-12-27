@@ -96,7 +96,7 @@ async fn a_plan_has_the_signature_of_the_device() {
     let plan = RawCore::connect(&place.socket()).await.plan().await;
     let shown = place.ctl(&["device-key"]).output().unwrap().stdout;
     let shown = String::from_utf8(shown).unwrap();
-    let (_, key) = shown.trim().split_once(' ').unwrap();
+    let (_, key) = shown.trim().rsplit_once(' ').unwrap();
     let key = PublicKey::try_from(key.to_owned()).unwrap();
     let message = plan_message(&signed_text(&plan).unwrap());
     key.verify(&message, &plan.device_signature.signature)

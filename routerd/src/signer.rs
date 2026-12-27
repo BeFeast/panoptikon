@@ -21,9 +21,11 @@
 //! It belongs on a machine that Core cannot write to. Next to Core, under the same user, it
 //! protects nothing, because that user can read the key.
 //!
-//! What it does not show: the new values. A plan names the changed resources and fields, and
-//! `state_diff` is empty so far. So Core can put other values into a field that the operator wants
-//! to change anyway. The digest of the document is there to compare.
+//! It shows the values of the change from the `state_diff` that the device has signed. So Core
+//! cannot put other values into a field that the operator wants to change anyway without being
+//! seen. A plan can be without a `state_diff`, from an older device or for a change that is too
+//! long. Then the summary begins with a warning, and only the digest of the document is there to
+//! compare.
 
 pub mod request;
 pub mod store;
@@ -81,7 +83,8 @@ enum Action {
 #[derive(Debug, Subcommand)]
 enum DeviceAction {
     /// Trust plans that are signed with this key. Get both values on the console of the device
-    /// and not from Core: the key from `panoptikon-routerd ctl --offline device-key`
+    /// and not from Core: `panoptikon-routerd ctl --offline device-key` prints the ID of the
+    /// device, the ID of its key and the key
     Enroll {
         #[arg(long, value_name = "ID", value_parser = device_id)]
         device_id: Uuid,

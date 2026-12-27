@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -142,10 +142,24 @@ fn introduce(place: &Place) {
 
 /// Pin the key of a device that was started before.
 fn pin_device(place: &Place) {
-    let (device_id, device) = key(&mut place.ctl(&["device-key"]));
-    let pinned = done(&mut pin(place, DEVICE, &device));
+    let shown = String::from_utf8(done(&mut place.ctl(&["device-key"])).stdout).unwrap();
+    // With nothing from anywhere else.
+    let [device_id, key_id, key] = shown.trim_end().split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{shown}");
+    };
+    let enroll = [
+        "device",
+        "enroll",
+        "--device-id",
+        device_id,
+        "--public-key",
+        key,
+    ];
+    let pinned = done(&mut signer(place, &enroll));
     let text = String::from_utf8(pinned.stdout).unwrap();
-    assert!(text.contains(&device_id), "{text}");
+    assert!(text.contains(key_id), "{text}");
+    let list = done(&mut signer(place, &["device", "list"]));
+    assert_eq!(String::from_utf8(list.stdout).unwrap(), shown);
 }
 
 async fn a_device_accepts_what_the_signer_has_signed(site: Site) {
@@ -295,6 +309,133 @@ async fn core_cannot_hide_a_part_of_a_change_over_the_socket() {
 #[tokio::test]
 async fn core_cannot_hide_a_part_of_a_change_over_tls() {
     core_cannot_hide_a_part_of_a_change(Site::remote().await).await;
+}
+
+/// The summary with its broken lines in one piece.
+fn inspect(place: &Place, request: &PathBuf) -> String {
+    let output = done(signer(place, &["inspect", "--request"]).arg(request));
+    let shown = String::from_utf8(output.stdout).unwrap();
+    let is_plain = |c: char| c == '\n' || (' '..='~').contains(&c);
+    assert!(shown.chars().all(is_plain), "{shown:?}");
+    shown.replace("\n  : ", "")
+}
+
+/// The operator wants other values in two fields, and Core puts its own ones there. Resources,
+/// fields, risk and effects are the same.
+async fn core_cannot_hide_a_value(site: Site) {
+    const LABEL: &str = "x\u{9b}2J\u{202e}\" -> \"y\\";
+    const SECRET: &str = "sentinel-that-must-not-leave";
+    let place = &site.place;
+    let secrets = place.path("state/secrets");
+    fs::DirBuilder::new().mode(0o700).create(secrets).unwrap();
+    for slot in ["pppoe-user", "pppoe-password"] {
+        place.secret(&format!("state/secrets/{slot}"), SECRET);
+    }
+    done(&mut signer(place, &["init"]));
+    let daemon = place.start(&mut site.command());
+    pin_device(place);
+
+    // Every value of a first configuration, and of a secret only the name of its slot.
+    let mut core = site.raw().await;
+    let first = core.plan().await;
+    assert!(!json!(first).to_string().contains(SECRET));
+    let first = first.state_diff.unwrap();
+    for line in [
+        "+ wan.pppoe.password: <secret in slot pppoe-password>",
+        "+ wan.pppoe.username: <secret in slot pppoe-user>",
+        "+ firewall.nat.port_forwards[8d6a3f0c-1c1d-4c55-8a5b-7e0f1a2b3c4d].target: \"192.0.2.20\"",
+    ] {
+        assert!(first.as_str().lines().any(|shown| shown == line), "{line}");
+    }
+    drop(core);
+    let mut core = site.core();
+    let base = core.change(100, &linux_json(), 300).await;
+    core.confirm(&base, APPROVER).await;
+    assert_eq!(core.outcome(100).await.state, TransactionState::Confirmed);
+    drop(core);
+
+    let with = |action: &str, address: &str| {
+        let mut doc = linux_json();
+        let resources = &mut doc["resources"];
+        resources["firewall.filter"]["rules"][1]["action"] = json!(action);
+        resources["firewall.filter"]["rules"][1]["description"] = json!(LABEL);
+        resources["dns.resolver"]["host_overrides"][0]["addresses"] = json!([address]);
+        doc
+    };
+    let (wanted, harmful) = (with("reject", "192.0.2.30"), with("drop", "192.0.2.66"));
+    let mut core = site.raw().await;
+    let same: PlanReport = plan(&mut core, &linux_json()).await.into_result().unwrap();
+    assert!(same.no_change);
+    assert_eq!(same.state_diff.unwrap().as_str(), "");
+    let harmless: PlanReport = plan(&mut core, &wanted).await.into_result().unwrap();
+    let real: PlanReport = plan(&mut core, &harmful).await.into_result().unwrap();
+    assert!(harmless.valid && real.valid, "{:?}", real.diagnostics);
+    assert_ne!(harmless.plan_digest, real.plan_digest);
+    assert_ne!(harmless.state_diff, real.state_diff);
+    // Without the values nobody could tell them apart.
+    let rest = |plan: &PlanReport| {
+        let mut rest = json!(plan);
+        for field in ["state_diff", "plan_digest", "device_signature"] {
+            rest.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        rest
+    };
+    assert_eq!(rest(&harmless), rest(&real));
+    drop(core);
+
+    let mut core = site.core();
+    let pending = core.change(101, &harmful, 300).await;
+    let statement = confirm_statement(&pending);
+    let refuse = |plan: &PlanReport, reason: &str| {
+        let file = request(place, plan, &statement);
+        let mut inspect = signer(place, &["inspect", "--request"]);
+        let mut sign = signer(place, &["sign", "--yes", "--request"]);
+        for command in [&mut inspect, &mut sign] {
+            let text = refused(command.arg(&file));
+            assert!(text.contains(reason), "{reason}: {text}");
+            assert!(!text.contains("192.0.2."), "{text}");
+        }
+    };
+    refuse(&harmless, "plan_digest does not fit");
+    let mut pretended = real.clone();
+    pretended.state_diff = harmless.state_diff.clone();
+    refuse(&pretended, "has not signed this plan");
+    pretended.state_diff = None;
+    refuse(&pretended, "has not signed this plan");
+
+    let shown = inspect(place, &request(place, &real, &statement));
+    let rule = "firewall.filter.rules[00000000-0000-4000-8000-000000000002]";
+    let label = "x\\u{9b}2J\\u{202e}\\\\\" -> \\\\\"y\\\\\\\\";
+    for line in [
+        format!("{rule}.action: \"accept\" -> \"drop\""),
+        format!("{rule}.description: \"Guest DNS and DHCP\" -> \"{label}\""),
+        "dns.resolver.host_overrides[web.home.example.test].addresses: \
+         [\"192.0.2.20\"] -> [\"192.0.2.66\"]"
+            .to_owned(),
+    ] {
+        assert!(
+            shown.contains(&format!("  | ~ {line}\n")),
+            "{line}: {shown}"
+        );
+    }
+    assert!(
+        !shown.contains("192.0.2.30") && !shown.contains("WARNING"),
+        "{shown}"
+    );
+    drop(core);
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn core_cannot_hide_a_value_over_the_socket() {
+    if is_ordinary_user("signer::core_cannot_hide_a_value_over_the_socket") {
+        core_cannot_hide_a_value(Site::local()).await;
+    }
+}
+
+#[tokio::test]
+async fn core_cannot_hide_a_value_over_tls() {
+    core_cannot_hide_a_value(Site::remote().await).await;
 }
 
 /// A device with a staged change, its plan, and the statement that applies it.

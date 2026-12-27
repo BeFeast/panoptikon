@@ -1525,7 +1525,7 @@ Plan:
           disruption: { enum: [none, sessions, link] }
           summary: { type: string }
     diagnostics: { type: array, items: { $ref: '#/components/schemas/Error' } }
-    state_diff: { type: string, maxLength: 262144, description: Redacted. }
+    state_diff: { type: string, maxLength: 262144, description: Every value that the change adds, removes and replaces, as text without secrets. Empty if there is no difference, absent if the device cannot tell all of it. }
 StageParams:
   type: object
   additionalProperties: false

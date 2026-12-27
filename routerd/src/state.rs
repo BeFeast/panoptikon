@@ -272,6 +272,11 @@ fn lost_record() -> anyhow::Error {
 /// The device key in a state directory that another process may have open. `None` before the
 /// first start of routerd.
 pub(crate) fn read_device_key(state: &Directory) -> Result<Option<SigningKey>> {
+    Ok(read_identity(state)?.map(|(_, key)| key))
+}
+
+/// The ID of the device and its [key](read_device_key).
+pub(crate) fn read_identity(state: &Directory) -> Result<Option<(Uuid, SigningKey)>> {
     let Some(record) = read_record(state)? else {
         if has_lost_record(state)? {
             return Err(lost_record());
@@ -279,7 +284,7 @@ pub(crate) fn read_device_key(state: &Directory) -> Result<Option<SigningKey>> {
         return Ok(None);
     };
     let seed = recorded_seed(state, &record)?;
-    Ok(Some(SigningKey::from_seed(&seed)?))
+    Ok(Some((record.device_id, SigningKey::from_seed(&seed)?)))
 }
 
 /// The ID and the key of a device.
@@ -561,7 +566,7 @@ impl StateDir {
 
     /// Give a device another key, because an operator says so. It keeps its ID. If this is
     /// interrupted, the device may refuse to start until it is repeated.
-    pub(crate) fn replace_device_key(&self) -> Result<SigningKey> {
+    pub(crate) fn replace_device_key(&self) -> Result<DeviceIdentity> {
         let id = match read_record(&self.directory)? {
             Some(record) => record.device_id,
             None if has_lost_record(&self.directory)? => return Err(lost_record()),
@@ -577,7 +582,7 @@ impl StateDir {
             recorded: false,
         };
         self.keep_identity(&identity)?;
-        Ok(identity.key)
+        Ok(identity)
     }
 
     pub fn approvers(&self) -> Result<Approvers> {
@@ -1134,13 +1139,15 @@ mod tests {
         assert!(refusal(&state).contains("no record of its key"));
         assert!(!path.join(DEVICE_KEY).exists());
         let first = state.replace_device_key().unwrap();
+        assert_eq!(first.id, id);
+        let first = first.key;
         let found = state.identity(Some(&id)).unwrap();
         assert!(found.recorded);
         assert_eq!(found.key.public(), first.public());
 
         // The old one is lost.
         fs::remove_file(path.join(DEVICE_KEY)).unwrap();
-        let second = state.replace_device_key().unwrap();
+        let second = state.replace_device_key().unwrap().key;
         assert_ne!(second.public(), first.public());
         let found = state.identity(Some(&id)).unwrap();
         assert_eq!(found.key.public(), second.public());
@@ -1512,7 +1519,7 @@ mod tests {
                 // The new key without its record.
                 _ => assert!(refusal(&state).contains("is not the key of this device")),
             }
-            let last = state.replace_device_key().unwrap();
+            let last = state.replace_device_key().unwrap().key;
             let found = state.identity(None).unwrap();
             assert_eq!((&found.id, found.key.public()), (&first.id, last.public()));
         }

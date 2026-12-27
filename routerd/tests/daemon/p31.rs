@@ -38,7 +38,8 @@ async fn only_the_enrolled_key_over_this_very_change_confirms_it(site: Site) {
     // A signer keeps this key and checks every plan with it.
     let shown = place.ctl(&["device-key"]).output().unwrap().stdout;
     let shown = String::from_utf8(shown).unwrap();
-    let (id, key) = shown.trim().split_once(' ').unwrap();
+    let (ids, key) = shown.trim().rsplit_once(' ').unwrap();
+    let (_, id) = ids.split_once(' ').unwrap();
     let key = PublicKey::try_from(key.to_owned()).unwrap();
     let plan = core.plan().await;
     let signed = &plan.device_signature;
