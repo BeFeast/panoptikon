@@ -223,9 +223,9 @@ impl WriteAdapter for SlowDevice {
         self.live.apply_step(image, kind, limit)
     }
 
-    fn enter_recovery(&mut self) {
+    fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
         self.check();
-        self.live.enter_recovery();
+        self.live.enter_recovery()
     }
 }
 
@@ -339,9 +339,23 @@ impl World {
     }
 
     pub fn start_routerd(&mut self) -> Result<(), ProtocolError> {
+        self.start_engine(false, Engine::with_commit_confirm)
+    }
+
+    /// Start an engine that keeps the lock, which its process has if `locks`.
+    pub fn start_with_lock_kept(&mut self, locks: bool) -> Result<(), ProtocolError> {
+        self.start_engine(locks, Engine::with_lock_kept)
+    }
+
+    fn start_engine(
+        &mut self,
+        locks: bool,
+        start: fn(SlowDevice, EngineConfig, CommitConfirm) -> Result<Engine, ProtocolError>,
+    ) -> Result<(), ProtocolError> {
         self.engine = None;
         self.starts += 1;
         self.routerd = self.host.start_routerd();
+        assert!(!locks || self.routerd.try_lock());
         let store = Store::new(Box::new(self.routerd.clone()));
         let config = EngineConfig {
             store_epoch: store.epoch()?,
@@ -367,7 +381,7 @@ impl World {
             delay: self.slow_observation.clone(),
             not_yet: None,
         };
-        let started = Engine::with_commit_confirm(device, config, commit);
+        let started = start(device, config, commit);
         if started.is_err() {
             self.routerd.kill();
         }

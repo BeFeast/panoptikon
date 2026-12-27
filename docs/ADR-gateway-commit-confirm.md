@@ -286,7 +286,7 @@ result is the same for a killed process group with a reboot and for a power cut.
 | K6 | Any step of the apply | Boot takes the LKG. Without a reboot the guard restores it. |
 | K7 | `tx.json`, phase `applied` | Boot takes the LKG. If only routerd died, the window continues. |
 | K8 | **LKG slot replaced and synced (commit point)** | Candidate is the LKG, even if nobody received the answer |
-| K9 | Second LKG artifact copy, provenance record next to the generation, journal `confirmed`, `tx.json` removed | Confirmed. The next start finishes the cleanup. |
+| K9 | Second LKG artifact copy, journal `confirmed`, provenance record next to the generation, `tx.json` removed | Confirmed. The next start finishes the cleanup. |
 
 A power cut during K8 leaves the old slot or the new slot. Both are documented
 states. Core learns which one with `tx.get`.
@@ -1382,7 +1382,7 @@ The marker is `factory-reset.json` in the state directory:
 
 | Crash right after | Leads to |
 |---|---|
-| The recovery profile | Nothing is deleted. The next boot loads the LKG. |
+| The recovery profile | Nothing is deleted. The next boot loads the LKG. The same holds if the device reports that it could not enter the profile: then the reset ends there with an error. |
 | The marker, or any deletion | Whoever next opens the state directory to change something finishes the reset first: the settle step, routerd, `ctl factory-reset`, `ctl import` and the changes of the keys. `ctl resolve` and the commands that only read refuse. |
 | The new store | It is deleted and made again, with another epoch |
 | The marker is removed | Done |
@@ -1392,6 +1392,8 @@ The marker is `factory-reset.json` in the state directory:
 - **A second reset** can delete an identity that the first one was going to keep. It cannot keep one
   that the first one has begun to delete, and it says so. A damaged marker stops everything but a
   reset without `--keep-identity`.
+- **At the end** it removes `taint`, `guard.ack`, `revert-request` and `reset-request` on tmpfs, so
+  that `ctl status` does not show a change from before the reset. The settle step does that too.
 - **Generation 0** of the simulated device is adopted with the new store. A real device needs a
   command for that (**planned**).
 - **Not deleted:** the files of the remote transport (certificate, key and CA), because the command
@@ -1439,7 +1441,9 @@ then. Keys and signatures are encoded as in section 9.3.
 The signed record is a part of the LKG slot, so K8 writes both in one step. There is no signed
 record of a change that was not confirmed, and a crash cannot take the record from a confirm. K9
 copies it to `gen/<n>/`, where it stays as long as the generation. The guard and the settle step
-do that without the key. A LKG has no record if `ctl resolve --keep running` made it, or a version
+do that without the key. If the disk refuses only this copy, the cleanup goes on and the device
+boots normally, because the slot has the record. The next confirm tries the copy again before the
+slot is used for another generation. A LKG has no record if `ctl resolve --keep running` made it, or a version
 from before CC-10.
 
 **Backup.** `ctl backup` writes the LKG document, its provenance record, the local
@@ -1476,7 +1480,7 @@ confirm. `ctl backup` warns about that.
 
 | | What |
 |---|---|
-| **Current**, on the simulated device | The provenance record with every confirm. `ctl --offline backup --output FILE`, also next to a running routerd. It makes a new file in one step and never replaces one. `ctl --offline import --input FILE`, with `--device-public-key KEY` or `--unsigned`. |
+| **Current**, on the simulated device | The provenance record with every confirm. `ctl --offline backup --output FILE`, also next to a running routerd. It makes a new file in one step and never replaces one, also not one that another process makes at the same moment. `ctl --offline import --input FILE`, with `--device-public-key KEY` or `--unsigned`. |
 | **Planned** | An import that goes on to apply and confirm at the console. It needs `admin.sock`, like `ctl restore`. A command that stores the local policy: until then an operator keeps it as `local-policy.json` in the state directory, in the form of `--co-located-policy`, and routerd does not take it from there by itself. A command that fills a secret slot: until then that is a file in `secrets/`. A copy of the backup in Core. |
 | **Blocked** | Any claim for a device that forwards packets, before CC-8a. P-34 in the lab. |
 
@@ -1491,6 +1495,10 @@ confirm. `ctl backup` warns about that.
    generation number, and it was never active.
 4. Somebody stages that number (`tx.stage` with `restore_generation`), applies it and confirms it,
    with every check and with an approval, like any other change.
+
+It has the lock of the state directory from its first look at the key, the policy and the slots,
+and the engine lock from its first look at the store, both until it ends. If an entry in the
+journal is refused, the import is an error and not a success.
 
 It never writes the LKG and never changes the packet path. The policy and the slots in the file are
 for the operator. An import does not store them, because a document from elsewhere must not decide

@@ -20,6 +20,7 @@
 //!    It also writes it when it has verified the boot.
 
 use routerd_protocol::transaction::EndReason;
+use routerd_protocol::ProtocolError;
 
 use crate::adapter::WriteAdapter;
 use crate::host::{File, Host, StoreFault, Target};
@@ -294,16 +295,16 @@ fn read_image(store: &Store, active: Option<Active>) -> Result<Image, RecoveryRe
 /// lock.
 ///
 /// The guard looks at `active` before anything else, so from the first write on it restores
-/// nothing any more.
+/// nothing any more. After an error the device may still run its configuration, and nothing may
+/// be deleted that a boot needs to load it again.
 pub fn enter_recovery<A: WriteAdapter>(
     host: Box<dyn Host + Send>,
     adapter: &mut A,
-) -> Result<(), StoreFault> {
+) -> Result<(), ProtocolError> {
     let mut store = Store::for_recovery(host);
     store.replace(File::Active, &Active::Recovery)?;
     store.remove(File::BootOk)?;
-    adapter.enter_recovery();
-    Ok(())
+    adapter.enter_recovery()
 }
 
 /// Load what [`settle`] selected, in the same process. If this does not work, the guard sees
@@ -317,6 +318,9 @@ fn put<A: WriteAdapter>(state: &SafeState, adapter: &mut A) {
         SafeState::Lkg(image) => {
             adapter.restore(image);
         }
-        SafeState::Recovery(_) => adapter.enter_recovery(),
+        SafeState::Recovery(_) => {
+            // The adapter reports an error. There is nothing else that could be loaded here.
+            let _ = adapter.enter_recovery();
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! An operator imports the document of a backup. It is checked and stored, and never applied.
 
 use routerd_engine::engine::import::{Import, Imported};
-use routerd_engine::host::{File, Target};
+use routerd_engine::host::{File, Host, StoreFault, Target};
 use routerd_engine::simulated_host::Landed;
 use routerd_engine::store::{Event, ImportRecord};
 use routerd_protocol::common::{Actor, Generation, Sha256};
@@ -166,9 +166,107 @@ fn only_the_console_imports_and_only_between_changes() {
     world.boot();
     world.start_routerd().unwrap();
     let before = disk(&world);
+    // Whatever the document is: the answer is about the device.
+    for doc in [&doc, &bad, &base_doc(target)] {
+        let error = run(&mut world, 100, doc).unwrap_err();
+        assert_eq!(error.code, ErrorCode::WriteBlocked);
+        assert_eq!(disk(&world), before);
+    }
+}
+
+/// The guard decides before an import or after it, and not between two of its writes.
+#[test]
+fn an_import_takes_the_lock_once() {
+    let target = Target::Linux;
+    let doc = candidate(target, 1);
+    let mut world = World::new(target);
+    let before = disk(&world);
+    assert!(world.guard_process.try_lock());
     let error = run(&mut world, 100, &doc).unwrap_err();
-    assert_eq!(error.code, ErrorCode::WriteBlocked);
+    assert_eq!(error.code, ErrorCode::Busy);
     assert_eq!(disk(&world), before);
+    world.guard_process.unlock();
+
+    let releases = world.host.releases();
+    let imported = run(&mut world, 101, &doc).unwrap();
+    assert_eq!(imported, Imported::Stored(generation(2)));
+    assert_eq!(world.host.releases(), releases + 1);
+    assert!(!world.host.is_locked());
+    // It takes and releases it for a refusal too, and later changes work as before.
+    assert_eq!(
+        run(&mut world, 102, &base_doc(target)).unwrap(),
+        Imported::NoChange
+    );
+    assert!(!world.host.is_locked());
+    let transaction = world.pending(103, &candidate(target, 2));
+    assert!(!world.host.is_locked());
+    world.confirm(&transaction).unwrap();
+    world.converge();
+    world.assert_at_rest();
+}
+
+/// An import next to an apply, which has the lock, must not take it away.
+#[test]
+fn an_import_does_not_release_the_lock_of_an_apply() {
+    let target = Target::Linux;
+    let mut world = World::new(target);
+    let transaction = world.stage(100, &candidate(target, 1));
+    let params = world.apply_request(&transaction);
+    world.try_apply(&core(1), &params).unwrap();
+    assert!(world.host.is_locked());
+    let error = run(&mut world, 101, &candidate(target, 2)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::TransactionOpen);
+    assert!(world.host.is_locked());
+    world.finish_apply();
+    world.host.advance(ms(10));
+    world.confirm(&transaction).unwrap();
+    world.converge();
+    world.assert_at_rest();
+}
+
+/// The entries are the import, the candidate and its end. Whichever is refused is an error.
+#[test]
+fn an_import_without_all_its_entries_is_an_error() {
+    for target in TARGETS {
+        let doc = candidate(target, 1);
+        for working in 0..3 {
+            let mut world = World::new(target);
+            let failing = (File::Journal, working, StoreFault::ReadOnly);
+            world.host.fail_writes(Some(failing));
+            let error = run(&mut world, 100, &doc).unwrap_err();
+            assert_eq!(error.code, ErrorCode::StoreUnavailable, "{working}");
+            assert!(!world.host.is_locked());
+
+            world.host.fail_writes(None);
+            world.kill_routerd();
+            world.converge();
+            world.assert_at_rest();
+            assert_eq!(world.lkg(), 1);
+            let imported = run(&mut world, 101, &doc).unwrap();
+            assert!(matches!(imported, Imported::Stored(_)), "{imported:?}");
+            assert_eq!(world.outcome(101), Some(TransactionState::Reverted));
+        }
+    }
+}
+
+/// A candidate that is given up is so in the journal too, or the request can be repeated.
+#[test]
+fn a_candidate_is_given_up_only_with_its_entry() {
+    let target = Target::Linux;
+    let mut world = World::new(target);
+    let transaction = world.stage(100, &candidate(target, 1));
+    let params = revert_request(100, transaction.generation.get());
+    let now = world.now();
+    world
+        .host
+        .fail_writes(Some((File::Journal, 0, StoreFault::ReadOnly)));
+    let error = world.engine().revert(&core(1), &params, now).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StoreUnavailable);
+    assert_eq!(world.look(100).state, TransactionState::Validated);
+    world.host.fail_writes(None);
+    let reverted = world.engine().revert(&core(1), &params, now).unwrap();
+    assert_eq!(reverted.state, TransactionState::Reverted);
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
 }
 
 /// A device that was edited can import. Whoever stages the generation has to accept the edit.
@@ -220,4 +318,22 @@ fn a_power_cut_in_every_write_of_an_import() {
         }
         assert!(stored > 0);
     }
+}
+
+/// `ctl` has the lock before it makes the engine, and nobody gets it until the import is over.
+#[test]
+fn an_engine_can_keep_the_lock_that_it_is_given() {
+    let target = Target::Linux;
+    let mut world = World::new(target);
+    world.kill_routerd();
+    assert!(world.start_with_lock_kept(false).is_err());
+    let releases = world.host.releases();
+    world.start_with_lock_kept(true).unwrap();
+    assert!(world.host.is_locked());
+    let imported = run(&mut world, 100, &candidate(target, 1)).unwrap();
+    assert_eq!(imported, Imported::Stored(generation(2)));
+    assert!(world.host.is_locked());
+    assert_eq!(world.host.releases(), releases);
+    world.kill_routerd();
+    assert!(!world.host.is_locked());
 }

@@ -161,7 +161,7 @@ fn the_adapter_itself_refuses_too() {
     // The host runs exactly this image, and it is still no success.
     assert!(adapter.verify(&image));
     assert!(!adapter.restore(&image));
-    adapter.enter_recovery();
+    assert!(adapter.enter_recovery().is_err());
     assert_eq!(adapter.observe().unwrap(), running);
 }
 

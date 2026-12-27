@@ -589,6 +589,8 @@ impl<A: Adapter> RouterdEngine<A> {
         if transaction.state == TransactionState::AppliedPending {
             return refuse(ErrorCode::Internal, "an applied change needs a revert");
         }
+        // First, so that a repeated request tries it again after an error.
+        self.record_end(EndReason::Requested)?;
         self.end_open(EndReason::Requested)?;
         self.find(&params.transaction_id).cloned()
     }
@@ -633,11 +635,30 @@ impl<A: Adapter> RouterdEngine<A> {
                 && self.now.saturating_sub(record.staged) >= STAGE_TIMEOUT
         });
         if expired {
+            // If the disk refuses, the next start comes to the same outcome. The candidate does not
+            // wait for that.
+            let _ = self.record_end(EndReason::StageExpired);
             // Cannot fail: an open record always has a validated candidate.
             let ended = self.end_open(EndReason::StageExpired);
             debug_assert!(ended.is_ok(), "{ended:?}");
         }
         self.prune();
+    }
+
+    /// Journal that the open candidate is given up.
+    fn record_end(&mut self, reason: EndReason) -> Result<(), ProtocolError> {
+        let Some(open) = self.open() else {
+            return refuse(ErrorCode::Internal, "no transaction is open");
+        };
+        let decision = Decision {
+            transaction_id: open.transaction_id.clone(),
+            generation: open.generation,
+            state: TransactionState::Reverted,
+            reason: Some(reason),
+            evidence: None,
+            exposure_ms: None,
+        };
+        self.store_abandoned(decision)
     }
 
     fn end_open(&mut self, reason: EndReason) -> Result<(), ProtocolError> {
@@ -652,15 +673,6 @@ impl<A: Adapter> RouterdEngine<A> {
             transaction.reason = Some(reason);
             self.ledger
                 .advance(transaction.generation, TransactionState::Reverted)?;
-            let decision = Decision {
-                transaction_id: transaction.transaction_id.clone(),
-                generation: transaction.generation,
-                state: TransactionState::Reverted,
-                reason: Some(reason),
-                evidence: None,
-                exposure_ms: None,
-            };
-            self.store_abandoned(decision);
         }
         Ok(())
     }

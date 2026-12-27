@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use routerd::backup::Backup;
 use routerd_core_client::manager::Answer;
@@ -467,6 +467,16 @@ async fn p34_an_interrupted_factory_reset_is_finished_by_the_next_boot() {
             assert!(text.contains("a factory reset has begun"), "{text}");
         }
         assert_eq!(epoch(&place), old);
+        // Also those that need the runtime directory. A tainted device has nothing to decide.
+        let runtime = place.path("runtime");
+        DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        place.secret("runtime/taint", "left");
+        for arguments in [&["status"][..], &["resolve", "--keep", "lkg"]] {
+            let text = refused(&mut with_runtime(&place, arguments));
+            assert!(text.contains("a factory reset has begun"), "{text}");
+        }
+        assert_eq!(epoch(&place), old);
+        fs::remove_dir_all(runtime).unwrap();
 
         let guard = if finished_by_boot {
             Some(place.boot().await)
@@ -491,4 +501,146 @@ async fn p34_an_interrupted_factory_reset_is_finished_by_the_next_boot() {
         assert!(printed(&mut place.ctl(&["approver", "list"])).contains("No approver"));
         drop(guard);
     }
+}
+
+/// A backup after a new key says that it is not signed as a whole by the key of the confirm.
+#[tokio::test]
+async fn p34_a_backup_after_a_new_key_needs_the_next_confirm() {
+    if !is_ordinary_user("p34::p34_a_backup_after_a_new_key_needs_the_next_confirm") {
+        return;
+    }
+    let place = Place::new();
+    set_up(&place);
+    let _guard = place.boot().await;
+    let daemon = start(&place);
+    confirm(&place, 100, &linux_json()).await;
+    daemon.stop();
+    let old = device_key(&place);
+    printed(&mut place.ctl(&["new-device-key"]));
+    let key = device_key(&place);
+    assert_ne!(key, old);
+    let (made, text) = backup(&place, "backup");
+    assert!(text.contains("no valid signature"), "{text}");
+    assert!(text.contains("--unsigned"), "{text}");
+    assert!(!text.contains("--device-public-key"), "{text}");
+    made.verify(&key).unwrap_err();
+    made.verify(&old).unwrap_err();
+    let text = refused(&mut import(&place, "backup", &[]));
+    assert!(text.contains("no valid signature"), "{text}");
+
+    let daemon = start(&place);
+    confirm(&place, 101, &variant(1)).await;
+    daemon.stop();
+    let (made, text) = backup(&place, "backup-2");
+    assert!(!text.contains("Warning"), "{text}");
+    made.verify(&key).unwrap();
+
+    // A FIFO has no end that anybody could wait for.
+    let made = Command::new("mkfifo").arg(place.path("fifo")).status();
+    assert!(made.unwrap().success());
+    let text = refused(&mut import(&place, "fifo", &["--unsigned"]));
+    assert!(text.contains("is not a file"), "{text}");
+}
+
+/// Whoever starts first makes the file, and the others leave it as it is.
+#[tokio::test]
+async fn p34_backups_at_the_same_time_do_not_replace_each_other() {
+    if !is_ordinary_user("p34::p34_backups_at_the_same_time_do_not_replace_each_other") {
+        return;
+    }
+    let place = Place::new();
+    set_up(&place);
+    let _guard = place.boot().await;
+    let daemon = start(&place);
+    confirm(&place, 100, &linux_json()).await;
+    fs::create_dir(place.path("out")).unwrap();
+    fs::set_permissions(place.path("out"), fs::Permissions::from_mode(0o700)).unwrap();
+    let running: Vec<_> = (0..6)
+        .map(|_| {
+            let mut command = place.ctl(&["backup", "--output"]);
+            command.arg(place.path("out/backup"));
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command.spawn().unwrap()
+        })
+        .collect();
+    let mut made = 0;
+    for child in running {
+        let output = child.wait_with_output().unwrap();
+        if output.status.success() {
+            made += 1;
+        } else {
+            let text = String::from_utf8(output.stderr).unwrap();
+            assert!(text.contains("left as it is"), "{text}");
+        }
+    }
+    assert_eq!(made, 1);
+    // And no temporary file.
+    assert_eq!(fs::read_dir(place.path("out")).unwrap().count(), 1);
+    let text = fs::read(place.path("out/backup")).unwrap();
+    let key = device_key(&place);
+    Backup::decode(&text).unwrap().verify(&key).unwrap();
+    daemon.stop();
+}
+
+/// Everything in the state directory.
+fn state(place: &Place) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for part in ["state", "state/store", "state/secrets"] {
+        for file in fs::read_dir(place.path(part)).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                let name = format!("{part}/{}", file.file_name().into_string().unwrap());
+                found.insert(name, fs::read(file.path()).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// The device would go on with a configuration that nobody could bring back.
+#[tokio::test]
+async fn p34_a_reset_deletes_nothing_without_the_recovery_profile() {
+    if !is_ordinary_user("p34::p34_a_reset_deletes_nothing_without_the_recovery_profile") {
+        return;
+    }
+    let place = Place::new();
+    set_up(&place);
+    let guard = place.boot().await;
+    let daemon = start(&place);
+    confirm(&place, 100, &linux_json()).await;
+    daemon.stop();
+    drop(guard);
+    let before = state(&place);
+    // A directory cannot be replaced by a file, so the simulated device cannot change.
+    let live = place.path("runtime/simulated-device");
+    fs::remove_file(&live).unwrap();
+    fs::create_dir(&live).unwrap();
+    let reset = || with_runtime(&place, &["factory-reset", "--yes"]);
+    let text = refused(&mut reset());
+    assert!(text.contains("nothing was deleted"), "{text}");
+    assert_eq!(state(&place), before);
+
+    // It can be repeated. What was open before is not shown any more, and what is true stays.
+    fs::remove_dir(&live).unwrap();
+    let stale = ["taint", "guard.ack", "revert-request", "reset-request"];
+    for name in stale {
+        place.secret(&format!("runtime/{name}"), "left");
+    }
+    let shown = printed_whatever(&mut with_runtime(&place, &["status"]));
+    assert!(shown.contains("Tainted:          yes"), "{shown}");
+    let text = printed(&mut reset());
+    assert!(!text.contains("Warning"), "{text}");
+    for name in stale {
+        assert!(!place.path("runtime").join(name).exists(), "{name}");
+    }
+    assert!(place.path("runtime/active").exists());
+    let shown = printed(&mut with_runtime(&place, &["status"]));
+    assert!(shown.contains("Tainted:          no"), "{shown}");
+    assert!(shown.contains("recovery_profile"), "{shown}");
+}
+
+/// The output of a command that can fail.
+fn printed_whatever(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
 }

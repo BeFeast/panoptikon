@@ -84,6 +84,8 @@ pub(super) struct Writes<A> {
     /// The commit point is passed and `tx.json` is still there.
     untidy: bool,
     halted: bool,
+    /// The engine lock stays taken between two steps, see [`hold`](Self::hold).
+    keeps_lock: bool,
 }
 
 impl<A> Writes<A> {
@@ -112,9 +114,22 @@ impl<A> Writes<A> {
 
     /// A process that hangs in the kernel does not get here.
     fn unlock(&mut self) {
-        if !self.halted {
+        if !self.halted && !self.keeps_lock {
             self.commit.store.host_mut().unlock();
         }
+    }
+
+    /// Take the lock for several steps, so that nobody else decides between them. Returns what
+    /// [`release`](Self::release) needs. Not while a change is being applied, which has the lock
+    /// already.
+    pub(super) fn hold(&mut self) -> Result<bool, ProtocolError> {
+        self.lock()?;
+        Ok(std::mem::replace(&mut self.keeps_lock, true))
+    }
+
+    pub(super) fn release(&mut self, before: bool) {
+        self.keeps_lock = before;
+        self.unlock();
     }
 }
 
@@ -132,6 +147,31 @@ impl<A: WriteAdapter> RouterdEngine<A> {
         adapter: A,
         config: EngineConfig,
         commit: CommitConfirm,
+    ) -> Result<Self, ProtocolError> {
+        Self::start(adapter, config, commit, false)
+    }
+
+    /// The same for a process that has the engine lock and keeps it for as long as it has this
+    /// engine. For a tool that makes one decision, never for routerd: the guard could not work.
+    pub fn with_lock_kept(
+        adapter: A,
+        config: EngineConfig,
+        commit: CommitConfirm,
+    ) -> Result<Self, ProtocolError> {
+        if !commit.store.host().holds_lock() {
+            return refuse(
+                ErrorCode::Busy,
+                "this process does not have the engine lock",
+            );
+        }
+        Self::start(adapter, config, commit, true)
+    }
+
+    fn start(
+        adapter: A,
+        config: EngineConfig,
+        commit: CommitConfirm,
+        keeps_lock: bool,
     ) -> Result<Self, ProtocolError> {
         let store = &commit.store;
         if config.store_epoch != store.epoch()?
@@ -152,6 +192,7 @@ impl<A: WriteAdapter> RouterdEngine<A> {
             apply_challenge: None,
             untidy: false,
             halted: false,
+            keeps_lock,
         });
         engine.recover()?;
         Ok(engine)
@@ -159,7 +200,7 @@ impl<A: WriteAdapter> RouterdEngine<A> {
 }
 
 impl<A: Adapter> RouterdEngine<A> {
-    fn writes(&mut self) -> Result<&mut Writes<A>, ProtocolError> {
+    pub(super) fn writes(&mut self) -> Result<&mut Writes<A>, ProtocolError> {
         match &mut self.writes {
             Some(writes) => Ok(writes),
             None => not_armed(),
@@ -416,15 +457,17 @@ impl<A: Adapter> RouterdEngine<A> {
         Ok(())
     }
 
-    /// Journal the end of a candidate that was never applied. If the disk refuses, the
-    /// next start comes to the same outcome.
-    pub(super) fn store_abandoned(&mut self, decision: Decision) {
-        if let Some(writes) = &mut self.writes {
-            if writes.lock().is_ok() {
-                let _ = writes.store(|store| store.decide(decision));
-                writes.unlock();
-            }
-        }
+    /// Journal the end of a candidate that was never applied. After an error nothing is
+    /// recorded, and the next start comes to the same outcome.
+    pub(super) fn store_abandoned(&mut self, decision: Decision) -> Result<(), ProtocolError> {
+        let Some(writes) = &mut self.writes else {
+            return Ok(());
+        };
+        writes.lock()?;
+        let stored = writes.store(|store| store.decide(decision));
+        writes.unlock();
+        stored?;
+        Ok(())
     }
 
     /// Fill in what depends on the time and on the session.

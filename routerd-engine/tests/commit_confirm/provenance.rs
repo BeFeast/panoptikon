@@ -1,12 +1,16 @@
 //! Every confirm leaves a signed record, and nothing else does.
 
 use routerd_engine::confirm::{signed_message, ApprovalVerifier};
-use routerd_engine::host::{CrashPoint, File, Slot, Target};
+use routerd_engine::host::{CrashPoint, File, Slot, StoreFault, Target};
 use routerd_engine::provenance::SignedProvenance;
+use routerd_engine::settle::SafeState;
 use routerd_engine::simulated_host::{Crash, DiskFault};
 use routerd_engine::store::Event;
 use routerd_engine::{Passkey, Store};
-use routerd_protocol::transaction::{ApprovalPurpose, ConfirmEvidence, EvidenceType};
+use routerd_protocol::common::ResourceKind;
+use routerd_protocol::transaction::{
+    ApprovalPurpose, ConfirmEvidence, EvidenceType, TransactionState,
+};
 use serde_json::{json, Value};
 
 use crate::authenticator::{Authenticator, ORIGIN, RP_ID};
@@ -165,6 +169,89 @@ fn a_crash_after_the_confirm_loses_no_record() {
             assert_provenance(&world, true, &what);
         }
     }
+}
+
+const NO_COPY: [StoreFault; 3] = [StoreFault::Full, StoreFault::ReadOnly, StoreFault::Corrupt];
+
+/// The slot has the record, so a copy that the disk refuses keeps no confirmed change open. The
+/// next confirm makes the copy.
+#[test]
+fn a_copy_that_cannot_be_written_does_not_stop_the_cleanup() {
+    for target in TARGETS {
+        for fault in NO_COPY {
+            let what = format!("{target:?} {fault:?}");
+            let copy = File::Provenance(generation(2));
+            let mut world = World::new(target);
+            let transaction = world.pending(100, &candidate(target, 1));
+            world.host.fail_writes(Some((copy, 0, fault)));
+            world.confirm(&transaction).unwrap();
+            assert_eq!(world.host.peek(File::Tx), None, "{what}");
+            assert_eq!(world.outcome(100), Some(TransactionState::Confirmed));
+            assert_eq!(world.host.peek(copy), None, "{what}");
+            assert_provenance(&world, false, &what);
+            world.converge();
+            world.assert_at_rest();
+
+            world.host.fail_writes(None);
+            let signed = in_slot(&world).unwrap();
+            let transaction = world.pending(101, &candidate(target, 2));
+            world.confirm(&transaction).unwrap();
+            assert_eq!(stored(&world, copy), Some(json!(signed)), "{what}");
+            assert!(stored(&world, File::Provenance(generation(3))).is_some());
+        }
+    }
+}
+
+/// The same for a boot and for a guard that finish the confirm. OpenWrt does not start with the
+/// recovery profile because of it.
+#[test]
+fn a_boot_does_not_need_the_copy() {
+    for target in TARGETS {
+        for fault in NO_COPY {
+            for crash in [Crash::Process, Crash::Power] {
+                let what = format!("{target:?} {fault:?} {crash:?}");
+                let copy = File::Provenance(generation(2));
+                let mut world = World::new(target);
+                let transaction = world.pending(100, &candidate(target, 1));
+                world.host.crash_at(CrashPoint::K8, crash);
+                world.confirm(&transaction).unwrap_err();
+                world.host.fail_writes(Some((copy, 0, fault)));
+                if crash == Crash::Power {
+                    let settled = world.boot();
+                    assert!(matches!(settled.state, SafeState::Lkg(_)), "{what}");
+                    let decided = settled.decided.unwrap();
+                    assert_eq!(decided.state, TransactionState::Confirmed, "{what}");
+                } else {
+                    world.tick(secs(WINDOW.into()));
+                }
+                assert_eq!(world.host.peek(File::Tx), None, "{what}");
+                assert_eq!(world.host.peek(copy), None, "{what}");
+                world.converge();
+                world.assert_at_rest();
+                assert_eq!(world.lkg(), 2, "{what}");
+                assert!(world.runs(&candidate(target, 1)), "{what}");
+            }
+        }
+    }
+}
+
+/// What the boot needs is still a reason for the recovery profile: here `/etc/config` has a
+/// candidate that nobody confirmed, although `lkg-copy` names the LKG.
+#[test]
+fn a_boot_with_an_unconfirmed_boot_configuration_is_still_refused() {
+    let target = Target::OpenWrt;
+    let mut world = World::new(target);
+    world.pending(100, &candidate(target, 1));
+    world.host.cut_power();
+    let file = File::Uci(ResourceKind::DnsResolver);
+    world
+        .host
+        .fail_writes(Some((file, 0, StoreFault::ReadOnly)));
+    let settled = world.boot();
+    assert!(
+        matches!(settled.state, SafeState::Recovery(_)),
+        "{settled:?}"
+    );
 }
 
 /// The write of the slot hung. If it reaches the disk after all, so does the record.

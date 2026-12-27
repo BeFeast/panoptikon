@@ -276,9 +276,14 @@ impl<P: SystemProbe> WriteAdapter for LinuxReadOnlyAdapter<P> {
         Err(read_only(kind))
     }
 
-    /// Does nothing. **The host keeps forwarding**, so a guard must not count on this
+    /// Always an error. **The host keeps forwarding**, so a guard must not count on this
     /// adapter.
-    fn enter_recovery(&mut self) {}
+    fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
+        Err(ProtocolError::new(
+            ErrorCode::WriteBlocked,
+            "this adapter only reads, the host runs what it ran before",
+        ))
+    }
 
     /// Never a success, also if the host already runs the image.
     fn restore(&mut self, _image: &Image) -> bool {

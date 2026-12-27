@@ -485,9 +485,10 @@ impl WriteAdapter for SimulatorAdapter {
         Ok(())
     }
 
-    fn enter_recovery(&mut self) {
+    fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
         self.running = Resources::default();
         self.recovery = true;
+        Ok(())
     }
 }
 

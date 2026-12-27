@@ -344,9 +344,14 @@ impl<H: OpenWrtHost> WriteAdapter for OpenWrtReadOnlyAdapter<H> {
         Err(read_only(kind))
     }
 
-    /// Does nothing. **The router keeps forwarding**, so a guard must not count on this
+    /// Always an error. **The router keeps forwarding**, so a guard must not count on this
     /// adapter.
-    fn enter_recovery(&mut self) {}
+    fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
+        Err(ProtocolError::new(
+            ErrorCode::WriteBlocked,
+            "this adapter only reads, the router runs what it ran before",
+        ))
+    }
 
     /// Never a success, also if the router already runs the image.
     fn restore(&mut self, _image: &Image) -> bool {

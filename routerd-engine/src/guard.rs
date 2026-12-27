@@ -899,7 +899,8 @@ impl<A: WriteAdapter> Guard<A> {
     fn enter_recovery(&mut self) -> Report {
         let _ = self.store.remove(File::BootOk);
         let _ = self.store.replace(File::Active, &Active::Recovery);
-        self.adapter.enter_recovery();
+        // The adapter reports an error. There is nothing else that could be loaded here.
+        let _ = self.adapter.enter_recovery();
         self.store.host_mut().unlock();
         self.forget();
         report(GuardState::Recovery, IDLE_POLL)
