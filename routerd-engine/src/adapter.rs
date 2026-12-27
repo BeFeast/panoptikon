@@ -7,7 +7,7 @@ use std::time::Duration;
 use routerd_protocol::capabilities::{
     Backend, CapabilityReport, Limits, Recovery, ResourceCapability,
 };
-use routerd_protocol::common::{IfName, MacAddr, ResourceKind};
+use routerd_protocol::common::{IfName, MacAddr, ResourceKind, Uuid};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::ProtocolError;
 
@@ -103,6 +103,19 @@ pub trait WriteAdapter: Adapter {
         limit: Duration,
     ) -> Result<(), ProtocolError>;
 
+    /// Apply a step that may compile several related sections atomically. The full candidate
+    /// and transaction identity are available to adapters that need them.
+    fn apply_transaction_step(
+        &mut self,
+        image: &Image,
+        kind: ResourceKind,
+        limit: Duration,
+        _transaction: &Uuid,
+    ) -> Result<(), ProtocolError> {
+        let section = Image::of(&image.resources, |wanted| wanted == kind);
+        self.apply_step(&section, kind, limit)
+    }
+
     /// Forwarding and WAN off, only management access left.
     ///
     /// `Ok` only if the device is known to be in that state. After an error it may run any part
@@ -126,6 +139,12 @@ pub trait WriteAdapter: Adapter {
             let _ = self.apply_step(image, *kind, STEP_LIMIT);
         }
         self.verify(image)
+    }
+
+    /// Restore a pending change, with its identity if the store still has it. An adapter can
+    /// use the identity to clean up effects specific to this apply.
+    fn restore_transaction(&mut self, image: &Image, _transaction: Option<&Uuid>) -> bool {
+        self.restore(image)
     }
 }
 
@@ -198,6 +217,17 @@ impl<A: WriteAdapter> WriteAdapter for Shared<A> {
         self.lock().enter_recovery()
     }
 
+    fn apply_transaction_step(
+        &mut self,
+        image: &Image,
+        kind: ResourceKind,
+        limit: Duration,
+        transaction: &Uuid,
+    ) -> Result<(), ProtocolError> {
+        self.lock()
+            .apply_transaction_step(image, kind, limit, transaction)
+    }
+
     // The two below have a default, and an adapter with its own must not lose it here.
     fn verify(&self, image: &Image) -> bool {
         self.lock().verify(image)
@@ -205,5 +235,9 @@ impl<A: WriteAdapter> WriteAdapter for Shared<A> {
 
     fn restore(&mut self, image: &Image) -> bool {
         self.lock().restore(image)
+    }
+
+    fn restore_transaction(&mut self, image: &Image, transaction: Option<&Uuid>) -> bool {
+        self.lock().restore_transaction(image, transaction)
     }
 }

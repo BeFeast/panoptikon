@@ -688,7 +688,10 @@ impl<A: WriteAdapter> Guard<A> {
         };
         // tmpfs. If even that fails, `tx.json` still blocks every new transaction.
         let _ = self.store.replace(File::Taint, &taint);
-        if self.adapter.restore(&armed.image) {
+        if self
+            .adapter
+            .restore_transaction(&armed.image, Some(&armed.transaction_id))
+        {
             self.mark_restored(taint.transaction_id);
             self.backoff = None;
             self.withdraw();
@@ -777,12 +780,20 @@ impl<A: WriteAdapter> Guard<A> {
         let limit = end_of(due).filter(|_| self.armed.is_some());
         let lkg = self.store.lkg_until(limit);
         let lkg = lkg.map_err(|fault| self.read_error(fault))?;
-        let candidate = match &tx {
-            Some(tx) => Some(tx.generation),
+        let (candidate, transaction_id) = match &tx {
+            Some(tx) => (Some(tx.generation), Some(tx.transaction_id.clone())),
             None => {
                 let journal = self.store.journal();
                 let journal = journal.map_err(|fault| self.read_error(fault))?;
-                journal.undecided().map(|t| t.generation)
+                match journal.undecided() {
+                    Some(t) => (Some(t.generation), Some(t.transaction_id.clone())),
+                    None => (
+                        None,
+                        self.armed
+                            .as_ref()
+                            .map(|armed| armed.transaction_id.clone()),
+                    ),
+                }
             }
         };
         // Before anything else, because from here on a hang falls back to this copy.
@@ -825,7 +836,10 @@ impl<A: WriteAdapter> Guard<A> {
                 ..self.enter_recovery()
             });
         };
-        if !self.adapter.restore(&image) {
+        if !self
+            .adapter
+            .restore_transaction(&image, transaction_id.as_ref())
+        {
             return Ok(self.restore_failed(tx));
         }
         self.withdraw();

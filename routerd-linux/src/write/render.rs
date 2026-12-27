@@ -47,8 +47,8 @@ fn address(ip: &Ip) -> Result<IpAddr, ProtocolError> {
     ip.map_err(|_| internal("an address of the document is not one"))
 }
 
-/// An address that Unbound sends queries to. It would send none to `::ffff:192.0.2.1`.
-fn server(ip: &Ip) -> Result<IpAddr, ProtocolError> {
+/// An address for Unbound in its native family, whether it is queried or returned.
+fn dns_address(ip: &Ip) -> Result<IpAddr, ProtocolError> {
     match address(ip)? {
         IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => {
             Err(internal("an IPv4 address is written as an IPv6 one"))
@@ -106,7 +106,7 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
     let servers = dns.upstreams.iter().map(|upstream| &upstream.address);
     let servers = servers.chain(dns.domain_overrides.iter().map(|domain| &domain.server));
     for ip in servers {
-        if server(ip)?.is_loopback() {
+        if dns_address(ip)?.is_loopback() {
             // A forwarder on this device, which Unbound does not ask otherwise.
             out.push_str("\tdo-not-query-localhost: no\n");
             break;
@@ -128,7 +128,7 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
     for host in &dns.host_overrides {
         let name = word(host.name.as_str())?;
         for ip in host.addresses.iter() {
-            let ip = address(ip)?;
+            let ip = dns_address(ip)?;
             let kind = if ip.is_ipv4() { "A" } else { "AAAA" };
             line!(out, "\tlocal-data: \"{name}. IN {kind} {ip}\"");
         }
@@ -138,7 +138,11 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
         let name = word(domain.domain.as_str())?;
         let port = domain.port.map_or(DNS_PORT, |port| port.get());
         line!(out, "forward-zone:\n\tname: \"{name}.\"");
-        line!(out, "\tforward-addr: {}@{port}", server(&domain.server)?);
+        line!(
+            out,
+            "\tforward-addr: {}@{port}",
+            dns_address(&domain.server)?
+        );
     }
     if !dns.upstreams.is_empty() {
         out.push_str("forward-zone:\n\tname: \".\"\n");
@@ -146,7 +150,7 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
             out.push_str("\tforward-tls-upstream: yes\n");
         }
         for upstream in &dns.upstreams {
-            let (ip, port) = (server(&upstream.address)?, upstream_port(upstream));
+            let (ip, port) = (dns_address(&upstream.address)?, upstream_port(upstream));
             match &upstream.tls_name {
                 Some(name) => line!(out, "\tforward-addr: {ip}@{port}#{}", word(name.as_str())?),
                 // For the whole zone it is all or nothing, and a query must not leave

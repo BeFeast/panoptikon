@@ -21,7 +21,9 @@ impl Reading {
     pub fn of(system: &impl SystemProbe) -> Self {
         let tools = Tool::ALL.into_iter();
         let files = SystemFile::ALL.into_iter();
-        let commands = ReadCommand::ALL.into_iter();
+        let commands = ReadCommand::ALL.into_iter().filter(|command| {
+            !matches!(command, ReadCommand::FullRuleset | ReadCommand::Conntrack)
+        });
         Self {
             tools: tools
                 .filter_map(|tool| Some((tool, system.location(tool)?)))

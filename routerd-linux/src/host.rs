@@ -35,12 +35,39 @@ impl HostProbe {
         }
     }
 
-    fn time_left(&self) -> Duration {
-        self.deadline.map_or(TIMEOUT, |deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(TIMEOUT)
-        })
+    fn time_left(&self, deadline: Option<Instant>) -> Duration {
+        let now = Instant::now();
+        self.deadline
+            .into_iter()
+            .chain(deadline)
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .fold(TIMEOUT, Duration::min)
+    }
+
+    fn run_read(
+        &self,
+        command: ReadCommand,
+        deadline: Option<Instant>,
+    ) -> Result<String, ProbeError> {
+        let name = command.tool().name();
+        let path = find(command.tool()).ok_or(ProbeError::Missing(name))?;
+        let time = self.time_left(deadline);
+        if time.is_zero() {
+            return Err(ProbeError::Timeout(name));
+        }
+        let (output, code) = capture(
+            Path::new(path),
+            command.args(),
+            Stream::Output,
+            name,
+            time,
+            MAX_OUTPUT,
+        )?;
+        match code {
+            Some(0) => Ok(output),
+            Some(_) if command.accepts_failure() => Ok(output),
+            _ => Err(ProbeError::Failed(name, code)),
+        }
     }
 }
 
@@ -140,25 +167,11 @@ impl SystemProbe for HostProbe {
     }
 
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {
-        let name = command.tool().name();
-        let path = find(command.tool()).ok_or(ProbeError::Missing(name))?;
-        let time = self.time_left();
-        if time.is_zero() {
-            return Err(ProbeError::Timeout(name));
-        }
-        let (output, code) = capture(
-            Path::new(path),
-            command.args(),
-            Stream::Output,
-            name,
-            time,
-            MAX_OUTPUT,
-        )?;
-        match code {
-            Some(0) => Ok(output),
-            Some(_) if command.accepts_failure() => Ok(output),
-            _ => Err(ProbeError::Failed(name, code)),
-        }
+        self.run_read(command, None)
+    }
+
+    fn run_until(&self, command: ReadCommand, deadline: Instant) -> Result<String, ProbeError> {
+        self.run_read(command, Some(deadline))
     }
 
     fn read(&self, file: SystemFile) -> Result<String, ProbeError> {
@@ -168,6 +181,19 @@ impl SystemProbe for HostProbe {
             kind => ProbeError::Io(path, kind),
         })?;
         read_all(source, MAX_FILE, path)
+    }
+
+    fn conntrack_clock(&self) -> Option<(u64, u64)> {
+        use rustix::time::{clock_gettime, ClockId};
+
+        let nanos = |clock| {
+            let time = clock_gettime(clock);
+            let seconds = u64::try_from(time.tv_sec).ok()?;
+            let nanos = u64::try_from(time.tv_nsec).ok()?;
+            seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+        };
+        let boot = nanos(ClockId::Boottime)?;
+        Some((nanos(ClockId::Realtime)?, boot))
     }
 }
 
@@ -220,11 +246,12 @@ mod tests {
 
     #[test]
     fn a_deadline_holds_for_all_commands_together() {
-        assert_eq!(HostProbe::default().time_left(), TIMEOUT);
+        assert_eq!(HostProbe::default().time_left(None), TIMEOUT);
         let far = HostProbe::until(Instant::now() + 2 * TIMEOUT);
-        assert_eq!(far.time_left(), TIMEOUT);
+        assert_eq!(far.time_left(None), TIMEOUT);
         let near = HostProbe::until(Instant::now() + Duration::from_secs(1));
-        assert!(near.time_left() <= Duration::from_secs(1));
+        assert!(near.time_left(None) <= Duration::from_secs(1));
+        assert!(far.time_left(Some(Instant::now())).is_zero());
         let over = HostProbe::until(Instant::now());
         for command in ReadCommand::ALL {
             let name = command.tool().name();
@@ -234,6 +261,7 @@ mod tests {
                 ProbeError::Missing(name)
             };
             assert_eq!(over.run(command), Err(expected));
+            assert_eq!(far.run_until(command, Instant::now()), over.run(command));
         }
     }
 

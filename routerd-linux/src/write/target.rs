@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | `/etc/unbound/panoptikon-routerd/<digest>/` | Artifact for DNS | Yes |
 //! | `/etc/panoptikon-routerd/dnsmasq/<digest>/` | Artifact for DHCP | Yes |
+//! | `/etc/panoptikon-routerd/nftables/<digest>/` | Artifact for firewall and NAT | Yes |
 //! | `/run/systemd/system/<unit>.d/90-panoptikon-routerd.conf` | The switch: which artifact the daemon reads | **No** |
 //! | `/run/panoptikon-routerd/services/<resource>` | Which artifact the daemon has loaded | No |
 //!
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use routerd_engine::canonical::{digest, sha256, to_canonical};
+use routerd_engine::canonical::{sha256, to_canonical};
 use routerd_protocol::common::{ResourceKind, Sha256};
 use routerd_protocol::desired_state::{Resources, Section};
 use routerd_protocol::{ErrorCode, ProtocolError};
@@ -34,7 +35,7 @@ use super::command::{ConfigPath, Daemon};
 use super::render;
 
 const FORMAT: u32 = 1;
-const SECTION: &str = "section.json";
+pub(super) const SECTION: &str = "section.json";
 const MANIFEST: &str = "manifest.json";
 /// More than the largest document.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -49,10 +50,56 @@ const DNSMASQ_RUNTIME: &str = "panoptikon-dnsmasq";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(super) struct Manifest {
     format: u32,
     resource: ResourceKind,
     files: BTreeMap<String, Sha256>,
+}
+
+impl Manifest {
+    pub(super) fn text(
+        resource: ResourceKind,
+        files: &BTreeMap<String, String>,
+    ) -> Result<String, ProtocolError> {
+        let mut digests = BTreeMap::new();
+        for (name, text) in files {
+            digests.insert(name.clone(), sha256(text.as_bytes())?);
+        }
+        to_canonical(&Self {
+            format: FORMAT,
+            resource,
+            files: digests,
+        })
+    }
+
+    pub(super) fn read(
+        directory: &Path,
+        digest: &Sha256,
+        resource: ResourceKind,
+        names: &[&str],
+    ) -> Option<BTreeMap<String, String>> {
+        let manifest = read(&directory.join(MANIFEST)).ok()??;
+        if sha256(manifest.as_bytes()).ok()? != *digest {
+            return None;
+        }
+        let manifest: Self = serde_json::from_str(&manifest).ok()?;
+        if manifest.format != FORMAT
+            || manifest.resource != resource
+            || manifest.files.len() != names.len()
+        {
+            return None;
+        }
+        let mut files = BTreeMap::new();
+        for &name in names {
+            let expected = manifest.files.get(name)?;
+            let text = read(&directory.join(name)).ok()??;
+            if sha256(text.as_bytes()).ok()? != *expected {
+                return None;
+            }
+            files.insert(name.to_owned(), text);
+        }
+        Some(files)
+    }
 }
 
 /// Compiled form of one section.
@@ -97,19 +144,11 @@ impl Artifact {
             (daemon.config_name().to_owned(), config),
             (SECTION.to_owned(), to_canonical(&section)?),
         ]);
-        let mut digests = BTreeMap::new();
-        for (name, text) in &files {
-            digests.insert(name.clone(), sha256(text.as_bytes())?);
-        }
-        let manifest = Manifest {
-            format: FORMAT,
-            resource: daemon.kind(),
-            files: digests,
-        };
+        let manifest = Manifest::text(daemon.kind(), &files)?;
         Ok(Some(Self {
             daemon,
-            digest: digest(&manifest)?,
-            manifest: to_canonical(&manifest)?,
+            digest: sha256(manifest.as_bytes())?,
+            manifest,
             files,
         }))
     }
@@ -190,7 +229,7 @@ fn unique(prefix: &str) -> String {
 }
 
 /// Temporary file, `fsync`, `rename`, `fsync` of the directory.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub(super) fn replace(path: &Path, text: &str) -> io::Result<()> {
     let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     make_directory(parent)?;
     let new = parent.join(unique(PARTIAL));
@@ -202,7 +241,7 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
     sync(parent)
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -211,7 +250,7 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 /// `None` if there is no such file.
-fn read(path: &Path) -> io::Result<Option<String>> {
+pub(super) fn read(path: &Path) -> io::Result<Option<String>> {
     let file = match File::open(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         file => file?,
@@ -269,7 +308,7 @@ impl TargetRoot {
     }
 
     /// `path` as the daemons see it, which is without the root.
-    fn at(&self, path: &str) -> PathBuf {
+    pub(super) fn at(&self, path: &str) -> PathBuf {
         self.0.join(path.trim_start_matches('/'))
     }
 
@@ -396,28 +435,13 @@ impl TargetRoot {
     /// changed or does not belong there.
     pub(super) fn section(&self, daemon: Daemon, digest: &Sha256) -> Option<Resources> {
         let directory = self.directory(daemon, digest);
-        let manifest = read(&directory.join(MANIFEST)).ok()??;
-        if sha256(manifest.as_bytes()).ok()? != *digest {
-            return None;
-        }
-        let manifest: Manifest = serde_json::from_str(&manifest).ok()?;
-        let names: Vec<&str> = manifest.files.keys().map(String::as_str).collect();
-        let mut expected = [daemon.config_name(), SECTION];
-        expected.sort_unstable();
-        if manifest.format != FORMAT || manifest.resource != daemon.kind() || names != expected {
-            return None;
-        }
-        let mut section = None;
-        for (name, expected) in &manifest.files {
-            let text = read(&directory.join(name)).ok()??;
-            if sha256(text.as_bytes()).ok()? != *expected {
-                return None;
-            }
-            if name == SECTION {
-                section = Some(serde_json::from_str(&text).ok()?);
-            }
-        }
-        section
+        let files = Manifest::read(
+            &directory,
+            digest,
+            daemon.kind(),
+            &[daemon.config_name(), SECTION],
+        )?;
+        serde_json::from_str(&files[SECTION]).ok()
     }
 
     /// Store an artifact, in one step. It changes nothing for the daemon.
@@ -426,15 +450,24 @@ impl TargetRoot {
         if self.section(*daemon, digest).is_some() {
             return Ok(());
         }
-        let directory = self.directory(*daemon, digest);
         let parent = self.at(Self::artifacts(*daemon));
+        Self::publish(&parent, digest, &artifact.files, &artifact.manifest)
+    }
+
+    pub(super) fn publish(
+        parent: &Path,
+        digest: &Sha256,
+        files: &BTreeMap<String, String>,
+        manifest: &str,
+    ) -> Result<(), ProtocolError> {
+        let directory = parent.join(digest.as_str());
         let partial = parent.join(unique(PARTIAL));
         let write = || {
             make_directory(&partial)?;
-            for (name, text) in &artifact.files {
+            for (name, text) in files {
                 write_new(&partial.join(name), text)?;
             }
-            write_new(&partial.join(MANIFEST), &artifact.manifest)?;
+            write_new(&partial.join(MANIFEST), manifest)?;
             sync(&partial)?;
             // A damaged one with this name.
             match fs::remove_dir_all(&directory) {
@@ -442,7 +475,7 @@ impl TargetRoot {
                 _ => {}
             }
             fs::rename(&partial, &directory)?;
-            sync(&parent)
+            sync(parent)
         };
         let written = write();
         if written.is_err() {
@@ -470,13 +503,17 @@ impl TargetRoot {
 
     /// The configuration of an artifact in a directory of its own, for a checker.
     pub(super) fn scratch(&self, artifact: &Artifact) -> Result<Scratch, ProtocolError> {
+        self.scratch_text(artifact.daemon.config_name(), artifact.config())
+    }
+
+    pub(super) fn scratch_text(&self, name: &str, text: &str) -> Result<Scratch, ProtocolError> {
         let parent = self.at("/run/panoptikon-routerd");
         remove_left_overs(&parent);
         let directory = parent.join(unique(SCRATCH));
-        let config = ConfigPath(directory.join(artifact.daemon.config_name()));
+        let config = ConfigPath(directory.join(name));
         let scratch = Scratch { directory, config };
         make_directory(&scratch.directory)
-            .and_then(|()| write_new(scratch.config.as_path(), artifact.config()))
+            .and_then(|()| write_new(scratch.config.as_path(), text))
             .map_err(|error| {
                 let message = format!("nothing can be checked: {}", error.kind());
                 ProtocolError::new(ErrorCode::AdapterCheckFailed, message)

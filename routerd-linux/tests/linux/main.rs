@@ -6,6 +6,7 @@
 
 mod core;
 mod engine;
+mod firewall;
 mod live;
 mod machine;
 mod observe;

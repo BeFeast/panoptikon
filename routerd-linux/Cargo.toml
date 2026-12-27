@@ -9,11 +9,12 @@ description = "Linux adapters for the planned panoptikon-routerd"
 name = "routerd_linux"
 path = "src/lib.rs"
 
-# Child processes and files are std only. The set of both is closed, see src/system.rs and
-# src/write.
+# The sets of child processes and files are closed, see src/system.rs and src/write.
 [dependencies]
+roxmltree = "0.21"
 routerd-engine = { path = "../routerd-engine" }
 routerd-protocol = { path = "../routerd-protocol" }
+rustix = { version = "1", features = ["time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

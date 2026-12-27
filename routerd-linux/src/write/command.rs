@@ -101,6 +101,13 @@ impl ConfigPath {
 pub enum WriteCommand<'a> {
     /// Offline check of a file. It changes nothing.
     Check(Daemon, &'a ConfigPath),
+    /// Kernel validation without installing the batch.
+    CheckFirewall(&'a ConfigPath),
+    /// One atomic nftables transaction.
+    ApplyFirewall(&'a ConfigPath),
+    /// Conntrack ID from a kernel dump, never from a document.
+    DeleteConntrack(u32),
+    FlushConntrack,
     /// Make systemd read the units again.
     ReloadUnits,
     /// Several restarts in a row, as a revert needs them, are no reason to refuse one.
@@ -115,6 +122,8 @@ impl WriteCommand<'_> {
     pub fn tool(&self) -> Tool {
         match self {
             Self::Check(daemon, _) => daemon.checker(),
+            Self::CheckFirewall(_) | Self::ApplyFirewall(_) => Tool::Nft,
+            Self::DeleteConntrack(_) | Self::FlushConntrack => Tool::Conntrack,
             Self::ReloadUnits | Self::ForgetFailures(_) | Self::Restart(_) | Self::Stop(_) => {
                 Tool::Systemctl
             }
@@ -134,6 +143,15 @@ impl WriteCommand<'_> {
                 file.push(&config.0);
                 vec!["--test".into(), file]
             }
+            Self::CheckFirewall(config) => vec![
+                "-j".into(),
+                "-c".into(),
+                "-f".into(),
+                config.0.clone().into(),
+            ],
+            Self::ApplyFirewall(config) => vec!["-j".into(), "-f".into(), config.0.clone().into()],
+            Self::DeleteConntrack(id) => vec!["-D".into(), "--id".into(), id.to_string().into()],
+            Self::FlushConntrack => vec!["-F".into()],
             Self::ReloadUnits => vec!["--no-ask-password".into(), "daemon-reload".into()],
             Self::ForgetFailures(daemon) => unit("reset-failed", daemon),
             Self::Restart(daemon) => unit("restart", daemon),
@@ -313,6 +331,30 @@ mod tests {
             .map(Into::into)
             .into();
         assert_eq!(WriteCommand::ReloadUnits.args(), reload);
+        for (command, tool, args) in [
+            (
+                WriteCommand::CheckFirewall(&config),
+                Tool::Nft,
+                vec!["-j", "-c", "-f", "/x/file.conf"],
+            ),
+            (
+                WriteCommand::ApplyFirewall(&config),
+                Tool::Nft,
+                vec!["-j", "-f", "/x/file.conf"],
+            ),
+            (
+                WriteCommand::DeleteConntrack(128),
+                Tool::Conntrack,
+                vec!["-D", "--id", "128"],
+            ),
+            (WriteCommand::FlushConntrack, Tool::Conntrack, vec!["-F"]),
+        ] {
+            assert_eq!(command.tool(), tool);
+            assert_eq!(
+                command.args(),
+                args.into_iter().map(OsString::from).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

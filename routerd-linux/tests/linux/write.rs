@@ -265,6 +265,10 @@ fn p18_a_document_that_does_not_fit_the_host_writes_nothing() {
             "dns.resolver/domain_overrides/0/server",
         ),
         (
+            |r| r["dns.resolver"]["host_overrides"][0]["addresses"][0] = json!("::ffff:192.0.2.20"),
+            "dns.resolver/host_overrides/0/addresses/0",
+        ),
+        (
             |r| r["dhcp.v4"]["scopes"][0]["gateway"] = json!("198.51.100.1"),
             "dhcp.v4/scopes/0/gateway",
         ),
@@ -350,7 +354,7 @@ fn p18_addresses_that_are_not_ipv4_are_not_the_same_one() {
 /// The renderer does not rely on the rules.
 #[test]
 fn p18_no_file_has_an_address_that_its_daemon_does_not_take() {
-    let cases: [(Daemon, Edit); 6] = [
+    let cases: [(Daemon, Edit); 7] = [
         (Daemon::Dhcp, |r| {
             r["dhcp.v4"]["scopes"][0]["gateway"] = json!("::ffff:192.0.2.1");
         }),
@@ -369,6 +373,9 @@ fn p18_no_file_has_an_address_that_its_daemon_does_not_take() {
         (Daemon::Dns, |r| {
             let mapped = json!([{"domain": "a.test", "server": "::ffff:203.0.113.53"}]);
             r["dns.resolver"]["domain_overrides"] = mapped;
+        }),
+        (Daemon::Dns, |r| {
+            r["dns.resolver"]["host_overrides"][0]["addresses"][0] = json!("::ffff:192.0.2.20");
         }),
     ];
     for (daemon, edit) in cases {
@@ -694,7 +701,10 @@ fn a_service_of_the_platform_that_changes_is_not_taken_over() {
     // It is ours now, so the same state is a difference and no error.
     set(&world, Health::Changing);
     assert!(world.drift().contains(&"dhcp.v4".to_owned()) || world.is_open());
+    world.machine.state().service_reads = 0;
     assert!(world.live.lock().observe().is_ok());
+    // One for the read-only snapshot and one per daemon, including the unsettled DHCP.
+    assert_eq!(world.machine.state().service_reads, 3);
     assert!(!world.live.lock().verify(&image(&base_doc())));
 }
 

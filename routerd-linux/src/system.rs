@@ -1,6 +1,8 @@
 //! Everything the adapters may ask the host, as closed sets. What the write adapter may change
 //! is in [`write`](crate::write).
 
+use std::time::Instant;
+
 use routerd_protocol::{ErrorCode, ProtocolError};
 
 /// A program whose presence matters. The paths are fixed, `PATH` is not used.
@@ -14,10 +16,11 @@ pub enum Tool {
     Pppd,
     Unbound,
     UnboundCheckconf,
+    Conntrack,
 }
 
 impl Tool {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Ip,
         Self::Nft,
         Self::Systemctl,
@@ -26,6 +29,7 @@ impl Tool {
         Self::Pppd,
         Self::Unbound,
         Self::UnboundCheckconf,
+        Self::Conntrack,
     ];
 
     pub fn name(self) -> &'static str {
@@ -38,6 +42,7 @@ impl Tool {
             Self::Pppd => "pppd",
             Self::Unbound => "unbound",
             Self::UnboundCheckconf => "unbound-checkconf",
+            Self::Conntrack => "conntrack",
         }
     }
 
@@ -54,6 +59,11 @@ impl Tool {
             Self::UnboundCheckconf => {
                 &["/usr/sbin/unbound-checkconf", "/usr/bin/unbound-checkconf"]
             }
+            Self::Conntrack => &[
+                "/usr/sbin/conntrack",
+                "/usr/bin/conntrack",
+                "/sbin/conntrack",
+            ],
         }
     }
 }
@@ -92,22 +102,28 @@ pub enum ReadCommand {
     RoutesV6,
     /// Without the elements of sets, which can be large.
     Ruleset,
+    /// Complete JSON, including set elements, for the write adapter.
+    FullRuleset,
+    Conntrack,
     Services,
 }
 
 impl ReadCommand {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Addresses,
         Self::RoutesV4,
         Self::RoutesV6,
         Self::Ruleset,
+        Self::FullRuleset,
+        Self::Conntrack,
         Self::Services,
     ];
 
     pub fn tool(self) -> Tool {
         match self {
             Self::Addresses | Self::RoutesV4 | Self::RoutesV6 => Tool::Ip,
-            Self::Ruleset => Tool::Nft,
+            Self::Ruleset | Self::FullRuleset => Tool::Nft,
+            Self::Conntrack => Tool::Conntrack,
             Self::Services => Tool::Systemctl,
         }
     }
@@ -119,6 +135,8 @@ impl ReadCommand {
             Self::RoutesV4 => &["-j", "-4", "route"],
             Self::RoutesV6 => &["-j", "-6", "route"],
             Self::Ruleset => &["-j", "-t", "list", "ruleset"],
+            Self::FullRuleset => &["-j", "list", "ruleset"],
+            Self::Conntrack => &["-L", "-o", "xml,ktimestamp,id"],
             Self::Services => &[
                 "is-active",
                 "nftables.service",
@@ -141,6 +159,7 @@ impl ReadCommand {
 pub enum SystemFile {
     ConntrackCount,
     ConntrackMax,
+    ConntrackTimestamp,
     /// Exists exactly if the kernel has IPv6.
     Ipv6Addresses,
     /// `0` if the kernel forwards no IPv4 packets.
@@ -152,9 +171,10 @@ pub enum SystemFile {
 }
 
 impl SystemFile {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ConntrackCount,
         Self::ConntrackMax,
+        Self::ConntrackTimestamp,
         Self::Ipv6Addresses,
         Self::Ipv4Forwarding,
         Self::Ipv6Forwarding,
@@ -166,6 +186,7 @@ impl SystemFile {
         match self {
             Self::ConntrackCount => "/proc/sys/net/netfilter/nf_conntrack_count",
             Self::ConntrackMax => "/proc/sys/net/netfilter/nf_conntrack_max",
+            Self::ConntrackTimestamp => "/proc/sys/net/netfilter/nf_conntrack_timestamp",
             Self::Ipv6Addresses => "/proc/net/if_inet6",
             Self::Ipv4Forwarding => "/proc/sys/net/ipv4/ip_forward",
             Self::Ipv6Forwarding => "/proc/sys/net/ipv6/conf/all/forwarding",
@@ -217,8 +238,23 @@ pub trait SystemProbe {
     /// [`ProbeError::Missing`].
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError>;
 
+    /// Run within the caller's step deadline as well as the probe's own limits. Probes
+    /// that execute commands implement this method. A probe with recorded answers only
+    /// has to check the deadline before reading its snapshot.
+    fn run_until(&self, command: ReadCommand, deadline: Instant) -> Result<String, ProbeError> {
+        if Instant::now() >= deadline {
+            return Err(ProbeError::Timeout(command.tool().name()));
+        }
+        self.run(command)
+    }
+
     /// A file that does not exist is [`ProbeError::Missing`].
     fn read(&self, file: SystemFile) -> Result<String, ProbeError>;
+
+    /// Realtime and boottime nanoseconds, sampled together for conntrack timestamps.
+    fn conntrack_clock(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -236,6 +272,8 @@ mod tests {
                 "ip -j -4 route",
                 "ip -j -6 route",
                 "nft -j -t list ruleset",
+                "nft -j list ruleset",
+                "conntrack -L -o xml,ktimestamp,id",
                 "systemctl is-active nftables.service unbound.service dnsmasq.service \
                  chrony.service ppp@wan.service",
             ]

@@ -130,15 +130,19 @@ impl<'a> Host<'a> {
         ip.is_loopback() || own.any(|address| address.ip == ip)
     }
 
+    fn dns_address(&mut self, ip: IpAddr, path: impl Fn() -> String) {
+        self.require(
+            !matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some()),
+            path,
+            "an IPv4 address has to be written as one",
+        );
+    }
+
     fn server(&mut self, ip: &Ip, port: u16, path: impl Fn() -> String) {
         let Some(ip) = parse(ip) else {
             return;
         };
-        self.require(
-            !matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some()),
-            &path,
-            "an IPv4 address has to be written as one",
-        );
+        self.dns_address(ip, &path);
         self.require(
             !ip.is_unspecified() && !ip.is_multicast(),
             &path,
@@ -178,6 +182,13 @@ impl<'a> Host<'a> {
             let port = domain.port.map_or(DNS_PORT, |port| port.get());
             let path = || format!("{DNS}/domain_overrides/{i}/server");
             self.server(&domain.server, port, path);
+        }
+        for (i, host) in dns.host_overrides.iter().enumerate() {
+            for (j, address) in host.addresses.iter().enumerate() {
+                if let Some(ip) = parse(address) {
+                    self.dns_address(ip, || format!("{DNS}/host_overrides/{i}/addresses/{j}"));
+                }
+            }
         }
     }
 

@@ -2613,6 +2613,8 @@ dependencies = [
  "routerd-core-client",
  "routerd-engine",
  "routerd-protocol",
+ "roxmltree",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

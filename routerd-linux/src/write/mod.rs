@@ -1,8 +1,7 @@
-//! Write path for DNS and DHCP: the first adapter here that can change a host.
+//! Linux write path for firewall, NAT, DNS and DHCP.
 //!
-//! [`LinuxServiceAdapter`] compiles `dns.resolver` to a configuration of Unbound and `dhcp.v4`
-//! to one of dnsmasq. Every other resource belongs to the platform and is refused with
-//! `operation_unsupported`. Nothing in this repository uses the adapter at run time yet.
+//! [`LinuxServiceAdapter`] compiles an atomic nftables batch, an Unbound configuration and
+//! a dnsmasq configuration. Nothing in this repository uses the adapter at run time yet.
 //!
 //! # When it changes something
 //!
@@ -23,19 +22,12 @@
 //! A step that fails stays as it is. The guard restores the whole last-known-good image, without
 //! the checkers: a checker that has disappeared must not stop a revert.
 //!
-//! # What it does not do
-//!
-//! It does not protect the resolver. Unbound answers every client whose query arrives at an
-//! address of a `listen` interface. Linux accepts such a packet on every interface, so a client
-//! in another network, or on the WAN, can reach the resolver of the LAN too. Only a firewall can
-//! prevent that. A program must not use this adapter on a host that forwards packets before the
-//! firewall is in the same document (CC-8b) and `listen` is checked against the zones (CC-8c).
-//!
-//! It does not test whether a query or a lease works. It does not open a firewall, and it does
-//! not turn off forwarding, so [`enter_recovery`](WriteAdapter::enter_recovery) is a success only
-//! on a host that forwards nothing.
+//! With a managed filter, it restricts resolver ingress to `dns.listen` before applying
+//! service changes. DNS and DHCP health here means that the process runs. Recovery relies on
+//! forwarding already being disabled because this adapter does not configure WAN or sysctls.
 
 mod command;
+mod firewall;
 mod render;
 mod rules;
 mod target;
@@ -46,17 +38,18 @@ use std::time::{Duration, Instant};
 use routerd_engine::adapter::STEP_LIMIT;
 use routerd_engine::diff::ResourcePlan;
 use routerd_engine::store::Image;
-use routerd_engine::{Adapter, Context, Link, Probe, WriteAdapter};
+use routerd_engine::{Adapter, Context, Link, LocalPolicy, Probe, WriteAdapter};
 use routerd_protocol::capabilities::{Access, RevertSurvives};
-use routerd_protocol::common::{ResourceKind, Sha256};
+use routerd_protocol::common::{IfName, ResourceKind, Sha256, Uuid, ZoneName};
 use routerd_protocol::desired_state::{DesiredState, Resources, Section};
-use routerd_protocol::transaction::EvidenceType;
+use routerd_protocol::transaction::{AffectedResource, EvidenceType, ExternalEffect, RiskClass};
 use routerd_protocol::{ErrorCode, ProtocolError};
 
 pub use command::{
     check_on_host, CommandError, CommandRunner, ConfigPath, Daemon, HostRunner, WriteCommand,
     WritePoint,
 };
+pub use firewall::NftArtifact;
 pub use target::{Artifact, TargetRoot};
 
 use crate::adapter::{id, managed_kinds, LinuxReadOnlyAdapter};
@@ -79,15 +72,19 @@ enum Running {
     Nothing,
     /// Something else: a change that was interrupted, an artifact that was edited, or a daemon
     /// that should run and does not.
-    Unsettled,
+    Unsettled {
+        health: ServiceHealth,
+        configured: bool,
+    },
 }
 
-/// Changes DNS and DHCP of a Linux host. See the [module documentation](self).
+/// Changes the firewall, NAT, DNS and DHCP of a Linux host.
 #[derive(Debug)]
 pub struct LinuxServiceAdapter<P, R> {
     reader: LinuxReadOnlyAdapter<P>,
     runner: R,
     target: TargetRoot,
+    firewall: Option<firewall::Firewall>,
     revert_survives: Vec<RevertSurvives>,
 }
 
@@ -109,6 +106,7 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
             reader: LinuxReadOnlyAdapter::new(system),
             runner,
             target,
+            firewall: None,
             revert_survives: Vec::new(),
         }
     }
@@ -120,6 +118,28 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
     pub fn with_revert_guard(mut self, survives: Vec<RevertSurvives>) -> Self {
         self.revert_survives = survives;
         self
+    }
+
+    /// Enable management of an owned nftables table. The engine and independent guard
+    /// must use the same local policy and zone bindings. Zone bindings describe existing
+    /// interfaces until this adapter can manage links.
+    #[must_use]
+    pub fn with_firewall(
+        mut self,
+        policy: LocalPolicy,
+        zones: BTreeMap<ZoneName, Vec<IfName>>,
+    ) -> Self {
+        self.firewall = Some(firewall::Firewall { policy, zones });
+        self
+    }
+
+    fn firewall(&self) -> Option<firewall::Device<'_, P, R>> {
+        Some(firewall::Device {
+            firewall: self.firewall.as_ref()?,
+            system: self.reader.system(),
+            runner: &self.runner,
+            target: &self.target,
+        })
     }
 
     /// The part that reads the host.
@@ -142,44 +162,56 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
         ))
     }
 
-    fn health(&self, daemon: Daemon) -> Result<ServiceHealth, ProtocolError> {
-        let services = parse::services(&self.reader.system().run(ReadCommand::Services)?)?;
+    fn health(
+        &self,
+        daemon: Daemon,
+        deadline: Option<Instant>,
+    ) -> Result<ServiceHealth, ProtocolError> {
+        let system = self.reader.system();
+        let output = match deadline {
+            Some(deadline) => system.run_until(ReadCommand::Services, deadline),
+            None => system.run(ReadCommand::Services),
+        }?;
+        let services = parse::services(&output)?;
         let mut found = services.into_iter();
         let found = found.find(|(service, _)| *service == daemon.service());
         Ok(found.map_or(ServiceHealth::Unknown, |(_, health)| health))
     }
 
-    fn running(&self, daemon: Daemon) -> Result<Running, ProtocolError> {
-        let health = self.health(daemon)?;
-        Ok(
-            match (self.target.switch(daemon)?, self.target.loaded(daemon)?) {
-                (Switch::Off, Loaded::Never) => match health {
-                    ServiceHealth::Active => Running::Platform,
-                    ServiceHealth::Inactive | ServiceHealth::Failed => Running::Nothing,
-                    ServiceHealth::Changing | ServiceHealth::Unknown => Running::Unsettled,
-                },
-                (Switch::Artifact(switch), Loaded::Artifact(loaded))
-                    if switch == loaded && health == ServiceHealth::Active =>
-                {
-                    let section = self.target.section(daemon, &switch);
-                    section.map_or(Running::Unsettled, |section| {
-                        Running::Ours(Box::new(section))
-                    })
-                }
-                _ => Running::Unsettled,
+    fn running(&self, daemon: Daemon, deadline: Option<Instant>) -> Result<Running, ProtocolError> {
+        let health = self.health(daemon, deadline)?;
+        let switch = self.target.switch(daemon)?;
+        let loaded = self.target.loaded(daemon)?;
+        let configured = switch != Switch::Off || loaded != Loaded::Never;
+        let unsettled = Running::Unsettled { health, configured };
+        Ok(match (switch, loaded) {
+            (Switch::Off, Loaded::Never) => match health {
+                ServiceHealth::Active => Running::Platform,
+                ServiceHealth::Inactive | ServiceHealth::Failed => Running::Nothing,
+                ServiceHealth::Changing | ServiceHealth::Unknown => unsettled,
             },
-        )
+            (Switch::Artifact(switch), Loaded::Artifact(loaded))
+                if switch == loaded && health == ServiceHealth::Active =>
+            {
+                let section = self.target.section(daemon, &switch);
+                section.map_or(unsettled, |section| Running::Ours(Box::new(section)))
+            }
+            _ => unsettled,
+        })
     }
 
     /// Whether a daemon runs that is not settled.
-    fn is_up(&self, daemon: Daemon) -> Result<bool, ProtocolError> {
-        match self.health(daemon)? {
+    fn is_up(
+        &self,
+        daemon: Daemon,
+        health: ServiceHealth,
+        configured: bool,
+    ) -> Result<bool, ProtocolError> {
+        match health {
             ServiceHealth::Active => Ok(true),
             ServiceHealth::Inactive | ServiceHealth::Failed => Ok(false),
             ServiceHealth::Changing | ServiceHealth::Unknown => {
-                let switch = self.target.switch(daemon)?;
-                let is_ours = switch != Switch::Off || self.target.loaded(daemon)? != Loaded::Never;
-                if is_ours {
+                if configured {
                     return Ok(true);
                 }
                 if !self.reader.system().installed(daemon.tool()) {
@@ -252,7 +284,10 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
         let deadline = Instant::now() + limit.min(STEP_LIMIT);
         let wanted = Self::wanted(&image.resources, daemon);
         // Not only for speed: a restore covers daemons that the change has not touched.
-        if self.running(daemon).is_ok_and(|running| running == wanted) {
+        if self
+            .running(daemon, Some(deadline))
+            .is_ok_and(|running| running == wanted)
+        {
             return Ok(());
         }
         let Some(artifact) = Artifact::compile(daemon, &image.resources)? else {
@@ -295,7 +330,7 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
         let _ = self.run(daemon, WriteCommand::ForgetFailures(daemon), deadline);
         self.run(daemon, WriteCommand::Restart(daemon), deadline)?;
         self.reached(daemon, WritePoint::Restarted)?;
-        if self.health(daemon)? == ServiceHealth::Active {
+        if self.health(daemon, Some(deadline))? == ServiceHealth::Active {
             return Ok(());
         }
         Err(ProtocolError::at(
@@ -327,7 +362,7 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
     fn stop(&self, daemon: Daemon, deadline: Instant) -> Result<(), ProtocolError> {
         // An error also for a unit that does not exist, and then there is nothing to stop.
         let stopped = self.run(daemon, WriteCommand::Stop(daemon), deadline);
-        match self.health(daemon)? {
+        match self.health(daemon, Some(deadline))? {
             ServiceHealth::Inactive | ServiceHealth::Failed => Ok(()),
             ServiceHealth::Active | ServiceHealth::Changing | ServiceHealth::Unknown => {
                 stopped?;
@@ -359,7 +394,7 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
         }
         Err(ProtocolError::new(
             ErrorCode::OperationUnsupported,
-            "DNS and DHCP are off, but the host forwards packets and this adapter cannot stop that",
+            "DNS and DHCP are off, but IP forwarding remains enabled",
         ))
     }
 }
@@ -377,7 +412,7 @@ fn unsupported(kind: ResourceKind) -> ProtocolError {
     ProtocolError::at(
         ErrorCode::OperationUnsupported,
         path(kind),
-        "this adapter changes only DNS and DHCP, the platform keeps everything else",
+        "this resource has no write path in this adapter configuration",
     )
 }
 
@@ -415,6 +450,25 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
             };
             resource.constraints = BTreeMap::new();
         }
+        if self
+            .firewall()
+            .is_some_and(|firewall| firewall.tools_present())
+        {
+            for resource in &mut probe.resources {
+                if resource.access != Access::Read
+                    || !firewall::KINDS
+                        .iter()
+                        .any(|kind| resource.id.as_str() == kind.as_str())
+                {
+                    continue;
+                }
+                resource.access = Access::Write;
+                resource.reason = None;
+                if resource.id.as_str() == ResourceKind::FirewallFilter.as_str() {
+                    resource.features = vec![id("zones")];
+                }
+            }
+        }
         probe.recovery.revert_survives = self.revert_survives.clone();
         probe.recovery.confirm_evidence = vec![EvidenceType::Local, EvidenceType::OperatorSigned];
         probe
@@ -428,16 +482,23 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
         let mut resources = self.reader.observe()?;
         for daemon in Daemon::ALL {
             let unmanaged = || (Some(Section::Unmanaged), Some(Section::Unmanaged));
-            let (dns, dhcp) = match self.running(daemon)? {
+            let (dns, dhcp) = match self.running(daemon, None)? {
                 Running::Ours(section) => (section.dns_resolver, section.dhcp_v4),
                 Running::Platform => unmanaged(),
-                Running::Unsettled if self.is_up(daemon)? => unmanaged(),
-                Running::Unsettled | Running::Nothing => (None, None),
+                Running::Unsettled { health, configured }
+                    if self.is_up(daemon, health, configured)? =>
+                {
+                    unmanaged()
+                }
+                Running::Unsettled { .. } | Running::Nothing => (None, None),
             };
             match daemon {
                 Daemon::Dns => resources.dns_resolver = dns,
                 Daemon::Dhcp => resources.dhcp_v4 = dhcp,
             }
+        }
+        if let Some(firewall) = self.firewall() {
+            firewall.observe(&mut resources)?;
         }
         Ok(resources)
     }
@@ -450,7 +511,14 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
         let system = self.reader.system();
         let has_checker = |daemon: &Daemon| system.installed(daemon.checker());
         let daemons = Daemon::ALL.into_iter().filter(has_checker);
-        daemons.map(Daemon::kind).collect()
+        let mut checkers: BTreeSet<_> = daemons.map(Daemon::kind).collect();
+        if self
+            .firewall()
+            .is_some_and(|firewall| firewall.tools_present())
+        {
+            checkers.extend(firewall::KINDS);
+        }
+        checkers
     }
 
     /// The rules of the document against the interfaces of this host, and the checkers of the
@@ -459,8 +527,14 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
     fn validate(&self, context: Context<'_>, desired: &DesiredState) -> Vec<ProtocolError> {
         let resources = &desired.resources;
         let mut findings = context.policy.check(resources);
-        let foreign = managed_kinds(resources).filter(|kind| Daemon::of(*kind).is_none());
+        let firewall = self.firewall();
+        let foreign = managed_kinds(resources).filter(|kind| {
+            Daemon::of(*kind).is_none() && !(firewall.is_some() && firewall::KINDS.contains(kind))
+        });
         findings.extend(foreign.map(unsupported));
+        if let Some(firewall) = firewall {
+            findings.extend(firewall.validate(context.policy, resources).err());
+        }
         let manages = |daemon: &Daemon| managed_section(resources, *daemon).is_some();
         let daemons: Vec<Daemon> = Daemon::ALL.into_iter().filter(manages).collect();
         if daemons.is_empty() {
@@ -496,7 +570,38 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
         current: &Resources,
         desired: &Resources,
     ) -> Result<ResourcePlan, ProtocolError> {
-        ResourcePlan::between(context, current, desired)
+        let mut plan = ResourcePlan::between(context, current, desired)?;
+        let filter = ResourceKind::FirewallFilter.as_str();
+        let listener_change = firewall::listeners(current) != firewall::listeners(desired);
+        let removes_nat = firewall::manages_nat(current) && !firewall::manages_nat(desired);
+        if self.firewall.is_some()
+            && firewall::managed(desired)
+            && (listener_change || removes_nat)
+            && !plan
+                .affected
+                .iter()
+                .any(|resource| resource.resource.as_str() == filter)
+        {
+            if let Some(capability) = context.capabilities.resource(filter) {
+                plan.affected.insert(
+                    0,
+                    AffectedResource {
+                        resource: capability.id.clone(),
+                        disruption: capability.disruption,
+                        summary: Some(
+                            "update resolver ingress or NAT in the firewall batch".to_owned(),
+                        ),
+                    },
+                );
+                plan.external_effects.push(ExternalEffect {
+                    resource: capability.id.clone(),
+                    summary: "connections opened under the new rules are cut by a revert"
+                        .to_owned(),
+                });
+                plan.risk = RiskClass::High;
+            }
+        }
+        Ok(plan)
     }
 }
 
@@ -508,15 +613,34 @@ impl<P: SystemProbe, R: CommandRunner> WriteAdapter for LinuxServiceAdapter<P, R
         limit: Duration,
     ) -> Result<(), ProtocolError> {
         self.check_armed()?;
+        if firewall::KINDS.contains(&kind) {
+            let firewall = self.firewall().ok_or_else(|| unsupported(kind))?;
+            return firewall.put(&image.resources, limit, None, true);
+        }
         let daemon = Daemon::of(kind).ok_or_else(|| unsupported(kind))?;
         self.put(image, daemon, limit, true)
+    }
+
+    fn apply_transaction_step(
+        &mut self,
+        image: &Image,
+        kind: ResourceKind,
+        limit: Duration,
+        transaction: &Uuid,
+    ) -> Result<(), ProtocolError> {
+        self.check_armed()?;
+        if firewall::KINDS.contains(&kind) {
+            let firewall = self.firewall().ok_or_else(|| unsupported(kind))?;
+            return firewall.put(&image.resources, limit, Some(transaction), true);
+        }
+        self.apply_step(image, kind, limit)
     }
 
     /// Stop DNS and DHCP and forget their configuration. The one of the platform does not start
     /// either.
     ///
-    /// `Ok` only if both are off **and** the host forwards nothing. The firewall, the WAN and
-    /// forwarding itself are not in the hands of this adapter.
+    /// `Ok` only if both are off **and** IP forwarding is disabled. The firewall stays in
+    /// place for management. This adapter cannot isolate the WAN and disable forwarding.
     fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
         self.check_armed()?;
         let deadline = Instant::now() + STEP_LIMIT;
@@ -537,21 +661,60 @@ impl<P: SystemProbe, R: CommandRunner> WriteAdapter for LinuxServiceAdapter<P, R
     /// Whether each daemon of the image runs, with files that have the digests of the artifact
     /// it has loaded, and with the section of the image.
     fn verify(&self, image: &Image) -> bool {
-        image.kinds.iter().all(|kind| {
-            Daemon::of(*kind).is_some_and(|daemon| {
-                let wanted = Self::wanted(&image.resources, daemon);
-                self.running(daemon).is_ok_and(|running| running == wanted)
+        if firewall::applies_to(image)
+            && !self
+                .firewall()
+                .is_some_and(|firewall| firewall.verify(&image.resources))
+        {
+            return false;
+        }
+        image
+            .kinds
+            .iter()
+            .filter(|kind| !firewall::KINDS.contains(kind))
+            .all(|kind| {
+                Daemon::of(*kind).is_some_and(|daemon| {
+                    let wanted = Self::wanted(&image.resources, daemon);
+                    self.running(daemon, None)
+                        .is_ok_and(|running| running == wanted)
+                })
             })
-        })
     }
 
     /// Without the checkers. The daemon has run this before, and whether it does so again is
     /// what [`verify`](WriteAdapter::verify) tells.
     fn restore(&mut self, image: &Image) -> bool {
-        for daemon in image.kinds.iter().filter_map(|kind| Daemon::of(*kind)) {
-            // The comparison below decides, and the other daemon has to go back in any case.
+        self.restore_image(image, None)
+    }
+
+    fn restore_transaction(&mut self, image: &Image, transaction: Option<&Uuid>) -> bool {
+        self.restore_image(image, Some(transaction))
+    }
+}
+
+impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
+    fn restore_image(&self, image: &Image, revert: Option<Option<&Uuid>>) -> bool {
+        if !self.can_write() {
+            return false;
+        }
+        let firewall = self.firewall().filter(|_| firewall::applies_to(image));
+        let put_firewall = firewall
+            .as_ref()
+            .map(|firewall| firewall.put(&image.resources, STEP_LIMIT, None, false));
+        for daemon in Daemon::ALL
+            .into_iter()
+            .filter(|daemon| image.kinds.contains(&daemon.kind()))
+        {
+            // A failure in one resource must not prevent restoring the others.
             let _ = self.put(image, daemon, STEP_LIMIT, false);
         }
-        self.can_write() && self.verify(image)
+        let cleaned = match (&firewall, put_firewall, revert) {
+            (Some(firewall), Some(Ok(())), Some(transaction)) => {
+                firewall.cleanup(transaction).is_ok()
+            }
+            (_, Some(Err(_)), _) => false,
+            _ => true,
+        };
+        cleaned && self.verify(image)
     }
 }

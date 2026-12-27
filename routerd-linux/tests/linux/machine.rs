@@ -1,35 +1,40 @@
-//! A Linux host that exists only as files in a temporary directory: systemd, Unbound and
-//! dnsmasq as far as the write adapter can see them.
+//! A Linux host in a temporary directory: nftables, conntrack, systemd, Unbound and dnsmasq as
+//! far as the write adapter can see them.
 //!
 //! It reads what the real ones would read. A daemon starts with the file that its drop-in names,
 //! and systemd knows a drop-in only after it was told to read its units again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use routerd_engine::canonical::digest;
-use routerd_engine::confirm::{CommitConfirm, ConfirmRules, SimulatedChallenges, SimulatedSockets};
+use routerd_engine::confirm::{CommitConfirm, ConfirmRules, SimulatedChallenges, SocketTable};
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::host::{File, Target};
 use routerd_engine::settle::{network_step, settle, SafeState};
 use routerd_engine::{
-    Approvers, EngineConfig, Guard, History, Host, ReplayLimits, RouterdEngine, Session, Shared,
-    SimulatedHost, SimulatorSigner, Store, StoredGeneration,
+    Approvers, EngineConfig, Guard, History, Host, LocalPolicy, ManagementPath, ReplayLimits,
+    RouterdEngine, Session, Shared, SigningKey, SimulatedHost, SimulatorSigner, Store,
+    StoredGeneration,
 };
 use routerd_linux::write::{
     check_on_host, CommandError, CommandRunner, Daemon, TargetRoot, WriteCommand, WritePoint,
 };
 use routerd_linux::{LinuxServiceAdapter, ProbeError, ReadCommand, SystemFile, SystemProbe, Tool};
 use routerd_protocol::capabilities::RevertSurvives;
-use routerd_protocol::common::{Actor, Generation};
+use routerd_protocol::common::{
+    Actor, Generation, IfName, Ip, MacAddr, NonEmpty, Port, Prefix, ZoneName,
+};
 use routerd_protocol::desired_state::DesiredState;
 use routerd_protocol::handshake::{AuthContext, Principal};
 use routerd_protocol::transaction::{
     ApprovalPurpose, ConfigApply, ConfigConfirm, ConfigStage, ConfirmEvidence,
-    ConfirmWindowSeconds, DesiredSource, EvidenceType, TransactionState, TransactionStatus,
+    ConfirmWindowSeconds, DesiredSource, EvidenceType, PathEvidence, TransactionState,
+    TransactionStatus,
 };
 use routerd_protocol::{ProtocolError, Wire};
 use serde_json::{json, Value};
@@ -40,6 +45,9 @@ use crate::support::{core, uuid, Recorded};
 pub const PLATFORM: &str = "the configuration of the platform";
 
 pub const TRUST_ANCHOR: &str = "/var/lib/unbound/root.key";
+
+pub const APPLY_REALTIME_NS: u64 = 1_800_000_000_000_000_000;
+const APPLY_BOOTTIME_NS: u64 = 1_000_000_000;
 
 /// What the package of Unbound does at its first start: the public key of the DNS root.
 pub fn add_trust_anchor(root: &Path) {
@@ -67,6 +75,13 @@ pub struct Unit {
     drop_in: Option<String>,
 }
 
+/// An error just before or after nft has committed the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallFault {
+    Before,
+    After,
+}
+
 #[derive(Debug)]
 pub struct State {
     root: PathBuf,
@@ -78,6 +93,7 @@ pub struct State {
     pub in_usr_bin: bool,
     /// Commands in their order, without paths.
     pub log: Vec<String>,
+    pub service_reads: usize,
     /// The checker of this daemon refuses a file with this text.
     pub check_refuses: Option<(Daemon, &'static str)>,
     /// The daemon does not start with a file that has this text, which its checker accepts.
@@ -88,6 +104,13 @@ pub struct State {
     pub fails_after: Option<(Daemon, WritePoint)>,
     /// Ask the checkers of the host that runs the tests.
     pub real_checkers: bool,
+    pub nft: Value,
+    pub nft_check_refuses: bool,
+    pub nft_apply_fault: Option<FirewallFault>,
+    pub conntrack: BTreeMap<u32, Option<u64>>,
+    pub conntrack_timestamps: Option<bool>,
+    pub conntrack_clock: (u64, u64),
+    pub conntrack_cleanup_refuses: bool,
 }
 
 /// Handle of the host. Clones belong to the same one.
@@ -120,11 +143,19 @@ impl Machine {
             forwards: false,
             in_usr_bin: false,
             log: Vec::new(),
+            service_reads: 0,
             check_refuses: None,
             load_refuses: None,
             ends_at_once: None,
             fails_after: None,
             real_checkers: false,
+            nft: json!({"nftables": []}),
+            nft_check_refuses: false,
+            nft_apply_fault: None,
+            conntrack: BTreeMap::new(),
+            conntrack_timestamps: Some(true),
+            conntrack_clock: (APPLY_REALTIME_NS, APPLY_BOOTTIME_NS),
+            conntrack_cleanup_refuses: false,
         })))
     }
 
@@ -140,6 +171,43 @@ impl Machine {
 }
 
 impl State {
+    /// Evaluate the closed nft transaction forms on a copy, then replace the old ruleset.
+    fn nft_batch(&self, path: &Path) -> Value {
+        assert!(path.starts_with(&self.root), "{path:?}");
+        let batch: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let mut next = self.nft.clone();
+        let objects = next["nftables"].as_array_mut().unwrap();
+        for operation in batch["nftables"].as_array().unwrap() {
+            if operation.get("metainfo").is_some() {
+                continue;
+            }
+            if let Some(delete) = operation.get("delete") {
+                let table = &delete["table"];
+                objects.retain(|object| {
+                    let (kind, body) = object.as_object().unwrap().iter().next().unwrap();
+                    let name = if kind == "table" {
+                        &body["name"]
+                    } else {
+                        &body["table"]
+                    };
+                    body["family"] != table["family"] || name != &table["name"]
+                });
+                continue;
+            }
+            let add = operation.get("add").expect("a closed nft add/delete batch");
+            if let Some(table) = add.get("table") {
+                if objects.iter().any(|object| {
+                    object["table"]["family"] == table["family"]
+                        && object["table"]["name"] == table["name"]
+                }) {
+                    continue;
+                }
+            }
+            objects.push(add.clone());
+        }
+        next
+    }
+
     /// The unit starts with what its drop-in names.
     fn start(&mut self, daemon: Daemon) -> Result<(), CommandError> {
         let unit = self.units.get_mut(&daemon).unwrap();
@@ -190,10 +258,24 @@ impl SystemProbe for Machine {
     }
 
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {
-        let state = self.state();
+        let mut state = self.state();
         match command {
             ReadCommand::Addresses => Ok(state.addresses.to_string()),
+            ReadCommand::FullRuleset => Ok(state.nft.to_string()),
+            ReadCommand::Conntrack => {
+                let mut xml = "<conntrack>".to_owned();
+                for (id, started) in &state.conntrack {
+                    write!(xml, "<flow><meta direction=\"independent\"><id>{id}</id>").unwrap();
+                    if let Some(started) = started {
+                        write!(xml, "<timestamp><start>{started}</start></timestamp>").unwrap();
+                    }
+                    xml.push_str("</meta></flow>");
+                }
+                xml.push_str("</conntrack>");
+                Ok(xml)
+            }
             ReadCommand::Services => {
+                state.service_reads += 1;
                 let word = |daemon| match state.units[&daemon].health {
                     Health::Active => "active",
                     Health::Inactive => "inactive",
@@ -212,8 +294,17 @@ impl SystemProbe for Machine {
             SystemFile::Ipv4Forwarding | SystemFile::Ipv6Forwarding => {
                 Ok(format!("{}\n", u8::from(self.state().forwards)))
             }
+            SystemFile::ConntrackTimestamp => self
+                .state()
+                .conntrack_timestamps
+                .map(|enabled| format!("{}\n", u8::from(enabled)))
+                .ok_or(ProbeError::Missing(file.path())),
             other => Recorded::router().read(other),
         }
+    }
+
+    fn conntrack_clock(&self) -> Option<(u64, u64)> {
+        Some(self.state().conntrack_clock)
     }
 }
 
@@ -250,6 +341,38 @@ impl CommandRunner for Machine {
                     return Err(refused(tool, &format!("{file}:1: error\n")));
                 }
             }
+            WriteCommand::CheckFirewall(config) => {
+                state.log.push("check firewall".to_owned());
+                if state.nft_check_refuses {
+                    return Err(refused(tool, "injected checker failure"));
+                }
+                state.nft_batch(config.as_path());
+            }
+            WriteCommand::ApplyFirewall(config) => {
+                state.log.push("apply firewall".to_owned());
+                let fault = state.nft_apply_fault.take();
+                if fault == Some(FirewallFault::Before) {
+                    return Err(refused(tool, "injected failure before nft commit"));
+                }
+                state.nft = state.nft_batch(config.as_path());
+                if fault == Some(FirewallFault::After) {
+                    return Err(ProbeError::Timeout(tool.name()).into());
+                }
+            }
+            WriteCommand::DeleteConntrack(id) => {
+                state.log.push(format!("delete conntrack {id}"));
+                if state.conntrack_cleanup_refuses {
+                    return Err(refused(tool, "injected conntrack cleanup failure"));
+                }
+                state.conntrack.remove(&id);
+            }
+            WriteCommand::FlushConntrack => {
+                state.log.push("flush conntrack".to_owned());
+                if state.conntrack_cleanup_refuses {
+                    return Err(refused(tool, "injected conntrack cleanup failure"));
+                }
+                state.conntrack.clear();
+            }
             WriteCommand::ReloadUnits => {
                 state.log.push("daemon-reload".to_owned());
                 let root = TargetRoot::new(&state.root).unwrap();
@@ -282,20 +405,20 @@ impl CommandRunner for Machine {
 
 /// `lo`, the WAN port with an address of DHCP, the LAN port and a port without an address.
 fn addresses() -> Value {
-    let link = |name: &str, own: &[(&str, u8)]| {
+    let link = |name: &str, index: u8, own: &[(&str, u8)]| {
         let own: Vec<Value> = own
             .iter()
             .map(|(ip, length)| json!({"local": ip, "prefixlen": length}))
             .collect();
         json!({"ifname": name, "flags": ["UP"], "mtu": 1500, "link_type": "ether",
-            "address": "02:00:00:00:00:02", "addr_info": own})
+            "address": format!("02:00:00:00:00:{index:02x}"), "addr_info": own})
     };
     json!([
-        link("lo", &[("127.0.0.1", 8), ("::1", 128)]),
-        link("eth0", &[("203.0.113.7", 24)]),
-        link("eth1", &[("192.0.2.1", 24), ("2001:db8::1", 64)]),
-        link("eth2", &[("198.51.100.1", 25)]),
-        link("eth3", &[]),
+        link("lo", 0, &[("127.0.0.1", 8), ("::1", 128)]),
+        link("eth0", 1, &[("203.0.113.7", 24)]),
+        link("eth1", 2, &[("192.0.2.1", 24), ("2001:db8::1", 64)]),
+        link("eth2", 3, &[("198.51.100.1", 25)]),
+        link("eth3", 4, &[]),
     ])
 }
 
@@ -365,6 +488,47 @@ pub fn both_changed() -> Value {
 pub type Adapter = LinuxServiceAdapter<Machine, Machine>;
 type Live = Shared<Adapter>;
 
+pub fn firewall_policy() -> LocalPolicy {
+    let path = |address: &str, peer: &str| ManagementPath {
+        interface: IfName::new("eth1").unwrap(),
+        hardware: MacAddr::new("02:00:00:00:00:02").unwrap(),
+        address: Some(Prefix::new(address).unwrap()),
+        peers: NonEmpty::new(vec![Prefix::new(peer).unwrap()]).unwrap(),
+        ports: vec![Port::new(443).unwrap()],
+    };
+    LocalPolicy {
+        management: vec![
+            path("192.0.2.1/24", "192.0.2.0/24"),
+            path("2001:db8::1/64", "2001:db8::/64"),
+        ],
+    }
+}
+
+pub fn firewall_zones() -> BTreeMap<ZoneName, Vec<IfName>> {
+    [("wan", "eth0"), ("lan", "eth1"), ("guest", "eth2")]
+        .into_iter()
+        .map(|(zone, link)| {
+            (
+                ZoneName::new(zone).unwrap(),
+                vec![IfName::new(link).unwrap()],
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct Sockets(Arc<Mutex<Vec<PathEvidence>>>);
+
+impl SocketTable for Sockets {
+    fn is_established(&self, path: &PathEvidence) -> bool {
+        self.0.lock().unwrap().contains(path)
+    }
+
+    fn own_addresses(&self) -> Result<Vec<Prefix>, ProtocolError> {
+        Ok(Vec::new())
+    }
+}
+
 /// The host with routerd and the guard.
 pub struct World {
     // Removed at the end.
@@ -376,6 +540,8 @@ pub struct World {
     pub routerd: SimulatedHost,
     pub engine: RouterdEngine<Live>,
     guard: Guard<Live>,
+    sockets: Sockets,
+    firewall: bool,
 }
 
 pub fn adapter(machine: &Machine, root: &Path) -> Adapter {
@@ -385,6 +551,10 @@ pub fn adapter(machine: &Machine, root: &Path) -> Adapter {
 
 pub fn armed(machine: &Machine, root: &Path) -> Adapter {
     adapter(machine, root).with_revert_guard(RevertSurvives::ALL.to_vec())
+}
+
+pub fn armed_firewall(machine: &Machine, root: &Path) -> Adapter {
+    armed(machine, root).with_firewall(firewall_policy(), firewall_zones())
 }
 
 /// A host without routerd.
@@ -404,28 +574,44 @@ fn local() -> AuthContext {
 impl World {
     /// The platform still has everything.
     pub fn adopted() -> Self {
-        Self::with(History::adopted())
+        Self::with(History::adopted(), false)
     }
 
     /// The host runs this document as its confirmed generation 1.
     pub fn running(doc: &Value) -> Self {
-        let number = |n| Generation::new(n).unwrap();
-        Self::with(History {
-            adopted: true,
-            head: number(1),
-            confirmed: number(1),
-            generations: vec![StoredGeneration {
-                generation: number(1),
-                base_generation: number(0),
-                state: TransactionState::Confirmed,
-                document: document(doc),
-            }],
-        })
+        Self::running_with(doc, false)
     }
 
-    fn with(history: History) -> Self {
+    pub fn firewall(doc: &Value) -> Self {
+        Self::running_with(doc, true)
+    }
+
+    pub fn firewall_adopted() -> Self {
+        Self::with(History::adopted(), true)
+    }
+
+    fn running_with(doc: &Value, firewall: bool) -> Self {
+        let number = |n| Generation::new(n).unwrap();
+        Self::with(
+            History {
+                adopted: true,
+                head: number(1),
+                confirmed: number(1),
+                generations: vec![StoredGeneration {
+                    generation: number(1),
+                    base_generation: number(0),
+                    state: TransactionState::Confirmed,
+                    document: document(doc),
+                }],
+            },
+            firewall,
+        )
+    }
+
+    fn with(history: History, firewall: bool) -> Self {
         let (root, machine) = bare();
-        let mut live = Shared::new(armed(&machine, root.path()));
+        let adapter = if firewall { armed_firewall } else { armed };
+        let mut live = Shared::new(adapter(&machine, root.path()));
         let host = SimulatedHost::new(Target::Linux);
         let mut store = Store::new(Box::new(host.start_process()));
         store.create(&uuid(0xe), &history).unwrap();
@@ -439,17 +625,26 @@ impl World {
         let config = EngineConfig {
             store_epoch: uuid(0xe),
             boot_id: host.boot_id(),
-            policy: Default::default(),
+            policy: if firewall {
+                firewall_policy()
+            } else {
+                LocalPolicy::default()
+            },
             history: store.history().unwrap(),
             replay: ReplayLimits::default(),
             signer: Box::new(SimulatorSigner),
         };
+        let sockets = Sockets::default();
+        let mut approvers = Approvers::default();
+        if firewall {
+            approvers.enroll(test_approver().public().clone());
+        }
         let commit = CommitConfirm {
             store,
             device_id: uuid(0xd),
             rules: ConfirmRules::default(),
-            approvals: Box::new(Approvers::default()),
-            sockets: Box::new(SimulatedSockets::default()),
+            approvals: Box::new(approvers),
+            sockets: Box::new(sockets.clone()),
             challenges: Box::new(SimulatedChallenges::new(Duration::from_millis(1))),
         };
         let engine = RouterdEngine::with_commit_confirm(live.clone(), config, commit).unwrap();
@@ -461,6 +656,8 @@ impl World {
             routerd,
             engine,
             guard,
+            sockets,
+            firewall,
         };
         world.guard.poll();
         world.machine.state().log.clear();
@@ -480,20 +677,30 @@ impl World {
     }
 
     pub fn try_stage(&mut self, id: u64, doc: &Value) -> Result<TransactionStatus, ProtocolError> {
-        let now = self.now();
         let state = document(doc);
+        let desired = DesiredSource::Document {
+            digest: digest(&state).unwrap(),
+            state: Box::new(state),
+        };
+        self.stage_source(id, desired, &core())
+    }
+
+    fn stage_source(
+        &mut self,
+        id: u64,
+        desired: DesiredSource,
+        actor: &AuthContext,
+    ) -> Result<TransactionStatus, ProtocolError> {
+        let now = self.now();
         let params = ConfigStage {
             transaction_id: uuid(id),
             expected: self.engine.revision(),
-            desired: DesiredSource::Document {
-                digest: digest(&state).unwrap(),
-                state: Box::new(state),
-            },
+            desired,
             drift_digest: self.engine.status(now).unwrap().drift.digest,
             actor: Actor::new("operator@example.test").unwrap(),
             comment: None,
         };
-        let staged = self.engine.stage(&core(), &params, now)?;
+        let staged = self.engine.stage(actor, &params, now)?;
         Ok(staged.transaction.expect("the document changes something"))
     }
 
@@ -505,6 +712,15 @@ impl World {
     /// The same, but stop as soon as this is true.
     pub fn apply_until(&mut self, id: u64, doc: &Value, stop: fn(&Machine) -> bool) -> Progress {
         let transaction = self.stage(id, doc);
+        self.begin_apply(transaction, &core()).unwrap();
+        self.poll_apply(stop)
+    }
+
+    fn begin_apply(
+        &mut self,
+        transaction: TransactionStatus,
+        actor: &AuthContext,
+    ) -> Result<(), ProtocolError> {
         let state = transaction.state;
         assert_eq!(
             state,
@@ -521,7 +737,11 @@ impl World {
             approval: None,
         };
         let now = self.now();
-        self.engine.apply(&core(), &params, now).unwrap();
+        self.engine.apply(actor, &params, now)?;
+        Ok(())
+    }
+
+    fn poll_apply(&mut self, stop: fn(&Machine) -> bool) -> Progress {
         for _ in 0..50 {
             self.guard.poll();
             match self.tick(Duration::from_millis(50)) {
@@ -530,6 +750,68 @@ impl World {
             }
         }
         panic!("the apply does not end");
+    }
+
+    /// Stage and apply the chosen generation on the local console.
+    pub fn restore_generation(&mut self, id: u64, generation: u64) -> Progress {
+        let caller = local();
+        let previous = DesiredSource::Restore(Generation::new(generation).unwrap());
+        let transaction = self.stage_source(id, previous, &caller).unwrap();
+        self.begin_apply(transaction, &caller).unwrap();
+        self.poll_apply(|_| false)
+    }
+
+    pub fn begin_apply_as_core(
+        &mut self,
+        transaction: TransactionStatus,
+    ) -> Result<(), ProtocolError> {
+        self.begin_apply(transaction, &core())
+    }
+
+    pub fn connect(&self, peer: &str, port: u16) -> PathEvidence {
+        let path = PathEvidence {
+            local_address: Ip::new("192.0.2.1").unwrap(),
+            local_port: Port::new(port).unwrap(),
+            peer_address: Ip::new(peer).unwrap(),
+            accepted_boot_ms: self.now().as_millis().try_into().unwrap(),
+        };
+        self.sockets.0.lock().unwrap().push(path.clone());
+        path
+    }
+
+    pub fn confirm_from_core(
+        &mut self,
+        id: u64,
+        path: PathEvidence,
+        old_session: bool,
+    ) -> Result<TransactionStatus, ProtocolError> {
+        let statement = self.engine.approval_statement(ApprovalPurpose::Confirm)?;
+        let params = ConfigConfirm {
+            transaction_id: uuid(id),
+            generation: statement.generation,
+            confirm_challenge: statement.challenge.clone(),
+            evidence: vec![ConfirmEvidence {
+                kind: EvidenceType::OperatorSigned,
+                policy_id: None,
+                approval: Some(test_approver().approve(&statement).unwrap()),
+                path: Some(path),
+            }],
+            actor: Actor::new("operator@example.test").unwrap(),
+        };
+        let now = self.now();
+        let opened = if old_session { Duration::ZERO } else { now };
+        let session = Session {
+            auth: &core(),
+            opened,
+        };
+        self.engine.confirm(session, &params, now)
+    }
+
+    /// The guard starts in a separate process and uses only the store and the target files.
+    pub fn restart_guard(&mut self) {
+        assert!(self.firewall);
+        let live = Shared::new(armed_firewall(&self.machine, self.root()));
+        self.guard = Guard::new(live, Box::new(self.host.start_process()));
     }
 
     fn tick(&mut self, time: Duration) -> Progress {
@@ -595,4 +877,8 @@ impl World {
             .map(|item| item.resource.as_str().to_owned())
             .collect()
     }
+}
+
+fn test_approver() -> SigningKey {
+    SigningKey::from_seed(&[77; 32]).unwrap()
 }

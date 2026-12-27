@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use routerd_protocol::common::{Challenge, Generation, ResourceKind, Revision, Sha256};
+use routerd_protocol::common::{Challenge, Generation, ResourceKind, Revision, Sha256, Uuid};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::handshake::{AuthContext, Grant, Principal};
 use routerd_protocol::telemetry::WriteBlock;
@@ -73,11 +73,13 @@ struct Run {
     challenge: Option<Challenge>,
 }
 
+type ApplyStep<A> = fn(&mut A, &Image, ResourceKind, Duration, &Uuid) -> Result<(), ProtocolError>;
+
 /// Everything a writing engine has in addition. The two functions come from
 /// [`WriteAdapter`], so an engine without one cannot have this.
 pub(super) struct Writes<A> {
     commit: CommitConfirm,
-    apply_step: fn(&mut A, &Image, ResourceKind, Duration) -> Result<(), ProtocolError>,
+    apply_step: ApplyStep<A>,
     verify: fn(&A, &Image) -> bool,
     run: Option<Run>,
     apply_challenge: Option<Challenge>,
@@ -186,7 +188,7 @@ impl<A: WriteAdapter> RouterdEngine<A> {
         let mut engine = Self::new(adapter, config)?;
         engine.writes = Some(Writes {
             commit,
-            apply_step: A::apply_step,
+            apply_step: A::apply_transaction_step,
             verify: A::verify,
             run: None,
             apply_challenge: None,
@@ -973,7 +975,13 @@ impl<A: Adapter> RouterdEngine<A> {
                 writes.halted |= fault.is_fatal();
                 return Err(fault.into());
             }
-            (writes.apply_step)(&mut self.adapter, &section, kind, left.min(STEP_LIMIT))?;
+            (writes.apply_step)(
+                &mut self.adapter,
+                &run.image,
+                kind,
+                left.min(STEP_LIMIT),
+                &run.tx.transaction_id,
+            )?;
             run.step = Step::Applying(index + 1);
             writes.store(|store| store.host_mut().reached(CrashPoint::K6(index)))?;
             return Ok(Progress::Applying);
