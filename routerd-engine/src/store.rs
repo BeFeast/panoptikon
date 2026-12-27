@@ -1111,10 +1111,6 @@ impl Store {
                 Ok(()) | Err(StoreFault::Corrupt) => {}
                 Err(fault) => return Err(fault),
             }
-            // The slot is used again after the next confirm.
-            if let Some(provenance) = &lkg.record.provenance {
-                self.replace(File::Provenance(lkg.record.generation), provenance)?;
-            }
         }
         let mut decision = None;
         if let Some((transaction_id, generation)) = open {
@@ -1135,10 +1131,47 @@ impl Store {
             }
             decision = Some(made);
         }
+        if confirmed {
+            // After the outcome, which needs the space more. Before `tx.json` goes, so that a
+            // crash repeats it.
+            self.archive_provenance(lkg)?;
+        }
         self.host.remove(File::Tx)?;
         self.host.remove(File::RevertRequest)?;
         self.host.remove(File::GuardAck)?;
         Ok(decision)
+    }
+
+    /// Copy the signed records in the slots next to their generations, where they stay when the
+    /// slot is used again.
+    ///
+    /// The slot has the record already, so a copy that the disk refuses is no reason to leave a
+    /// confirmed change open or to boot without it. The cleanup of the next confirm tries it
+    /// again, because this looks at both slots. The reserve is not for this. Only a fault that
+    /// ends the process is an error.
+    fn archive_provenance(&mut self, lkg: &Lkg) -> Result<(), StoreFault> {
+        for slot in Slot::ALL {
+            let record = match self.read::<LkgRecord>(File::Lkg(slot)) {
+                Ok(Some(record)) if record.store_epoch == lkg.record.store_epoch => record,
+                Err(fault) if fault.is_fatal() => return Err(fault),
+                _ => continue,
+            };
+            let Some(provenance) = record.provenance else {
+                continue;
+            };
+            let file = File::Provenance(record.generation);
+            match self.read::<SignedProvenance>(file) {
+                Ok(Some(copy)) if copy == *provenance => continue,
+                Err(fault) if fault.is_fatal() => return Err(fault),
+                _ => {}
+            }
+            let (text, _) = seal(&provenance)?;
+            match self.host.replace(file, &text) {
+                Err(fault) if fault.is_fatal() => return Err(fault),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Whether `lkg-copy/` names the LKG. It is written after `/etc/config`, by a confirm and

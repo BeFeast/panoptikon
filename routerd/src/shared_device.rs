@@ -52,7 +52,7 @@ impl SharedDevice {
         if let Some(text) = self.runtime.read(LIVE).map_err(unreadable)? {
             let live: Value = serde_json::from_str(&text).map_err(unreadable)?;
             if live["recovery"] == true {
-                device.enter_recovery();
+                device.enter_recovery()?;
             }
             *device.running_mut() =
                 serde_json::from_value(live["running"].clone()).map_err(unreadable)?;
@@ -119,12 +119,14 @@ impl WriteAdapter for SharedDevice {
         self.save(&device)
     }
 
-    fn enter_recovery(&mut self) {
+    fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
         let mut device = self.device.clone();
-        device.enter_recovery();
-        if let Err(error) = self.save(&device) {
+        let entered = device.enter_recovery().and_then(|()| self.save(&device));
+        if let Err(error) = &entered {
+            // The guard and the boot have nobody to return it to.
             tracing::error!("cannot start the recovery profile: {}", error.message);
         }
+        entered
     }
 }
 
@@ -145,12 +147,17 @@ mod tests {
         assert!(routerd.restore(&image));
         assert!(guard.verify(&image));
         assert_eq!(guard.observe().unwrap(), resources);
-        guard.enter_recovery();
+        guard.enter_recovery().unwrap();
         assert!(!routerd.verify(&image));
         assert!(routerd.load().unwrap().in_recovery());
 
         std::fs::write(place.path().join(LIVE), "damaged").unwrap();
         assert!(routerd.observe().is_err());
         assert!(!routerd.verify(&image));
+
+        // The file cannot be replaced, so the device is not in the recovery profile.
+        std::fs::remove_file(place.path().join(LIVE)).unwrap();
+        std::fs::create_dir(place.path().join(LIVE)).unwrap();
+        assert!(guard.enter_recovery().is_err());
     }
 }

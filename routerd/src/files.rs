@@ -9,7 +9,10 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use rustix::fs::{mkdirat, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags, CWD};
+use rustix::fs::{
+    linkat, mkdirat, openat, renameat, renameat_with, unlinkat, AtFlags, Dir, Mode, OFlags,
+    RenameFlags, CWD,
+};
 use rustix::io::Errno;
 use rustix::path::Arg;
 use rustix::process::geteuid;
@@ -37,6 +40,14 @@ fn open(parent: impl std::os::fd::AsFd, path: impl Arg, flags: OFlags) -> io::Re
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Open a file that an operator names, to read it. It can be anywhere, belong to anybody and be
+/// reached through a link, and it can be something other than a file.
+pub fn open_named(path: &Path) -> io::Result<File> {
+    // Without NONBLOCK a FIFO would stop the process.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(File::from(openat(CWD, path, flags, Mode::empty())?))
 }
 
 /// Look at what is open, not at the name, which could be something else by now.
@@ -149,15 +160,19 @@ impl Directory {
             .ok_or_else(|| ErrorKind::NotFound.into())
     }
 
-    /// Remove a directory that has only files.
+    /// Remove a directory that has only files, durably. It may be missing.
     pub fn remove_subdirectory(&self, name: &str) -> io::Result<()> {
         let Some(directory) = self.subdirectory(name)? else {
-            return Ok(());
+            // It can be gone without being durable yet.
+            return self.sync();
         };
         directory.remove_all()?;
         #[cfg(test)]
         fault::reach(name, fault::Step::Remove)?;
-        Ok(unlinkat(&self.0, name, AtFlags::REMOVEDIR)?)
+        unlinkat(&self.0, name, AtFlags::REMOVEDIR)?;
+        #[cfg(test)]
+        fault::reach(name, fault::Step::SyncDirectory)?;
+        self.sync()
     }
 
     /// Remove every file durably. It is an error if there is a directory.
@@ -212,6 +227,41 @@ impl Directory {
     /// Replace a file in one step. It is durable when this returns. After an error the file is
     /// the old one or the new one, and the next [`read`](Self::read) makes it durable.
     pub fn replace(&self, name: &str, content: &[u8]) -> io::Result<()> {
+        self.publish(name, content, |temporary| {
+            Ok(renameat(&self.0, temporary, &self.0, name)?)
+        })
+    }
+
+    /// Make a new file in one step. If there is anything with this name it is left as it is, also
+    /// if it came a moment ago, and the error is `AlreadyExists`. Otherwise like
+    /// [`replace`](Self::replace).
+    pub fn create_new(&self, name: &str, content: &[u8]) -> io::Result<()> {
+        self.publish(name, content, |temporary| {
+            match renameat_with(&self.0, temporary, &self.0, name, RenameFlags::NOREPLACE) {
+                // The kernel or the file system does not have it.
+                Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                    self.link_new(temporary, name)
+                }
+                result => Ok(result?),
+            }
+        })
+    }
+
+    /// Give a file its name with a hard link, which never replaces anything either.
+    fn link_new(&self, temporary: &str, name: &str) -> io::Result<()> {
+        linkat(&self.0, temporary, &self.0, name, AtFlags::empty())?;
+        // The new file is complete under its name, so what is left here is no error.
+        let _ = unlinkat(&self.0, temporary, AtFlags::empty());
+        Ok(())
+    }
+
+    /// Write a temporary file, let `give_name` give it its name, and make that durable.
+    fn publish(
+        &self,
+        name: &str,
+        content: &[u8],
+        give_name: impl FnOnce(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
         if content.len() as u64 > MAX_FILE {
             // Nobody could read it again.
             return Err(ErrorKind::StorageFull.into());
@@ -219,7 +269,7 @@ impl Directory {
         let temporary = format!("{name}.{}{TEMPORARY}", new_uuid());
         let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
         let mut file = open(&self.0, &temporary, new)?;
-        let mut write = || {
+        let write = || {
             #[cfg(test)]
             fault::reach(name, fault::Step::Write)?;
             file.write_all(content)?;
@@ -228,7 +278,7 @@ impl Directory {
             file.sync_all()?;
             #[cfg(test)]
             fault::reach(name, fault::Step::Rename)?;
-            io::Result::Ok(renameat(&self.0, &temporary, &self.0, name)?)
+            give_name(&temporary)
         };
         if let Err(error) = write() {
             // On a full disk it would take the space that a revert needs.
@@ -369,6 +419,74 @@ mod tests {
         fs::set_permissions(path("directory"), Permissions::from_mode(0o777)).unwrap();
         assert!(directory.subdirectory("directory").is_err());
         assert!(directory.create_subdirectory("directory").is_err());
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_anything() {
+        let place = tempfile::tempdir().unwrap();
+        let path = |name: &str| place.path().join(name);
+        let directory = Directory::open(place.path()).unwrap();
+        directory.create_new("new", b"first").unwrap();
+        let mode = fs::metadata(path("new")).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        symlink("nowhere", path("link")).unwrap();
+        fs::create_dir(path("directory")).unwrap();
+        for name in ["new", "link", "directory"] {
+            let error = directory.create_new(name, b"second").unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{name}");
+        }
+        assert_eq!(fs::read_to_string(path("new")).unwrap(), "first");
+        assert!(path("link").is_symlink());
+
+        // The way for a file system without the flag.
+        fs::write(path("temporary"), "second").unwrap();
+        let error = directory.link_new("temporary", "new").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(path("new")).unwrap(), "first");
+        directory.link_new("temporary", "other").unwrap();
+        assert_eq!(fs::read_to_string(path("other")).unwrap(), "second");
+        let mut names = directory.names().unwrap();
+        names.sort();
+        assert_eq!(names, ["directory", "link", "new", "other"]);
+    }
+
+    #[test]
+    fn one_of_many_makes_a_new_file() {
+        let place = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let name = format!("file-{round}");
+            let made: Vec<String> = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..8)
+                    .map(|writer| {
+                        let (name, place) = (&name, place.path());
+                        scope.spawn(move || {
+                            let content = format!("writer {writer}");
+                            let directory = Directory::open(place).unwrap();
+                            let made = directory.create_new(name, content.as_bytes());
+                            made.is_ok().then_some(content)
+                        })
+                    })
+                    .collect();
+                let results = writers.into_iter().map(|writer| writer.join().unwrap());
+                results.flatten().collect()
+            });
+            let found = fs::read_to_string(place.path().join(&name)).unwrap();
+            assert_eq!(made, [found]);
+        }
+        assert_eq!(fs::read_dir(place.path()).unwrap().count(), 20);
+    }
+
+    #[test]
+    fn a_removed_directory_is_durable_or_an_error() {
+        let place = tempfile::tempdir().unwrap();
+        let directory = Directory::open(place.path()).unwrap();
+        let inner = directory.create_subdirectory("inner").unwrap();
+        inner.replace("file", b"x").unwrap();
+        fault::set("inner", fault::Step::SyncDirectory, fault::How::Fail);
+        assert!(directory.remove_subdirectory("inner").is_err());
+        assert!(fault::is_over());
+        assert!(!place.path().join("inner").exists());
+        directory.remove_subdirectory("inner").unwrap();
     }
 
     #[test]

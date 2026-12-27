@@ -47,6 +47,10 @@ pub enum Imported {
 
 impl<A: Adapter> RouterdEngine<A> {
     /// Validate a document and store it as a generation that was never active.
+    ///
+    /// The engine lock is taken once for all of it, so the guard decides before it or after it.
+    /// An error can come after the document was stored, if the disk refuses the entries after it.
+    /// The next start then gives up what is left, and the import can be repeated under another ID.
     pub fn import(
         &mut self,
         auth: &AuthContext,
@@ -62,7 +66,29 @@ impl<A: Adapter> RouterdEngine<A> {
         if self.writes.is_none() {
             return refuse(ErrorCode::WriteBlocked, "commit-confirm is not armed");
         }
-        // First, so that a document that cannot be used takes no number and leaves no entry.
+        self.advance(now);
+        // Before the lock, which an apply has already and must not lose here.
+        if let Some(open) = self.open() {
+            return refuse(
+                ErrorCode::TransactionOpen,
+                format!("transaction {} is open", open.transaction_id),
+            );
+        }
+        let before = self.writes()?.hold()?;
+        let imported = self.import_locked(auth, import, now);
+        self.writes()?.release(before);
+        imported
+    }
+
+    fn import_locked(
+        &mut self,
+        auth: &AuthContext,
+        import: Import,
+        now: Duration,
+    ) -> Result<Imported, ProtocolError> {
+        // First, because what the checks say about a device in doubt means nothing.
+        self.check_writable()?;
+        // Then these, so that a document that cannot be used takes no number and leaves no entry.
         let document_digest = digest(&import.document)?;
         let desired = DesiredSource::Document {
             state: Box::new(import.document),
@@ -80,13 +106,6 @@ impl<A: Adapter> RouterdEngine<A> {
         if report.no_change {
             return Ok(Imported::NoChange);
         }
-        if let Some(open) = self.open() {
-            return refuse(
-                ErrorCode::TransactionOpen,
-                format!("transaction {} is open", open.transaction_id),
-            );
-        }
-        self.check_writable()?;
 
         // Before the document has a number, so that no crash leaves one without its origin.
         let record = ImportRecord {

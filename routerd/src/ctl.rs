@@ -49,7 +49,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::File as OsFile;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -65,11 +64,14 @@ use routerd_engine::engine::import::{Import, Imported};
 use routerd_engine::host::{File, Host};
 use routerd_engine::inspect::{inspect, Inspection, Unknown};
 use routerd_engine::settle::enter_recovery;
+use routerd_engine::store::Lkg;
 use routerd_engine::store::{Event, TaintDecision};
 use routerd_engine::taint::{self, Keep, Refusal};
-use routerd_engine::{Approvers, Passkey, PublicKey, Store};
-use routerd_protocol::common::{Actor, Sha256};
+use routerd_engine::{Approvers, Passkey, PublicKey, SigningKey, Store};
+use routerd_protocol::common::{Actor, Sha256, SlotName};
+use routerd_protocol::desired_state::DesiredState;
 use routerd_protocol::handshake::{AuthContext, Grant, Principal, Transport};
+use routerd_protocol::ProtocolError;
 use rustix::process::{getpid, getppid, set_parent_process_death_signal, Pid, Signal};
 use serde_json::{json, Value};
 
@@ -77,15 +79,15 @@ use crate::backup::{Backup, Unsigned, MAX_BACKUP};
 use crate::clock;
 use crate::co_located::{CoLocated, PolicyFile};
 use crate::device::{
-    filled_slots, simulated_adapter, simulated_adapter_with, simulated_engine, Keys,
+    filled_slots, simulated_adapter, simulated_adapter_with, simulated_engine_with_lock, Keys,
 };
-use crate::files::Directory;
-use crate::process_host::ProcessHost;
+use crate::files::{open_named, Directory};
+use crate::process_host::{open_runtime, ProcessHost};
 use crate::random::new_uuid;
 use crate::shared_device::SharedDevice;
 use crate::state::{
-    is_part_of, open_store, open_to_read, read_approvers, read_device_key, read_policy,
-    secret_slots, store_to_read, StateDir,
+    file_name, is_part_of, open_store, open_to_read, read_approvers, read_device_key, read_policy,
+    refuse_reset, secret_slots, store_to_read, StateDir,
 };
 use crate::store_io::{Budget, OpenStore, Patience, StoreFiles};
 
@@ -98,6 +100,7 @@ pub const RESOLVE_PATIENCE: Patience = Patience {
     operation: Duration::from_secs(10),
     total: Duration::from_secs(60),
 };
+const NAME_TAKEN: &str = "there is something with the name of the output, which is left as it is";
 /// How often a backup looks again if routerd confirms a change meanwhile.
 const BACKUP_ATTEMPTS: usize = 4;
 /// How long the guard may need the engine lock for a look at the store.
@@ -347,6 +350,28 @@ pub fn open_alone(state: &Path) -> Result<Box<dyn StoreFiles>> {
     }))
 }
 
+/// Hand over an open state directory together with its store. So the lock is never free between
+/// what was read there before and the last operation of the store.
+fn open_kept(state: StateDir, notes: Notes) -> OpenStore {
+    let kept = Mutex::new(Some(state));
+    Box::new(move || {
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = kept.take();
+        let state = state.ok_or_else(|| io::Error::other("the store was opened before"))?;
+        match state.existing_store() {
+            Ok(store) => Ok(Box::new(Alone {
+                store,
+                _state: state,
+            })),
+            Err(error) => {
+                // It is tried again, and nobody else gets the directory meanwhile.
+                *kept = Some(state);
+                Err(notes.keep(&error))
+            }
+        }
+    })
+}
+
 fn opener(state: PathBuf, alone: bool, notes: Notes) -> OpenStore {
     Box::new(move || {
         let opened = if alone {
@@ -524,6 +549,59 @@ fn device_key(state: &Path) -> Result<Answer> {
     })
 }
 
+/// What a backup is made of.
+struct Parts {
+    lkg: Lkg,
+    /// `None` for the configuration of the platform.
+    document: Option<DesiredState>,
+    policy: Option<PolicyFile>,
+    slots: BTreeSet<SlotName>,
+    key: Option<SigningKey>,
+}
+
+fn read_parts(
+    directory: &Directory,
+    store: &Store,
+    meanwhile: &impl Fn(),
+) -> Result<Option<Parts>> {
+    let lkg = store.lkg()?.context("there is no usable record of it")?;
+    let document = store.lkg_document(&lkg);
+    meanwhile();
+    let policy = read_policy(directory)?
+        .map(|text| PolicyFile::parse(text.as_bytes()))
+        .transpose()?;
+    let slots = filled_slots(secret_slots(directory)?)?;
+    let key = read_device_key(directory)?;
+    // If routerd has confirmed something meanwhile, the generation can be gone. After a factory
+    // reset the store is another one, and this one is empty.
+    if store.lkg()?.as_ref() != Some(&lkg) {
+        return Ok(None);
+    }
+    Ok(Some(Parts {
+        lkg,
+        document: document?,
+        policy,
+        slots,
+        key,
+    }))
+}
+
+/// Read everything without a lock, so that all of it is from one device in one state. The tests
+/// do something `meanwhile`.
+fn read_consistently(directory: &Directory, meanwhile: impl Fn()) -> Result<Parts> {
+    let store = store_to_read(directory)?;
+    for _ in 0..BACKUP_ATTEMPTS {
+        let parts = read_parts(directory, &store, &meanwhile);
+        // A reset that has begun meanwhile explains every error, and what was read is worth
+        // nothing: a policy or a slot can be gone already.
+        refuse_reset(directory).context("cannot use the state directory")?;
+        if let Some(parts) = parts? {
+            return Ok(parts);
+        }
+    }
+    bail!("the device changed while it was read, try it again")
+}
+
 fn backup(state: &Path, output: &Path) -> Result<Answer> {
     let directory = open_to_read(state).context("cannot use the state directory")?;
     let name = output.file_name().and_then(|name| name.to_str());
@@ -539,32 +617,22 @@ fn backup(state: &Path, output: &Path) -> Result<Answer> {
     );
     ensure!(
         !target.names()?.iter().any(|other| other == name),
-        "there is something with the name of the output, which is left as it is"
+        NAME_TAKEN
     );
 
-    let store = store_to_read(&directory)?;
-    let mut found = None;
-    for _ in 0..BACKUP_ATTEMPTS {
-        let lkg = store.lkg()?.context("there is no usable record of it")?;
-        let document = store.lkg_document(&lkg);
-        // If routerd has confirmed something meanwhile, the generation can be gone.
-        if store.lkg()?.as_ref() == Some(&lkg) {
-            found = Some((lkg, document?));
-            break;
-        }
-    }
-    let (lkg, document) = found.context("the device changed while it was read, try it again")?;
+    let Parts {
+        lkg,
+        document,
+        policy,
+        slots,
+        key,
+    } = read_consistently(&directory, || {})?;
     let document = document.context(
         "nothing was confirmed on this device yet. It has the configuration of the platform, \
          and there is no document for that",
     )?;
     let generation = lkg.record.generation;
     let provenance = lkg.record.provenance.map(|provenance| *provenance);
-    let policy = read_policy(&directory)?
-        .map(|text| PolicyFile::parse(text.as_bytes()))
-        .transpose()?;
-    let slots = filled_slots(secret_slots(&directory)?)?;
-    let key = read_device_key(&directory)?;
     let made = Backup::new(document, provenance, policy, slots, key.as_ref())?;
 
     let mut answer = Answer::default();
@@ -585,9 +653,7 @@ fn backup(state: &Path, output: &Path) -> Result<Answer> {
              --unsigned. A backup after the next confirm has one."
         )?;
     }
-    target
-        .replace(name, made.encode()?.as_bytes())
-        .context("the backup may be there or not")?;
+    write_backup(&target, name, &made.encode()?)?;
     writeln!(answer.output, "Generation {generation} is in the backup.")?;
     if let (Some(key), Ok(())) = (&key, verified) {
         writeln!(
@@ -600,8 +666,18 @@ fn backup(state: &Path, output: &Path) -> Result<Answer> {
     Ok(answer)
 }
 
+/// Another process can have made a file with this name since the first look.
+fn write_backup(target: &Directory, name: &str, text: &str) -> Result<()> {
+    target
+        .create_new(name, text.as_bytes())
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => anyhow!(NAME_TAKEN),
+            _ => anyhow!(error).context("the backup may be there or not"),
+        })
+}
+
 fn read_backup(path: &Path) -> Result<Backup> {
-    let file = OsFile::open(path).context("cannot open the backup")?;
+    let file = open_named(path).context("cannot open the backup")?;
     let found = file.metadata().context("cannot read the backup")?;
     ensure!(found.is_file(), "the backup is not a file");
     let mut text = Vec::new();
@@ -612,28 +688,33 @@ fn read_backup(path: &Path) -> Result<Backup> {
     Backup::decode(&text)
 }
 
+/// One line for each finding. A path can have the name of something in the file, with control
+/// characters.
+fn list(findings: &[ProtocolError]) -> String {
+    let line = |finding: &ProtocolError| {
+        let place = finding.path().unwrap_or_default().escape_debug();
+        format!("\n  {} {place}: {}", finding.code.as_str(), finding.message)
+    };
+    findings.iter().map(line).collect()
+}
+
 fn import(
     state: &Path,
     runtime: &Path,
     input: &Path,
     key: Option<PublicKey>,
     unsigned: bool,
-    open: OpenStore,
+    notes: Notes,
 ) -> Result<Answer> {
     let backup = read_backup(input)?;
     // First, because the other one creates a missing directory.
     Directory::open(state).context("cannot use the state directory")?;
-    let (identity, own_key, policy, slots) = {
-        let state = StateDir::open(state)?;
-        let own = state.device_key()?;
-        (
-            state.identity(None)?,
-            own.map(|key| key.public().clone()),
-            state.policy()?,
-            state.secret_slots()?,
-        )
-        // The lock is free again, and the store below needs it.
-    };
+    // Its lock stays taken until the end, so what is read here holds for the whole import.
+    let state = StateDir::open(state)?;
+    let own_key = state.device_key()?.map(|key| key.public().clone());
+    let identity = state.identity(None)?;
+    let policy = state.policy()?;
+    let slots = state.secret_slots()?;
     let is_named = key.is_some();
     let checked = match key.or(own_key) {
         Some(key) => backup.verify(&key).map(|()| key.key_id().clone()),
@@ -659,7 +740,9 @@ fn import(
         .map(|text| CoLocated::new(text.as_bytes(), None))
         .transpose()?;
     let has_policy = policy.is_some();
+    let open = open_kept(state, notes);
     let mut host = ProcessHost::check(open, Budget::new(RESOLVE_PATIENCE), runtime)?;
+    // The engine keeps this lock too.
     lock_alone(&mut host)?;
     // An engine would take over an open change.
     ensure!(
@@ -671,7 +754,8 @@ fn import(
         approvers: Approvers::default(),
         device: identity.key,
     };
-    let mut engine = simulated_engine(device, Box::new(host), &identity.id, keys, None, policy)?;
+    let mut engine =
+        simulated_engine_with_lock(device, Box::new(host), &identity.id, keys, policy)?;
     let auth = AuthContext {
         principal: Principal::LocalAdmin,
         grants: BTreeSet::from([Grant::Observe, Grant::Plan, Grant::Change, Grant::Decide]),
@@ -686,21 +770,21 @@ fn import(
     };
     let imported = engine
         .import(&auth, request, clock::boottime())
-        .map_err(|error| anyhow!("refused, {}: {}", error.code.as_str(), error.message))?;
+        .map_err(|error| {
+            anyhow!(
+                "not imported, {}: {}. The document may have a number already, which is never \
+                 active by itself. This can be repeated",
+                error.code.as_str(),
+                error.message
+            )
+        })?;
     let mut output = String::new();
     match imported {
         Imported::Refused(findings) => {
-            let mut text = "refused, the document does not fit this device:".to_owned();
-            for finding in findings {
-                let place = finding.path().unwrap_or_default();
-                write!(
-                    text,
-                    "\n  {} {place}: {}",
-                    finding.code.as_str(),
-                    finding.message
-                )?;
-            }
-            bail!(text);
+            bail!(
+                "refused, the document does not fit this device:{}",
+                list(&findings)
+            );
         }
         Imported::NoChange => output
             .push_str("This is the last-known-good configuration already. Nothing was imported.\n"),
@@ -746,8 +830,10 @@ fn factory_reset(path: &Path, runtime: &Path, keep_identity: bool) -> Result<Ans
     let mut device = SharedDevice::open(simulated_adapter()?, runtime)?;
     // Before the marker, so that nobody who finds one runs the old configuration. An open change
     // ends here too: the guard restores nothing in the recovery profile.
-    enter_recovery(Box::new(host), &mut device)
-        .context("cannot enter the recovery profile, so nothing was deleted")?;
+    enter_recovery(Box::new(host), &mut device).context(
+        "cannot enter the recovery profile, so nothing was deleted. The device may run its last \
+         configuration still, and it has that again after a boot. Changes are blocked until then",
+    )?;
     let kept = state.factory_reset(keep_identity).context(
         "the device is in the recovery profile. Repeat this, or boot the device: it goes on with \
          the reset if that has begun, and otherwise has its last configuration again",
@@ -765,10 +851,36 @@ fn factory_reset(path: &Path, runtime: &Path, keep_identity: bool) -> Result<Ans
     output.push_str(
         "Then store the local policy, fill the secret slots and enroll the approvers again.\n",
     );
-    Ok(Answer {
+    let mut answer = Answer {
         output,
         ..Answer::default()
-    })
+    };
+    if let Err(error) = forget_changes(runtime) {
+        writeln!(
+            answer.errors,
+            "Warning: `status` may still show a change from before the reset, until the device \
+             boots: {error:#}"
+        )?;
+    }
+    Ok(answer)
+}
+
+/// Remove what the runtime directory says about changes from before a reset. The next boot does
+/// that too. `active` and `running` are still true.
+fn forget_changes(runtime: &Path) -> Result<()> {
+    let runtime = open_runtime(runtime)?;
+    for file in [
+        File::Taint,
+        File::GuardAck,
+        File::RevertRequest,
+        File::ResetRequest,
+    ] {
+        let name = file_name(file);
+        runtime
+            .remove(&name)
+            .with_context(|| format!("cannot remove {name}"))?;
+    }
+    Ok(())
 }
 
 /// The name that a value has on the wire.
@@ -958,7 +1070,7 @@ fn act(cli: Cli) -> Answer {
             unsigned,
         } => runtime.and_then(|dir| {
             let key = device_public_key;
-            import(&cli.state_dir, &dir, &input, key, unsigned, open(true))
+            import(&cli.state_dir, &dir, &input, key, unsigned, notes.clone())
         }),
         // `yes` is required, so it is there.
         Action::FactoryReset { keep_identity, .. } => {
@@ -1312,6 +1424,77 @@ mod tests {
         }
         assert!(parse("--state-dir /s approver remove").is_err());
         assert!(parse("--state-dir /s approver remove --key-id ABC").is_err());
+    }
+
+    /// An open state directory with a store.
+    fn state_with_store(place: &Path) -> (PathBuf, StateDir) {
+        let path = place.join("state");
+        let state = StateDir::open(&path).unwrap();
+        state.store().unwrap();
+        (path, state)
+    }
+
+    /// From before the store is opened until the last user of it has ended.
+    #[test]
+    fn an_import_never_gives_the_state_directory_away() {
+        let place = fast_directory();
+        let (path, state) = state_with_store(place.path());
+        let notes = Notes::default();
+        let open = open_kept(state, notes.clone());
+        assert!(StateDir::open(&path).is_err());
+        // A store that cannot be opened is tried again, with the same lock.
+        std::fs::rename(path.join("store"), path.join("away")).unwrap();
+        assert!(open().is_err());
+        assert!(notes.take().unwrap().contains("there is no store"));
+        assert!(StateDir::open(&path).is_err());
+        std::fs::rename(path.join("away"), path.join("store")).unwrap();
+        let files = open().unwrap();
+        assert!(files.read("head").unwrap().is_some());
+        assert!(StateDir::open(&path).is_err());
+        drop(open);
+        assert!(StateDir::open(&path).is_err());
+        drop(files);
+        wait("free state directory", || StateDir::open(&path).is_ok());
+    }
+
+    #[test]
+    fn a_backup_leaves_a_file_that_came_after_the_first_look() {
+        let place = fast_directory();
+        let target = Directory::open(place.path()).unwrap();
+        std::fs::write(place.path().join("backup"), "precious").unwrap();
+        let error = write_backup(&target, "backup", "new").unwrap_err();
+        assert!(error.to_string().contains("left as it is"), "{error:#}");
+        let kept = std::fs::read_to_string(place.path().join("backup")).unwrap();
+        assert_eq!(kept, "precious");
+        assert_eq!(target.names().unwrap(), ["backup"]);
+    }
+
+    /// A reset can begin and even end while a backup reads.
+    #[test]
+    fn a_backup_is_not_made_of_what_a_reset_has_left() {
+        let place = fast_directory();
+        let (path, state) = state_with_store(place.path());
+        let directory = open_to_read(&path).unwrap();
+        read_consistently(&directory, || {}).unwrap();
+        let marker = path.join("factory-reset.json");
+        let begin = || std::fs::write(&marker, "{}").unwrap();
+        let error = read_consistently(&directory, begin).err().unwrap();
+        let text = format!("{error:#}");
+        assert!(text.contains("a factory reset has begun"), "{text}");
+        std::fs::remove_file(&marker).unwrap();
+
+        let reset = || assert!(!state.factory_reset(false).unwrap());
+        assert!(read_consistently(&directory, reset).is_err());
+        read_consistently(&directory, || {}).unwrap();
+    }
+
+    #[test]
+    fn a_finding_cannot_write_to_the_terminal() {
+        let path = "/resources/\u{1b}[2J";
+        let finding = ProtocolError::at(routerd_protocol::ErrorCode::SchemaInvalid, path, "why");
+        let text = list(&[finding.clone(), finding]);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert_eq!(text.lines().count(), 3);
     }
 
     /// Whoever has the lock can still change the store.

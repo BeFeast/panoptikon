@@ -27,8 +27,8 @@ use routerd_engine::provenance::device_signature;
 use routerd_engine::{DevicePurpose, DeviceSigner, PublicKey, SignedProvenance, SigningKey};
 use routerd_protocol::common::SlotName;
 use routerd_protocol::desired_state::DesiredState;
-use routerd_protocol::transaction::DeviceSignature;
-use routerd_protocol::{ProtocolError, Wire};
+use routerd_protocol::transaction::{DeviceSignature, EvidenceType};
+use routerd_protocol::{ErrorCode, ProtocolError, Wire};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -95,7 +95,25 @@ fn distinct<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeSet<SlotName>, D:
 
 impl Wire for Backup {
     fn validate(&self) -> Result<(), ProtocolError> {
-        self.document.validate()
+        self.document.validate()?;
+        let Some(SignedProvenance { record, .. }) = &self.provenance else {
+            return Ok(());
+        };
+        if let Some(approval) = &record.approval {
+            approval.validate().map_err(|error| {
+                let place = error.path().unwrap_or_default();
+                let place = format!("/provenance/record/approval{place}");
+                ProtocolError::at(error.code, place, error.message.clone())
+            })?;
+        }
+        if (record.evidence_type == EvidenceType::OperatorSigned) != record.approval.is_some() {
+            return Err(ProtocolError::at(
+                ErrorCode::SchemaInvalid,
+                "/provenance/record/approval",
+                "an approval belongs to operator_signed, which needs one",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -197,7 +215,6 @@ impl Backup {
 mod tests {
     use routerd_engine::Provenance;
     use routerd_protocol::common::{Challenge, Generation, Sha256};
-    use routerd_protocol::transaction::EvidenceType;
     use serde_json::json;
 
     use super::*;
@@ -324,6 +341,39 @@ mod tests {
             reason.contains("not the one that was confirmed"),
             "{reason}"
         );
+    }
+
+    /// A signature is not needed for this: `--unsigned` does not make sense of it either.
+    #[test]
+    fn an_approval_fits_its_evidence_and_its_scheme() {
+        let good: Value = serde_json::from_str(&backup().encode().unwrap()).unwrap();
+        let approval = json!({"scheme": "ed25519", "key_id": "a".repeat(64), "signature": "c2ln"});
+        let read = |evidence: &str, approval: &Value| {
+            let mut file = good.clone();
+            file["provenance"]["record"]["evidence_type"] = json!(evidence);
+            file["provenance"]["record"]["approval"] = approval.clone();
+            Backup::decode(file.to_string().as_bytes()).map_err(|error| error.to_string())
+        };
+        read("operator_signed", &approval).unwrap();
+        for evidence in ["local", "operator", "health_policy"] {
+            read(evidence, &Value::Null).unwrap();
+            let error = read(evidence, &approval).unwrap_err();
+            assert!(error.contains("belongs to operator_signed"), "{error}");
+        }
+        let error = read("operator_signed", &Value::Null).unwrap_err();
+        assert!(error.contains("belongs to operator_signed"), "{error}");
+
+        let mut stray = approval.clone();
+        stray["client_data"] = json!("e30");
+        let mut half = stray.clone();
+        half["scheme"] = json!("webauthn");
+        for bad in [stray, half] {
+            let error = read("operator_signed", &bad).unwrap_err();
+            assert!(
+                error.contains("/provenance/record/approval/scheme"),
+                "{error}"
+            );
+        }
     }
 
     /// The values in the order of the declaration, which is a struct for serde.

@@ -81,13 +81,19 @@ const RECORDS: [&str; 6] = [IDENTITY, DEVICE_KEY, APPROVERS, POLICY, EVENTS, RES
 /// interrupted factory reset has left says nothing, so that is an error.
 pub(crate) fn open_to_read(state: &Path) -> io::Result<Directory> {
     let state = Directory::open(state)?;
+    refuse_reset(&state)?;
+    Ok(state)
+}
+
+/// An error if a factory reset has begun and has not ended.
+pub(crate) fn refuse_reset(state: &Directory) -> io::Result<()> {
     if state.read(RESET)?.is_some() {
         return Err(io::Error::other(
             "a factory reset has begun and has not ended: it goes on when the device boots, or \
              when `ctl --offline factory-reset` is repeated",
         ));
     }
-    Ok(state)
+    Ok(())
 }
 
 /// The store in a state directory that another process may have open.

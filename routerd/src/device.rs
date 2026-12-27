@@ -151,6 +151,31 @@ pub fn simulated_engine<A: WriteAdapter>(
     saved: Option<SavedEvents>,
     co_located: Option<CoLocated>,
 ) -> Result<RouterdEngine<A>> {
+    let start = RouterdEngine::with_commit_confirm;
+    start_engine(start, adapter, host, id, keys, saved, co_located)
+}
+
+/// The same for `ctl`. `host` has the engine lock, and it is kept until the engine is dropped.
+pub(crate) fn simulated_engine_with_lock<A: WriteAdapter>(
+    adapter: A,
+    host: Box<dyn Host + Send>,
+    id: &Uuid,
+    keys: Keys,
+    co_located: Option<CoLocated>,
+) -> Result<RouterdEngine<A>> {
+    let start = RouterdEngine::with_lock_kept;
+    start_engine(start, adapter, host, id, keys, None, co_located)
+}
+
+fn start_engine<A: WriteAdapter>(
+    start: fn(A, EngineConfig, CommitConfirm) -> Result<RouterdEngine<A>, ProtocolError>,
+    adapter: A,
+    host: Box<dyn Host + Send>,
+    id: &Uuid,
+    keys: Keys,
+    saved: Option<SavedEvents>,
+    co_located: Option<CoLocated>,
+) -> Result<RouterdEngine<A>> {
     let rules = ConfirmRules {
         // Nobody can open a connection to a simulated device, so without a policy there is
         // none to ask for. The signed approval is always required.
@@ -179,8 +204,8 @@ pub fn simulated_engine<A: WriteAdapter>(
         sockets,
         challenges: Box::new(Challenges),
     };
-    let mut engine = RouterdEngine::with_commit_confirm(adapter, config, commit)
-        .context("the engine does not start with this store")?;
+    let mut engine =
+        start(adapter, config, commit).context("the engine does not start with this store")?;
     engine.enable_telemetry(telemetry(saved))?;
     Ok(engine)
 }

@@ -75,6 +75,10 @@ struct Device {
     failing_reads: Option<(usize, usize)>,
     /// Files that cannot be read.
     broken: Vec<File>,
+    /// A file, the writes of it that still work, and how those after them fail.
+    failing_writes: Option<(File, usize, StoreFault)>,
+    /// How often a process has given up the lock.
+    releases: usize,
     /// How long a read takes that fails with an error.
     error_time: Duration,
     crash: Option<(CrashPoint, Crash)>,
@@ -138,6 +142,8 @@ impl SimulatedHost {
             hang_read: None,
             failing_reads: None,
             broken: Vec::new(),
+            failing_writes: None,
+            releases: 0,
             error_time: Duration::ZERO,
             crash: None,
             reached: BTreeSet::new(),
@@ -326,6 +332,17 @@ impl SimulatedHost {
         self.device().broken = files.to_vec();
     }
 
+    /// Let every write of this file fail after `working` ones, until this is called again. The
+    /// rest of the disk works.
+    pub fn fail_writes(&self, failing: Option<(File, usize, StoreFault)>) {
+        self.device().failing_writes = failing;
+    }
+
+    /// How often a process has given up the engine lock so far. The end of one does not count.
+    pub fn releases(&self) -> usize {
+        self.device().releases
+    }
+
     /// Let this time pass in each read that fails with an error.
     pub fn slow_errors(&self, time: Duration) {
         self.device().error_time = time;
@@ -442,6 +459,14 @@ impl SimulatedHost {
             }
             _ => {}
         }
+        if let Some((failing, working, fault)) = &mut device.failing_writes {
+            if *failing == file {
+                if *working == 0 {
+                    return Err(*fault);
+                }
+                *working -= 1;
+            }
+        }
         device.writes += 1;
         Ok(())
     }
@@ -538,6 +563,7 @@ impl Host for SimulatedHost {
         let mut device = self.device();
         if device.lock == Some(self.pid) {
             device.lock = None;
+            device.releases += 1;
         }
     }
 

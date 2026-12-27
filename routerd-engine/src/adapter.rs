@@ -104,7 +104,10 @@ pub trait WriteAdapter: Adapter {
     ) -> Result<(), ProtocolError>;
 
     /// Forwarding and WAN off, only management access left.
-    fn enter_recovery(&mut self);
+    ///
+    /// `Ok` only if the device is known to be in that state. After an error it may run any part
+    /// of what it ran before, so nobody may delete the way back to that.
+    fn enter_recovery(&mut self) -> Result<(), ProtocolError>;
 
     /// Whether the live state matches an image. A state that cannot be read does not.
     fn verify(&self, image: &Image) -> bool {
@@ -191,7 +194,7 @@ impl<A: WriteAdapter> WriteAdapter for Shared<A> {
         self.lock().apply_step(image, kind, limit)
     }
 
-    fn enter_recovery(&mut self) {
-        self.lock().enter_recovery();
+    fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
+        self.lock().enter_recovery()
     }
 }
