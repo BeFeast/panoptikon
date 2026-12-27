@@ -696,9 +696,11 @@ fn p32_settle_keeps_the_open_transaction_if_boot_selection_cannot_be_saved() {
     assert_eq!(world.apply(100, &base()), Progress::CloseSessions);
     conntrack(&world.machine, Some(true));
     advance_conntrack_clock(&world.machine);
+    assert!(!boot_state(&world).verify);
     world
         .host
-        .fail_writes(Some((File::BootOk, 0, StoreFault::ReadOnly)));
+        // Let settle clear the old selection before refusing the replacement.
+        .fail_writes(Some((File::BootOk, 1, StoreFault::ReadOnly)));
 
     let settled = settle(Box::new(world.host.start_process()), true);
     assert_eq!(

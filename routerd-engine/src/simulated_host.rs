@@ -406,7 +406,7 @@ impl SimulatedHost {
             return Err(StoreFault::Dead);
         }
         if file.is_runtime() {
-            return Ok(());
+            return write.map_or(Ok(()), |_| Self::check_injected_write(&mut device, file));
         }
         if write.is_some() && device.hang == Some(device.writes + 1) {
             device.hang = None;
@@ -459,6 +459,12 @@ impl SimulatedHost {
             }
             _ => {}
         }
+        Self::check_injected_write(&mut device, file)?;
+        device.writes += 1;
+        Ok(())
+    }
+
+    fn check_injected_write(device: &mut Device, file: File) -> Result<(), StoreFault> {
         if let Some((failing, working, fault)) = &mut device.failing_writes {
             if *failing == file {
                 if *working == 0 {
@@ -467,7 +473,6 @@ impl SimulatedHost {
                 *working -= 1;
             }
         }
-        device.writes += 1;
         Ok(())
     }
 
