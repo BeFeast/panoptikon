@@ -3,11 +3,11 @@
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::guard::GuardState;
 use routerd_engine::host::{File, Target};
-use routerd_engine::{History, Session};
-use routerd_protocol::common::{Ip, ResourceKind};
+use routerd_engine::{History, ManagementPath, Session};
+use routerd_protocol::common::{IfName, Ip, NonEmpty, Port, Prefix, ResourceKind};
 use routerd_protocol::telemetry::{DriftState, WriteBlock};
 use routerd_protocol::transaction::{
-    ConfirmEvidence, EndReason, EvidenceType, Phase, RiskClass, TransactionState,
+    ConfirmEvidence, EndReason, EvidenceType, PathEvidence, Phase, RiskClass, TransactionState,
 };
 use routerd_protocol::{ErrorCode, Request, RequestEnvelope};
 use serde_json::{json, Value};
@@ -411,6 +411,97 @@ fn a_confirm_needs_a_new_connection_over_an_untouched_management_path() {
     let params = world.confirm_request(&transaction, console);
     world.send_confirm(&local(), &params).unwrap();
     assert_eq!(world.lkg(), 3);
+}
+
+/// Each of these connections exists, and it is new and declared as far as the policy goes.
+#[test]
+fn a_connection_from_the_device_itself_or_beside_the_policy_shows_no_path() {
+    let mut world = World::new(Target::Linux);
+    let transaction = world.pending(100, &candidate(Target::Linux, 1));
+    let good = world.signed();
+    let refusal = |world: &mut World, path: PathEvidence| {
+        let evidence = ConfirmEvidence {
+            path: Some(path),
+            ..good.clone()
+        };
+        let params = world.confirm_request(&transaction, evidence);
+        let e = world.send_confirm(&core(1), &params).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PathEvidenceInsufficient);
+        e.message
+    };
+    for (peer, local) in [
+        ("127.0.0.1", "127.0.0.1"),
+        ("127.8.9.10", "127.0.0.1"),
+        ("::1", "::1"),
+        ("::ffff:127.0.0.1", "::ffff:127.0.0.1"),
+        // A proxy on the device that goes to the address of the LAN.
+        ("192.0.2.1", "192.0.2.1"),
+        ("127.0.0.1", "192.0.2.1"),
+        ("198.51.100.1", "192.0.2.1"),
+        ("2001:db8::1", "2001:db8::1"),
+    ] {
+        let path = world.connect_from(peer, local, 443);
+        let error = refusal(&mut world, path);
+        assert!(
+            error.contains("from this device"),
+            "{peer} {local}: {error}"
+        );
+    }
+    for (peer, local, port) in [
+        ("192.0.2.50", "192.0.2.1", 8080),
+        ("198.51.100.50", "192.0.2.1", 443),
+        ("192.0.2.50", "198.51.100.1", 443),
+        ("2001:db8::50", "2001:db8::1", 443),
+    ] {
+        let path = world.connect_from(peer, local, port);
+        let error = refusal(&mut world, path);
+        assert!(error.contains("declared"), "{peer} {local}: {error}");
+    }
+    let mut early = world.connect();
+    early.accepted_boot_ms += 60_000;
+    world.sockets.add(early.clone());
+    assert!(refusal(&mut world, early).contains("future"));
+    assert_eq!(world.lkg(), 1);
+    // The way a socket for both families shows the same address.
+    let mapped = world.connect_from("::ffff:192.0.2.50", "::ffff:192.0.2.1", 443);
+    let evidence = ConfirmEvidence {
+        path: Some(mapped),
+        ..good.clone()
+    };
+    let params = world.confirm_request(&transaction, evidence);
+    world.send_confirm(&core(1), &params).unwrap();
+    assert_eq!(world.lkg(), 2);
+}
+
+/// The LAN with the management address, and the guest network with another one.
+#[test]
+fn a_change_of_one_management_path_is_confirmed_over_the_other() {
+    let mut world = World::new(Target::Linux);
+    let guests = ManagementPath {
+        interface: IfName::new("eth1.20").unwrap(),
+        address: Some(Prefix::new("198.51.100.1/24").unwrap()),
+        peers: NonEmpty::new(vec![Prefix::new("198.51.100.0/24").unwrap()]).unwrap(),
+        ports: vec![Port::new(8443).unwrap()],
+        ..world.policy.management[0].clone()
+    };
+    world.policy.management.push(guests);
+    world.kill_routerd();
+    world.start_routerd().unwrap();
+    let mut doc = base_doc(Target::Linux);
+    doc["resources"]["interfaces"]["items"][2]["mtu"] = json!(1400);
+    let transaction = world.pending(100, &doc);
+    assert!(transaction.management_touched);
+    let good = world.signed();
+    let mut touched = good.clone();
+    touched.path = Some(world.connect_from("198.51.100.50", "198.51.100.1", 8443));
+    let params = world.confirm_request(&transaction, touched);
+    let e = world.send_confirm(&core(1), &params).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PathEvidenceInsufficient);
+    assert!(e.message.contains("touches this management path"), "{e}");
+    assert_eq!(world.lkg(), 1);
+    let params = world.confirm_request(&transaction, good);
+    world.send_confirm(&core(1), &params).unwrap();
+    assert_eq!(world.lkg(), 2);
 }
 
 #[test]

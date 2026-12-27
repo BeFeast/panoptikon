@@ -40,6 +40,7 @@ uuid = { version = "1", features = ["v4"] }
 # documents and certificates of the transport tests.
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "x509-parser"] }
+ring = { version = "0.17", default-features = false }
 sha2 = "=0.10.9"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "time"] }

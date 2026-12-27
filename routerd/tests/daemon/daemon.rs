@@ -154,6 +154,26 @@ impl Place {
         command
     }
 
+    /// Boot the device: settle, load the network, and start the guard. This returns when the
+    /// guard has seen the LKG running. Changes are blocked until then, and Core reads the
+    /// status of an idle device only now and then, so a session from before would stay blocked.
+    pub async fn boot(&self) -> GuardProcess {
+        let runtime = self.path("runtime");
+        DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        for step in ["settle", "net"] {
+            assert!(self.guard(step).status().unwrap().success(), "{step}");
+        }
+        let guard = GuardProcess(self.guard("run").spawn().unwrap());
+        let start = Instant::now();
+        while !fs::read_to_string(runtime.join("boot-ok"))
+            .is_ok_and(|boot| boot.contains("\"verify\":false"))
+        {
+            assert!(start.elapsed() < PATIENCE, "no verified boot");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        guard
+    }
+
     /// `panoptikon-routerd ctl` on the state directory.
     pub fn ctl(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(binary());
@@ -225,6 +245,33 @@ pub fn refused(command: &mut Command) -> String {
     text
 }
 
+fn send_signal(child: &Child, name: impl AsRef<OsStr>) {
+    // A builtin of every shell, so that no package is needed.
+    let status = Command::new("/bin/sh")
+        .args(["-c", "kill -s \"$1\" \"$2\"", "sh"])
+        .arg(name)
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A running `panoptikon-guard`.
+pub struct GuardProcess(Child);
+
+impl GuardProcess {
+    pub fn signal(&self, name: impl AsRef<OsStr>) {
+        send_signal(&self.0, name);
+    }
+}
+
+impl Drop for GuardProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 pub struct Daemon {
     child: Child,
     log: PathBuf,
@@ -245,14 +292,7 @@ impl Daemon {
     }
 
     pub fn signal(&self, name: impl AsRef<OsStr>) {
-        // A builtin of every shell, so that no package is needed.
-        let status = Command::new("/bin/sh")
-            .args(["-c", "kill -s \"$1\" \"$2\"", "sh"])
-            .arg(name)
-            .arg(self.child.id().to_string())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        send_signal(&self.child, name);
     }
 
     pub fn wait(&mut self) -> ExitStatus {

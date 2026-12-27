@@ -26,7 +26,7 @@
 //! [`taint`] records which side is right when the store and the live state came apart.
 //!
 //! [`keys`] has the Ed25519 keys: those of the operators who may approve a change, and the
-//! one that the device signs its plans with.
+//! one that the device signs its plans with. [`webauthn`] has the passkeys of operators.
 //!
 //! All of it runs on simulated devices so far: the [simulated host](simulated_host) of the
 //! tests, and the simulator mode of the daemon. Neither says anything about a real kernel.
@@ -70,6 +70,12 @@ pub mod simulator;
 pub mod store;
 pub mod taint;
 pub mod telemetry;
+pub mod webauthn;
+
+/// A passkey for tests.
+#[cfg(test)]
+#[path = "../tests/common/authenticator.rs"]
+mod authenticator;
 
 pub use adapter::{Adapter, Context, Link, Probe, Shared, WriteAdapter};
 pub use confirm::{CommitConfirm, ConfirmRules, Session};
@@ -84,3 +90,4 @@ pub use simulated_host::SimulatedHost;
 pub use simulator::{Profile, SimulatorAdapter, SimulatorSigner};
 pub use store::Store;
 pub use telemetry::TelemetryStreams;
+pub use webauthn::Passkey;

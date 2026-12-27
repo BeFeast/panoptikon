@@ -2,6 +2,7 @@
 
 use std::fs::{DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::process::Command;
 
 use routerd_core_client::manager::Answer;
 use routerd_core_client::CoreEvent;
@@ -12,6 +13,7 @@ use routerd_protocol::transaction::{EndReason, TransactionState};
 use routerd_protocol::ErrorCode;
 use serde_json::{json, Value};
 
+use crate::authenticator::{Authenticator, ORIGIN, RP_ID};
 use crate::base::{approver, document, generation, linux_json, variant};
 use crate::core::{Core, RawCore};
 use crate::daemon::{is_ordinary_user, refused, Place};
@@ -263,7 +265,16 @@ async fn a_damaged_list_of_approvers_stops_everything_and_is_kept() {
     let own = approver(APPROVER).public().clone();
     let other = approver("somebody else").public().to_string();
     let id = own.key_id().as_str();
+    let key = Authenticator::first().public_key();
+    let passkeys = |entry: &str| format!("{{\"ed25519\":[\"{own}\"],\"webauthn\":[{entry}]}}");
+    let entry =
+        |origin: &str| json!({"public_key": key, "rp_id": RP_ID, "origins": [origin]}).to_string();
     for damaged in [
+        passkeys(&entry("http://gateway.example.test")),
+        passkeys(&entry("https://192.0.2.1")),
+        passkeys(&[entry(ORIGIN), entry(ORIGIN)].join(",")),
+        passkeys(&json!([key, RP_ID, [ORIGIN]]).to_string()),
+        passkeys(&entry(ORIGIN).replacen('{', "{\"rp_id\":\"example.test\",", 1)),
         "[[]]".to_owned(),
         format!("[[\"{own}\"]]"),
         format!("{{\"ed25519\":[\"{own}\",\"{own}\"]}}"),
@@ -282,6 +293,57 @@ async fn a_damaged_list_of_approvers_stops_everything_and_is_kept() {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
         }
     }
+}
+
+#[tokio::test]
+async fn a_passkey_is_enrolled_listed_and_removed_with_its_pages() {
+    if !is_ordinary_user("simulator::a_passkey_is_enrolled_listed_and_removed_with_its_pages") {
+        return;
+    }
+    let place = place();
+    let key = Authenticator::first();
+    let (public, id) = (key.public_key(), key.key_id());
+    let enroll = |rp_id: &str, origins: &[&str]| {
+        let mut command = place.ctl(&["approver", "enroll", "--passkey", &public]);
+        command.args(["--rp-id", rp_id]);
+        command.args(origins.iter().flat_map(|origin| ["--origin", *origin]));
+        command
+    };
+    let printed = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let list = || printed(&mut place.ctl(&["approver", "list"]));
+    let file = || std::fs::read_to_string(place.path("state/approvers.json")).unwrap();
+    let (before, listed) = (file(), list());
+    for (rp_id, origin) in [
+        (RP_ID, "http://gateway.example.test"),
+        (RP_ID, "https://192.0.2.1"),
+        (RP_ID, "https://gateway.example.test/"),
+        (RP_ID, "https://other.example.test"),
+        ("192.0.2.1", "https://192.0.2.1"),
+    ] {
+        let text = refused(&mut enroll(rp_id, &[origin]));
+        assert!(
+            text.contains("domain name") || text.contains("https://NAME"),
+            "{text}"
+        );
+        assert_eq!(file(), before);
+    }
+
+    let other_port = "https://gateway.example.test:8443";
+    let pages = [ORIGIN, other_port];
+    assert!(printed(&mut enroll(RP_ID, &pages)).contains(&format!("Enrolled {id}")));
+    let line = format!("{id} {public} rp_id={RP_ID} origin={ORIGIN} origin={other_port}\n");
+    assert_eq!(list(), format!("{listed}{line}"));
+    let enrolled = file();
+    assert!(printed(&mut enroll(RP_ID, &pages)).contains("enrolled already"));
+    assert!(refused(&mut enroll(RP_ID, &[ORIGIN])).contains("remove it first"));
+    assert_eq!(file(), enrolled);
+    printed(&mut place.ctl(&["approver", "remove", "--key-id", id.as_str()]));
+    // It is the list of a version without passkeys again.
+    assert_eq!((file(), list()), (before, listed));
 }
 
 #[tokio::test]

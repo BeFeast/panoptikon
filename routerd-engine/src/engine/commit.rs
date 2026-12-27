@@ -1167,6 +1167,7 @@ impl<A: Adapter> RouterdEngine<A> {
                     writes.commit.sockets.as_ref(),
                     &self.policy,
                     tx.applied_ms.unwrap_or(u64::MAX),
+                    millis(self.now),
                     base,
                     candidate,
                 )

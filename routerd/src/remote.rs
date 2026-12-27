@@ -10,7 +10,7 @@ use routerd_protocol::ErrorCode;
 use routerd_transport::mtls::HandshakeError;
 use routerd_transport::{Admission, LinkEnd, RemoteCorePolicy, RouterdDialer};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 
 use crate::cli::RemoteConfig;
 use crate::random::jitter;
@@ -79,9 +79,14 @@ fn describe(error: &HandshakeError) -> &'static str {
     }
 }
 
-/// A decision about Core, and where to report how the session ended. A dropped sender
-/// counts as a lost session.
-pub type Arrival = (Admission, oneshot::Sender<End>);
+/// A connection that the dialer has made.
+pub struct Arrival {
+    pub admission: Admission,
+    /// Before the first packet of the connection.
+    pub dialled: Instant,
+    /// Where to report how the session ended. A dropped sender counts as a lost session.
+    pub ended: oneshot::Sender<End>,
+}
 
 /// The way to Core, set up as far as it can fail without a connection.
 pub struct Dialer {
@@ -106,12 +111,18 @@ impl Dialer {
     pub async fn run(self, arrivals: mpsc::Sender<Arrival>) {
         let mut backoff = Backoff::default();
         loop {
+            let dialled = Instant::now();
             // Never `Unsynced`, which would skip a check of the certificate.
             let end = match self.dialer.dial(ClockState::Synced, &self.policy).await {
                 Ok(admission) => {
                     let is_refused = matches!(admission, Admission::Refused(_));
                     let (sender, ended) = oneshot::channel();
-                    if arrivals.send((admission, sender)).await.is_err() {
+                    let arrival = Arrival {
+                        admission,
+                        dialled,
+                        ended: sender,
+                    };
+                    if arrivals.send(arrival).await.is_err() {
                         return;
                     }
                     if is_refused {

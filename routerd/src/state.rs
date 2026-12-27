@@ -4,7 +4,8 @@
 //! lock            held while a daemon uses the directory
 //! identity.json   ID of the device and fingerprint of its key
 //! device-key      private key of the device, only for this user
-//! approvers.json  public keys of those who may approve a change, see `ctl`
+//! approvers.json  public keys of those who may approve a change, and where their passkeys
+//!                 may be used, see `ctl`
 //! events.json     events that Core does not have yet, from the last clean stop
 //! store/          the store of the simulated device
 //! ```
@@ -707,7 +708,10 @@ mod tests {
 
     use serde_json::json;
 
+    use routerd_engine::Passkey;
+
     use super::*;
+    use crate::authenticator::{Authenticator, ORIGIN, RP_ID};
     use crate::base::approver;
     use crate::files::fault::{How, Step};
 
@@ -717,6 +721,11 @@ mod tests {
 
     fn host(path: &Path) -> FileHost {
         FileHost::new(Directory::open(path).unwrap())
+    }
+
+    fn passkey() -> Passkey {
+        let origins = vec![ORIGIN.to_owned()];
+        Passkey::new(&Authenticator::first().public_key(), RP_ID, origins).unwrap()
     }
 
     #[test]
@@ -1060,11 +1069,15 @@ mod tests {
         };
         let mut more = old.clone();
         more.enroll(key("another operator"));
+        let mut passkey = old.clone();
+        assert!(passkey.enroll_passkey(self::passkey()).unwrap());
         // To enroll the first one, to enroll another one, and to remove the last one.
         for (old, new) in [
             (None, &old),
             (Some(&old), &more),
             (Some(&old), &Approvers::default()),
+            (Some(&old), &passkey),
+            (Some(&passkey), &old),
         ] {
             for (name, step, how) in faults(&[APPROVERS]) {
                 let place = tempfile::tempdir().unwrap();
@@ -1116,13 +1129,17 @@ mod tests {
         assert_eq!(state.approvers().unwrap(), Approvers::default());
         let mut approvers = Approvers::default();
         approvers.enroll(approver("operator").public().clone());
+        approvers.enroll_passkey(passkey()).unwrap();
         state.keep_approvers(&approvers).unwrap();
         assert_eq!(state.approvers().unwrap(), approvers);
 
         let file = path.join("approvers.json");
         let good = fs::read_to_string(&file).unwrap();
         let more = good.replace('{', "{\"more\":1,");
-        let fields = good.replace('{', "{\"ed25519\":[],");
+        let fields = good.replacen('{', "{\"ed25519\":[],", 1);
+        let page = good.replace("https:", "http:");
+        let address = good.replace("https://gateway.example.test", "https://192.0.2.1");
+        assert!(page != good && address != good);
         for damaged in [
             "",
             "{}",
@@ -1131,6 +1148,8 @@ mod tests {
             "{\"ed25519\":[\"x\"]}",
             &more,
             &fields,
+            &page,
+            &address,
         ] {
             fs::write(&file, damaged).unwrap();
             assert!(state.approvers().is_err(), "{damaged}");

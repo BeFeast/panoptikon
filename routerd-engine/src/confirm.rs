@@ -4,9 +4,10 @@
 //! operator has, and it cannot be the console. For a high-risk change only those two
 //! count.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
-use routerd_protocol::common::{Challenge, Uuid};
+use routerd_protocol::common::{Challenge, Ip, Uuid};
 use routerd_protocol::desired_state::Resources;
 use routerd_protocol::handshake::AuthContext;
 use routerd_protocol::transaction::{Approval, ApprovalPurpose, ApprovalStatement, PathEvidence};
@@ -16,6 +17,7 @@ use crate::canonical::{digest, to_canonical};
 use crate::keys::message;
 use crate::net::Net;
 use crate::policy::{LocalPolicy, ManagementPath};
+use crate::sections::managed;
 use crate::store::{millis, Exposure, Store};
 
 /// Checks a signature against the approver keys enrolled on the device.
@@ -27,7 +29,9 @@ pub trait ApprovalVerifier {
 
 /// Looks up connections on a co-located Gateway.
 pub trait SocketTable {
-    /// Whether this established connection exists and was accepted at that time.
+    /// Whether this connection exists and is established. If the table can tell when it was
+    /// accepted, that has to fit too. The one of Linux cannot, so there the age of a
+    /// connection is the word of Core. An error is a `false`.
     fn is_established(&self, path: &PathEvidence) -> bool;
 }
 
@@ -101,8 +105,33 @@ pub fn signed_message(statement: &ApprovalStatement) -> Result<Vec<u8>, Protocol
     Ok(message(domain, &to_canonical(statement)?))
 }
 
-fn carries(path: &ManagementPath, evidence: &PathEvidence) -> bool {
-    let peer = Net::host(&evidence.peer_address);
+/// An address of a connection. A socket for both families shows IPv4 as `::ffff:192.0.2.1`,
+/// which is the same address.
+fn address(ip: &Ip) -> Option<IpAddr> {
+    let ip: IpAddr = ip.as_str().parse().ok()?;
+    Some(ip.to_canonical())
+}
+
+/// Whether both ends of a connection are on this device. It is not only loopback: a reverse
+/// proxy here can also connect to an address of the LAN, and the kernel then takes one of its
+/// own addresses for the other end.
+fn is_from_here(peer: IpAddr, local: IpAddr, resources: [&Resources; 2]) -> bool {
+    let is_local_only = |ip: IpAddr| ip.is_loopback() || ip.is_unspecified();
+    let peer_net = Net::new(peer, None);
+    let mut own = resources
+        .into_iter()
+        .filter_map(|resources| managed(&resources.interfaces))
+        .flat_map(|section| &section.items)
+        .flat_map(|item| &item.addresses)
+        .filter_map(Net::parse);
+    is_local_only(peer)
+        || is_local_only(local)
+        || peer == local
+        || own.any(|own| peer_net == Some(own.to_host()))
+}
+
+fn carries(path: &ManagementPath, peer: IpAddr, local: IpAddr, evidence: &PathEvidence) -> bool {
+    let (peer, local) = (Net::new(peer, None), Net::new(local, None));
     let from_peer = path
         .peers
         .iter()
@@ -113,17 +142,20 @@ fn carries(path: &ManagementPath, evidence: &PathEvidence) -> bool {
         .address
         .as_ref()
         .and_then(Net::parse)
-        .is_some_and(|own| Net::host(&evidence.local_address) == Some(own.to_host()));
+        .is_some_and(|own| local == Some(own.to_host()));
     from_peer && to_address && path.ports.contains(&evidence.local_port)
 }
 
 /// Check that an operator reached the device over a management path which the change
 /// leaves alone, with a connection made after the apply.
+///
+/// `applied_ms` and `now_ms` are of the boot-scoped clock, as the time in the evidence.
 pub(crate) fn check_path(
     evidence: Option<&PathEvidence>,
     sockets: &dyn SocketTable,
     policy: &LocalPolicy,
     applied_ms: u64,
+    now_ms: u64,
     base: &Resources,
     candidate: &Resources,
 ) -> Result<(), ProtocolError> {
@@ -136,8 +168,20 @@ pub(crate) fn check_path(
     let Some(evidence) = evidence else {
         return refuse("a co-located Core has to name the operator's connection");
     };
+    let ends = address(&evidence.peer_address).zip(address(&evidence.local_address));
+    let Some((peer, local)) = ends else {
+        return refuse("the connection has no addresses");
+    };
+    if is_from_here(peer, local, [base, candidate]) {
+        return refuse(
+            "the connection comes from this device, as through a reverse proxy, and shows no path",
+        );
+    }
     if evidence.accepted_boot_ms <= applied_ms {
         return refuse("the connection is older than the apply");
+    }
+    if evidence.accepted_boot_ms > now_ms {
+        return refuse("the connection is from the future");
     }
     if !sockets.is_established(evidence) {
         return refuse("the device has no such connection");
@@ -145,7 +189,7 @@ pub(crate) fn check_path(
     let mut used = policy
         .management
         .iter()
-        .filter(|path| carries(path, evidence))
+        .filter(|path| carries(path, peer, local, evidence))
         .peekable();
     if used.peek().is_none() {
         return refuse("the connection does not use a declared management path");

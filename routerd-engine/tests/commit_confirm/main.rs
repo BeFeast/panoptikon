@@ -1,5 +1,8 @@
 //! Commit-confirm on a simulated device, with faults at every step.
 
+#[path = "../common/authenticator.rs"]
+#[allow(dead_code)]
+mod authenticator;
 #[path = "../engine/support.rs"]
 #[allow(dead_code)]
 mod base;

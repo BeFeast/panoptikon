@@ -1,7 +1,8 @@
 //! A compromised Core: it can ask for everything and prove nothing.
 
-use routerd_engine::confirm::ConfirmRules;
+use routerd_engine::confirm::{signed_message, ConfirmRules};
 use routerd_engine::host::Target;
+use routerd_engine::Passkey;
 use routerd_protocol::common::Text;
 use routerd_protocol::telemetry::WriteBlock;
 use routerd_protocol::transaction::{
@@ -10,6 +11,7 @@ use routerd_protocol::transaction::{
 };
 use routerd_protocol::ErrorCode;
 
+use crate::authenticator::{Assertion, Authenticator, ORIGIN, RP_ID};
 use crate::base::approver;
 use crate::support::*;
 
@@ -70,7 +72,7 @@ fn core_cannot_confirm_without_an_approval() {
     let mut other = good.clone();
     other.plan_digest = other.document_digest.clone();
     forged.push(approver(OPERATOR).approve(&other).unwrap());
-    // Passkeys are not verified yet, also if the signature would fit.
+    // The key of the operator under another name for how it signs.
     let mut passkey = approver(OPERATOR).approve(&good).unwrap();
     passkey.scheme = ApprovalScheme::Webauthn;
     passkey.authenticator_data = Some(Text::new("x").unwrap());
@@ -91,6 +93,66 @@ fn core_cannot_confirm_without_an_approval() {
     assert_eq!(world.lkg(), 2);
     world.converge();
     world.assert_at_rest();
+}
+
+/// The two kinds of key are worth the same, and a passkey is held to the same statement.
+#[test]
+fn a_passkey_approves_exactly_one_step_of_one_change() {
+    let mut world = World::new(TARGET);
+    let key = Authenticator::first();
+    let passkey = Passkey::new(&key.public_key(), RP_ID, vec![ORIGIN.to_owned()]);
+    assert!(world.approvers.enroll_passkey(passkey.unwrap()).unwrap());
+    world.kill_routerd();
+    world.start_routerd().unwrap();
+    let transaction = world.stage(100, &candidate(TARGET, 1));
+    let sign = |world: &mut World, purpose| {
+        let statement = world.engine().approval_statement(purpose).unwrap();
+        key.approve(&signed_message(&statement).unwrap())
+    };
+    let apply = sign(&mut world, ApprovalPurpose::Apply);
+    let mut params = world.apply_request(&transaction);
+    params.approval = Some(apply.clone());
+    world.try_apply(&core(1), &params).unwrap();
+    world.finish_apply();
+    world.host.advance(ms(10));
+
+    let good = sign(&mut world, ApprovalPurpose::Confirm);
+    let statement = world
+        .engine()
+        .approval_statement(ApprovalPurpose::Confirm)
+        .unwrap();
+    let message = signed_message(&statement).unwrap();
+    let stranger = Authenticator::second().approve(&message);
+    let mut renamed = stranger.clone();
+    renamed.key_id = good.key_id.clone();
+    let mut elsewhere = Assertion::new(&message);
+    elsewhere.client["origin"] = "https://evil.test".into();
+    let mut unverified = Assertion::new(&message);
+    unverified.set_flags(0x01);
+    for approval in [
+        apply,
+        stranger,
+        renamed,
+        key.sign(&elsewhere),
+        key.sign(&unverified),
+    ] {
+        let claim = evidence(&world, EvidenceType::OperatorSigned, Some(approval));
+        let params = world.confirm_request(&transaction, claim);
+        let e = world.send_confirm(&core(1), &params).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ApprovalInvalid);
+    }
+    assert_eq!(world.lkg(), 1);
+    let claim = evidence(&world, EvidenceType::OperatorSigned, Some(good));
+    let params = world.confirm_request(&transaction, claim.clone());
+    world.send_confirm(&core(1), &params).unwrap();
+    assert_eq!(world.lkg(), 2);
+    world.converge();
+
+    let transaction = world.pending(101, &candidate(TARGET, 2));
+    let replay = evidence(&world, EvidenceType::OperatorSigned, claim.approval);
+    let params = world.confirm_request(&transaction, replay);
+    let e = world.send_confirm(&core(1), &params).unwrap_err();
+    assert_eq!(e.code, ErrorCode::ApprovalInvalid);
 }
 
 /// An approval is good for one apply only.

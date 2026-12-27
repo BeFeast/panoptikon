@@ -10,7 +10,7 @@
 > [PR #1034](https://git.oklabs.uk/BeFeast/panoptikon/pulls/1034) as
 > `docs/ADR-core-routerd-protocol.md`. "P§n" below means section n of that document.
 >
-> **Updated:** 2026-12-26
+> **Updated:** 2026-12-27
 
 This record defines how a network change is applied, confirmed, reverted and
 recovered on a Panoptikon Gateway or Edge. It is design only and ships no code.
@@ -77,8 +77,8 @@ ADR keeps what the lab proved and changes the parts listed in
 | Revert timer | On the gateway, never in the Controller. A transient systemd watcher with `ExecStopPost`, plus a transient backstop timer 60 s after the deadline. | Static packaged guard and a static check timer | CC-2, CC-4 |
 | Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
-| Confirm | HTTP call over the Controller's mTLS session. Checks generation, boot, deadline and `applied`. No operator proof beyond the Controller's word. | New session, challenge, path evidence and an approval ([section 9](#9-confirmation-and-health)) | #884, CC-6 |
-| Signed approvals (CC-5) | On the simulated device only: `ed25519` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | Passkeys, a standalone signer, the same rules on a device that forwards packets | CC-6, CC-12, CC-8a |
+| Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. | The same on a device that forwards packets, the confirm UI, `ctl confirm` on the console | CC-7, CC-8a, `admin.sock` |
+| Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | A page that asks for a passkey, a standalone signer, the same rules on a device that forwards packets | CC-7, CC-12, CC-8a |
 | Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans with it | Signed provenance records, a signer that checks the plan | CC-10, CC-12 |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
@@ -798,6 +798,40 @@ as path evidence.
 This evidence relies on what Core reports, so it covers accidents and not a hostile
 Core. The approval covers that.
 
+**What counts as new.** For a remote device the connection itself has to be newer than the
+apply, and not only its handshake. New rules can let a connection live that they would not
+let begin. routerd therefore notes the time before it dials. If a connection from before the
+end of the apply arrives later, it gets `post_apply` like every open session, and routerd
+dials again.
+
+**What routerd refuses for a co-located Core**, each time with `path_evidence_insufficient`:
+
+| Evidence | Why |
+|---|---|
+| None | Core's own session shows nothing |
+| A loopback address at either end, a peer that is the address it connects to, or a peer with an address of an interface in the base or the candidate | It comes from this device, as through a local reverse proxy. This holds also if local policy names such an address. |
+| Accepted at or before the end of the apply, or later than now | It does not show the new rules |
+| Not in the socket table, or not established | It does not exist |
+| No declared management path has its local address, port and peer | Nobody promised to keep this path |
+| Only paths that the change touches | [Item 4](#92-path-evidence) above |
+
+An IPv4 address that a socket for both families shows as `::ffff:192.0.2.1` counts as the
+IPv4 address.
+
+**Socket table on Linux.** routerd reads `/proc/net/tcp` and `/proc/net/tcp6` at each confirm.
+It needs no privilege and it has to share the network namespace with Core. The kernel shows
+there whether a connection is established, and not when it was accepted. That time is the
+word of Core. A table that cannot be read has no connections.
+
+**Status of CC-6 for sessions and path evidence:**
+
+| | What |
+|---|---|
+| **Current**, in the simulator mode of `panoptikon-routerd` | Sessions end with `post_apply`, and only a connection from after the apply shows the challenge, over both transports. With `--co-located-policy` a confirm needs path evidence, checked against the socket table of the host or, in tests, against a list. The option needs a guard of its own (`--runtime-dir`), because only then do the device and Core have the same clock. |
+| **Current**, as a library | The check of the evidence in `routerd-engine` and the socket table in `routerd-linux`, tested with recorded tables and with connections on loopback |
+| **Planned** | Management paths in a local policy that `ctl` keeps on the device. For the simulator they are in a file on the command line. Core closing the connections of its own clients and reporting the one of the operator (CC-7). The same rules on a device with a packet path (CC-8a). |
+| **Blocked** | Any claim that this protects access to a real device. The tests cut a channel by not coming back on it. No packet filter took part. |
+
 ### 9.3 Compromised Core: resolution of #884 §11.3
 
 P§11.3 states the problem. A Core with `change` and `decide` can stage a valid but
@@ -874,7 +908,8 @@ allows the apply and never counts as a confirm.
   shows the affected resources and signs after the operator agrees. Core only
   carries the bytes.
 - **Passkey** (`webauthn`). The browser signs with a hardware or platform key. The
-  WebAuthn challenge is the SHA-256 of the statement, and routerd checks the
+  WebAuthn challenge is the SHA-256 of the bytes that a standalone signer would sign,
+  and routerd checks the
   relying party ID, origin, user presence and user verification. This needs a
   domain name and HTTPS. It is not available when the UI is opened by IP address.
 
@@ -896,13 +931,55 @@ the same way as an approver signs a statement: the domain string
 `panoptikon-routerd/plan/v1`, a zero byte and the canonical JSON of the plan without
 `device_signature`.
 
-**Status of CC-5.**
+**Encoding of a passkey approval.** Only ES256 is accepted: ECDSA over P-256 with SHA-256.
+
+| Field | Content, in standard base64 with padding |
+|---|---|
+| `key_id` | Not base64: the SHA-256 of the 65 bytes of the public key, in hexadecimal |
+| `signature` | ASN.1 DER, as `AuthenticatorAssertionResponse.signature` has it. The form of WebCrypto with 64 bytes is refused. |
+| `authenticator_data` | `authenticatorData`, at least 37 bytes |
+| `client_data` | The bytes of `clientDataJSON` as the browser made them. The signature covers their hash, so nobody may write the JSON again. |
+
+The public key is the uncompressed point, `0x04`, x and y, 65 bytes. These are the last 65
+bytes of what `getPublicKey()` returns at the registration. A key that is no point of the curve
+cannot be enrolled. routerd accepts an approval if all of this holds, and otherwise answers
+`approval_invalid`:
+
+1. `client_data` is one JSON object, with no repeated field among those that count. Unknown
+   fields are allowed, because browsers add some.
+2. `type` is `webauthn.get`.
+3. `challenge` is SHA-256 over the domain string, a zero byte and the canonical statement, in
+   base64url without padding.
+4. `origin` is, character by character, one of the origins that were enrolled with the key.
+5. `crossOrigin` is absent or `false`, and there is no `topOrigin`.
+6. The first 32 bytes of `authenticator_data` are the SHA-256 of the enrolled relying party ID.
+7. The flags have user presence (`0x01`) **and** user verification (`0x04`).
+8. The signature fits `authenticator_data` followed by the SHA-256 of `client_data`.
+
+The relying party ID and the origins belong to the key. `ctl` stores them together and there is
+no other way to set them, so a new domain name means a new enrollment. The relying party ID is a
+domain name with at least two labels. An origin is `https://NAME`, or `https://NAME:PORT` as
+WebAuthn allows, where `NAME` is the relying party ID or below it. HTTP, an IP address, a path, a
+slash at the end and the default port 443 are refused at enrollment, because no browser sends
+them for a passkey that could be used. The signature counter is not checked. The challenge
+already limits a signature to one change, and synced passkeys do not count.
+
+`approvers.json` has the keys in this form. `webauthn` is absent without passkeys, so a list from
+CC-5 stays valid, and a version from before CC-6 refuses a list with one:
+
+```json
+{"ed25519": ["<32 bytes>"],
+ "webauthn": [{"public_key": "<65 bytes>", "rp_id": "gateway.example.test",
+               "origins": ["https://gateway.example.test"]}]}
+```
+
+**Status of CC-5 and CC-6 for approvals.**
 
 | | What |
 |---|---|
-| **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
+| **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` and `webauthn` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
 | **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans. `ctl --offline device-key` shows the public half. |
-| **Planned** | `webauthn`, which is refused until CC-6, and evidence from the real socket table (CC-6). The standalone signer (CC-12). `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
+| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. The standalone signer (CC-12). `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
 | **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. |
 
 A change of the approver keys needs a stopped routerd until `admin.sock` exists. The new
@@ -1354,7 +1431,8 @@ before a device may advertise writes.
 
 ## 13. Test matrix
 
-All rows are **planned**. The release gates of [`test-plan.md`](./test-plan.md)
+All rows are **planned**. P-02, P-03, P-10, P-13 and P-31 also run in CI against the simulated
+device, over the Unix socket and mTLS. That shows the protocol and does not pass a row. The release gates of [`test-plan.md`](./test-plan.md)
 stay blocked until their rows pass. No row runs against a production router, the
 Controller-mode host or any network with real clients.
 
@@ -1503,7 +1581,7 @@ numbers refer to that table.
 | CC-3 | Risk classes, management paths and artifact validator | CC-2 | P-12, P-15 and P-18 as unit and property tests on golden artifacts. For P-18 the platform checkers are simulated. The real ones come with CC-8a and CC-8b. |
 | CC-4 | x86 packaging: settle, net, guard and check timer, recovery profile, `ctl` status, revert and offline mode | CC-2, B2 | P-04 to P-09, P-20 to P-26 in the lab, with a dummy resource |
 | CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit. Implemented for the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). | CC-2 | Test vectors, P-31 against the simulator |
-| CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
+| CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification. Implemented for the simulator, see sections [9.2](#92-path-evidence) and [9.3](#93-compromised-core-resolution-of-884-113). | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
 | CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
 | CC-8a | Linux write path: DNS and DHCP | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
 | CC-8b | Linux write path: firewall and NAT, conntrack cleanup | CC-8a | P-12 to P-14, P-32, G-02, G-03 |

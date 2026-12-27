@@ -389,7 +389,7 @@ fn routerd() {
         approvers,
         device: approver("the device"),
     };
-    let engine = simulated_engine(device, Box::new(host), &uuid(0xd), keys, None).unwrap();
+    let engine = simulated_engine(device, Box::new(host), &uuid(0xd), keys, None, None).unwrap();
     let mut worker = Worker { engine, open: None };
 
     let answer = |text: String| {
