@@ -573,7 +573,8 @@ fn p32_same_boot_settle_preserves_cleanup_for_the_guard_retry() {
     assert!(!world.is_open());
     assert_eq!(world.machine.state().nft, platform);
     let boot_state = |world: &World| -> BootOk {
-        serde_json::from_str(&world.host.peek(File::BootOk).unwrap()).unwrap()
+        let sealed: Value = serde_json::from_str(&world.host.peek(File::BootOk).unwrap()).unwrap();
+        serde_json::from_value(sealed["record"].clone()).unwrap()
     };
     let first = boot_state(&world);
     assert!(first.verify);
