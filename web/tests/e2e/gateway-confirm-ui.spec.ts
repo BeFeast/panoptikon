@@ -520,6 +520,15 @@ test.describe("Gateway confirm UI", () => {
     await expect(details.getByRole("button", { name: "Confirm", exact: true })).toBeDisabled();
     await expect(details.getByTestId("passkey-unavailable")).toHaveCount(0);
 
+    // Nobody signs values that are not there.
+    const { state_diff: _, ...silent } = fields.plan;
+    gw.patchPending({ plan: silent });
+    await expect(details.getByTestId("state-diff-missing")).toBeVisible();
+    await expect(details.getByTestId("passkey-unavailable")).toContainText("nobody can see");
+    await expect(button).toHaveCount(0);
+    gw.patchPending({ plan: fields.plan });
+    await expect(button).toBeEnabled();
+
     // That one is never signed.
     await button.click();
     await expect(details.getByTestId("passkey-error")).toContainText("does not belong to this change");

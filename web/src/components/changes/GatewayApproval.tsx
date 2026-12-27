@@ -131,7 +131,7 @@ function passkeyProblem(signing: SigningInfo, hasNoValues: boolean): string | nu
   const block = passkeyBlock(page);
   if (block) return PASSKEY_BLOCK_TEXT[block];
   // The signer refuses such a plan too, and only it can compare the digest of a document.
-  if (hasNoValues) return "The device sent no values, so a passkey would sign a change that nobody can see.";
+  if (hasNoValues) return "There are no values of this change to show, so a passkey would sign what nobody can see.";
   if (signing.passkeys.length === 0) return "This Gateway names no enrolled passkey.";
   return passkeysFor(signing.passkeys, page.hostname) ? null : "No enrolled passkey belongs to this domain name.";
 }
@@ -141,7 +141,7 @@ function PasskeyConfirm({ change, signing }: { change: Change; signing: SigningI
   const remaining = useChangeCountdown();
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const problem = passkeyProblem(signing, change.gateway?.stateDiff?.text === null);
+  const problem = passkeyProblem(signing, typeof change.gateway?.stateDiff?.text !== "string");
   if (problem) {
     return (
       <p data-testid="passkey-unavailable" className="text-xs">

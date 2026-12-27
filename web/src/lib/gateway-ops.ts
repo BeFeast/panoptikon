@@ -551,7 +551,7 @@ function defaultTitle(c: GatewayChange): string {
     case "local_recovery":
       return "Local recovery on the Gateway";
     default:
-      return c.operation.replace(/_/g, " ");
+      return escapeUntrustedText(c.operation.replace(/_/g, " "));
   }
 }
 
@@ -599,11 +599,11 @@ export function toChange(c: GatewayChange): Change {
     summary: target,
     status,
     resolved_by: resolvedBy(c),
-    result,
+    result: escapeUntrustedText(result),
     host_ids: [],
     steps: c.steps.map((s) => ({
       key: s.name,
-      label: STEP_LABELS[s.name] ?? s.name.replace(/_/g, " "),
+      label: STEP_LABELS[s.name] ?? escapeUntrustedText(s.name.replace(/_/g, " ")),
       state: STEP_STATE[s.status] ?? "active",
       detail: s.duration_ms != null ? `${s.duration_ms} ms` : undefined,
     })),

@@ -240,7 +240,12 @@ describe("text of somebody else", () => {
     });
     const { signing, ...info } = c.gateway!;
     expect(signing).toBeNull();
-    expect(JSON.stringify([info, toChange({ ...base, id: "chg-title", state_diff: `+ dns.host_overrides[${x}].host: y` }).title])).not.toMatch(
+    const named = toChange({
+      ...base, id: "chg-title", status: "failed", state_diff: `+ dns.host_overrides[${x}].host: y`,
+      failure: { message: x }, steps: [{ name: x, status: "failed" }],
+    });
+    const other = toChange({ ...base, id: "chg-operation", operation: x });
+    expect(JSON.stringify([info, named.title, named.result, named.steps[0].label, other.title])).not.toMatch(
       /[\u0085\u202e\u2028\u2029]/,
     );
     expect(info.affected[0].items).toEqual(["Host override x\\u{202E}\\u{0085}\\u{2028}\\u{2029}"]);
