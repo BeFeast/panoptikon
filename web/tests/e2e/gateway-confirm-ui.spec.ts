@@ -7,7 +7,7 @@
  */
 import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "../../e2e/fixtures";
 import { mockGateway, screenshotThemes, type GatewayMock } from "../../e2e/gateway-mock";
 
@@ -74,6 +74,44 @@ async function serveAt(page: Page, origin: string, baseURL: string) {
       await route.fulfill({ response: await route.fetch({ url: new URL(url.pathname + url.search, baseURL).href, headers }) });
     },
   );
+}
+
+/** Whether the drawn ` -> ` of a row has its head on the right. The text alone does not tell. */
+async function arrowPointsRight(page: Page, row: Locator): Promise<boolean> {
+  const clip = await row.evaluate((el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      if (walker.currentNode.textContent !== " -> ") continue;
+      const range = document.createRange();
+      range.selectNode(walker.currentNode);
+      const { x, y, width, height } = range.getBoundingClientRect();
+      return { x, y, width, height };
+    }
+    throw new Error("no arrow in this row");
+  });
+  const png = (await page.screenshot({ clip })).toString("base64");
+  return page.evaluate(async (base64) => {
+    const image = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))]));
+    const canvas = new OffscreenCanvas(image.width, image.height).getContext("2d")!;
+    canvas.drawImage(image, 0, 0);
+    const { data, width, height } = canvas.getImageData(0, 0, image.width, image.height);
+    // Rows with ink in one half: the head is taller than the shaft.
+    const tall = (from: number, to: number) => {
+      let rows = 0;
+      for (let y = 0; y < height; y += 1) {
+        for (let x = from; x < to; x += 1) {
+          const at = (y * width + x) * 4;
+          if (Math.abs(data[at] - data[0]) + Math.abs(data[at + 1] - data[1]) + Math.abs(data[at + 2] - data[2]) > 120) {
+            rows += 1;
+            break;
+          }
+        }
+      }
+      return rows;
+    };
+    const middle = Math.floor(width / 2);
+    return tall(middle, width) > tall(0, middle);
+  }, png);
 }
 
 test.describe("Gateway confirm UI", () => {
@@ -408,16 +446,17 @@ test.describe("Gateway confirm UI", () => {
       rendered_diff: "",
       affected: [{ resource: "firewall.filter", summary: "\u05d0" }, { resource: "firewall.filter", summary: "\u05d1" }],
     });
-    const inOrder = async (row: ReturnType<Page["locator"]>) => {
+    const inOrder = async (row: Locator) => {
+      await page.waitForTimeout(600); // slide-in animation
       await expect(row.locator("bdi")).toHaveText([before, after]);
       const [first, second] = await Promise.all([0, 1].map((i) => row.locator("bdi").nth(i).boundingBox()));
       expect(first!.y).toBe(second!.y);
       expect(first!.x + first!.width).toBeLessThan(second!.x);
+      expect(await arrowPointsRight(page, row)).toBe(true);
     };
     await banner(page).getByRole("button", { name: "Details" }).click();
     const details = detailsPanel(page);
     await inOrder(details.getByTestId("state-diff").getByRole("listitem"));
-    await page.waitForTimeout(600); // slide-in animation
     await page.screenshot({ path: "tests/screenshots/gateway-confirm-right-to-left.png" });
     await page.keyboard.press("Escape");
     await banner(page).getByRole("button", { name: "Diff" }).click();

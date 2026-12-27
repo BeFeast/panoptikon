@@ -1080,7 +1080,8 @@ them as `\u{202E}`, in every text of a change and not only in this one. It escap
 U+200F, U+202A to U+202E and U+2066 to U+2069, U+2028 and U+2029, U+007F to U+009F, and U+0000 to
 U+001F except the line feed and the tab. Letters of a script that is written from right to left stay
 as they are, but every value is isolated (`<bdi>`), so they cannot turn round the old and the new
-value next to them. The order within one value is that of its script.
+value next to them. The order within one value is that of its script. The diffs are drawn without
+ligatures, because an arrow of the font can point the wrong way next to such letters.
 
 **A plan without a `state_diff` is not signed.** Core decides how long a document is, so it can
 always make one that the device does not describe. `sign` therefore refuses a plan without a

@@ -15,7 +15,7 @@ import {
   type GatewayConfirmInfo,
   type Part,
 } from "@/lib/gateway/confirm";
-import { ChangeFieldsTable, Parts } from "./ChangeDiff";
+import { ChangeFieldsTable, Parts, PLAIN_GLYPHS } from "./ChangeDiff";
 import { SignedApproval } from "./GatewayApproval";
 
 const WARN = "border-status-warning/50 bg-status-warning/15 text-status-warning";
@@ -138,7 +138,10 @@ const StateDiff = memo(function StateDiff({ text }: { text: string }) {
     <ol
       data-testid="state-diff"
       dir="ltr"
-      className="grid max-h-72 gap-px overflow-y-auto rounded-md border border-mesh-border bg-mesh-bg p-1 font-mono text-[11px] leading-relaxed"
+      className={cn(
+        "grid max-h-72 gap-px overflow-y-auto rounded-md border border-mesh-border bg-mesh-bg p-1 font-mono text-[11px] leading-relaxed",
+        PLAIN_GLYPHS,
+      )}
     >
       {text.split("\n").map((line, i) => (
         <li

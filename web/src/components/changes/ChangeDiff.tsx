@@ -4,6 +4,12 @@ import { cn } from "@/lib/utils";
 import { fieldLabel, formatFieldValue, type FieldChange } from "@/lib/changes";
 import { diffParts, escapeUntrustedText, type Part } from "@/lib/gateway/confirm";
 
+/**
+ * No ligatures in a diff. The font draws `->` as one arrow, and next to letters
+ * from right to left the browser shapes it backwards, so it points the wrong way.
+ */
+export const PLAIN_GLYPHS = "[font-feature-settings:'calt'_0,'liga'_0]";
+
 /** Text with every value of somebody else in a `<bdi>`, so it cannot reorder what is next to it. */
 export function Parts({ parts }: { parts: Part[] }) {
   return parts.map((p, i) => (typeof p === "string" ? p : <bdi key={i}>{p.value}</bdi>));
@@ -84,6 +90,7 @@ export function ChangeJsonDiff({
       dir="ltr"
       className={cn(
         "overflow-auto rounded-md border border-mesh-border bg-mesh-bg py-2 font-mono text-[11px] leading-relaxed",
+        PLAIN_GLYPHS,
         className,
       )}
       style={{ maxHeight }}
