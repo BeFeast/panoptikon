@@ -144,6 +144,12 @@ impl Directory {
         check(opened, true).map(Self)
     }
 
+    /// The same for a directory with a private key: nobody else may be able to look into it.
+    pub fn open_private(path: &Path) -> io::Result<Self> {
+        let opened = open(CWD, path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        check_mode(opened, true, 0o077).map(Self)
+    }
+
     /// A directory in this one, `None` if there is nothing with this name.
     pub fn subdirectory(&self, name: &str) -> io::Result<Option<Self>> {
         match open(&self.0, name, OFlags::RDONLY | OFlags::DIRECTORY) {
@@ -396,8 +402,10 @@ mod tests {
         assert!(path("state/file.tmp").is_symlink());
 
         symlink(path("state"), path("link")).unwrap();
-        assert!(Directory::open(&path("link")).is_err());
-        assert!(Directory::open(&path("precious")).is_err());
+        for open in [Directory::open, Directory::open_private] {
+            assert!(open(&path("link")).is_err());
+            assert!(open(&path("precious")).is_err());
+        }
     }
 
     #[test]
@@ -502,6 +510,12 @@ mod tests {
             fs::set_permissions(place.path().join("key"), mode).unwrap();
             assert!(read().is_err());
             assert!(directory.read("key").is_ok());
+        }
+        for (mode, is_private) in [(0o700, true), (0o710, false), (0o705, false)] {
+            fs::set_permissions(place.path(), Permissions::from_mode(mode)).unwrap();
+            let opened = Directory::open_private(place.path());
+            assert_eq!(opened.is_ok(), is_private, "{mode:o}");
+            assert!(Directory::open(place.path()).is_ok());
         }
     }
 

@@ -25,5 +25,6 @@ mod p34;
 mod probe;
 mod process;
 mod remote;
+mod signer;
 mod simulator;
 mod site;

@@ -31,6 +31,9 @@
 //!   also has the keys of the approvers, with or without `--runtime-dir`, and it makes and
 //!   imports a [`backup`] and resets the device to nothing.
 //!
+//! `panoptikon-signer` is a program for the operator and not for the device: [`signer`] checks a
+//! plan that a device has signed, shows it and signs an approval. It opens no connection.
+//!
 //! # What is not here
 //!
 //! * Without `--runtime-dir` the guard is part of the daemon, and a restart of the daemon is
@@ -41,8 +44,8 @@
 //!   in `D` state, in a VM that can be thrown away.
 //! * `admin.sock` and with it `ctl` through a running routerd, enrollment and renewal of
 //!   certificates, and `core_instance_conflict`.
-//! * A program that shows a plan and signs it, for an approver without a passkey. The page that
-//!   asks for a passkey is not here either.
+//! * The page that asks for a passkey, and anything that carries a request from Core to the
+//!   signer and the approval back. For now an operator copies the files.
 //! * A command that stores the local policy or fills a secret slot. [`co_located`] takes a policy
 //!   from a file, for the simulator, and [`state`] says which files `ctl` looks at.
 //! * An apply of an imported document by `ctl`. Core stages it by its number.
@@ -59,6 +62,7 @@ pub mod clock;
 pub mod co_located;
 pub mod ctl;
 pub mod device;
+pub mod exact;
 pub mod fence;
 pub mod files;
 pub mod guard_process;
@@ -68,6 +72,7 @@ pub mod reader;
 pub mod remote;
 pub mod server;
 pub mod shared_device;
+pub mod signer;
 pub mod state;
 pub mod store_io;
 

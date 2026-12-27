@@ -1,0 +1,650 @@
+//! What the signer is asked to sign, and whether it may.
+//!
+//! ```json
+//! {"format": "panoptikon-signer/request/v1",
+//!  "plan": {"plan_digest": "...", "device_signature": {"key_id": "...", "signature": "..."}},
+//!  "statement": {"purpose": "panoptikon-routerd/confirm/v1", "device_id": "..."}}
+//! ```
+//!
+//! `plan` is the whole result of `config.plan` as the device has sent it, from before the change
+//! was staged. `statement` is the whole [`ApprovalStatement`]. Core makes this file, so nothing
+//! in it is true before [`Request::verify`] has compared it with the signature of the device:
+//!
+//! | Statement | Has to be |
+//! |---|---|
+//! | `device_id` | A device that an operator has pinned. The plan is signed with its key. |
+//! | `store_epoch` | `base.store_epoch` of the plan |
+//! | `base_generation` | `base.confirmed_generation` |
+//! | `generation` | The number after `base.head_generation` |
+//! | `plan_digest` | `plan_digest` of the plan |
+//! | `document_digest` | The one from which, with the base and the `capability_digest` of the plan, that `plan_digest` follows. The plan has no document digest of its own. |
+//!
+//! `boot_id`, `transaction_id` and `challenge` are not in a plan. Nothing here can tell whether
+//! they are right. The device compares the signature with a statement of its own, so with a wrong
+//! one it accepts nothing.
+
+use std::fmt::{self, Write as _};
+
+use anyhow::{ensure, Context, Result};
+use routerd_engine::engine::{plan_digest, signed_text};
+use routerd_engine::{DevicePurpose, PublicKey, SigningKey};
+use routerd_protocol::capabilities::Disruption;
+use routerd_protocol::common::MAX_FRAME_BYTES;
+use routerd_protocol::transaction::{
+    Approval, ApprovalPurpose, ApprovalStatement, PlanReport, RiskClass,
+};
+use routerd_protocol::{ProtocolError, Wire};
+use serde::{Deserialize, Serialize};
+
+use super::store::Devices;
+use crate::exact::decode_exact;
+
+/// Longest file that is read. A plan fits in a frame, and somebody may have indented it.
+pub const MAX_REQUEST: u64 = 2 * MAX_FRAME_BYTES as u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Format {
+    #[serde(rename = "panoptikon-signer/request/v1")]
+    V1,
+}
+
+/// A request that nobody has checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    format: Format,
+    plan: PlanReport,
+    statement: ApprovalStatement,
+}
+
+impl Wire for Request {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.plan.validate()?;
+        self.statement.validate()
+    }
+}
+
+/// A plan that a pinned device has signed, and the statement about exactly this plan.
+#[derive(Debug)]
+pub struct Verified {
+    plan: PlanReport,
+    statement: ApprovalStatement,
+    device: PublicKey,
+}
+
+impl Request {
+    pub fn new(plan: PlanReport, statement: ApprovalStatement) -> Self {
+        Self {
+            format: Format::V1,
+            plan,
+            statement,
+        }
+    }
+
+    /// Read a request. There has to be nothing in it that is not understood here, at any depth:
+    /// a field that is unknown to this program would be signed without being shown.
+    pub fn decode(text: &[u8]) -> Result<Self> {
+        decode_exact(text, "a signing request", "the contract")
+    }
+
+    /// Whether a pinned device has signed the plan, and the statement is about it. The refusals
+    /// have no text from the request but IDs and digests.
+    pub fn verify(self, devices: &Devices) -> Result<Verified> {
+        let Self {
+            plan, statement, ..
+        } = self;
+        let device_id = &statement.device_id;
+        let device = devices.key(device_id).with_context(|| {
+            format!(
+                "refused, no key is pinned for device {device_id}. Compare its key on the device \
+                 and use `device enroll`"
+            )
+        })?;
+        device
+            .verify_device(
+                DevicePurpose::Plan,
+                &signed_text(&plan)?,
+                &plan.device_signature,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "refused, device {device_id} has not signed this plan: {}",
+                    error.message
+                )
+            })?;
+        ensure!(
+            plan.valid && plan.diagnostics.is_empty(),
+            "refused, the device says that this configuration is not valid"
+        );
+        ensure!(
+            !plan.no_change,
+            "refused, the device says that this plan changes nothing, so there is nothing to \
+             approve"
+        );
+
+        let base = &plan.base;
+        let follows = plan_digest(base, &statement.document_digest, &plan.capability_digest)?;
+        for (field, fits) in [
+            ("store_epoch", statement.store_epoch == base.store_epoch),
+            (
+                "base_generation",
+                statement.base_generation == base.confirmed_generation,
+            ),
+            (
+                "generation",
+                Some(statement.generation) == base.head_generation.successor(),
+            ),
+            ("plan_digest", statement.plan_digest == plan.plan_digest),
+            ("document_digest", follows == plan.plan_digest),
+        ] {
+            ensure!(
+                fits,
+                "refused, the statement is not about this plan: {field} does not fit. Whoever \
+                 made this request shows one change and asks for another one"
+            );
+        }
+        Ok(Verified {
+            device: device.clone(),
+            plan,
+            statement,
+        })
+    }
+}
+
+/// The word that an operator types to agree.
+pub fn word(purpose: ApprovalPurpose) -> &'static str {
+    match purpose {
+        ApprovalPurpose::Confirm => "confirm",
+        ApprovalPurpose::Apply => "apply",
+    }
+}
+
+/// Text from the request for a terminal. Everything but printable ASCII is escaped: control
+/// characters, line ends, marks that change the direction, and letters that look like others.
+struct Shown<'a>(&'a str);
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self.0.chars() {
+            match c {
+                '\\' => f.write_str("\\\\")?,
+                ' '..='~' => f.write_char(c)?,
+                _ => write!(f, "{}", c.escape_unicode())?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Verified {
+    pub fn purpose(&self) -> ApprovalPurpose {
+        self.statement.purpose
+    }
+
+    /// Only for somebody who has seen the [`summary`](Self::summary) and agrees.
+    pub fn sign(&self, key: &SigningKey) -> Result<Approval> {
+        Ok(key.approve(&self.statement)?)
+    }
+
+    /// What an operator has to know, with the longest part first, so that the rest is next to
+    /// the question.
+    pub fn summary(&self) -> Result<String> {
+        let Self {
+            plan,
+            statement,
+            device,
+        } = self;
+        let mut out = String::new();
+        match &plan.state_diff {
+            Some(diff) => {
+                writeln!(out, "Differences, as the device describes them:")?;
+                for line in diff.as_str().split('\n') {
+                    writeln!(out, "  | {}", Shown(line))?;
+                }
+            }
+            None => writeln!(
+                out,
+                "The device has sent no differences. This shows what changes, and not the new \
+                 values."
+            )?,
+        }
+        writeln!(out, "\nPlan with a valid signature of a pinned device")?;
+        writeln!(out, "  Device:           {}", statement.device_id)?;
+        writeln!(out, "  Device key:       {}", device.key_id())?;
+        let purpose = match statement.purpose {
+            ApprovalPurpose::Confirm => "CONFIRM: the change stays, also after a reboot",
+            ApprovalPurpose::Apply => {
+                "APPLY: the device may make the change. It goes back unless it is confirmed"
+            }
+        };
+        writeln!(out, "  Purpose:          {purpose}")?;
+        writeln!(
+            out,
+            "  Generation:       {} -> {} (confirmed -> new)",
+            statement.base_generation, statement.generation
+        )?;
+        let risk = match plan.risk {
+            RiskClass::Low => "low",
+            RiskClass::High => "HIGH",
+        };
+        writeln!(out, "  Risk class:       {risk}")?;
+        let management = if plan.management_touched {
+            "TOUCHED: this change can cut off the access to the device"
+        } else {
+            "not touched"
+        };
+        writeln!(out, "  Management path:  {management}")?;
+        writeln!(out, "  Affected resources:")?;
+        for affected in &plan.affected {
+            let disruption = match affected.disruption {
+                Disruption::None => "interrupts nothing",
+                Disruption::Sessions => "interrupts sessions",
+                Disruption::Link => "interrupts the link",
+            };
+            write!(out, "    - {} ({disruption})", affected.resource)?;
+            if let Some(summary) = &affected.summary {
+                write!(out, ": {}", Shown(summary))?;
+            }
+            out.push('\n');
+        }
+        if plan.affected.is_empty() {
+            writeln!(out, "    the device names none")?;
+        }
+        writeln!(out, "  External effects, which a revert does not undo:")?;
+        for effect in &plan.external_effects {
+            writeln!(out, "    - {}: {}", effect.resource, Shown(&effect.summary))?;
+        }
+        if plan.external_effects.is_empty() {
+            writeln!(out, "    the device names none")?;
+        }
+        writeln!(out, "  Document digest:  {}", statement.document_digest)?;
+        writeln!(out, "  Plan digest:      {}", statement.plan_digest)?;
+        writeln!(out, "  Store epoch:      {}", statement.store_epoch)?;
+        writeln!(
+            out,
+            "Not in the plan, checked only by the device when it gets the approval"
+        )?;
+        writeln!(out, "  Boot:             {}", statement.boot_id)?;
+        writeln!(out, "  Transaction:      {}", statement.transaction_id)?;
+        writeln!(out, "  Challenge:        {}", statement.challenge)?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use routerd_engine::confirm::{signed_message, ApprovalVerifier};
+    use routerd_engine::{Approvers, DeviceSigner};
+    use routerd_protocol::common::Sha256;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::base::{approver, uuid};
+
+    const DEVICE: &str = "device";
+
+    fn sha256(digit: &str) -> Sha256 {
+        Sha256::new(digit.repeat(64)).unwrap()
+    }
+
+    fn devices(listed: &[(u64, &str)]) -> Devices {
+        let entry = |(id, name): &(u64, &str)| json!({"device_id": uuid(*id), "public_key": approver(name).public()});
+        let listed: Vec<_> = listed.iter().map(entry).collect();
+        Devices::from_value(json!({"format": "panoptikon-signer/devices/v1", "devices": listed}))
+            .unwrap()
+    }
+
+    fn pinned() -> Devices {
+        devices(&[(0xd, DEVICE), (0xdd, "another device")])
+    }
+
+    /// A plan for the document `1111…` on generation 3, after two changes that went back.
+    fn plan() -> Value {
+        let base = json!({"store_epoch": uuid(0xe), "confirmed_generation": 3,
+            "confirmed_digest": sha256("3"), "head_generation": 5});
+        let digest = plan_digest(
+            &serde_json::from_value(base.clone()).unwrap(),
+            &sha256("1"),
+            &sha256("c"),
+        );
+        json!({
+            "plan_digest": digest.unwrap(),
+            "capability_digest": sha256("c"),
+            "base": base,
+            "valid": true,
+            "no_change": false,
+            "affected": [{"resource": "firewall.filter", "disruption": "sessions",
+                "summary": "changed: rules"}],
+            "diagnostics": [],
+            "risk": "high",
+            "management_touched": true,
+            "external_effects": [{"resource": "dhcp.v4", "summary": "clients keep their leases"}],
+        })
+    }
+
+    fn signed(mut plan: Value, name: &str) -> Value {
+        plan["device_signature"] = json!({"key_id": sha256("0"), "signature": "-"});
+        let mut report: PlanReport = serde_json::from_value(plan).unwrap();
+        let text = signed_text(&report).unwrap();
+        report.device_signature =
+            DeviceSigner::sign(&approver(name), DevicePurpose::Plan, &text).unwrap();
+        serde_json::to_value(report).unwrap()
+    }
+
+    fn statement(plan: &Value) -> Value {
+        json!({
+            "purpose": "panoptikon-routerd/confirm/v1",
+            "device_id": uuid(0xd),
+            "store_epoch": uuid(0xe),
+            "boot_id": uuid(0xb),
+            "transaction_id": uuid(100),
+            "generation": 6,
+            "base_generation": 3,
+            "document_digest": sha256("1"),
+            "plan_digest": plan["plan_digest"],
+            "challenge": "0123456789abcdef0123456789abcdef",
+        })
+    }
+
+    fn request(plan: Value) -> Value {
+        let statement = statement(&plan);
+        json!({"format": "panoptikon-signer/request/v1", "plan": plan, "statement": statement})
+    }
+
+    fn good() -> Value {
+        request(signed(plan(), DEVICE))
+    }
+
+    fn check(request: &Value) -> Result<Verified> {
+        Request::decode(request.to_string().as_bytes())?.verify(&pinned())
+    }
+
+    fn refusal(request: &Value) -> String {
+        format!("{:#}", check(request).expect_err("it has to be refused"))
+    }
+
+    fn with(mut value: Value, place: &str, new: Value) -> Value {
+        *value.pointer_mut(place).unwrap() = new;
+        value
+    }
+
+    #[test]
+    fn an_approval_fits_what_the_device_expects() {
+        for purpose in ["confirm", "apply"] {
+            let name = json!(format!("panoptikon-routerd/{purpose}/v1"));
+            let request = with(good(), "/statement/purpose", name);
+            let verified = check(&request).unwrap();
+            assert_eq!(word(verified.purpose()), purpose);
+            let operator = approver("operator");
+            let approval = verified.sign(&operator).unwrap();
+            let mut approvers = Approvers::default();
+            approvers.enroll(operator.public().clone());
+            let own: ApprovalStatement =
+                serde_json::from_value(request["statement"].clone()).unwrap();
+            let message = signed_message(&own).unwrap();
+            approvers.verify(&message, &approval).unwrap();
+        }
+        // An operator may have indented it.
+        let indented = format!("{:#}\n", good());
+        Request::decode(indented.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_plan_needs_the_signature_of_the_pinned_device() {
+        let is_unsigned = |request: &Value| {
+            let text = refusal(request);
+            assert!(text.contains("has not signed this plan"), "{text}");
+        };
+        // Everything that is shown, and the rest of the plan too.
+        for (place, new) in [
+            ("/plan/risk", json!("low")),
+            ("/plan/management_touched", json!(false)),
+            ("/plan/affected", json!([])),
+            ("/plan/affected/0/resource", json!("dns.resolver")),
+            ("/plan/affected/0/disruption", json!("none")),
+            ("/plan/affected/0/summary", json!("changed: nothing")),
+            ("/plan/external_effects", json!([])),
+            ("/plan/external_effects/0/summary", json!("none")),
+            ("/plan/plan_digest", json!(sha256("2"))),
+            ("/plan/capability_digest", json!(sha256("d"))),
+            ("/plan/base/store_epoch", json!(uuid(0xee))),
+            ("/plan/base/confirmed_digest", json!(sha256("4"))),
+            ("/plan/base/confirmed_generation", json!(4)),
+            ("/plan/base/head_generation", json!(6)),
+            ("/plan/valid", json!(false)),
+            ("/plan/no_change", json!(true)),
+            ("/plan/device_signature/key_id", json!(sha256("0"))),
+            ("/plan/device_signature/signature", json!("-")),
+        ] {
+            is_unsigned(&with(good(), place, new));
+        }
+        let mut more = good();
+        more["plan"]["state_diff"] = json!("nothing changes");
+        is_unsigned(&more);
+
+        // The key of another device, with its own name and with the one of the pinned key.
+        let mut other = request(signed(plan(), "another device"));
+        is_unsigned(&other);
+        other["plan"]["device_signature"]["key_id"] = json!(approver(DEVICE).public().key_id());
+        is_unsigned(&other);
+        is_unsigned(&with(good(), "/statement/device_id", json!(uuid(0xdd))));
+
+        // A signature for another purpose.
+        let mut report: PlanReport = serde_json::from_value(good()["plan"].clone()).unwrap();
+        let text = signed_text(&report).unwrap();
+        for purpose in [DevicePurpose::Backup, DevicePurpose::Provenance] {
+            report.device_signature =
+                DeviceSigner::sign(&approver(DEVICE), purpose, &text).unwrap();
+            is_unsigned(&request(serde_json::to_value(&report).unwrap()));
+        }
+
+        let unknown = with(good(), "/statement/device_id", json!(uuid(0xddd)));
+        assert!(refusal(&unknown).contains("no key is pinned"));
+        let decoded = Request::decode(good().to_string().as_bytes()).unwrap();
+        assert!(decoded.verify(&Devices::default()).is_err());
+
+        let mut without = good();
+        without["plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("device_signature");
+        assert!(refusal(&without).contains("not a signing request"));
+    }
+
+    /// The device has signed the plan, and Core asks for a signature about something else.
+    #[test]
+    fn a_statement_about_another_change_is_refused() {
+        for (field, new) in [
+            ("document_digest", json!(sha256("2"))),
+            ("plan_digest", json!(sha256("2"))),
+            ("store_epoch", json!(uuid(0xee))),
+            ("base_generation", json!(2)),
+            ("base_generation", json!(5)),
+            ("generation", json!(5)),
+            ("generation", json!(7)),
+        ] {
+            let text = refusal(&with(good(), &format!("/statement/{field}"), new));
+            assert!(text.contains(&format!("{field} does not fit")), "{text}");
+        }
+
+        // A whole statement about a harmful change, with a harmless plan of the same device.
+        let base = serde_json::from_value(plan()["base"].clone()).unwrap();
+        let harmful = plan_digest(&base, &sha256("2"), &sha256("c")).unwrap();
+        let mut swapped = with(good(), "/statement/plan_digest", json!(harmful));
+        swapped["statement"]["document_digest"] = json!(sha256("2"));
+        assert!(refusal(&swapped).contains("plan_digest does not fit"));
+
+        // The numbers are used up.
+        let mut last = plan();
+        last["base"]["head_generation"] = json!((1u64 << 53) - 1);
+        let base = serde_json::from_value(last["base"].clone()).unwrap();
+        last["plan_digest"] = json!(plan_digest(&base, &sha256("1"), &sha256("c")).unwrap());
+        assert!(refusal(&request(signed(last, DEVICE))).contains("generation does not fit"));
+    }
+
+    #[test]
+    fn a_signed_plan_that_changes_nothing_or_is_not_valid_is_refused() {
+        let finding = json!([{"code": "schema_invalid", "message": "x", "retryable": false}]);
+        for (place, new, reason) in [
+            ("/valid", json!(false), "not valid"),
+            ("/diagnostics", finding, "not valid"),
+            ("/no_change", json!(true), "changes nothing"),
+        ] {
+            let text = refusal(&request(signed(with(plan(), place, new), DEVICE)));
+            assert!(text.contains(reason), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_request_has_one_form_at_every_depth() {
+        fn listed(value: &Value, fields: &str) -> Value {
+            fields.split(' ').map(|name| value[name].clone()).collect()
+        }
+        let good = good();
+        let plan = &good["plan"];
+        let mut damaged = vec![
+            Value::Null,
+            json!([]),
+            json!("x"),
+            listed(&good, "format plan statement"),
+            with(
+                good.clone(),
+                "/format",
+                json!("panoptikon-signer/request/v2"),
+            ),
+        ];
+        // The fields in their order, which is a struct for serde.
+        for (place, fields) in [
+            (
+                "/statement",
+                "purpose device_id store_epoch boot_id transaction_id generation \
+                 base_generation document_digest plan_digest challenge",
+            ),
+            (
+                "/plan/base",
+                "store_epoch confirmed_generation confirmed_digest head_generation",
+            ),
+            ("/plan/affected/0", "resource disruption summary"),
+            ("/plan/external_effects/0", "resource summary"),
+            ("/plan/device_signature", "key_id signature"),
+        ] {
+            let value = good.pointer(place).unwrap();
+            damaged.push(with(good.clone(), place, listed(value, fields)));
+        }
+        for place in [
+            "",
+            "/plan",
+            "/plan/base",
+            "/plan/affected/0",
+            "/plan/external_effects/0",
+            "/plan/device_signature",
+            "/statement",
+        ] {
+            let mut more = good.clone();
+            more.pointer_mut(place).unwrap()["more"] = json!(1);
+            damaged.push(more);
+        }
+        for place in ["/plan", "/statement", "/plan/affected", "/plan/state_diff"] {
+            for wrong in [Value::Null, json!([]), json!(1)] {
+                if good.pointer(place) == Some(&wrong) {
+                    continue;
+                }
+                let mut other = good.clone();
+                let (above, name) = place.rsplit_once('/').unwrap();
+                other.pointer_mut(above).unwrap()[name] = wrong;
+                // An empty list of resources has the right form, but nobody has signed it.
+                damaged.push(other);
+            }
+        }
+        for request in damaged {
+            assert!(check(&request).is_err(), "{request}");
+        }
+        for (text, twice) in [
+            ("\"statement\":", "\"statement\":{},\"statement\":"),
+            ("\"risk\":", "\"risk\":\"low\",\"risk\":"),
+            ("\"generation\":", "\"generation\":1,\"generation\":"),
+            ("\"key_id\":", "\"key_id\":\"x\",\"key_id\":"),
+            ("\"head_generation\":5", "\"head_generation\":5.0"),
+        ] {
+            let request = good.to_string();
+            let changed = request.replacen(text, twice, 1);
+            assert_ne!(changed, request, "{text}");
+            assert!(Request::decode(changed.as_bytes()).is_err(), "{text}");
+        }
+        assert!(Request::decode(format!("{good}{good}").as_bytes()).is_err());
+        assert!(plan.is_object());
+    }
+
+    #[test]
+    fn an_error_and_a_summary_have_no_control_characters() {
+        const HOSTILE: &str = "x\u{1b}[2J\r\n  Risk class:       low\u{202e}\u{7f}\u{9b}\u{430}\\n";
+        let mut request_with_name = good();
+        request_with_name["plan"][HOSTILE] = json!(1);
+        let is_plain = |text: &str| {
+            let is_plain = |c: char| c == '\n' || (' '..='~').contains(&c);
+            assert!(text.chars().all(is_plain), "{text:?}");
+        };
+        let error = refusal(&request_with_name);
+        assert!(
+            !error.contains(['\u{1b}', '\n', '\r', '\u{202e}']),
+            "{error:?}"
+        );
+
+        let mut plan = plan();
+        plan["affected"][0]["summary"] = json!(HOSTILE);
+        plan["external_effects"][0]["summary"] = json!(HOSTILE);
+        plan["state_diff"] = json!(format!("- old\n+ {HOSTILE}"));
+        let summary = check(&request(signed(plan, DEVICE)))
+            .unwrap()
+            .summary()
+            .unwrap();
+        is_plain(&summary);
+        let risks: Vec<_> = summary
+            .lines()
+            .filter(|line| line.starts_with("  Risk class:"))
+            .collect();
+        assert_eq!(risks, ["  Risk class:       HIGH"], "{summary}");
+        assert!(
+            summary.contains("x\\u{1b}[2J\\u{d}\\u{a}  Risk"),
+            "{summary}"
+        );
+        assert!(summary.contains("\\u{202e}\\u{7f}\\u{9b}\\u{430}\\\\n"));
+        assert!(summary.contains("  | - old\n  | + x\\u{1b}[2J\\u{d}\n  |   Risk"));
+    }
+
+    #[test]
+    fn a_summary_has_everything_that_is_decided() {
+        let summary = check(&good()).unwrap().summary().unwrap();
+        for part in [
+            uuid(0xd).as_str(),
+            approver(DEVICE).public().key_id().as_str(),
+            "CONFIRM",
+            "3 -> 6",
+            "HIGH",
+            "TOUCHED",
+            "firewall.filter (interrupts sessions): changed: rules",
+            "dhcp.v4: clients keep their leases",
+            sha256("1").as_str(),
+            good()["plan"]["plan_digest"].as_str().unwrap(),
+            uuid(0xe).as_str(),
+            uuid(0xb).as_str(),
+            uuid(100).as_str(),
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        let mut quiet = plan();
+        quiet["risk"] = json!("low");
+        quiet["management_touched"] = json!(false);
+        let quiet = request(signed(quiet, DEVICE));
+        let apply = json!("panoptikon-routerd/apply/v1");
+        let quiet = with(quiet, "/statement/purpose", apply);
+        let summary = check(&quiet).unwrap().summary().unwrap();
+        for part in ["APPLY", "low", "not touched"] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        for part in ["CONFIRM", "HIGH", "TOUCHED"] {
+            assert!(!summary.contains(part), "{part}: {summary}");
+        }
+    }
+}

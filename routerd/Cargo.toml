@@ -3,7 +3,7 @@ name = "routerd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The planned panoptikon-routerd daemon and its guard, with a simulated or a read-only device"
+description = "The planned panoptikon-routerd daemon and its guard with a simulated or a read-only device, and the signer of an operator"
 
 [lib]
 name = "routerd"
@@ -16,6 +16,11 @@ path = "src/main.rs"
 [[bin]]
 name = "panoptikon-guard"
 path = "src/guard_main.rs"
+
+# For the machine of an operator. It opens no connection.
+[[bin]]
+name = "panoptikon-signer"
+path = "src/signer_main.rs"
 
 [dependencies]
 anyhow = "1"
@@ -41,6 +46,8 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "x509-parser"] }
 ring = { version = "0.17", default-features = false }
+# A terminal for the question of the signer.
+rustix = { version = "1", features = ["pty"] }
 sha2 = "=0.10.9"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "time"] }

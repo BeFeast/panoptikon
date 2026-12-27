@@ -20,7 +20,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result};
 use routerd_engine::canonical::{digest, to_canonical};
 use routerd_engine::object::Object;
 use routerd_engine::provenance::device_signature;
@@ -31,9 +31,9 @@ use routerd_protocol::transaction::{DeviceSignature, EvidenceType};
 use routerd_protocol::{ErrorCode, ProtocolError, Wire};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 
 use crate::co_located::PolicyFile;
+use crate::exact::decode_exact;
 
 /// Longest file that is read.
 pub const MAX_BACKUP: u64 = 64 * 1024 * 1024;
@@ -117,13 +117,6 @@ impl Wire for Backup {
     }
 }
 
-/// Any JSON in which no object has a field twice.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Raw(Value);
-
-impl Wire for Raw {}
-
 /// Why a backup counts as one without a valid signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsigned(pub String);
@@ -168,21 +161,7 @@ impl Backup {
     /// Read a file. There has to be nothing in it that is not understood here, at any depth. An
     /// error does not quote the file.
     pub fn decode(text: &[u8]) -> Result<Self> {
-        let failed = |error: ProtocolError| {
-            // It can have the name of a field in the file, which can have control characters.
-            let place = error.path().unwrap_or_default().escape_debug().to_string();
-            anyhow!("this is not a backup: {} {place}", error.message)
-        };
-        let Raw(raw) = Raw::decode(text).map_err(failed)?;
-        ensure!(raw.is_object(), "this is not a backup: expected an object");
-        let backup = Self::from_value(raw.clone()).map_err(failed)?;
-        // For serde an array with the fields in their order is a struct too, and some structs of
-        // the contract let unknown fields pass.
-        ensure!(
-            to_canonical(&raw).ok() == Some(to_canonical(&backup)?),
-            "this is not a backup: some of it has another form than `ctl backup` writes"
-        );
-        Ok(backup)
+        decode_exact(text, "a backup", "`ctl backup` writes")
     }
 
     /// Whether the device with this key has confirmed the document and made this backup, and
@@ -215,7 +194,7 @@ impl Backup {
 mod tests {
     use routerd_engine::Provenance;
     use routerd_protocol::common::{Challenge, Generation, Sha256};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::*;
     use crate::base::{approver, document, linux_json, uuid, variant};

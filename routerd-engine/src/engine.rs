@@ -814,11 +814,7 @@ impl<A: Adapter> RouterdEngine<A> {
             .adapter
             .plan(context, &current, resources)?
             .at_least(floor);
-        let plan_digest = digest(&json!({
-            "base": base,
-            "document_digest": document_digest,
-            "capability_digest": capabilities.digest,
-        }))?;
+        let plan_digest = plan_digest(base, document_digest, &capabilities.digest)?;
         // The same document on a drifted device is a change, because it would undo
         // the drift.
         let same = self
@@ -935,6 +931,20 @@ fn digest_without(value: &impl serde::Serialize, field: &str) -> Result<Sha256, 
     let mut map = object(value)?;
     map.remove(field);
     digest(&map)
+}
+
+/// The digest that names a plan. A plan does not have the digest of its document, so this is
+/// how a signer finds out whether both belong together.
+pub fn plan_digest(
+    base: &Revision,
+    document_digest: &Sha256,
+    capability_digest: &Sha256,
+) -> Result<Sha256, ProtocolError> {
+    digest(&json!({
+        "base": base,
+        "document_digest": document_digest,
+        "capability_digest": capability_digest,
+    }))
 }
 
 /// What the device signs: the canonical plan without `device_signature`.

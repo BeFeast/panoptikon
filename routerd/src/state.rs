@@ -215,14 +215,24 @@ fn read_record(state: &Directory) -> Result<Option<IdentityRecord>> {
 }
 
 fn read_seed(state: &Directory) -> Result<Option<[u8; 32]>> {
-    let text = state
-        .read_secret(DEVICE_KEY)
-        .context("cannot read the device key")?;
+    read_private_key(state, DEVICE_KEY, "the device key")
+}
+
+/// A file with an Ed25519 seed in base64 that nobody else can read. `what` is its name in an
+/// error.
+pub(crate) fn read_private_key(
+    directory: &Directory,
+    name: &str,
+    what: &str,
+) -> Result<Option<[u8; 32]>> {
+    let text = directory
+        .read_secret(name)
+        .with_context(|| format!("cannot read {what}"))?;
     text.map(|text| {
         let seed = STANDARD.decode(text.trim()).ok();
         // The error does not quote the file.
         seed.and_then(|seed| seed.try_into().ok())
-            .with_context(|| format!("{DEVICE_KEY} is damaged, it was left as it is"))
+            .with_context(|| format!("{name} is damaged, it was left as it is"))
     })
     .transpose()
 }
@@ -281,12 +291,13 @@ pub struct DeviceIdentity {
     recorded: bool,
 }
 
-/// Make the state directory if it is missing, and make its entry in the directory above durable.
+/// Make a directory if it is missing, and make its entry in the directory above durable. `what`
+/// is its name in an error.
 ///
 /// An existing one can be from a start that could not sync the entry, so it is synced every
 /// time. The one exception is a directory above that this user may not read. Nothing is
-/// created there, so whoever made the state directory has to have made it durable.
-fn create_durably(path: &Path) -> Result<()> {
+/// created there, so whoever made the directory has to have made it durable.
+pub(crate) fn create_durably(path: &Path, what: &str) -> Result<()> {
     let above = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
@@ -298,14 +309,14 @@ fn create_durably(path: &Path) -> Result<()> {
             return Ok(());
         }
         Err(error) => {
-            return Err(error).context(
-                "cannot create the state directory: the directory above it cannot be opened",
-            );
+            return Err(error).with_context(|| {
+                format!("cannot create {what}: the directory above it cannot be opened")
+            });
         }
     };
     match DirBuilder::new().mode(0o700).create(path) {
         Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-            return Err(error).context("cannot create the state directory");
+            return Err(error).with_context(|| format!("cannot create {what}"));
         }
         _ => {}
     }
@@ -314,7 +325,7 @@ fn create_durably(path: &Path) -> Result<()> {
         fault::reach(ABOVE, fault::Step::SyncDirectory)?;
         above.sync_all()
     };
-    sync().context("cannot store the state directory")
+    sync().with_context(|| format!("cannot store {what}"))
 }
 
 /// The state directory. Only one process can have it open.
@@ -340,7 +351,7 @@ impl StateDir {
 
     /// The same without a look at the marker. Only for a new factory reset.
     pub(crate) fn open_as_it_is(path: &Path) -> Result<Self> {
-        create_durably(path)?;
+        create_durably(path, "the state directory")?;
         let directory = Directory::open(path).context("cannot use the state directory")?;
         let lock = directory
             .lock_file("lock")

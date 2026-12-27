@@ -78,8 +78,9 @@ ADR keeps what the lab proved and changes the parts listed in
 | Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
 | Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. | The same on a device that forwards packets, the confirm UI, `ctl confirm` on the console | CC-7, CC-8a, `admin.sock` |
-| Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | A page that asks for a passkey, a standalone signer, the same rules on a device that forwards packets | CC-7, CC-12, CC-8a |
-| Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans, the record of every confirm and its backups with it | A signer that checks the plan | CC-12 |
+| Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | A page that asks for a passkey, the same rules on a device that forwards packets | CC-7, CC-8a |
+| Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans, the record of every confirm and its backups with it. `panoptikon-signer` checks the signature of a plan. | Nothing more | None |
+| Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. | The new values in the plan, transport of request and approval by the UI, a package | A `state_diff` from the device, CC-7. For a device that forwards packets: CC-8a |
 | Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `admin.sock`, CC-8a for a device that forwards packets, Core |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
@@ -907,8 +908,8 @@ allows the apply and never counts as a confirm.
 
 **Two kinds of approver key:**
 
-- **Standalone signer** (`ed25519`). A small program or device that Core does not
-  serve. It gets the plan with the device's own signature, checks that signature
+- **Standalone signer** (`ed25519`). A small program that Core does not
+  serve, `panoptikon-signer`. It gets the plan with the device's own signature, checks that signature
   against the device key it stored at enrollment,
   shows the affected resources and signs after the operator agrees. Core only
   carries the bytes.
@@ -981,14 +982,66 @@ CC-5 stays valid, and a version from before CC-6 refuses a list with one:
                "origins": ["https://gateway.example.test"]}]}
 ```
 
-**Status of CC-5 and CC-6 for approvals.**
+**The standalone signer.** `panoptikon-signer --dir DIR` runs on a machine that Core cannot
+write to. It opens no connection. Its directory has mode `0700` and two files:
+
+| File | Content |
+|---|---|
+| `operator-key` | The private key, mode `0600`. `init` makes it and never replaces one. A file that others can read is refused. |
+| `devices.json` | `{"format": "panoptikon-signer/devices/v1", "devices": [{"device_id": "...", "public_key": "<32 bytes>"}]}`. An ID has one key and a key has one ID. `device enroll` refuses another key for a known ID until `device remove`. |
+
+The setup needs both consoles once. `public-key` prints the ID and the key for
+`ctl --offline approver enroll` on the device. `ctl --offline device-key` prints the key of the
+device for `device enroll`, and `identity.json` in the state directory has the device ID.
+
+Core gives the operator a file, and `sign` returns the `Approval` as JSON:
+
+```json
+{"format": "panoptikon-signer/request/v1",
+ "plan": {},
+ "statement": {}}
+```
+
+`plan` is the whole result of `config.plan` with its `device_signature`, and `statement` is the
+whole `ApprovalStatement`. The plan has to be the one from before `tx.stage`: a later
+one has another `head_generation`. Core has to keep it for the confirm. An unknown or repeated
+field, or an array in place of an object, is refused at every depth, because it would be signed
+and not shown. The signer refuses the request unless all of this holds:
+
+1. `statement.device_id` is pinned, and the plan has a valid signature of that key over
+   `panoptikon-routerd/plan/v1`.
+2. The plan is valid, has no diagnostics and changes something.
+3. `store_epoch` and `base_generation` are `base.store_epoch` and `base.confirmed_generation` of
+   the plan, and `generation` is the number after `base.head_generation`.
+4. `plan_digest` is the one of the plan.
+5. `plan_digest` is also the SHA-256 of the canonical JSON of `base`, `capability_digest` (both
+   from the plan) and `document_digest` (from the statement). The plan has no document digest, so
+   this ties the document to it.
+
+Then it shows the device and its key, the purpose, both generations, the risk class, the
+management path, the affected resources, the external effects, the digests and the challenge.
+Everything but printable ASCII in a text of the plan is escaped. The operator types `confirm` or
+`apply`, at a terminal. `--yes` skips the question and is for tests. `boot_id`,
+`transaction_id` and `challenge` are not in a plan. Only the device can check them, and it
+compares the signature with its own.
+
+**What the signer does not show.** A plan names the changed resources and fields and not their new
+values, and `state_diff` is empty so far. An operator who has to know the values compares the
+document digest with a document from a source other than Core. A plan also has no time and no
+boot in it, and `plan_digest` does not cover the drift. A compromised Core can keep an earlier
+plan of the same document on the same revision, from before somebody changed the device outside
+of routerd. The affected resources in it can then be fewer than those that change now. The
+document and the base are still the right ones.
+
+**Status of CC-5, CC-6 and CC-12 for approvals.**
 
 | | What |
 |---|---|
 | **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` and `webauthn` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
 | **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans. `ctl --offline device-key` shows the public half. |
-| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. The standalone signer (CC-12). `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
-| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. |
+| **Current**, as a program for an operator | `panoptikon-signer`: `init`, `public-key`, `device enroll`, `device list`, `device remove`, `inspect` and `sign`. Its `apply` and `confirm` approvals are accepted by the simulator mode of `panoptikon-routerd`, over the Unix socket and over mTLS. It is not packaged. |
+| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. A UI that exports the request for the signer and takes the approval back: until then the files are made and carried by hand or by a test. New values in `state_diff`, and something in the plan that tells an old one from a new one. `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
+| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. A signer key in a hardware token is out of scope for now. |
 
 A change of the approver keys needs a stopped routerd until `admin.sock` exists. The new
 list counts from the next start.
@@ -1026,7 +1079,7 @@ about this part. It has to be tested with the packages (CC-4), before anybody cl
 
 | Remaining risk | Limit |
 |---|---|
-| A passkey user trusts a page served by the compromised Core. It can show a harmless diff and request a signature for a harmful one. | One real user gesture per change, no unattended confirm. The standalone signer removes this risk because it shows the plan that the device signed. Local policy can require it for `high`. |
+| A passkey user trusts a page served by the compromised Core. It can show a harmless diff and request a signature for a harmful one. | One real user gesture per change, no unattended confirm. The standalone signer removes this risk because it shows the plan that the device signed, within the limits [above](#93-compromised-core-resolution-of-884-113). Local policy can require it for `high`. |
 | Core applies a harmful policy without confirming it, again and again | **Exposure limit.** After three reverted transactions in a row without an approval, or 3600 s of pending time in total (proposed), routerd refuses `tx.apply` from Core with `unconfirmed_budget` unless the request carries a signed `apply` approval. A remote Edge therefore stays manageable without a visit. Only a change confirmed with `operator_signed` or `local`, or `ctl`, resets the counters. They survive a reboot. |
 | Harm inside one window | Up to the length of the window. Local policy can require the signed `apply` approval for every change. Off by default, since it doubles the prompts. |
 | A passkey enrolled through a Core that was already compromised | Enroll on the console, or compare the fingerprint on a second device |
@@ -1722,7 +1775,7 @@ numbers refer to that table.
 | CC-9 | OpenWrt settle, guard and UCI write path, one target | CC-3, CC-6, B3, #886 | H-01 to H-09 |
 | CC-10 | Backup, provenance, import and factory reset. Implemented for the simulator, see sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). | CC-4, CC-5 | P-34, altered and unsigned files refused |
 | CC-11 | Recovery runbooks per target and the lockout drill | CC-4, CC-8b, CC-9 | P-14 and H-10 run from the written steps only |
-| CC-12 | Standalone signer | CC-5 | Shows and signs only a plan with a valid device signature |
+| CC-12 | Standalone signer. Implemented as `panoptikon-signer` and tested against the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). | CC-5 | Shows and signs only a plan with a valid device signature |
 | CC-13 | Release gate: full matrix with repetition, report stored with the release | CC-8a to CC-8d, CC-10, CC-11 | All P rows pass. The capability list is derived from the report. |
 
 **Acceptance criteria for every child:**
