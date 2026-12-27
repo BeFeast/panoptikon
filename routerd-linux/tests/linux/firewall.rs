@@ -7,6 +7,7 @@ use std::process::Command;
 use routerd_engine::adapter::{Adapter, WriteAdapter};
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::host::{File, Host, StoreFault};
+use routerd_engine::settle::{settle, RecoveryReason, SafeState};
 use routerd_engine::store::{BootOk, BootTransition, Image};
 use routerd_linux::write::ConntrackFamily::{self, V4, V6};
 use routerd_linux::write::{Daemon, NftArtifact, WritePoint};
@@ -685,6 +686,32 @@ fn p32_same_boot_settle_cleans_up_when_it_cannot_close_the_transaction() {
     assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
     assert!(!world.is_open());
     assert!(!boot_state(&world).verify);
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
+}
+
+#[test]
+fn p32_settle_keeps_the_open_transaction_if_boot_selection_cannot_be_saved() {
+    let mut world = World::firewall_adopted();
+    let platform = world.machine.state().nft.clone();
+    assert_eq!(world.apply(100, &base()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    advance_conntrack_clock(&world.machine);
+    world
+        .host
+        .fail_writes(Some((File::BootOk, 0, StoreFault::ReadOnly)));
+
+    let settled = settle(Box::new(world.host.start_process()), true);
+    assert_eq!(
+        settled.state,
+        SafeState::Recovery(RecoveryReason::Store(StoreFault::ReadOnly))
+    );
+    assert!(world.is_open());
+    assert_eq!(world.outcome(100), None);
+
+    world.host.fail_writes(None);
+    world.reload_network();
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert_eq!(world.machine.state().nft, platform);
     assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
 }
 
