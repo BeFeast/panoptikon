@@ -36,7 +36,7 @@ const PORTS: [&str; 2] = ["eth0", "eth1"];
 const SECRETS: [&str; 2] = ["pppoe-user", "pppoe-password"];
 
 /// Time between two looks at the platform for drift and changed capabilities.
-const PLATFORM_CHECK: Duration = Duration::from_secs(5 * 60);
+pub(crate) const PLATFORM_CHECK: Duration = Duration::from_secs(5 * 60);
 /// Time between two steps of an apply.
 const APPLY_POLL: Duration = Duration::from_millis(10);
 /// How long a start waits for a guard that has the engine lock.
@@ -325,6 +325,7 @@ fn changes_something(operation: &Operation) -> bool {
         | Operation::TxApply(_)
         | Operation::TxConfirm(_)
         | Operation::TxRevert(_)
+        | Operation::ExposureReset(_)
         | Operation::ActionRun(_)
         | Operation::IdentityCorePin(_) => true,
         Operation::CapabilitiesGet(_)

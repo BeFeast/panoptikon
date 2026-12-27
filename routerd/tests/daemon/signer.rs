@@ -704,8 +704,9 @@ async fn nothing_is_signed_that_the_pinned_device_has_not_signed() {
     }
 }
 
-/// Answer the question of the signer at a terminal. Returns the result and what was on the screen.
-fn answer(command: &mut Command, typed: &str) -> (Output, String) {
+/// Answer a question at a terminal, when these words are on the screen. Returns the result and what
+/// was on the screen.
+pub fn answer(command: &mut Command, question: &str, typed: &str) -> (Output, String) {
     let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     grantpt(&main).unwrap();
     unlockpt(&main).unwrap();
@@ -736,8 +737,7 @@ fn answer(command: &mut Command, typed: &str) -> (Output, String) {
             return text.into_owned();
         }
     };
-    let asked = read("anything else to refuse: ", &mut main);
-    assert!(asked.contains("Affected resources"), "{asked}");
+    read(question, &mut main);
     main.write_all(typed.as_bytes()).unwrap();
     let screen = read("", &mut main);
     (child.wait_with_output().unwrap(), screen)
@@ -757,12 +757,14 @@ async fn an_operator_has_to_agree_at_a_terminal() {
         command.arg(&file);
         command
     };
+    let question = "anything else to refuse: ";
     for typed in ["yes\n", "\n", "confirm\n", "\u{4}"] {
-        let (output, screen) = answer(&mut sign(), typed);
+        let (output, screen) = answer(&mut sign(), question, typed);
+        assert!(screen.contains("Affected resources"), "{screen}");
         assert!(!output.status.success() && output.stdout.is_empty());
         assert!(screen.contains("not signed"), "{screen}");
     }
-    let (output, screen) = answer(&mut sign(), "apply\n");
+    let (output, screen) = answer(&mut sign(), question, "apply\n");
     assert!(output.status.success(), "{screen}");
     serde_json::from_slice::<Approval>(&output.stdout).unwrap();
 
@@ -772,6 +774,37 @@ async fn an_operator_has_to_agree_at_a_terminal() {
     assert!(text.contains("about another document"), "{text}");
     let exact = statement.document_digest.as_str();
     done(sign().args(["--yes", "--expected-document-digest", exact]));
+
+    // The operator gets the same one from a copy of the document, without a signer directory.
+    let digest = |file: &PathBuf| {
+        let mut command = Command::new(signer_binary());
+        command.args(["digest", "--document"]).arg(file);
+        command
+    };
+    let copy = place.secret(
+        "document",
+        &format!("{:#}\n", json!(document(&linux_json()))),
+    );
+    let printed = String::from_utf8(done(&mut digest(&copy)).stdout).unwrap();
+    assert_eq!(printed, format!("{exact}\n"));
+    let pipe = place.path("pipe");
+    assert!(Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    let long = place.path("long");
+    File::create(&long).unwrap().set_len(1 << 30).unwrap();
+    let broken = place.secret("broken", "{\"schema\": \"panoptikon.routerd/v1\"}");
+    for (file, reason) in [
+        (pipe, "not a file"),
+        (long, "too long"),
+        (broken, "not a desired state document"),
+        (place.path("missing"), "cannot open the document"),
+    ] {
+        let text = refused(&mut digest(&file));
+        assert!(text.contains(reason), "{text}");
+    }
 
     // A script cannot agree by accident.
     let mut child = sign()

@@ -1,4 +1,14 @@
-//! `panoptikon-routerd ctl --offline`: look at a device and decide about it without routerd.
+//! `panoptikon-routerd ctl`: look at a device and decide about it, on the device itself.
+//!
+//! ```text
+//! ctl --admin-socket PATH status [--json]
+//! ctl --admin-socket PATH confirm [--yes]
+//! ctl --admin-socket PATH revert
+//! ctl --admin-socket PATH reset-exposure
+//! ```
+//!
+//! These ask a running routerd and need UID 0, see [`online`](crate::online). Everything else in
+//! here is `ctl --offline`, which works on the files without routerd:
 //!
 //! ```text
 //! ctl --offline --state-dir DIR --runtime-dir DIR status [--json]
@@ -82,6 +92,7 @@ use crate::device::{
     filled_slots, simulated_adapter, simulated_adapter_with, simulated_engine_with_lock, Keys,
 };
 use crate::files::{open_named, Directory};
+use crate::online::{self, Request};
 use crate::process_host::{open_runtime, ProcessHost};
 use crate::random::new_uuid;
 use crate::shared_device::SharedDevice;
@@ -121,6 +132,8 @@ const FAILED: u8 = 1;
 const INCOMPLETE: u8 = 3;
 
 const HIDDEN: &str = "--answer-to-parent";
+const NEEDS_SOCKET: &str =
+    "`confirm`, `revert` and `reset-exposure` need a running routerd and --admin-socket";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Side {
@@ -144,13 +157,29 @@ impl From<Side> for Keep {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Show the last-known-good generation, an open change, the last outcomes and why changes
-    /// are blocked. Changes nothing. Exit code 3 if something could not be read
+    /// Show the last-known-good generation, an open change and why changes are blocked. Changes
+    /// nothing. With --offline also the last outcomes, in a JSON form of its own, and exit code 3
+    /// if something could not be read
     Status {
         /// Machine-readable, in a stable form
         #[arg(long)]
         json: bool,
     },
+    /// Make the applied change the last-known-good configuration. It needs no approver key and no
+    /// proof that an operator can still reach the device: whoever is at the console is the
+    /// operator. Shows the change and asks. Only with --admin-socket
+    Confirm {
+        /// Do not ask. For tests: nobody has looked at the change then
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Give up the open change. If it is applied, the device goes back to the last-known-good
+    /// configuration. Only with --admin-socket
+    Revert,
+    /// Count the unconfirmed changes from zero again, so that Core can apply without a signed
+    /// approval. The journal records it. It works while a change is staged, and not from its apply
+    /// to its end. Only with --admin-socket
+    ResetExposure,
     /// Decide which configuration is right after a store that hung, so that changes are
     /// accepted again. routerd has to be stopped. The guard can go on
     Resolve {
@@ -264,19 +293,25 @@ fn key_id(text: &str) -> Result<Sha256, String> {
     Sha256::new(text).map_err(|_| "expected 64 lowercase hexadecimal digits".to_owned())
 }
 
-/// Work on a device without routerd. It knows the simulated device only and does not change
-/// the network of this host.
+/// Look at a device and decide about it: through a running routerd with --admin-socket, or on its
+/// files with --offline. Changes exist on the simulated device only. With a read-only host only
+/// `status` has something to show. Nothing here changes the network of this host.
 #[derive(Debug, Parser)]
 #[command(name = "panoptikon-routerd ctl", version)]
 struct Cli {
-    /// Work on the files directly. The way through a running routerd is planned, so this is
-    /// needed
+    /// Ask the running routerd that listens on this socket. Only for UID 0, and only for `status`,
+    /// `confirm`, `revert` and `reset-exposure`. Absolute path without links. Nobody but root may
+    /// be able to write a directory above the one of the socket
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["offline", "state_dir", "runtime_dir"])]
+    admin_socket: Option<PathBuf>,
+
+    /// Work on the files directly. All but the commands of --admin-socket need this
     #[arg(long)]
     offline: bool,
 
     /// State directory of routerd, with the store
-    #[arg(long, value_name = "DIR")]
-    state_dir: PathBuf,
+    #[arg(long, value_name = "DIR", required_unless_present = "admin_socket")]
+    state_dir: Option<PathBuf>,
 
     /// Runtime directory that routerd shares with `panoptikon-guard`. `status`, `resolve`,
     /// `import` and `factory-reset` need it
@@ -886,7 +921,7 @@ fn forget_changes(runtime: &Path) -> Result<()> {
 }
 
 /// The name that a value has on the wire.
-fn name(value: Value) -> String {
+pub(crate) fn name(value: Value) -> String {
     match value {
         Value::String(name) => name,
         other => other.to_string(),
@@ -1055,28 +1090,34 @@ fn text(found: &Inspection, routerd_running: Option<bool>) -> Result<String> {
 
 fn act(cli: Cli) -> Answer {
     let notes = Notes::default();
-    let open = |alone| opener(cli.state_dir.clone(), alone, notes.clone());
+    // `check` lets nobody get here without it.
+    let state = cli.state_dir.clone().unwrap_or_default();
+    let open = |alone| opener(state.clone(), alone, notes.clone());
     let runtime = runtime(&cli).map(Path::to_owned);
     let result = match cli.action {
         Action::Status { json } => runtime.and_then(|dir| status(open(false), &dir, json)),
+        // `check` lets nobody get here with these.
+        Action::Confirm { .. } | Action::Revert | Action::ResetExposure => {
+            Err(anyhow!(NEEDS_SOCKET))
+        }
         Action::Resolve { keep } => {
             runtime.and_then(|dir| resolve(open(true), &dir, keep.into(), RESOLVE_PATIENCE))
         }
-        Action::Approver(action) => approver(&cli.state_dir, action),
-        Action::DeviceKey => device_key(&cli.state_dir),
-        Action::NewDeviceKey => new_device_key(&cli.state_dir),
-        Action::Backup { output } => backup(&cli.state_dir, &output),
+        Action::Approver(action) => approver(&state, action),
+        Action::DeviceKey => device_key(&state),
+        Action::NewDeviceKey => new_device_key(&state),
+        Action::Backup { output } => backup(&state, &output),
         Action::Import {
             input,
             device_public_key,
             unsigned,
         } => runtime.and_then(|dir| {
             let key = device_public_key;
-            import(&cli.state_dir, &dir, &input, key, unsigned, notes.clone())
+            import(&state, &dir, &input, key, unsigned, notes.clone())
         }),
         // `yes` is required, so it is there.
         Action::FactoryReset { keep_identity, .. } => {
-            runtime.and_then(|dir| factory_reset(&cli.state_dir, &dir, keep_identity))
+            runtime.and_then(|dir| factory_reset(&state, &dir, keep_identity))
         }
     };
     let mut answer = result.unwrap_or_else(|error| Answer {
@@ -1178,12 +1219,18 @@ fn runtime(cli: &Cli) -> Result<&Path> {
 }
 
 fn check(cli: &Cli) -> Result<()> {
+    let needs_routerd = matches!(
+        cli.action,
+        Action::Confirm { .. } | Action::Revert | Action::ResetExposure
+    );
+    ensure!(!needs_routerd, NEEDS_SOCKET);
     ensure!(
         cli.offline,
-        "only --offline works, the way through a running routerd is planned"
+        "use --offline, or --admin-socket for `status`, `confirm`, `revert` and `reset-exposure`"
     );
+    ensure!(cli.state_dir.is_some(), "--state-dir is missing");
     ensure!(
-        cli.runtime_dir.as_ref() != Some(&cli.state_dir),
+        cli.runtime_dir != cli.state_dir,
         "the state directory cannot be the runtime directory"
     );
     if matches!(
@@ -1198,10 +1245,48 @@ fn check(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// What to ask a running routerd.
+fn request(action: &Action) -> Result<Request> {
+    Ok(match action {
+        Action::Status { json } => Request::Status { json: *json },
+        Action::Confirm { yes } => Request::Confirm { yes: *yes },
+        Action::Revert => Request::Revert,
+        Action::ResetExposure => Request::ResetExposure,
+        Action::Resolve { .. }
+        | Action::Approver(_)
+        | Action::DeviceKey
+        | Action::NewDeviceKey
+        | Action::Backup { .. }
+        | Action::Import { .. }
+        | Action::FactoryReset { .. } => bail!("this works only with --offline"),
+    })
+}
+
+/// Print an answer and end with its code.
+fn finish(result: Result<Answer>) -> ExitCode {
+    let answer = result.unwrap_or_else(|error| Answer {
+        errors: format!("{error:#}\n"),
+        code: FAILED,
+        ..Answer::default()
+    });
+    // A closed pipe is no reason for another exit code.
+    let _ = io::stdout().write_all(answer.output.as_bytes());
+    let _ = io::stderr().write_all(answer.errors.as_bytes());
+    ExitCode::from(answer.code)
+}
+
 /// Run the command line after `panoptikon-routerd ctl`.
 pub fn main(arguments: Vec<OsString>) -> ExitCode {
     let own = OsString::from("panoptikon-routerd ctl");
     let cli = Cli::parse_from(std::iter::once(&own).chain(&arguments));
+    if let Some(socket) = &cli.admin_socket {
+        // It opens no store, so it needs no second process.
+        let output = request(&cli.action).and_then(|request| online::run(socket, request));
+        return finish(output.map(|output| Answer {
+            output,
+            ..Answer::default()
+        }));
+    }
     let checked = check(&cli);
     if let (Ok(()), Some(parent)) = (&checked, cli.answer_to_parent) {
         let sent = end_with(parent).and_then(|()| Ok(send(&act(cli))?));
@@ -1217,7 +1302,11 @@ pub fn main(arguments: Vec<OsString>) -> ExitCode {
             | Action::Approver(_)
             | Action::DeviceKey
             | Action::NewDeviceKey
-            | Action::Backup { .. } => STATUS_LIMIT,
+            | Action::Backup { .. }
+            // Refused above.
+            | Action::Confirm { .. }
+            | Action::Revert
+            | Action::ResetExposure => STATUS_LIMIT,
             Action::Resolve { .. } | Action::Import { .. } | Action::FactoryReset { .. } => {
                 RESOLVE_LIMIT
             }
@@ -1228,15 +1317,7 @@ pub fn main(arguments: Vec<OsString>) -> ExitCode {
         command.arg(getpid().as_raw_pid().to_string());
         receive(command.args(&arguments), limit)
     });
-    let answer = result.unwrap_or_else(|error| Answer {
-        errors: format!("{error:#}\n"),
-        code: FAILED,
-        ..Answer::default()
-    });
-    // A closed pipe is no reason for another exit code.
-    let _ = io::stdout().write_all(answer.output.as_bytes());
-    let _ = io::stderr().write_all(answer.errors.as_bytes());
-    ExitCode::from(answer.code)
+    finish(result)
 }
 
 #[cfg(test)]
@@ -1274,6 +1355,37 @@ mod tests {
             .answer_to_parent
             .is_some());
         assert!(parse("--offline status").is_err());
+    }
+
+    #[test]
+    fn each_command_has_the_way_that_it_works_on() {
+        let online = ["confirm", "confirm --yes", "revert", "reset-exposure"];
+        for action in online.into_iter().chain(["status", "status --json"]) {
+            let cli = parse(&format!("--admin-socket /a {action}")).unwrap();
+            assert!(request(&cli.action).is_ok(), "{action}");
+        }
+        for action in online {
+            let base = "--offline --state-dir /s --runtime-dir /r";
+            let error = check(&parse(&format!("{base} {action}")).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("--admin-socket"), "{error}");
+        }
+        for action in [
+            "resolve --keep lkg",
+            "approver list",
+            "device-key",
+            "new-device-key",
+            "backup --output f",
+            "import --input f",
+            "factory-reset --yes",
+        ] {
+            let cli = parse(&format!("--admin-socket /a {action}")).unwrap();
+            let error = request(&cli.action).unwrap_err();
+            assert!(error.to_string().contains("--offline"), "{action}: {error}");
+        }
+        for mixed in ["--offline", "--state-dir /s", "--runtime-dir /r"] {
+            assert!(parse(&format!("--admin-socket /a {mixed} status")).is_err());
+        }
+        assert!(parse("status").is_err());
     }
 
     fn shell(script: &str) -> Command {

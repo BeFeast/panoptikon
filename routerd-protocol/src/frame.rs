@@ -88,9 +88,21 @@ fn to_map(params: &impl Serialize) -> Result<Map<String, Value>, ProtocolError> 
     }
 }
 
+macro_rules! is_local_only {
+    () => {
+        false
+    };
+    (LocalOnly) => {
+        true
+    };
+}
+
 macro_rules! operations {
-    ($($(#[$meta:meta])* $variant:ident($params:ty) = $name:literal, $grant:ident;)*) => {
-        /// Everything Core can ask for. There is no raw, debug or passthrough entry.
+    ($(
+        $(#[$meta:meta])*
+        $variant:ident($params:ty) = $name:literal, $grant:ident $(, $local:ident)?;
+    )*) => {
+        /// Everything a peer can ask for. There is no raw, debug or passthrough entry.
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum Operation {
             $($(#[$meta])* $variant($params),)*
@@ -108,6 +120,14 @@ macro_rules! operations {
             pub fn required_grant(&self) -> Grant {
                 match self {
                     $(Self::$variant(_) => Grant::$grant,)*
+                }
+            }
+
+            /// Whether only the local administrator can ask for it. Then no grant is enough for
+            /// Core.
+            pub fn is_local_only(&self) -> bool {
+                match self {
+                    $(Self::$variant(_) => is_local_only!($($local)?),)*
                 }
             }
 
@@ -143,6 +163,8 @@ operations! {
     TxGet(TransactionRef) = "tx.get", Observe;
     TxConfirm(ConfigConfirm) = "tx.confirm", Decide;
     TxRevert(ConfigRevert) = "tx.revert", Decide;
+    /// Core gets `grant_missing`, whatever its grants are.
+    ExposureReset(NoParams) = "exposure.reset", Decide, LocalOnly;
     ActionRun(ActionParams) = "action.run", Action;
     TelemetrySubscribe(SubscribeParams) = "telemetry.subscribe", Observe;
     IdentityCorePin(CorePinParams) = "identity.core_pin", Identity;
@@ -553,7 +575,17 @@ mod tests {
             let e = Operation::from_parts(name, Value::Object(Map::new())).unwrap_err();
             assert_eq!(e.code, ErrorCode::OperationUnsupported, "{name}");
         }
-        assert_eq!(Operation::NAMES.len(), 15);
+        assert_eq!(Operation::NAMES.len(), 16);
+    }
+
+    #[test]
+    fn only_the_reset_is_for_the_local_administrator_alone() {
+        let empty = || Value::Object(Map::new());
+        let reset = Operation::from_parts("exposure.reset", empty()).unwrap();
+        assert!(reset.is_local_only());
+        assert_eq!(reset.required_grant(), Grant::Decide);
+        let status = Operation::from_parts("status.get", empty()).unwrap();
+        assert!(!status.is_local_only());
     }
 
     #[test]

@@ -77,18 +77,18 @@ ADR keeps what the lab proved and changes the parts listed in
 | Revert timer | On the gateway, never in the Controller. A transient systemd watcher with `ExecStopPost`, plus a transient backstop timer 60 s after the deadline. | Static packaged guard and a static check timer | CC-2, CC-4 |
 | Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
-| Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. | The same on a device that forwards packets, the confirm UI, `ctl confirm` on the console | CC-7, CC-8a, `admin.sock` |
+| Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. Also there: `ctl confirm`, `ctl revert`, `ctl status` and `ctl reset-exposure` for UID 0 through `admin.sock`, see [section 11.1](#111-ctl-on-the-device). | The same on a device that forwards packets, the confirm UI | CC-7, CC-8a |
 | Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | A page that asks for a passkey, the same rules on a device that forwards packets | CC-7, CC-8a |
 | Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans, the record of every confirm and its backups with it. `panoptikon-signer` checks the signature of a plan. | Nothing more | None |
 | Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. It shows the new values from the `state_diff` of the device. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. | Transport of request and approval by the UI, a package | CC-7. For a device that forwards packets: CC-8a to CC-8d, checked in CC-13 |
 | Values in a signed plan (`state_diff`) | `routerd-engine` describes every value that a change adds, removes or replaces, without secrets. `plan_digest` and the device signature cover it. On the simulated device, and for plans of the read-only Linux mode. See [section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has an unsigned one. | The same text in the confirm UI | CC-7. For a device that forwards packets: CC-8a to CC-8d |
-| Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `admin.sock`, CC-8a for a device that forwards packets, Core |
+| Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `tx.stage` and `tx.apply` over `admin.sock`, CC-8a for a device that forwards packets, Core |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
 | Core and routerd split | Not in the repository | `panoptikon-core` and `panoptikon-routerd` on x86-64 | #884, this ADR, then implementation |
 | OpenWrt Edge | Not in the repository | Same state machine with an OpenWrt adapter and boot guard | [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886), CC-9, HIL |
-| Out-of-band recovery | Hypervisor console for the Gateway VM, [manual steps](../gateway/README.md#manual-recovery-from-a-failed-boot-unit) for v0 | `ctl`, recovery profile and per-target runbooks ([section 11](#11-recovery)) | F-11 in the lab, HIL per target |
+| Out-of-band recovery | Hypervisor console for the Gateway VM, [manual steps](../gateway/README.md#manual-recovery-from-a-failed-boot-unit) for v0. `ctl` on the simulated device only. | `ctl` on a device that forwards packets, recovery profile and per-target runbooks ([section 11](#11-recovery)) | F-11 in the lab, HIL per target |
 | Production claim for commit-confirm | None. Lab results only ([matrix](./GATEWAY-LAB.md#failure-and-recovery-matrix)). | Claimed per target after its gates pass | Proxmox fault injection and, for embedded, HIL |
 
 Three limits apply to every row:
@@ -1081,7 +1081,10 @@ and U+2029. Otherwise a description can change how the values next to it look.
 always make one that the device does not describe. `sign` therefore refuses a plan without a
 `state_diff`, in every risk class and also with `--yes`. The one way around it is
 `--expected-document-digest`, with the SHA-256 of the canonical JSON (RFC 8785) of the document. The
-operator computes it from a document that they have from a source other than Core. The digest that
+operator computes it with `panoptikon-signer digest --document FILE`, from a document that they have
+from a source other than Core. The file has the desired state and nothing else. `digest` reads it as
+the device does and refuses one with an unknown or repeated field or an array in place of an object,
+because its digest would be one for something else than what is written there. The digest that
 `inspect` shows is the one that Core asks for, so to copy it from there proves nothing. If the option
 is given, another document is refused in any case, also if there is a `state_diff`. `inspect` still
 shows a plan without a `state_diff`, with a warning at the end, next to the digest.
@@ -1096,14 +1099,14 @@ expected digest from somewhere else.
 
 | | What |
 |---|---|
-| **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` and `webauthn` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
+| **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` and `webauthn` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The `local` confirm: `ctl confirm` through `admin.sock`, which only UID 0 can use. It needs no key and no path evidence, also if the change touches every management path. `ctl reset-exposure` resets the exposure limit the same way, and the journal records it. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
 | **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans with their `state_diff`. `ctl --offline device-key` shows the device ID and the public half. |
-| **Current**, as a program for an operator | `panoptikon-signer`: `init`, `public-key`, `device enroll`, `device list`, `device remove`, `inspect` and `sign`. Its `apply` and `confirm` approvals are accepted by the simulator mode of `panoptikon-routerd`, over the Unix socket and over mTLS. It is not packaged. |
-| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. A UI that exports the request for the signer and takes the approval back: until then the files are made and carried by hand or by a test. The `state_diff` in the confirm UI (CC-7). `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
+| **Current**, as a program for an operator | `panoptikon-signer`: `init`, `public-key`, `device enroll`, `device list`, `device remove`, `inspect`, `sign` and `digest`. Its `apply` and `confirm` approvals are accepted by the simulator mode of `panoptikon-routerd`, over the Unix socket and over mTLS. It is not packaged. |
+| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. A UI that exports the request for the signer and takes the approval back: until then the files are made and carried by hand or by a test. The `state_diff` in the confirm UI (CC-7). A change of the approver keys and of the local policy through `admin.sock`. |
 | **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. So the claim that an approval protects a `high` change against a compromised Core is one for the simulated device only. A signer key in a hardware token is out of scope for now. |
 
-A change of the approver keys needs a stopped routerd until `admin.sock` exists. The new
-list counts from the next start.
+A change of the approver keys needs a stopped routerd, because `admin.sock` has no request for it
+yet. The new list counts from the next start.
 
 **The key of a device does not change by itself.** The first start writes `device-key` and
 then `identity.json` with its fingerprint. If it is interrupted in between, the next start
@@ -1302,10 +1305,11 @@ No step in this section needs Core, its database, the UI or a network connection
 running, `ctl --offline` takes the engine lock and works on the store directly
 with the same library.
 
-| Command (planned) | Effect |
+| Command | Effect |
 |---|---|
-| `ctl status` | LKG, open transaction, time left, last outcomes, write blocks |
+| `ctl status` | LKG, open transaction, time left, write blocks. Offline also the last outcomes |
 | `ctl revert`, `ctl confirm` | Decide the open transaction. `confirm` shows the affected resources first. |
+| `ctl reset-exposure` | Count the unconfirmed changes from zero again ([section 9.3](#93-compromised-core-resolution-of-884-113)) |
 | `ctl restore --generation N` | Stage and apply an old generation as a new one, with the normal window |
 | `ctl recovery enter`, `ctl recovery leave` | Switch to the recovery profile and back to the LKG |
 | `ctl backup`, `ctl import` | [Section 11.5](#115-backup-restore-and-provenance) |
@@ -1315,12 +1319,54 @@ with the same library.
 | `ctl device-key` | The ID and the public key of the device, for a standalone signer |
 | `ctl new-device-key` | Give the device a new key after a loss, and keep its ID |
 
-**Status: planned.** The repository has eight of these commands, and only as
-`ctl --offline`: `status`, `resolve`, `backup`, `import` and `factory-reset` on the
-simulated device, and `approver`, `device-key` and `new-device-key` on the state
-directory of any routerd. There is no
-`admin.sock` and no write path to a real network configuration. All other
-commands are not implemented.
+**Status.**
+
+| | What |
+|---|---|
+| **Current**, through `admin.sock` | `status` with any routerd that has `--admin-socket PATH`. `confirm`, `revert` and `reset-exposure` on the simulated device. With `linux-readonly` no change is ever open, and `reset-exposure` is refused with `operation_unsupported`. |
+| **Current**, only as `ctl --offline` | `status`, `resolve`, `backup`, `import` and `factory-reset` on the simulated device, and `approver`, `device-key` and `new-device-key` on the state directory of any routerd |
+| **Planned** | `restore` and `recovery`. The approver keys, the local policy and `resolve` through `admin.sock`. A packaged path for the socket |
+| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. |
+
+**`admin.sock`.** `panoptikon-routerd --admin-socket PATH` makes a second Unix socket next to the way
+to Core. `ctl --admin-socket PATH` uses it.
+
+- It has mode `0600`, and `SO_PEERCRED` decides on top of that. Only UID 0 gets in, as principal
+  `local:admin`. Everybody else gets `peer_not_authorized` and a closed connection, also the user of
+  routerd, who owns the file. No option and no file names another user. The socket of Core refuses
+  UID 0 as before.
+- A directory that is made for it has mode `0700`. An existing one has to belong to root or to
+  routerd, and nobody else may be able to write it.
+- `ctl` checks the path before it connects: absolute, without a link in a directory or at the end, and
+  a socket. Every directory above the one of the socket has to belong to root, and others may write
+  one only if it is sticky and the next one belongs to root. So `/run/panoptikon-routerd/admin.sock` is
+  fine, and a path below `/tmp/NAME` or a home is not, if somebody else owns that. After it has
+  connected, whoever listens has to be the owner of the directory, unless that is root.
+- The grants are `observe` and `decide`. There is no `change`, because an apply of `local:admin` needs
+  no approval and does not count for the exposure limit. `ctl restore` will need it.
+- Core and the administrator have one session each. A new session replaces the old one of the same
+  peer and never the one of the other peer. So a `ctl` that hangs keeps no other one out. One that
+  loses its session to another `ctl` waits 0.5 s and connects again. The telemetry streams belong to Core, so `telemetry.subscribe` is refused here.
+- Nothing here waits for a reading of the host. Core gets a new reading for its handshake and its
+  status, which can take 8 s if the host hangs. The administrator gets the answer from the last one,
+  so that a host that hangs cannot keep anybody from `confirm` or `revert`. The open change is in the
+  store and is always the current one. Drift and capabilities can be 5 minutes old, or as old as the
+  open change.
+- When an apply finishes, `post_apply` ends this session too. The next one shows the challenge and can
+  confirm at once. The path evidence of [section 9.2](#92-path-evidence) is not
+  asked for, because it stands for an operator who is somewhere else.
+
+`ctl confirm` shows the transaction, the generations, the risk, the management path, the resources,
+the digests and the challenge, with everything but printable ASCII escaped. The operator types
+`confirm` at a terminal. `--yes` skips the question and is for tests. Then a second session sends the
+confirm with the challenge that was shown, so another change cannot be confirmed by mistake. It does
+not show the new values, because there is no plan while a change is applied. An operator who needs
+them compares the document digest with `panoptikon-signer digest`.
+
+`ctl revert` needs no question and waits until the guard has finished, 30 s at most. `ctl
+reset-exposure` works while a change is staged, so that Core can apply it then. It is refused from the
+apply of a change to its end. If a part of the journal is damaged, the limit
+counts as used up after it too, and the command says so.
 
 `ctl --offline status` only reads. It takes no lock, so it also works next to
 routerd and the guard, and it gives up on storage that hangs. It names what it could
@@ -1337,8 +1383,8 @@ of the state directory. While it is stuck, routerd and the settle step cannot st
 that runs does not need this lock and can still revert.
 
 The offline commands run as the user of routerd, because the store accepts only
-files of one user. Whether `ctl` started by root changes to that user by itself
-is open until `admin.sock` exists.
+files of one user. Whether `ctl --offline` started by root changes to that user by itself
+is open.
 
 #### 11.1.1 Proposal: deciding about a tainted store
 
@@ -1413,8 +1459,8 @@ while the store does not answer, while another process has the engine lock, and
 while routerd runs, because routerd has the generations in memory, or while nobody can
 tell whether it runs. The command also holds the lock of the state directory, so no
 routerd starts until it has ended. One that tries fails at once and has to be started
-again. A running guard is no obstacle. With `admin.sock` (planned) routerd could make the same decision
-itself.
+again. A running guard is no obstacle. Through `admin.sock` routerd could make the same decision
+itself (planned).
 
 ### 11.2 Recovery profile
 
@@ -1593,7 +1639,7 @@ confirm. `ctl backup` warns about that.
 | | What |
 |---|---|
 | **Current**, on the simulated device | The provenance record with every confirm. `ctl --offline backup --output FILE`, also next to a running routerd. It makes a new file in one step and never replaces one, also not one that another process makes at the same moment. `ctl --offline import --input FILE`, with `--device-public-key KEY` or `--unsigned`. |
-| **Planned** | An import that goes on to apply and confirm at the console. It needs `admin.sock`, like `ctl restore`. A command that stores the local policy: until then an operator keeps it as `local-policy.json` in the state directory, in the form of `--co-located-policy`, and routerd does not take it from there by itself. A command that fills a secret slot: until then that is a file in `secrets/`. A copy of the backup in Core. |
+| **Planned** | An import that goes on to apply and confirm at the console. `admin.sock` can confirm and has no `change` grant yet, which `ctl restore` needs too. A command that stores the local policy: until then an operator keeps it as `local-policy.json` in the state directory, in the form of `--co-located-policy`, and routerd does not take it from there by itself. A command that fills a secret slot: until then that is a file in `secrets/`. A copy of the backup in Core. |
 | **Blocked** | Any claim for a device that forwards packets, before CC-8a. P-34 in the lab. |
 
 `import` does the first part of the way, and Core does the rest:

@@ -19,7 +19,7 @@ use routerd_protocol::transaction::{
 };
 use routerd_protocol::{ErrorCode, ProtocolError, Wire};
 
-use super::{refuse, EngineConfig, Record, RouterdEngine};
+use super::{check_local, refuse, EngineConfig, Record, RouterdEngine};
 use crate::adapter::{Adapter, WriteAdapter, STEP_LIMIT};
 use crate::canonical::digest;
 use crate::confirm::{check_path, signed_message, CommitConfirm, Session};
@@ -1312,12 +1312,7 @@ impl<A: Adapter> RouterdEngine<A> {
         auth: &AuthContext,
         event: Event,
     ) -> Result<(), ProtocolError> {
-        if auth.principal != Principal::LocalAdmin {
-            return refuse(
-                ErrorCode::GrantMissing,
-                "only possible on the device itself",
-            );
-        }
+        check_local(auth)?;
         let writes = self.writes()?;
         writes.lock()?;
         let result = writes.store(|store| {
@@ -1346,17 +1341,20 @@ impl<A: Adapter> RouterdEngine<A> {
     /// Accept changes again after the store and the live state came apart. The
     /// difference stays visible as drift, and the next stage has to accept it.
     pub fn clear_taint(&mut self, auth: &AuthContext, now: Duration) -> Result<(), ProtocolError> {
+        auth.authorize(Grant::Decide)?;
         self.writes()?;
         self.advance(now);
         self.local_decision(auth, Event::TaintCleared)
     }
 
-    /// Reset the exposure limit on the device.
+    /// `exposure.reset`: count the unconfirmed changes from zero again. The journal records it.
+    /// Core cannot do this on any device.
     pub fn reset_exposure(
         &mut self,
         auth: &AuthContext,
         now: Duration,
     ) -> Result<(), ProtocolError> {
+        auth.authorize(Grant::Decide)?;
         self.writes()?;
         self.advance(now);
         self.local_decision(auth, Event::ExposureReset)

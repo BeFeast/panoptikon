@@ -50,7 +50,7 @@ async fn run(
         path: place.socket(),
         mode: SocketMode::Group,
     };
-    let links = Links::open(Some((config, own_policy())), None)
+    let links = Links::open(Some((config, own_policy())), None, None)
         .await
         .unwrap();
     let stop = pin!(async {

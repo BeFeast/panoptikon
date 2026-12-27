@@ -9,6 +9,7 @@
 //! panoptikon-signer --dir DIR inspect --request FILE
 //! panoptikon-signer --dir DIR sign --request FILE [--expected-document-digest SHA256]
 //!                                  [--output FILE] [--yes]
+//! panoptikon-signer digest --document FILE
 //! ```
 //!
 //! Core serves the pages of an operator, so a Core that somebody else controls can show one
@@ -26,7 +27,7 @@
 //! cannot put other values into a field that the operator wants to change anyway without being
 //! seen. A plan can be without a `state_diff`, from an older device or for a change that is too
 //! long, and Core decides how long a change is. `sign` refuses such a plan, unless the operator has
-//! the document from somewhere else and gives its digest.
+//! the document from somewhere else and gives its digest. `digest` computes it from their copy.
 
 pub mod request;
 pub mod store;
@@ -38,10 +39,13 @@ use std::process::ExitCode;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use clap::{Parser, Subcommand};
+use routerd_engine::canonical::digest;
 use routerd_engine::PublicKey;
 use routerd_protocol::common::{Sha256, Uuid};
+use routerd_protocol::desired_state::DesiredState;
 use routerd_protocol::transaction::ApprovalPurpose;
 
+use crate::exact::{decode_exact, Shown};
 use crate::files::{open_named, Directory};
 use request::{word, Request, Verified, MAX_REQUEST};
 use store::{enroll_device, init, remove_device, Device, Devices, SignerDir};
@@ -76,13 +80,21 @@ enum Action {
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Digest of the document that the operator expects: SHA-256 of its canonical JSON (RFC
-        /// 8785). Compute it from a document that does not come from Core. Another document is
-        /// refused. Needed if the device has sent no differences, also with --yes
+        /// 8785). `digest` computes it from a document, which must not come from Core. Another
+        /// document is refused. Needed if the device has sent no differences, also with --yes
         #[arg(long, value_name = "SHA256", value_parser = sha256)]
         expected_document_digest: Option<Sha256>,
         /// Sign without a question. For tests: nobody has looked at the plan then
         #[arg(long)]
         yes: bool,
+    },
+    /// Print the digest of a document for `sign --expected-document-digest`: SHA-256 of its
+    /// canonical JSON (RFC 8785), as the device computes it. It proves something only if the
+    /// document does not come from Core. Needs no --dir
+    Digest {
+        /// JSON file with the desired state, and nothing else
+        #[arg(long, value_name = "FILE")]
+        document: PathBuf,
     },
 }
 
@@ -125,9 +137,9 @@ fn device_id(text: &str) -> Result<Uuid, String> {
 #[command(name = "panoptikon-signer", version)]
 struct Cli {
     /// Directory with the key of the operator and the keys of the devices. Only this user can
-    /// have access to it
+    /// have access to it. Everything but `digest` needs it
     #[arg(long, value_name = "DIR")]
-    dir: PathBuf,
+    dir: Option<PathBuf>,
 
     #[command(subcommand)]
     action: Action,
@@ -147,19 +159,32 @@ fn write_note(text: &str) -> Result<()> {
         .context("cannot write to the terminal")
 }
 
-fn read_request(path: &Path) -> Result<Request> {
-    let file = open_named(path).context("cannot open the request")?;
-    let found = file.metadata().context("cannot read the request")?;
-    ensure!(found.is_file(), "the request is not a file");
-    const TOO_LONG: &str = "the request is too long";
-    ensure!(found.len() <= MAX_REQUEST, TOO_LONG);
+/// Read a file that somebody else can have made. `what` is its name in an error.
+fn read_named(path: &Path, what: &str) -> Result<Vec<u8>> {
+    let file = open_named(path).with_context(|| format!("cannot open the {what}"))?;
+    let cannot_read = || format!("cannot read the {what}");
+    let found = file.metadata().with_context(cannot_read)?;
+    ensure!(found.is_file(), "the {what} is not a file");
+    ensure!(found.len() <= MAX_REQUEST, "the {what} is too long");
     // It can grow meanwhile.
     let mut text = Vec::new();
     file.take(MAX_REQUEST + 1)
         .read_to_end(&mut text)
-        .context("cannot read the request")?;
-    ensure!(text.len() as u64 <= MAX_REQUEST, TOO_LONG);
-    Request::decode(&text)
+        .with_context(cannot_read)?;
+    ensure!(text.len() as u64 <= MAX_REQUEST, "the {what} is too long");
+    Ok(text)
+}
+
+fn read_request(path: &Path) -> Result<Request> {
+    Request::decode(&read_named(path, "request")?)
+}
+
+/// The digest that a device has for this document. A file that means something else to a device
+/// than to another reader has none.
+fn document_digest(text: &[u8]) -> Result<Sha256> {
+    let writer = "the canonical JSON of the contract has";
+    let document: DesiredState = decode_exact(text, "a desired state document", writer)?;
+    digest(&document).map_err(|error| anyhow!("{}", Shown(&error.message)))
 }
 
 /// A new file for the approval.
@@ -301,8 +326,14 @@ fn device(dir: &Path, action: DeviceAction) -> Result<String> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let dir = &cli.dir;
+    if let Action::Digest { document } = &cli.action {
+        let digest = document_digest(&read_named(document, "document")?)?;
+        return write_out(&format!("{digest}\n"));
+    }
+    let dir = &cli.dir.context("--dir is missing")?;
     let text = match cli.action {
+        // Done above.
+        Action::Digest { .. } => return Ok(()),
         Action::Init => {
             let key = init(dir)?;
             let public = key.public();
@@ -364,6 +395,52 @@ mod tests {
         assert!(!agrees("apply\n", Confirm) && !agrees("confirm\n", Apply));
         let long = format!("{}confirm\n", " ".repeat(64));
         assert!(!agrees(&long, Confirm));
+    }
+
+    #[test]
+    fn a_digest_is_the_one_of_the_engine_whatever_the_file_looks_like() {
+        let document = crate::base::document(&crate::base::linux_json());
+        let expected = digest(&document).unwrap();
+        let value = serde_json::to_value(&document).unwrap();
+        for text in [value.to_string(), format!("\n{value:#}\n")] {
+            assert_eq!(document_digest(text.as_bytes()).unwrap(), expected);
+        }
+        let mut other = value.clone();
+        other["resources"]["dhcp.v4"]["scopes"][0]["lease_seconds"] = 3601.into();
+        assert_ne!(
+            document_digest(other.to_string().as_bytes()).unwrap(),
+            expected
+        );
+
+        let mut unknown = value.clone();
+        unknown["more"] = 1.into();
+        let twice = value.to_string().replacen('{', "{\"schema\":\"x\",", 1);
+        // For serde this is the same struct.
+        let fields = serde_json::json!([value["schema"], value["requires"], value["resources"]]);
+        for bad in [
+            unknown.to_string(),
+            twice,
+            fields.to_string(),
+            format!("{value} {value}"),
+            "{}".to_owned(),
+            String::new(),
+        ] {
+            assert!(document_digest(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_digest_needs_no_directory() {
+        let run = |arguments: &[&str]| {
+            let name = ["panoptikon-signer"];
+            run(Cli::try_parse_from(name.iter().chain(arguments)).unwrap())
+        };
+        for arguments in [&["init"][..], &["public-key"], &["device", "list"]] {
+            let error = run(arguments).unwrap_err().to_string();
+            assert!(error.contains("--dir is missing"), "{error}");
+        }
+        let error = run(&["digest", "--document", "/"]).unwrap_err().to_string();
+        assert_eq!(error, "the document is not a file");
     }
 
     #[test]

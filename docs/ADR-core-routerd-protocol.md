@@ -8,7 +8,7 @@
 > **Depends on / feeds:** commit-confirm design
 > [#836](https://git.oklabs.uk/BeFeast/panoptikon/issues/836) (G0.2)
 >
-> **Updated:** 2026-12-23
+> **Updated:** 2026-12-27
 
 This record defines the contract between the unprivileged `panoptikon-core` and
 the privileged `panoptikon-routerd`. It is design only and ships no code. Status
@@ -313,8 +313,11 @@ hashed.
   a closed connection. UID 0 has no implicit access here.
 - Break-glass access is a separate socket, `admin.sock`, mode `0600`, that
   accepts only peer UID 0. `panoptikon-routerd ctl` uses it. It runs the same operations through the same
-  validation and the same transaction engine, as principal `local:admin`. It
-  also manages local policy and identity, which the Core socket cannot.
+  validation and the same transaction engine, as principal `local:admin`. Its
+  sessions and those of Core never replace each other. `exposure.reset` is only
+  for this principal. **Current** on the simulated device: `observe` and `decide`,
+  see section 11.1 of the commit-confirm ADR. **Planned:** it also manages local
+  policy and identity, which the Core socket cannot.
 - If Core runs in a container, it needs a fixed UID mapping. routerd compares
   the UID the kernel reports in routerd's own namespace.
 
@@ -402,7 +405,7 @@ change them.
 | `observe` | Capabilities, status, observed state, generations, subscriptions, logs |
 | `plan` | `config.plan`. No persistent effect. |
 | `change` | `tx.stage`, `tx.apply` |
-| `decide` | `tx.confirm`, `tx.revert` |
+| `decide` | `tx.confirm`, `tx.revert`. For `local:admin` also `exposure.reset`. |
 | `action` | `action.run` |
 | `identity` | `identity.core_pin` |
 
@@ -473,6 +476,7 @@ costs a label in the UI.
 | `tx.apply` | `change` | Arm the revert, then apply | By transaction state |
 | `tx.get` | `observe` | Read a transaction | Yes |
 | `tx.confirm`, `tx.revert` | `decide` | Decide | By transaction state |
+| `exposure.reset` | `decide`, and only `local:admin` | Count the unconfirmed changes from zero again. The result is the status. The list of operations marks it as local only, and Core always gets `grant_missing`, whatever its grants are. No capability report lists it. | Yes |
 | `action.run` | `action` | One of `service_restart`, `ddns_update`, `probe` | By `action_id` |
 | `telemetry.subscribe` | `observe` | Start streams | Yes |
 | `identity.core_pin` | `identity` | Announce Core's next pin, section 6.5 | By key |
@@ -1174,7 +1178,8 @@ Request:
     id: { type: integer, minimum: 1, maximum: 9007199254740991, description: Unique in the session. Not an idempotency key. }
     op:
       enum: [capabilities.get, status.get, state.observe, generation.get, generation.list, logs.read,
-             config.plan, tx.stage, tx.apply, tx.get, tx.confirm, tx.revert, action.run,
+             config.plan, tx.stage, tx.apply, tx.get, tx.confirm, tx.revert, exposure.reset,
+             action.run,
              telemetry.subscribe, identity.core_pin]
     params: { type: object }
 Response:

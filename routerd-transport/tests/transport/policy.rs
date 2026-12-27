@@ -10,8 +10,8 @@ use routerd_transport::policy::{
 };
 use routerd_transport::renew::RenewOnlyPolicy;
 use routerd_transport::{
-    authorize_peer, AuthError, DevicePolicy, LocalSocketPolicy, PeerAudit, PeerIdentity,
-    RemoteCorePolicy,
+    authorize_peer, AdminSocketPolicy, AuthError, DevicePolicy, LocalSocketPolicy, PeerAudit,
+    PeerIdentity, RemoteCorePolicy,
 };
 use serde_json::json;
 
@@ -97,6 +97,26 @@ fn root_is_refused_whatever_the_policy_says() {
             );
         }
     }
+}
+
+#[test]
+fn the_admin_socket_lets_in_root_and_nobody_else() {
+    for gid in [0, GID, u32::MAX] {
+        let auth = authorize_peer(&peer(0, gid), &AdminSocketPolicy).unwrap();
+        assert_eq!(auth.principal, Principal::LocalAdmin);
+        assert_eq!(auth.transport, Transport::UnixSocket);
+        // Over this socket nobody applies anything yet, which would need no approval.
+        assert_eq!(auth.grants, BTreeSet::from([Grant::Observe, Grant::Decide]));
+        for uid in [1, UID, 1000, 65_534, u32::MAX] {
+            let result = authorize_peer(&peer(uid, gid), &AdminSocketPolicy);
+            assert_eq!(result, Err(AuthError::NotRoot), "{uid}:{gid}");
+        }
+    }
+    let core = remote(TlsName::Core(uuid(1)), 'a');
+    let result = authorize_peer(&core, &AdminSocketPolicy);
+    assert_eq!(result, Err(AuthError::WrongTransport));
+    let error = ProtocolError::from(AuthError::NotRoot);
+    assert_eq!(error.code, ErrorCode::PeerNotAuthorized);
 }
 
 #[test]

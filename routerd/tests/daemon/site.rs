@@ -10,7 +10,7 @@ use routerd_protocol::transaction::PathEvidence;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout};
 
-use crate::base::uuid;
+use crate::base::{approver, uuid};
 use crate::core::{admit, Core, RawCore};
 use crate::daemon::{GuardProcess, Place};
 use crate::remote;
@@ -66,6 +66,16 @@ impl Site {
     /// Boot the device with a guard that is another process, as on a real one.
     pub async fn guarded(mut self) -> Self {
         self.guard = Some(self.place.boot().await);
+        self
+    }
+
+    /// Nobody can sign anything for this device.
+    pub fn without_approver(self) -> Self {
+        let key = approver(APPROVER).public().key_id().clone();
+        let mut remove = self
+            .place
+            .ctl(&["approver", "remove", "--key-id", key.as_str()]);
+        assert!(remove.status().unwrap().success());
         self
     }
 

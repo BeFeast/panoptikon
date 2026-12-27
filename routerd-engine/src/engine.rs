@@ -13,7 +13,7 @@ use routerd_protocol::capabilities::{Access, CapabilityReport, RevertSurvives};
 use routerd_protocol::common::{Generation, ResourceKind, Revision, Sha256, Text, Uuid};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::frame::{GenerationListParams, ObserveParams, Response};
-use routerd_protocol::handshake::{AuthContext, Grant};
+use routerd_protocol::handshake::{AuthContext, Grant, Principal};
 use routerd_protocol::telemetry::{Drift, DriftItem, DriftState, Status};
 use routerd_protocol::transaction::{
     AffectedResource, ConfigPlan, ConfigRevert, ConfigStage, DesiredSource, DeviceSignature,
@@ -48,7 +48,8 @@ const OPERATIONS: [&str; 6] = [
     "config.plan",
 ];
 
-/// Added when the engine has commit-confirm and the device can write.
+/// Added when the engine has commit-confirm and the device can write. `exposure.reset` is not in
+/// the report, because no Core can use it.
 const WRITE_OPERATIONS: [&str; 5] = ["tx.stage", "tx.apply", "tx.get", "tx.confirm", "tx.revert"];
 
 /// Added when the engine has telemetry.
@@ -179,6 +180,17 @@ pub struct RouterdEngine<A> {
 
 fn refuse<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
     Err(ProtocolError::new(code, message))
+}
+
+/// Whether this is a person at the device itself.
+fn check_local(auth: &AuthContext) -> Result<(), ProtocolError> {
+    if auth.principal == Principal::LocalAdmin {
+        return Ok(());
+    }
+    refuse(
+        ErrorCode::GrantMissing,
+        "only possible on the device itself",
+    )
 }
 
 /// Prefix the paths of a finding inside the document of a request.
@@ -335,6 +347,9 @@ impl<A: Adapter> RouterdEngine<A> {
     ) -> Result<Map<String, Value>, ProtocolError> {
         let auth = session.auth;
         auth.authorize(operation.required_grant())?;
+        if operation.is_local_only() {
+            check_local(auth)?;
+        }
         self.advance(now);
         self.check_running()?;
         match operation {
@@ -359,6 +374,10 @@ impl<A: Adapter> RouterdEngine<A> {
             }
             Operation::TxRevert(params) if self.writes.is_some() => {
                 object(&self.revert(auth, params, now)?)
+            }
+            Operation::ExposureReset(_) => {
+                self.reset_exposure(auth, now)?;
+                object(&self.status_at(session.opened))
             }
             Operation::TxStage(_)
             | Operation::TxApply(_)
