@@ -31,11 +31,15 @@ struct Connection {
     peer: IpAddr,
 }
 
+fn is_hex(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// An address as the kernel writes it: words of 32 bits, whose bytes are in the order of the
 /// network and which are printed as numbers of this host. An IPv4 address in the IPv6 table
 /// is the same as in the other one.
 fn parse_address(text: &str) -> Option<IpAddr> {
-    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex(text) {
         return None;
     }
     let word = |i: usize| {
@@ -53,9 +57,15 @@ fn parse_address(text: &str) -> Option<IpAddr> {
     }
 }
 
+/// A port as the kernel writes it: four digits, and no sign, which Rust would take.
+fn parse_port(text: &str) -> Option<u16> {
+    let is_port = text.len() == 4 && is_hex(text);
+    is_port.then(|| u16::from_str_radix(text, 16).ok())?
+}
+
 fn parse_end(text: &str) -> Option<(IpAddr, u16)> {
     let (address, port) = text.split_once(':')?;
-    Some((parse_address(address)?, u16::from_str_radix(port, 16).ok()?))
+    Some((parse_address(address)?, parse_port(port)?))
 }
 
 /// The established connections of a table. A line that says anything else is skipped, so a
@@ -175,6 +185,12 @@ mod tests {
             "0: 0100007:01BB 0100007F:D8CE 01",
             "0: +100007F:01BB 0100007F:D8CE 01",
             "0: 0100007F:101BB 0100007F:D8CE 01",
+            "0: 0100007F:001BB 0100007F:D8CE 01",
+            "0: 0100007F:1BB 0100007F:D8CE 01",
+            "0: 0100007F:+1BB 0100007F:D8CE 01",
+            "0: 0100007F: 0100007F:D8CE 01",
+            "0: 0100007F:01BB 0100007F:8CE 01",
+            "0: 0100007F:01BB 0100007F:+8CE 01",
             "0: 0100007F:01BB 0100007F:D8CE 1",
             "0: 0100007\u{e9}:01BB 0100007F:D8CE 01",
             "0: 0100007F0100007F:01BB 0100007F:D8CE 01",

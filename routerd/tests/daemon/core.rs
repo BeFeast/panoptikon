@@ -114,6 +114,11 @@ impl DeadCore {
     pub fn restart(self) -> Core {
         Core::with(self.way, self.record)
     }
+
+    /// The next one connects to the socket, whatever the last one did.
+    pub fn restart_on(self, socket: PathBuf) -> Core {
+        Core::with(Way::Socket(socket), self.record)
+    }
 }
 
 impl Core {

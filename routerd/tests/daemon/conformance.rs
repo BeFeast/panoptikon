@@ -28,7 +28,7 @@ use crate::base::{approver, document, generation, linux_json, uuid, variant};
 use crate::core::confirm_statement;
 use crate::daemon::is_ordinary_user;
 use crate::process::{code, end};
-use crate::setup::{accepted, core_config};
+use crate::setup::{accepted, core_config, own};
 use crate::simulator::{refusal, APPROVER};
 use crate::site::Site;
 
@@ -495,6 +495,53 @@ async fn a_connection_from_before_the_end_of_the_apply_shows_no_challenge() {
 
     let mut core = dead.restart();
     let pending = core.wait_for_confirm().await;
+    confirmed(core.confirm(&pending, APPROVER).await);
+    drop(core);
+    daemon.stop();
+}
+
+/// The same with another session, which is from after the apply and on the other transport. The
+/// old connection ends, and that session stays.
+#[tokio::test]
+async fn a_connection_from_before_the_apply_does_not_end_a_session_from_after_it() {
+    let test =
+        "conformance::a_connection_from_before_the_apply_does_not_end_a_session_from_after_it";
+    if !is_ordinary_user(test) {
+        return;
+    }
+    let site = Site::remote().await.guarded().await;
+    let mut command = site.command();
+    command
+        .arg("--unix-socket")
+        .arg(site.place.socket())
+        .args(["--allowed-peer-uid", &own().uid.to_string()])
+        .args(["--allowed-peer-gid", &own().gid.to_string()]);
+    let daemon = site.place.start(&mut command);
+    let mut core = site.core();
+    core.stage(100, &linux_json()).await;
+    // Without an acknowledgement of the guard the apply does not begin.
+    site.guard().signal("STOP");
+    core.apply(100, LONG).await;
+    let dead = core.kill();
+    let accept = site.listener().listener.accept();
+    let early = timeout(Duration::from_secs(30), accept).await;
+    let early = early.expect("the device does not dial").unwrap();
+    site.guard().signal("CONT");
+    site.applied(100).await;
+
+    let mut core = dead.restart_on(site.place.socket());
+    let pending = core.wait_for_confirm().await;
+
+    let early = early.handshake().await.unwrap();
+    let early = accepted(early.admit(&site.listener().devices).await).connection;
+    let link = CoreLink::new(early, core_config()).unwrap();
+    let ended = timeout(Duration::from_secs(20), end(link)).await;
+    let ended = ended.expect("the session of an old connection goes on");
+    assert_eq!(code(ended), CloseCode::PostApply);
+
+    // Long enough to hear of an end. Nobody lets the device in when it dials again.
+    core.run_for(Duration::from_millis(500)).await;
+    assert_eq!(core.snapshot().session_id, pending.session_id);
     confirmed(core.confirm(&pending, APPROVER).await);
     drop(core);
     daemon.stop();

@@ -802,14 +802,15 @@ Core. The approval covers that.
 apply, and not only its handshake. New rules can let a connection live that they would not
 let begin. routerd therefore notes the time before it dials. If a connection from before the
 end of the apply arrives later, it gets `post_apply` like every open session, and routerd
-dials again.
+dials again. It does not replace a session from after the apply, which can be on the other
+transport.
 
 **What routerd refuses for a co-located Core**, each time with `path_evidence_insufficient`:
 
 | Evidence | Why |
 |---|---|
 | None | Core's own session shows nothing |
-| A loopback address at either end, a peer that is the address it connects to, or a peer with an address of an interface in the base or the candidate | It comes from this device, as through a local reverse proxy. This holds also if local policy names such an address. |
+| A loopback address at either end, a peer that is the address it connects to, or a peer with an address of an interface in the base or the candidate, or of a declared management path | It comes from this device, as through a local reverse proxy. This holds also if local policy names such an address. |
 | Accepted at or before the end of the apply, or later than now | It does not show the new rules |
 | Not in the socket table, or not established | It does not exist |
 | No declared management path has its local address, port and peer | Nobody promised to keep this path |
@@ -829,7 +830,7 @@ word of Core. A table that cannot be read has no connections.
 |---|---|
 | **Current**, in the simulator mode of `panoptikon-routerd` | Sessions end with `post_apply`, and only a connection from after the apply shows the challenge, over both transports. With `--co-located-policy` a confirm needs path evidence, checked against the socket table of the host or, in tests, against a list. The option needs a guard of its own (`--runtime-dir`), because only then do the device and Core have the same clock. |
 | **Current**, as a library | The check of the evidence in `routerd-engine` and the socket table in `routerd-linux`, tested with recorded tables and with connections on loopback |
-| **Planned** | Management paths in a local policy that `ctl` keeps on the device. For the simulator they are in a file on the command line. Core closing the connections of its own clients and reporting the one of the operator (CC-7). The same rules on a device with a packet path (CC-8a). |
+| **Planned** | The addresses that the platform has assigned to interfaces which no document manages, such as those of DHCP and PPPoE. Until then only a declared management address is known to be an own one there (before CC-8a). Management paths in a local policy that `ctl` keeps on the device. For the simulator they are in a file on the command line. Core closing the connections of its own clients and reporting the one of the operator (CC-7). The same rules on a device with a packet path (CC-8a). |
 | **Blocked** | Any claim that this protects access to a real device. The tests cut a channel by not coming back on it. No packet filter took part. |
 
 ### 9.3 Compromised Core: resolution of #884 §11.3
@@ -937,7 +938,7 @@ the same way as an approver signs a statement: the domain string
 |---|---|
 | `key_id` | Not base64: the SHA-256 of the 65 bytes of the public key, in hexadecimal |
 | `signature` | ASN.1 DER, as `AuthenticatorAssertionResponse.signature` has it. The form of WebCrypto with 64 bytes is refused. |
-| `authenticator_data` | `authenticatorData`, at least 37 bytes |
+| `authenticator_data` | `authenticatorData`: 37 bytes, and more only with extensions |
 | `client_data` | The bytes of `clientDataJSON` as the browser made them. The signature covers their hash, so nobody may write the JSON again. |
 
 The public key is the uncompressed point, `0x04`, x and y, 65 bytes. These are the last 65
@@ -953,7 +954,10 @@ cannot be enrolled. routerd accepts an approval if all of this holds, and otherw
 4. `origin` is, character by character, one of the origins that were enrolled with the key.
 5. `crossOrigin` is absent or `false`, and there is no `topOrigin`.
 6. The first 32 bytes of `authenticator_data` are the SHA-256 of the enrolled relying party ID.
-7. The flags have user presence (`0x01`) **and** user verification (`0x04`).
+7. The flags have user presence (`0x01`) **and** user verification (`0x04`). They do not have
+   attested credential data (`0x40`), which belongs to a registration, and not a backup state
+   (`0x10`) without backup eligibility (`0x08`). There are bytes after the first 37 if and only
+   if the flags have extensions (`0x80`). What is in the extensions is not looked at.
 8. The signature fits `authenticator_data` followed by the SHA-256 of `client_data`.
 
 The relying party ID and the origins belong to the key. `ctl` stores them together and there is

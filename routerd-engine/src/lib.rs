@@ -62,6 +62,7 @@ pub mod host;
 pub mod inspect;
 pub mod keys;
 mod net;
+pub mod object;
 pub mod policy;
 mod sections;
 pub mod settle;

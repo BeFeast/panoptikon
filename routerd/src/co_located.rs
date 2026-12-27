@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
 use routerd_engine::confirm::SocketTable;
+use routerd_engine::object::Object;
 use routerd_engine::{LocalPolicy, ManagementPath};
 use routerd_linux::HostSockets;
 use routerd_protocol::common::{IfName, MacAddr, NonEmpty, Port, Prefix};
@@ -29,7 +30,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
-    management: NonEmpty<PathEntry>,
+    management: NonEmpty<Object<PathEntry>>,
 }
 
 /// In contrast to a [`ManagementPath`] it has to have an address and ports. Without them no
@@ -45,14 +46,11 @@ struct PathEntry {
 }
 
 fn parse(text: &[u8]) -> Result<LocalPolicy> {
-    // For serde alone an array is a struct too.
-    let is_object = text.trim_ascii_start().starts_with(b"{");
-    let file: PolicyFile = is_object
-        .then(|| serde_json::from_slice(text).ok())
-        .flatten()
+    let Object(file) = serde_json::from_slice::<Object<PolicyFile>>(text)
+        .ok()
         // The reason could quote the file.
         .context("the management policy is not a JSON object with `management` paths")?;
-    let management = file.management.iter().map(|path| ManagementPath {
+    let management = file.management.iter().map(|Object(path)| ManagementPath {
         interface: path.interface.clone(),
         hardware: path.hardware.clone(),
         address: Some(path.address.clone()),
@@ -132,6 +130,9 @@ mod tests {
             json!({}),
             json!({"management": []}),
             json!([[path]]),
+            // The fields in their order, which is a struct for serde.
+            json!({"management": [["eth1", "02:00:00:00:00:02", "192.0.2.1/24", [22, 443],
+                ["192.0.2.0/24"]]]}),
             json!({"management": [path], "co_located": false}),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");

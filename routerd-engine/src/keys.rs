@@ -27,6 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::canonical::sha256;
 use crate::confirm::{signed_message, ApprovalVerifier};
 use crate::engine::DeviceSigner;
+use crate::object::Object;
 use crate::webauthn::Passkey;
 
 const PLAN_DOMAIN: &str = "panoptikon-routerd/plan/v1";
@@ -191,18 +192,33 @@ impl DeviceSigner for SigningKey {
 ///
 /// No request of Core leads here. The keys change only on the device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "Object<Listed>")]
 pub struct Approvers {
+    ed25519: BTreeSet<PublicKey>,
+    /// In the order of their enrollment. A list without passkeys is still written as one from
+    /// before there were any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    webauthn: Vec<Passkey>,
+}
+
+/// [`Approvers`] in a file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listed {
     #[serde(deserialize_with = "distinct")]
     ed25519: BTreeSet<PublicKey>,
-    /// In the order of their enrollment. A list from before there were passkeys has no such
-    /// field, and one without passkeys is still written like that.
-    #[serde(
-        default,
-        deserialize_with = "distinct_passkeys",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    /// A list from before there were passkeys has no such field.
+    #[serde(default, deserialize_with = "distinct_passkeys")]
     webauthn: Vec<Passkey>,
+}
+
+impl From<Object<Listed>> for Approvers {
+    fn from(Object(listed): Object<Listed>) -> Self {
+        Self {
+            ed25519: listed.ed25519,
+            webauthn: listed.webauthn,
+        }
+    }
 }
 
 /// A key that is there twice means that somebody else has edited the list.
@@ -495,6 +511,10 @@ mod tests {
         let neutral = LOW_ORDER[0];
         for damaged in [
             "{}".to_owned(),
+            // The fields in their order, which is a struct for serde.
+            "[[]]".to_owned(),
+            "[[],[]]".to_owned(),
+            format!("[[\"{PUBLIC}\"]]"),
             "{\"ed25519\":[],\"passkeys\":[]}".to_owned(),
             "{\"webauthn\":[]}".to_owned(),
             "{\"ed25519\":[],\"webauthn\":null}".to_owned(),

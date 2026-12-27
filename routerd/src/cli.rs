@@ -92,8 +92,9 @@ pub struct Cli {
     #[arg(long, value_name = "FILE", requires = "runtime_dir")]
     pub co_located_policy: Option<PathBuf>,
 
-    /// For tests: connections in a JSON file, in place of the TCP connections of this host
-    #[arg(long, value_name = "FILE", requires = "co_located_policy")]
+    /// For tests: connections in a JSON file, in place of the TCP connections of this host.
+    /// Only for the simulator, because it says what the socket table would have to prove
+    #[arg(long, value_name = "FILE", requires = "co_located_policy", hide = true)]
     pub simulated_connections: Option<PathBuf>,
 
     /// ID of this device, which it keeps in the state directory [default: the one in the
@@ -194,10 +195,18 @@ fn read(path: &Path, what: &str, closed: u32) -> Result<Vec<u8>> {
         .metadata()
         .with_context(|| format!("cannot read the {what}"))?;
     ensure!(found.is_file(), "the {what} is not a file");
-    ensure!(
-        found.permissions().mode() & closed == 0,
-        "others have access to the {what}, set its mode to 0600"
-    );
+    let is_closed = found.permissions().mode() & closed == 0;
+    if closed & 0o044 == 0 {
+        ensure!(
+            is_closed,
+            "others can write to the {what}, set its mode to 0644 or a stricter one"
+        );
+    } else {
+        ensure!(
+            is_closed,
+            "others have access to the {what}, set its mode to 0600"
+        );
+    }
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1)
         .read_to_end(&mut bytes)
@@ -272,6 +281,11 @@ fn given_id(argument: Option<Uuid>, remote: Option<&RemoteConfig>) -> Result<Opt
 impl Cli {
     /// Check what clap cannot, and read the files.
     pub fn check(self) -> Result<Config> {
+        // Not in the branch of a mode, so that it holds for every mode to come.
+        ensure!(
+            self.simulated_connections.is_none() || self.mode == Mode::Simulator,
+            "--simulated-connections is only for the simulator"
+        );
         let grants: BTreeSet<Grant> = self.grants.into_iter().collect();
         let local = self
             .unix_socket
@@ -335,6 +349,10 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{set_permissions, Permissions};
+
+    use clap::CommandFactory;
+
     use super::*;
 
     const ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -389,5 +407,49 @@ mod tests {
         let co_located = ["--co-located-policy", "/z"];
         refused(&[&socket[..], &runtime[..2], &co_located].concat());
         refused(&[&socket[..], &runtime, &["--simulated-connections", "/z"]].concat());
+    }
+
+    #[test]
+    fn simulated_connections_are_hidden_and_only_for_the_simulator() {
+        const OPTION: &str = "--simulated-connections";
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--co-located-policy") && !help.contains(OPTION));
+
+        let args = |mode| {
+            let paths = ["--state-dir", "/x", "--runtime-dir", "/y"];
+            let socket = ["--unix-socket", "/run/x/s", "--allowed-peer-uid", "7"];
+            let policy = ["--co-located-policy", "/z/none", OPTION, "/z/none"];
+            [&["--mode", mode][..], &socket, &paths, &policy].concat()
+        };
+        let text = refused(&args("linux-readonly"));
+        assert_eq!(text, "--simulated-connections is only for the simulator");
+        // This gets as far as the policy, which is not there.
+        let text = refused(&args("simulator"));
+        assert!(text.contains("cannot open the management policy"), "{text}");
+    }
+
+    #[test]
+    fn the_message_about_a_mode_is_about_what_was_checked() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let read = |mode, closed| {
+            set_permissions(file.path(), Permissions::from_mode(mode)).unwrap();
+            read(file.path(), "file", closed).map_err(|error| error.to_string())
+        };
+        for mode in [0o600, 0o644] {
+            read(mode, 0o022).unwrap();
+        }
+        for mode in [0o664, 0o646] {
+            let text = read(mode, 0o022).unwrap_err();
+            assert!(
+                text.contains("can write") && text.contains("0644"),
+                "{text}"
+            );
+            assert!(!text.contains("0600"), "{text}");
+        }
+        let text = read(0o644, 0o077).unwrap_err();
+        assert!(
+            text.contains("have access") && text.contains("0600"),
+            "{text}"
+        );
     }
 }
