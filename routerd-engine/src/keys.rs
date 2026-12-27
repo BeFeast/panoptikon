@@ -5,8 +5,9 @@
 //! with padding on the wire and in files. A key ID is the SHA-256 of the 32 raw bytes of
 //! the public key.
 //!
-//! Signing uses a private key and has to take the same time for every key and message, which
-//! `ring` does. Verification takes public input only, so its time may depend on it.
+//! For a given length of the public input, the time to sign must not depend on the private key,
+//! which `ring` takes care of. The length itself may show in the time. Verification takes public
+//! input only, so its time may depend on it.
 
 use std::collections::BTreeSet;
 use std::fmt;

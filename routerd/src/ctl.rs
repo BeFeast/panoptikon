@@ -17,8 +17,8 @@
 //! `approver` is the only way to say whose signature confirms a change: no request of Core
 //! reaches these keys. `list` and `device-key` only read. The others need the lock of the
 //! state directory, so routerd has to be stopped, and it uses the new keys from its next start.
-//! An error of a write can come after the file was replaced. The way to know is to look, and
-//! the command can be repeated.
+//! An error of a write can come after the file was replaced. The way to know is to look. A
+//! change of the approvers can be repeated, but each `new-device-key` makes another key.
 //!
 //! It runs as the user of routerd, because the store takes no files of another user.
 //!
@@ -131,7 +131,8 @@ enum Action {
     DeviceKey,
     /// Give this device a new private key: because the old one is lost or known to others, or
     /// because the device is from before there were device keys. Every signer has to learn the
-    /// new key. routerd has to be stopped
+    /// new key. routerd has to be stopped. Each run makes another key, so after an error look
+    /// at `device-key` first
     NewDeviceKey,
 }
 
@@ -638,7 +639,10 @@ fn receive(command: &mut Command, limit: Duration) -> Result<Answer> {
     let result = answered.recv_timeout(limit).unwrap_or_else(|_| {
         Err(anyhow!(
             "no answer after {} s, gave up. A decision may be recorded in part, see `status`, \
-             and an approver may be stored or not, see `approver list`. Both can be repeated",
+             and an approver may be stored or not, see `approver list`. Both can be repeated. \
+             A device may have its new key or not: before `new-device-key` is repeated, compare \
+             `ctl --offline --state-dir DIR device-key` with the previous fingerprint, because \
+             each run makes another key",
             limit.as_secs()
         ))
     });
@@ -808,7 +812,10 @@ mod tests {
             let script = format!("{start}echo $$ > '{}'; exec sleep 300", file.display());
             let limit = Duration::from_secs(3);
             let error = receive(&mut shell(&script), limit).unwrap_err();
-            assert!(format!("{error}").contains("no answer"), "{error}");
+            let text = format!("{error}");
+            assert!(text.contains("no answer"), "{text}");
+            let look = "compare `ctl --offline --state-dir DIR device-key` with the previous";
+            assert!(text.contains(look), "{text}");
             assert!((limit..LONG).contains(&begin.elapsed()));
             // Without the file it was killed before it got that far.
             if let Ok(pid) = std::fs::read_to_string(&file) {

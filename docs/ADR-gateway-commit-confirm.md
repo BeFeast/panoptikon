@@ -913,8 +913,21 @@ then `identity.json` with its fingerprint. If it is interrupted in between, the 
 goes on with the same key. After that, a key that is missing or has another fingerprint
 stops the start, and so does a directory that has a device ID and no such record. An
 operator restores the file, or uses `ctl --offline new-device-key` and tells every signer
-the new key. If a restore loses `identity.json` and `device-key` together with the old ID,
-the device counts as new.
+the new key. Every `new-device-key` makes another key. After an error or a timeout the
+operator first compares `ctl --offline device-key` with the previous fingerprint, and gives
+the signers only the key that is confirmed as the last one.
+
+**A restore can lose the record of the identity.**
+
+| What is lost | What happens |
+|---|---|
+| Only `identity.json`, and there are saved events | routerd stores events only after its identity, so the device was initialized. It does not start and gets no random ID, because Core would refuse that with an identity mismatch. The operator restores the file, or starts routerd with `--device-id` and the ID that Core knows. That makes the record again with the same key. A device certificate names the ID too, so with one the record is made again without a question. |
+| `identity.json` and `device-key`, and there are saved events | The device does not start, also with a given ID. The operator restores the files or begins with an empty state directory. |
+| `identity.json`, and there are no saved events | This looks like an interrupted first start. A key that is there is kept. Without a given ID the device gets a new random one, and Core refuses it. There are no saved events after a crash, in a copy of a running device, and in the read-only Linux mode. A store or a list of approvers proves nothing, because the settle step and `ctl` can make them before the first start. The way back is to stop routerd and restore the file. |
+| The whole state directory | The device counts as new. |
+
+Until there is a backup of the device identity, an operator who relies on a restore keeps the
+device ID and the fingerprint of the key somewhere else.
 
 **What this needs from the operating system.** The guarantee that Core cannot change the
 approver keys has two parts. The protocol has no request for it, and P-31 tests that over
