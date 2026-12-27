@@ -8,8 +8,10 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use routerd_engine::canonical::digest;
 use routerd_engine::PublicKey;
 use routerd_protocol::common::{Actor, Challenge};
+use routerd_protocol::frame::Response;
 use routerd_protocol::handshake::CloseCode;
 use routerd_protocol::transaction::{
     Approval, ApprovalStatement, ConfigApply, ConfigConfirm, ConfirmEvidence, ConfirmWindowSeconds,
@@ -20,8 +22,8 @@ use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use serde_json::{json, Value};
 use tokio::time::sleep;
 
-use crate::base::{approver, linux_json, uuid};
-use crate::core::RawCore;
+use crate::base::{approver, document, linux_json, uuid};
+use crate::core::{confirm_statement, RawCore};
 use crate::daemon::{is_ordinary_user, refused, signer_binary, Place};
 use crate::process::{code, end};
 use crate::simulator::APPROVER;
@@ -84,6 +86,7 @@ fn sign(place: &Place) -> Approval {
     let output = done(command.arg(place.path("request.json")));
     let shown = String::from_utf8(output.stderr).unwrap();
     assert!(shown.contains("Plan with a valid signature"), "{shown}");
+    assert!(shown.contains("Signed without a question"), "{shown}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
@@ -223,6 +226,75 @@ async fn a_device_accepts_what_the_signer_has_signed_over_the_socket() {
 #[tokio::test]
 async fn a_device_accepts_what_the_signer_has_signed_over_tls() {
     a_device_accepts_what_the_signer_has_signed(Site::remote().await).await;
+}
+
+/// Ask for the plan of a document as Core does.
+async fn plan(core: &mut RawCore, doc: &Value) -> Response {
+    let status = core.ask("status.get", json!({})).await.result.unwrap();
+    let state = document(doc);
+    let desired = json!({"state": state, "digest": digest(&state).unwrap()});
+    let params = json!({"expected": status["revision"], "desired": desired});
+    core.ask("config.plan", params).await
+}
+
+/// Core applies the harmful part of a document without an approval, asks for a plan of all of it,
+/// and takes the harmful part back. That plan would show the harmless rest only.
+async fn core_cannot_hide_a_part_of_a_change(site: Site) {
+    let place = &site.place;
+    done(&mut signer(place, &["init"]));
+    let daemon = place.start(&mut site.command());
+    pin_device(place);
+    let mut core = site.core();
+    let base = core.change(100, &linux_json(), 300).await;
+    core.confirm(&base, APPROVER).await;
+    assert_eq!(core.outcome(100).await.state, TransactionState::Confirmed);
+
+    let mut hidden = linux_json();
+    hidden["resources"]["firewall.filter"]["rules"][1]["description"] = json!("hidden");
+    let mut all = hidden.clone();
+    let hosts = &mut all["resources"]["dns.resolver"]["host_overrides"];
+    let host = json!({"name": "printer.example.test", "addresses": ["192.0.2.30"]});
+    hosts.as_array_mut().unwrap().push(host);
+
+    core.change(101, &hidden, 300).await;
+    drop(core);
+    let mut core = site.raw().await;
+    let error = plan(&mut core, &all).await.error.unwrap();
+    assert_eq!(error.code, ErrorCode::TransactionOpen);
+    let open = core.transaction(uuid(101)).await;
+    let revert = json!({"transaction_id": open.transaction_id, "generation": open.generation,
+        "actor": actor()});
+    let reverting = core.ask("tx.revert", revert).await;
+    assert!(reverting.error.is_none(), "{:?}", reverting.error);
+    let start = Instant::now();
+    while core.transaction(uuid(101)).await.state != TransactionState::Reverted {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        sleep(Duration::from_millis(5)).await;
+    }
+    let report: PlanReport = plan(&mut core, &all).await.into_result().unwrap();
+    drop(core);
+    let mut core = site.core();
+    let pending = core.change(102, &all, 300).await;
+    let file = request(place, &report, &confirm_statement(&pending));
+    let output = done(signer(place, &["inspect", "--request"]).arg(&file));
+    let shown = String::from_utf8(output.stdout).unwrap();
+    for part in ["firewall.filter", "dns.resolver", "HIGH"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    drop(core);
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn core_cannot_hide_a_part_of_a_change_over_the_socket() {
+    if is_ordinary_user("signer::core_cannot_hide_a_part_of_a_change_over_the_socket") {
+        core_cannot_hide_a_part_of_a_change(Site::local()).await;
+    }
+}
+
+#[tokio::test]
+async fn core_cannot_hide_a_part_of_a_change_over_tls() {
+    core_cannot_hide_a_part_of_a_change(Site::remote().await).await;
 }
 
 /// A device with a staged change, its plan, and the statement that applies it.
@@ -470,6 +542,7 @@ async fn an_operator_has_to_agree_at_a_terminal() {
     assert!(!output.status.success() && output.stdout.is_empty());
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(text.contains("there is no terminal"), "{text}");
+    assert!(!text.contains("Affected resources"), "{text}");
 }
 
 #[test]

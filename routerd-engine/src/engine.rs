@@ -10,16 +10,18 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use routerd_protocol::capabilities::{Access, CapabilityReport, RevertSurvives};
-use routerd_protocol::common::{Generation, ResourceKind, Revision, Sha256, Uuid};
+use routerd_protocol::common::{Generation, ResourceKind, Revision, Sha256, Text, Uuid};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::frame::{GenerationListParams, ObserveParams, Response};
 use routerd_protocol::handshake::{AuthContext, Grant};
 use routerd_protocol::telemetry::{Drift, DriftItem, DriftState, Status};
 use routerd_protocol::transaction::{
-    ConfigPlan, ConfigRevert, ConfigStage, DesiredSource, DeviceSignature, EndReason, Phase,
-    PlanReport, RiskClass, StageResult, TransactionState, TransactionStatus,
+    AffectedResource, ConfigPlan, ConfigRevert, ConfigStage, DesiredSource, DeviceSignature,
+    EndReason, ExternalEffect, Phase, PlanReport, RiskClass, StageResult, TransactionState,
+    TransactionStatus,
 };
 use routerd_protocol::{ErrorCode, Operation, ProtocolError, Request, Wire};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::adapter::{Adapter, Context};
@@ -145,7 +147,9 @@ struct Evaluation {
     contract: Vec<ProtocolError>,
     /// Findings that make a candidate fail.
     findings: Vec<ProtocolError>,
+    /// Its risk is `high` if there is a finding.
     plan: ResourcePlan,
+    state_diff: Option<Text<262_144>>,
     plan_digest: Sha256,
     no_change: bool,
     drift: Drift,
@@ -380,6 +384,10 @@ impl<A: Adapter> RouterdEngine<A> {
     /// Allocates nothing. A problem of the request, such as a stale revision, is an
     /// error. A problem of the document gives a report with `valid: false`, the reasons
     /// in `diagnostics` with paths relative to the document, and `high` risk.
+    ///
+    /// The report compares the document with what the device runs. While that can be a
+    /// configuration that nobody has confirmed there is no plan: Core could apply the harmful
+    /// part of a document, and get a signed plan for all of it that does not show this part.
     pub fn plan(
         &mut self,
         auth: &AuthContext,
@@ -391,6 +399,7 @@ impl<A: Adapter> RouterdEngine<A> {
         params.validate()?;
         let base = self.revision();
         base.check_expected(&params.expected)?;
+        self.check_settled()?;
         let (document, document_digest) = self.resolve(&params.desired)?;
         let mut evaluation = self.evaluate(&document, &document_digest, &base)?;
 
@@ -409,12 +418,8 @@ impl<A: Adapter> RouterdEngine<A> {
             no_change: evaluation.no_change,
             affected: evaluation.plan.affected,
             diagnostics,
-            state_diff: None,
-            risk: if valid {
-                evaluation.plan.risk
-            } else {
-                RiskClass::High
-            },
+            state_diff: evaluation.state_diff,
+            risk: evaluation.plan.risk,
             management_touched: evaluation.plan.management_touched,
             external_effects: evaluation.plan.external_effects,
             device_signature: unsigned,
@@ -516,11 +521,7 @@ impl<A: Adapter> RouterdEngine<A> {
                     .into_iter()
                     .map(|a| a.resource)
                     .collect(),
-                risk: Some(if valid {
-                    evaluation.plan.risk
-                } else {
-                    RiskClass::High
-                }),
+                risk: Some(evaluation.plan.risk),
                 management_touched: evaluation.plan.management_touched,
                 external_effects: evaluation.plan.external_effects,
                 checks: Vec::new(),
@@ -810,11 +811,26 @@ impl<A: Adapter> RouterdEngine<A> {
 
         findings.truncate(MAX_FINDINGS);
 
-        let plan = self
+        let mut plan = self
             .adapter
             .plan(context, &current, resources)?
             .at_least(floor);
-        let plan_digest = plan_digest(base, document_digest, &capabilities.digest)?;
+        if !contract.is_empty() || !findings.is_empty() {
+            plan.risk = RiskClass::High;
+        }
+        // No adapter describes the new values yet.
+        let state_diff: Option<Text<262_144>> = None;
+        let plan_digest = PlanContent {
+            base,
+            document_digest,
+            capability_digest: &capabilities.digest,
+            affected: &plan.affected,
+            risk: plan.risk,
+            management_touched: plan.management_touched,
+            external_effects: &plan.external_effects,
+            state_diff: state_diff.as_ref(),
+        }
+        .digest()?;
         // The same document on a drifted device is a change, because it would undo
         // the drift.
         let same = self
@@ -826,6 +842,7 @@ impl<A: Adapter> RouterdEngine<A> {
             findings,
             no_change: same && drift.state == DriftState::None,
             plan,
+            state_diff,
             plan_digest,
             capabilities,
             drift,
@@ -933,18 +950,57 @@ fn digest_without(value: &impl serde::Serialize, field: &str) -> Result<Sha256, 
     digest(&map)
 }
 
-/// The digest that names a plan. A plan does not have the digest of its document, so this is
-/// how a signer finds out whether both belong together.
-pub fn plan_digest(
-    base: &Revision,
-    document_digest: &Sha256,
-    capability_digest: &Sha256,
-) -> Result<Sha256, ProtocolError> {
-    digest(&json!({
-        "base": base,
-        "document_digest": document_digest,
-        "capability_digest": capability_digest,
-    }))
+/// What `plan_digest` names: the document, what it was compared with, and everything that an
+/// operator is told about the change.
+///
+/// The transaction gets its digest from the stage and not from Core. So a signed plan that
+/// tells something else about the same document has another digest than the transaction.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct PlanContent<'a> {
+    pub base: &'a Revision,
+    pub document_digest: &'a Sha256,
+    pub capability_digest: &'a Sha256,
+    pub affected: &'a [AffectedResource],
+    pub risk: RiskClass,
+    pub management_touched: bool,
+    pub external_effects: &'a [ExternalEffect],
+    pub state_diff: Option<&'a Text<262_144>>,
+}
+
+impl<'a> PlanContent<'a> {
+    /// What a report says about the document with this digest, which is not in the report.
+    pub fn of(report: &'a PlanReport, document_digest: &'a Sha256) -> Self {
+        // Every field is named, so that a new one cannot be forgotten here.
+        let PlanReport {
+            plan_digest: _,
+            capability_digest,
+            base,
+            // A transaction with a digest is valid and changes something.
+            valid: _,
+            no_change: _,
+            diagnostics: _,
+            affected,
+            state_diff,
+            risk,
+            management_touched,
+            external_effects,
+            device_signature: _,
+        } = report;
+        Self {
+            base,
+            document_digest,
+            capability_digest,
+            affected,
+            risk: *risk,
+            management_touched: *management_touched,
+            external_effects,
+            state_diff: state_diff.as_ref(),
+        }
+    }
+
+    pub fn digest(&self) -> Result<Sha256, ProtocolError> {
+        digest(self)
+    }
 }
 
 /// What the device signs: the canonical plan without `device_signature`.

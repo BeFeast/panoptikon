@@ -468,7 +468,7 @@ costs a label in the UI.
 | `state.observe` | `observe` | Read actual state and drift | Yes |
 | `generation.get`, `generation.list` | `observe` | Read stored documents and metadata | Yes |
 | `logs.read` | `observe` | Bounded read by logical service | Yes |
-| `config.plan` | `plan` | Validate and diff. Allocates nothing. | Yes |
+| `config.plan` | `plan` | Validate and diff. Allocates nothing. Refused with `transaction_open` while a change is applied and not decided. | Yes |
 | `tx.stage` | `change` | Persist a candidate and validate it | By `transaction_id` |
 | `tx.apply` | `change` | Arm the revert, then apply | By transaction state |
 | `tx.get` | `observe` | Read a transaction | Yes |
@@ -1510,7 +1510,7 @@ Plan:
   type: object
   required: [plan_digest, capability_digest, base, valid, no_change, affected, diagnostics]
   properties:
-    plan_digest: { $ref: '#/components/schemas/Sha256', description: Over base revision, document digest and capability digest. }
+    plan_digest: { $ref: '#/components/schemas/Sha256', description: Over base revision, document digest, capability digest, affected, risk, management_touched, external_effects and state_diff. }
     capability_digest: { $ref: '#/components/schemas/Sha256' }
     base: { $ref: '#/components/schemas/Revision' }
     valid: { type: boolean }

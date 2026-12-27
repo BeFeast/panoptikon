@@ -214,21 +214,28 @@ impl Changing {
 pub fn init(path: &Path) -> Result<SigningKey> {
     create_durably(path, "the signer directory")?;
     let signer = Changing::open(path)?;
+    // Only so that no key is made for nothing.
+    let names = signer.directory.names();
+    let names = names.context("cannot read the signer directory")?;
+    ensure!(!names.iter().any(|name| name == OPERATOR_KEY), HAS_KEY);
     let seed = new_seed().map_err(|_| anyhow!("the system has no randomness"))?;
     let key = SigningKey::from_seed(&seed)?;
+    keep_new_key(&signer.directory, &seed)?;
+    Ok(key)
+}
+
+const HAS_KEY: &str =
+    "there is an operator key already, it was left as it is. `public-key` shows it";
+
+/// Store a key where there is none. This never replaces one, whoever has made it and when.
+fn keep_new_key(directory: &Directory, seed: &[u8; 32]) -> Result<()> {
     let text = format!("{}\n", STANDARD.encode(seed));
-    signer
-        .directory
+    directory
         .create_new(OPERATOR_KEY, text.as_bytes())
         .map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => {
-                anyhow!(
-                    "there is an operator key already, it was left as it is. `public-key` shows it"
-                )
-            }
+            ErrorKind::AlreadyExists => anyhow!(HAS_KEY),
             _ => anyhow!(error).context("the operator key may be stored or not, see `public-key`"),
-        })?;
-    Ok(key)
+        })
 }
 
 /// Returns whether the device is new here.
@@ -313,7 +320,22 @@ mod tests {
         assert!(refusal(key_id(&path)).contains("`init` makes one"));
         symlink("elsewhere", &file).unwrap();
         assert!(refusal(init(&path)).contains("already"));
+        // Also if it came after the first look, and then nothing is left behind.
+        let directory = Directory::open_private(&path).unwrap();
+        assert!(refusal(keep_new_key(&directory, &[7; 32])).contains("already"));
+        assert!(file.is_symlink());
+        assert_eq!(names(&path), [LOCK, OPERATOR_KEY]);
         assert!(!path.join("elsewhere").exists());
+    }
+
+    #[test]
+    fn a_second_init_writes_nothing() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("signer");
+        init(&path).unwrap();
+        fault::set(OPERATOR_KEY, Step::Write, How::Fail);
+        assert!(refusal(init(&path)).contains("already"));
+        assert!(!fault::is_over(), "it has begun to write a key");
     }
 
     #[test]

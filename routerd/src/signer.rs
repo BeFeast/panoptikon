@@ -22,9 +22,8 @@
 //! protects nothing, because that user can read the key.
 //!
 //! What it does not show: the new values. A plan names the changed resources and fields, and
-//! `state_diff` is empty so far. The digest of the document is there to compare. A plan has no
-//! time in it either: Core can show an earlier plan of the same document on the same revision,
-//! from before somebody has changed the device outside of routerd.
+//! `state_diff` is empty so far. So Core can put other values into a field that the operator wants
+//! to change anyway. The digest of the document is there to compare.
 
 pub mod request;
 pub mod store;
@@ -139,11 +138,14 @@ fn read_request(path: &Path) -> Result<Request> {
     let file = open_named(path).context("cannot open the request")?;
     let found = file.metadata().context("cannot read the request")?;
     ensure!(found.is_file(), "the request is not a file");
+    const TOO_LONG: &str = "the request is too long";
+    ensure!(found.len() <= MAX_REQUEST, TOO_LONG);
+    // It can grow meanwhile.
     let mut text = Vec::new();
     file.take(MAX_REQUEST + 1)
         .read_to_end(&mut text)
         .context("cannot read the request")?;
-    ensure!(text.len() as u64 <= MAX_REQUEST, "the request is too long");
+    ensure!(text.len() as u64 <= MAX_REQUEST, TOO_LONG);
     Request::decode(&text)
 }
 
@@ -193,14 +195,8 @@ fn agrees(answer: impl BufRead, purpose: ApprovalPurpose) -> io::Result<bool> {
     Ok(typed.is_some_and(|typed| typed.trim() == word(purpose)))
 }
 
-/// Ask the person at the terminal. A pipe cannot agree, and whoever does not see the plan cannot
-/// either.
+/// Ask the person at the terminal.
 fn ask(verified: &Verified) -> Result<()> {
-    ensure!(
-        io::stdin().is_terminal() && io::stderr().is_terminal(),
-        "not signed: an operator has to see the plan and to agree, and there is no terminal. \
-         Only a test uses --yes"
-    );
     let word = word(verified.purpose());
     write_note(&format!(
         "\nType `{word}` to sign this, or anything else to refuse: "
@@ -219,8 +215,16 @@ fn sign(dir: &Path, request: &Path, output: Option<&Path>, yes: bool) -> Result<
     let key = signer.operator_key()?;
     let output = output.map(|path| Output::new(path, &signer)).transpose()?;
     let verified = read_request(request)?.verify(&signer.devices()?)?;
+    // A pipe cannot agree, and whoever does not see the plan cannot either.
+    ensure!(
+        yes || (io::stdin().is_terminal() && io::stderr().is_terminal()),
+        "not signed: an operator has to see the plan and to agree, and there is no terminal. \
+         Only a test uses --yes"
+    );
     write_note(&verified.summary()?)?;
-    if !yes {
+    if yes {
+        write_note("\nSigned without a question, because of --yes\n")?;
+    } else {
         ask(&verified)?;
     }
     let approval = verified.sign(&key)?;

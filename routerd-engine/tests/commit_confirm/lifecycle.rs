@@ -303,6 +303,9 @@ fn a_failed_restore_blocks_writes_and_is_repeated_until_it_works() {
         assert_eq!(status.write_block, Some(WriteBlock::RestoreFailed));
         let e = world.try_stage(101, &candidate(target, 2)).unwrap_err();
         assert_eq!(e.code, ErrorCode::WriteBlocked);
+        // The change is decided, and the device still runs a part of it.
+        let e = world.plan(&candidate(target, 2)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::WriteBlocked);
 
         // The time between attempts grows and has a bound.
         let mut waits = Vec::new();

@@ -578,7 +578,8 @@ pub struct DeviceSignature {
 /// The `Plan` object, result of `config.plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanReport {
-    /// Over base revision, document digest and capability digest.
+    /// Over base revision, document digest, capability digest and what this plan says about the
+    /// change: `affected`, `risk`, `management_touched`, `external_effects` and `state_diff`.
     pub plan_digest: Sha256,
     pub capability_digest: Sha256,
     pub base: Revision,

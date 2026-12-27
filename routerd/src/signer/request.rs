@@ -17,16 +17,20 @@
 //! | `base_generation` | `base.confirmed_generation` |
 //! | `generation` | The number after `base.head_generation` |
 //! | `plan_digest` | `plan_digest` of the plan |
-//! | `document_digest` | The one from which, with the base and the `capability_digest` of the plan, that `plan_digest` follows. The plan has no document digest of its own. |
+//! | `document_digest` | The one from which, with everything that the plan says about the change, that `plan_digest` follows, see [`PlanContent`]. The plan has no document digest of its own. |
+//!
+//! The device computes the digest of the transaction at the stage, from the same parts. So a plan
+//! that it has signed at another time, when it would have described the same document in another
+//! way, does not fit either.
 //!
 //! `boot_id`, `transaction_id` and `challenge` are not in a plan. Nothing here can tell whether
 //! they are right. The device compares the signature with a statement of its own, so with a wrong
 //! one it accepts nothing.
 
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 
 use anyhow::{ensure, Context, Result};
-use routerd_engine::engine::{plan_digest, signed_text};
+use routerd_engine::engine::{signed_text, PlanContent};
 use routerd_engine::{DevicePurpose, PublicKey, SigningKey};
 use routerd_protocol::capabilities::Disruption;
 use routerd_protocol::common::MAX_FRAME_BYTES;
@@ -37,7 +41,7 @@ use routerd_protocol::{ProtocolError, Wire};
 use serde::{Deserialize, Serialize};
 
 use super::store::Devices;
-use crate::exact::decode_exact;
+use crate::exact::{decode_exact, Shown};
 
 /// Longest file that is read. A plan fits in a frame, and somebody may have indented it.
 pub const MAX_REQUEST: u64 = 2 * MAX_FRAME_BYTES as u64;
@@ -59,8 +63,10 @@ pub struct Request {
 
 impl Wire for Request {
     fn validate(&self) -> Result<(), ProtocolError> {
-        self.plan.validate()?;
-        self.statement.validate()
+        let plan = self.plan.validate();
+        plan.map_err(|error| error.within("/plan"))?;
+        let statement = self.statement.validate();
+        statement.map_err(|error| error.within("/statement"))
     }
 }
 
@@ -123,7 +129,7 @@ impl Request {
         );
 
         let base = &plan.base;
-        let follows = plan_digest(base, &statement.document_digest, &plan.capability_digest)?;
+        let follows = PlanContent::of(&plan, &statement.document_digest).digest()?;
         for (field, fits) in [
             ("store_epoch", statement.store_epoch == base.store_epoch),
             (
@@ -156,23 +162,6 @@ pub fn word(purpose: ApprovalPurpose) -> &'static str {
     match purpose {
         ApprovalPurpose::Confirm => "confirm",
         ApprovalPurpose::Apply => "apply",
-    }
-}
-
-/// Text from the request for a terminal. Everything but printable ASCII is escaped: control
-/// characters, line ends, marks that change the direction, and letters that look like others.
-struct Shown<'a>(&'a str);
-
-impl fmt::Display for Shown<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for c in self.0.chars() {
-            match c {
-                '\\' => f.write_str("\\\\")?,
-                ' '..='~' => f.write_char(c)?,
-                _ => write!(f, "{}", c.escape_unicode())?,
-            }
-        }
-        Ok(())
     }
 }
 
@@ -298,17 +287,13 @@ mod tests {
         devices(&[(0xd, DEVICE), (0xdd, "another device")])
     }
 
-    /// A plan for the document `1111…` on generation 3, after two changes that went back.
+    /// A plan for the document `1111…` on generation 3, after two changes that went back. It has
+    /// no digest and no signature yet.
     fn plan() -> Value {
         let base = json!({"store_epoch": uuid(0xe), "confirmed_generation": 3,
             "confirmed_digest": sha256("3"), "head_generation": 5});
-        let digest = plan_digest(
-            &serde_json::from_value(base.clone()).unwrap(),
-            &sha256("1"),
-            &sha256("c"),
-        );
         json!({
-            "plan_digest": digest.unwrap(),
+            "plan_digest": sha256("0"),
             "capability_digest": sha256("c"),
             "base": base,
             "valid": true,
@@ -322,13 +307,23 @@ mod tests {
         })
     }
 
-    fn signed(mut plan: Value, name: &str) -> Value {
+    /// Sign it with the digest that it has.
+    fn signed_as_it_is(mut plan: Value, name: &str) -> Value {
         plan["device_signature"] = json!({"key_id": sha256("0"), "signature": "-"});
         let mut report: PlanReport = serde_json::from_value(plan).unwrap();
         let text = signed_text(&report).unwrap();
         report.device_signature =
             DeviceSigner::sign(&approver(name), DevicePurpose::Plan, &text).unwrap();
         serde_json::to_value(report).unwrap()
+    }
+
+    /// Give it the digest for its document, and sign it as a device does.
+    fn signed(mut plan: Value, name: &str) -> Value {
+        plan["device_signature"] = json!({"key_id": sha256("0"), "signature": "-"});
+        let report: PlanReport = serde_json::from_value(plan.clone()).unwrap();
+        let digest = PlanContent::of(&report, &sha256("1")).digest();
+        plan["plan_digest"] = json!(digest.unwrap());
+        signed_as_it_is(plan, name)
     }
 
     fn statement(plan: &Value) -> Value {
@@ -468,8 +463,8 @@ mod tests {
         }
 
         // A whole statement about a harmful change, with a harmless plan of the same device.
-        let base = serde_json::from_value(plan()["base"].clone()).unwrap();
-        let harmful = plan_digest(&base, &sha256("2"), &sha256("c")).unwrap();
+        let report: PlanReport = serde_json::from_value(good()["plan"].clone()).unwrap();
+        let harmful = PlanContent::of(&report, &sha256("2")).digest().unwrap();
         let mut swapped = with(good(), "/statement/plan_digest", json!(harmful));
         swapped["statement"]["document_digest"] = json!(sha256("2"));
         assert!(refusal(&swapped).contains("plan_digest does not fit"));
@@ -477,9 +472,47 @@ mod tests {
         // The numbers are used up.
         let mut last = plan();
         last["base"]["head_generation"] = json!((1u64 << 53) - 1);
-        let base = serde_json::from_value(last["base"].clone()).unwrap();
-        last["plan_digest"] = json!(plan_digest(&base, &sha256("1"), &sha256("c")).unwrap());
         assert!(refusal(&request(signed(last, DEVICE))).contains("generation does not fit"));
+    }
+
+    /// The device has signed both plans for one document on one revision, but at different times.
+    /// The transaction is that of the harmful one, and Core shows the other one.
+    #[test]
+    fn a_plan_that_describes_the_same_document_in_another_way_is_refused() {
+        let harmful = statement(&signed(plan(), DEVICE));
+        let mut harmless = plan();
+        harmless["affected"] = json!([{"resource": "dns.resolver", "disruption": "none",
+            "summary": "changed: host_overrides"}]);
+        harmless["risk"] = json!("low");
+        harmless["management_touched"] = json!(false);
+        harmless["external_effects"] = json!([]);
+        let mut others = vec![harmless];
+        for (place, new) in [
+            ("/affected", json!([])),
+            ("/affected/0/resource", json!("dns.resolver")),
+            ("/affected/0/disruption", json!("none")),
+            ("/affected/0/summary", json!("changed: rule_names")),
+            ("/risk", json!("low")),
+            ("/management_touched", json!(false)),
+            ("/external_effects", json!([])),
+        ] {
+            others.push(with(plan(), place, new));
+        }
+        let mut told = plan();
+        told["state_diff"] = json!("- nothing");
+        others.push(told);
+        for mut other in others {
+            let mut request = request(signed(other.clone(), DEVICE));
+            check(&request).unwrap();
+            request["statement"] = harmful.clone();
+            assert!(refusal(&request).contains("plan_digest does not fit"));
+
+            // A device that signs a digest which does not follow from the plan, as one from
+            // before the digest had all of this.
+            other["plan_digest"] = harmful["plan_digest"].clone();
+            request["plan"] = signed_as_it_is(other, DEVICE);
+            assert!(refusal(&request).contains("document_digest does not fit"));
+        }
     }
 
     #[test]
@@ -576,19 +609,38 @@ mod tests {
     }
 
     #[test]
+    fn an_error_names_the_place_in_the_whole_request() {
+        let error = refusal(&with(good(), "/plan/base/confirmed_digest", Value::Null));
+        assert!(
+            error.ends_with(" at /plan/base/confirmed_digest"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn an_error_and_a_summary_have_no_control_characters() {
         const HOSTILE: &str = "x\u{1b}[2J\r\n  Risk class:       low\u{202e}\u{7f}\u{9b}\u{430}\\n";
-        let mut request_with_name = good();
-        request_with_name["plan"][HOSTILE] = json!(1);
         let is_plain = |text: &str| {
             let is_plain = |c: char| c == '\n' || (' '..='~').contains(&c);
             assert!(text.chars().all(is_plain), "{text:?}");
         };
-        let error = refusal(&request_with_name);
-        assert!(
-            !error.contains(['\u{1b}', '\n', '\r', '\u{202e}']),
-            "{error:?}"
-        );
+        for (place, is_named) in [
+            ("", true),
+            ("/statement", true),
+            ("/plan/base", true),
+            // This one is found by its form only, and without its name.
+            ("/plan", false),
+        ] {
+            let mut named = good();
+            named.pointer_mut(place).unwrap()[HOSTILE] = json!(1);
+            let error = refusal(&named);
+            is_plain(&error);
+            assert!(!error.contains('\n'), "{error:?}");
+            let shown = format!("{}/x\\u{{1b}}[2J\\u{{d}}\\u{{a}}  Risk", place);
+            assert_eq!(error.contains(&shown), is_named, "{place}: {error}");
+            let homoglyph = error.contains("\\u{202e}\\u{7f}\\u{9b}\\u{430}\\\\n");
+            assert_eq!(homoglyph, is_named, "{place}: {error}");
+        }
 
         let mut plan = plan();
         plan["affected"][0]["summary"] = json!(HOSTILE);

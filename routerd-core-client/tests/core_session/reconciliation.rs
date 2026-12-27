@@ -3,7 +3,7 @@
 //! Each of them runs a whole connection against the engine. None of them may change the
 //! device, except where an operator does.
 
-use routerd_core_client::manager::{Answer, Outcome};
+use routerd_core_client::manager::{Answer, Outcome, StageRequest};
 use routerd_core_client::reconcile::Owner;
 use routerd_core_client::record::KnownConfig;
 use routerd_core_client::snapshot::{recovery_step, BlockReason, ConfirmState, WriteAccess};
@@ -12,7 +12,9 @@ use routerd_engine::host::{File, Host, Target};
 use routerd_protocol::common::Sha256;
 use routerd_protocol::telemetry::WriteBlock;
 use routerd_protocol::transaction::{ApprovalPurpose, TransactionState};
+use routerd_protocol::ErrorCode;
 
+use crate::base::source;
 use crate::link::*;
 use crate::support::*;
 
@@ -26,6 +28,26 @@ fn other_digest() -> Option<Sha256> {
 fn assert_no_stage(link: &mut Link, id: u64, reason: BlockReason) {
     let result = link.try_stage(id, &candidate(TARGET, 9), None);
     assert_eq!(result.unwrap_err(), Refused::WritesBlocked(reason));
+}
+
+/// The same while the device can run something that nobody has confirmed. It refuses a plan
+/// then, and this Core refuses the stage without asking for one.
+fn assert_no_plan_and_no_stage(link: &mut Link, id: u64, reason: BlockReason, code: ErrorCode) {
+    let desired = source(&document(&candidate(TARGET, 9)));
+    let request = link.core.plan(desired, link.time).unwrap();
+    match link.answer(request) {
+        Answer::Refused(error) => assert_eq!(error.code, code),
+        other => panic!("{other:?}"),
+    }
+    let request = StageRequest {
+        transaction_id: uuid(id),
+        plan_digest: other_digest().unwrap(),
+        drift_digest: None,
+        actor: actor(),
+        comment: None,
+    };
+    let refused = link.core.prepare_stage(request, link.time).unwrap_err();
+    assert_eq!(refused, Refused::WritesBlocked(reason));
 }
 
 /// Row 1: a different `store_epoch`. The device was reset or replaced.
@@ -99,7 +121,7 @@ fn row_2_a_write_block_blocks_writes_and_shows_the_recovery_step() {
         link.snapshot().recovery_step,
         Some(recovery_step(WriteBlock::StoreUnavailable))
     );
-    assert_no_stage(&mut link, 100, blocked);
+    assert_no_plan_and_no_stage(&mut link, 100, blocked, ErrorCode::StoreUnavailable);
     link.assert_only_read();
 
     // The settle step did not finish, so the device runs the recovery profile.
@@ -107,7 +129,7 @@ fn row_2_a_write_block_blocks_writes_and_shows_the_recovery_step() {
     link.run(secs(31));
     let blocked = BlockReason::Device(WriteBlock::RecoveryProfile);
     link.assert_blocked(blocked);
-    assert_no_stage(&mut link, 100, blocked);
+    assert_no_plan_and_no_stage(&mut link, 100, blocked, ErrorCode::WriteBlocked);
     link.assert_only_read();
 }
 
@@ -209,7 +231,8 @@ fn row_4_an_unknown_open_transaction_is_shown_and_not_decided() {
         assert!(!pending.can_revert);
         let e = link.send_confirm(200).unwrap_err();
         assert_eq!(e, Refused::NotOwnTransaction);
-        assert_no_stage(&mut link, 100, BlockReason::TransactionOpen);
+        let blocked = BlockReason::TransactionOpen;
+        assert_no_plan_and_no_stage(&mut link, 100, blocked, ErrorCode::TransactionOpen);
 
         link.run(secs(WINDOW.into()));
         link.assert_only_read();
