@@ -702,7 +702,9 @@ forwarding rules. The document opens any DHCP service traffic it needs.
   takeover requires a compatible platform ruleset. A table with that name needs the local
   ownership marker. New artifacts retain the artifact in use for rollback. A managed filter
   stays under adapter control during ordinary transactions. The guard can remove the owned table
-  to restore the platform baseline after a first takeover.
+  to restore the platform baseline after a first takeover. If the persistent artifact cannot
+  be written during restore, the guard publishes a checksummed copy on tmpfs for apply and
+  readback.
 - **Firewall check and readback.** `nft -j -c -f` checks the batch and local policy checks the
   prospective full ruleset before arming. The adapter reads `nft -j list ruleset` before service
   changes, after the last apply step and at confirm. It checks policy over the whole listing
@@ -710,10 +712,11 @@ forwarding rules. The document opens any DHCP service traffic it needs.
   sets by their contents. A resolver listener change also schedules step 1, before step 5.
 - **Conntrack.** A same-boot receipt ties the kernel timestamp cutoff to the armed
   transaction before the firewall batch starts. On revert the guard restores the firewall,
-  DNS and DHCP in that order, then deletes IPv4 and IPv6 entries created in the reverted
-  interval. A retry retains the upper cutoff. Missing or disabled timestamps, a detected
-  clock discontinuity or a receipt that cannot be attributed after store damage require a
-  full flush. Realtime is only interpreted as a conntrack timestamp. Cleanup failure keeps
+  then deletes IPv4 and IPv6 entries created in the reverted interval before restoring DNS
+  and DHCP. It continues with both services if cleanup fails. The timestamp interval includes
+  1 ms of tolerance at each end and a retry retains the upper cutoff. Missing or disabled
+  timestamps, a detected clock discontinuity or a damaged or unattributable receipt require
+  a full flush. Realtime is only interpreted as a conntrack timestamp. Cleanup failure keeps
   the revert unverified so the guard retries. Confirm discards the receipt once the LKG slot
   names the candidate.
 
@@ -745,8 +748,9 @@ DNS and DHCP artifacts and units:
   and disables forwarding belongs to the runtime integration and CC-8c.
 
 **Resolver ingress.** When the document manages the resolver and firewall together, the
-firewall admits TCP and UDP port 53 only on the interfaces in `dns.listen`. It drops port
-53 on every other input interface ahead of the established, loopback and document rules.
+firewall admits router-local queries over loopback and TCP and UDP port 53 on the interfaces
+in `dns.listen`. It drops port 53 on every other input interface ahead of the established
+and document rules.
 This protects Unbound from Linux's weak host model. An interface explicitly bound to the
 local WAN zone cannot be a listener even if the filter is platform-owned. With a
 platform DNS resolver the document's ordinary filter rules control port 53. The adapter

@@ -609,11 +609,13 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
                         ),
                     },
                 );
-                plan.external_effects.push(ExternalEffect {
-                    resource: capability.id.clone(),
-                    summary: "connections opened under the new rules are cut by a revert"
-                        .to_owned(),
-                });
+                if !removes_nat {
+                    plan.external_effects.push(ExternalEffect {
+                        resource: capability.id.clone(),
+                        summary: "connections opened under the new rules are cut by a revert"
+                            .to_owned(),
+                    });
+                }
                 plan.risk = RiskClass::High;
             }
         }
@@ -734,13 +736,6 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
         let put_firewall = firewall
             .as_ref()
             .map(|firewall| firewall.put(&image.resources, STEP_LIMIT, None, false));
-        for daemon in Daemon::ALL
-            .into_iter()
-            .filter(|daemon| image.kinds.contains(&daemon.kind()))
-        {
-            // A failure in one resource must not prevent restoring the others.
-            let _ = self.put(image, daemon, STEP_LIMIT, false);
-        }
         let cleaned = match (&firewall, put_firewall, restore) {
             (Some(firewall), Some(Ok(())), Restore::Revert(transaction)) => {
                 firewall.cleanup(transaction).is_ok()
@@ -748,6 +743,13 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
             (_, Some(Err(_)), _) => false,
             _ => true,
         };
+        for daemon in Daemon::ALL
+            .into_iter()
+            .filter(|daemon| image.kinds.contains(&daemon.kind()))
+        {
+            // A failure in one resource must not prevent restoring the others.
+            let _ = self.put(image, daemon, STEP_LIMIT, false);
+        }
         cleaned && self.verify(image)
     }
 }

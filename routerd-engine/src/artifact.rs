@@ -2,8 +2,8 @@
 //!
 //! [`LocalPolicy::check`] judges a document. A mistake of the compiler is not visible
 //! there, so [`LocalPolicy::check_ruleset`] reads the result: a complete nftables ruleset
-//! in the JSON form of `nft -j list ruleset`. It is a pure function. Nothing in this
-//! repository compiles a document to nftables yet, so nothing calls it at run time.
+//! in the JSON form of `nft -j list ruleset`. The Linux write adapter uses this pure
+//! check on both the prospective ruleset and the live kernel readback.
 //!
 //! # What has to hold for each management path
 //!

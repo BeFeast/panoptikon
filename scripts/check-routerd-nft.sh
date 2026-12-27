@@ -68,10 +68,20 @@ copy_program() {
     local program=$1 target=$2 binary deps dependency
     binary=$(command -v "$program")
     install -D "$binary" "$guest/$target"
-    deps=$(ldd "$binary")
+    if ! deps=$(ldd "$binary" 2>&1); then
+        printf '%s\n' "$deps" >&2
+        return 1
+    fi
     while IFS= read -r dependency; do
+        if [[ ! -f $dependency ]]; then
+            printf 'Missing library for %s: %s\n' "$program" "$dependency" >&2
+            return 1
+        fi
         install -D "$dependency" "$guest$dependency"
-    done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' <<<"$deps")
+    done < <(awk '{
+        if ($2 == "=>" && $3 ~ /^\// && $3 !~ /:$/) print $3
+        else if ($1 ~ /^\// && $1 !~ /:$/) print $1
+    }' <<<"$deps")
 }
 copy_program nft bin/nft
 copy_program modprobe sbin/modprobe

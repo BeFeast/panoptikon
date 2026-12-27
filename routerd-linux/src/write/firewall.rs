@@ -5,6 +5,7 @@ mod conntrack;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use routerd_engine::canonical::{sha256, to_canonical};
@@ -28,6 +29,7 @@ const KIND: ResourceKind = ResourceKind::FirewallFilter;
 const PATH: &str = "/resources/firewall.filter";
 const OWNER: &str = "panoptikon-routerd";
 const ARTIFACTS: &str = "/etc/panoptikon-routerd/nftables";
+const RESTORE_ARTIFACTS: &str = "/run/panoptikon-routerd/firewall/artifacts";
 const ACTIVE: &str = "/run/panoptikon-routerd/firewall/active";
 const BATCH: &str = "apply.json";
 const RULESET: &str = "ruleset.json";
@@ -313,8 +315,8 @@ impl NftArtifact {
         require_policy(policy, &to_canonical(&json!({"nftables": candidate}))?)
     }
 
-    fn read(target: &TargetRoot, digest: &Sha256) -> Option<Self> {
-        let directory = target.at(ARTIFACTS).join(digest.as_str());
+    fn read(parent: &Path, digest: &Sha256) -> Option<Self> {
+        let directory = parent.join(digest.as_str());
         let files = Manifest::read(&directory, digest, KIND, &[SECTION, BATCH, RULESET])?;
         let manifest = Manifest::text(KIND, &files).ok()?;
         Some(Self {
@@ -324,10 +326,9 @@ impl NftArtifact {
         })
     }
 
-    fn store(&self, target: &TargetRoot) -> Result<ConfigPath, ProtocolError> {
-        let parent = target.at(ARTIFACTS);
-        if Self::read(target, self.digest()).is_none() {
-            TargetRoot::publish(&parent, self.digest(), &self.files, &self.manifest)?;
+    fn store(&self, parent: &Path) -> Result<ConfigPath, ProtocolError> {
+        if Self::read(parent, self.digest()).is_none() {
+            TargetRoot::publish(parent, self.digest(), &self.files, &self.manifest)?;
         }
         Ok(ConfigPath(parent.join(self.digest().as_str()).join(BATCH)))
     }
@@ -436,7 +437,9 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
     }
 
     fn active(&self) -> Option<NftArtifact> {
-        NftArtifact::read(self.target, &self.active_digest()?)
+        let digest = self.active_digest()?;
+        NftArtifact::read(&self.target.at(ARTIFACTS), &digest)
+            .or_else(|| NftArtifact::read(&self.target.at(RESTORE_ARTIFACTS), &digest))
     }
 
     fn set_active(&self, artifact: Option<&NftArtifact>) -> Result<(), ProtocolError> {
@@ -451,7 +454,14 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
                     ErrorCode::ApplyFailed,
                     "the loaded firewall artifact cannot be recorded",
                 )
-            })
+            })?;
+        // Retain a tmpfs artifact while the active receipt may still refer to it.
+        let parent = self.target.at(RESTORE_ARTIFACTS);
+        match artifact {
+            Some(artifact) => TargetRoot::prune(&parent, &[artifact.digest()]),
+            None => TargetRoot::prune(&parent, &[]),
+        }
+        Ok(())
     }
 
     pub fn observe(&self, resources: &mut Resources) -> Result<(), ProtocolError> {
@@ -534,7 +544,11 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
                     _ => {}
                 }
             }
-            let config = artifact.store(self.target)?;
+            let config = match artifact.store(&self.target.at(ARTIFACTS)) {
+                // Keep the whole artifact available for verify and observe after rollback.
+                Err(_) if !checks => artifact.store(&self.target.at(RESTORE_ARTIFACTS)),
+                result => result,
+            }?;
             if !artifact.matches_owned(&live) {
                 if checks {
                     self.run(

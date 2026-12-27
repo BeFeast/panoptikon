@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use routerd_engine::adapter::{Adapter, WriteAdapter};
+use routerd_engine::adapter::{Adapter, Context, WriteAdapter};
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::host::{File, Host, StoreFault};
 use routerd_engine::settle::{settle, RecoveryReason, SafeState};
@@ -376,6 +376,29 @@ fn platform_dns_and_nat_keep_their_ownership_under_a_managed_filter() {
 }
 
 #[test]
+fn handing_nat_back_to_the_platform_plans_one_conntrack_effect() {
+    let world = World::firewall(&base());
+    let capabilities = world.engine.capabilities().unwrap();
+    let policy = firewall_policy();
+    let context = Context {
+        capabilities: &capabilities,
+        policy: &policy,
+    };
+    let current = document(&base()).resources;
+    let mut desired = current.clone();
+    desired.firewall_nat = Some(routerd_protocol::desired_state::Section::Unmanaged);
+    let plan = world.live.lock().plan(context, &current, &desired).unwrap();
+    let steps: Vec<_> = plan
+        .affected
+        .iter()
+        .map(|item| item.resource.as_str())
+        .collect();
+    assert_eq!(steps, ["firewall.filter", "firewall.nat"]);
+    assert_eq!(plan.external_effects.len(), 1);
+    assert_eq!(plan.external_effects[0].resource.as_str(), "firewall.nat");
+}
+
+#[test]
 fn explicit_wan_is_refused_even_with_a_platform_filter() {
     let mut world = World::firewall_adopted();
     let mut doc = base_doc();
@@ -516,27 +539,30 @@ fn p32_a_fault_in_each_resource_restores_in_forward_order_and_cleans_conntrack()
             running(&world, &base());
             let device = world.machine.state();
             let ids: Vec<_> = device.conntrack.keys().copied().collect();
-            let cleanup: Vec<_> = device
-                .log
-                .iter()
-                .filter(|line| line.contains(" conntrack"))
-                .collect();
-            if timestamps == Some(true) {
+            let cleanup: &[_] = if timestamps == Some(true) {
                 // The same ID identifies separate IPv4 and IPv6 flows.
                 assert_eq!(ids, PRE_APPLY_FLOWS, "{fault:?}");
-                assert_eq!(
-                    cleanup,
-                    [
-                        "delete conntrack V4 9",
-                        "delete conntrack V6 8",
-                        "delete conntrack V6 10"
-                    ],
-                    "{fault:?}"
-                );
+                &[
+                    "delete conntrack V4 9",
+                    "delete conntrack V6 8",
+                    "delete conntrack V6 10",
+                ]
             } else {
                 assert!(ids.is_empty(), "{fault:?}");
-                assert_eq!(cleanup, ["flush conntrack"], "{fault:?}");
-            }
+                &["flush conntrack"]
+            };
+            let restore_steps: Vec<_> = device
+                .log
+                .iter()
+                .filter(|line| {
+                    line.as_str() == "apply firewall"
+                        || line.starts_with("restart ")
+                        || line.contains(" conntrack")
+                })
+                .map(String::as_str)
+                .collect();
+            let expected_restore = [&expected_apply[..1], cleanup, &expected_apply[1..]].concat();
+            assert_eq!(restore_steps, expected_restore, "{fault:?}");
         }
     }
 }
@@ -571,6 +597,74 @@ fn p32_an_unattributable_receipt_flushes_conntrack_after_restoring_the_firewall(
     assert!(world.live.lock().restore_transaction(&prior, None));
     assert_eq!(world.machine.state().nft, platform);
     assert!(world.machine.state().conntrack.is_empty());
+}
+
+#[test]
+fn p32_a_corrupt_receipt_is_flushed_and_removed_after_a_successful_retry() {
+    let mut world = World::firewall(&base());
+    assert_eq!(world.apply(100, &changed()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    let receipt = world
+        .root()
+        .join("run/panoptikon-routerd/firewall/conntrack.json");
+    fs::write(&receipt, [0xff]).unwrap();
+    world.machine.state().conntrack_cleanup_refuses = true;
+    clear_log(&world.machine);
+
+    world.wait();
+    assert_eq!(fs::read(&receipt).unwrap(), [0xff]);
+    assert!(world.is_open());
+    running(&world, &base());
+    assert_eq!(world.machine.state().conntrack.len(), 5);
+    assert!(world
+        .machine
+        .state()
+        .log
+        .iter()
+        .any(|line| line == "flush conntrack"));
+
+    world.machine.state().conntrack_cleanup_refuses = false;
+    world.wait();
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert!(world.machine.state().conntrack.is_empty());
+    assert!(!receipt.exists());
+}
+
+#[test]
+fn p32_arming_replaces_a_corrupt_leftover_receipt() {
+    let mut world = World::firewall(&base());
+    let receipt = world
+        .root()
+        .join("run/panoptikon-routerd/firewall/conntrack.json");
+    fs::write(&receipt, "{").unwrap();
+    assert_eq!(world.apply(100, &changed()), Progress::CloseSessions);
+    let armed = ruleset(&fs::read_to_string(&receipt).unwrap());
+    assert_eq!(armed["transaction"], json!(uuid(100)));
+    world.confirm(100).unwrap();
+    assert!(!receipt.exists());
+}
+
+#[test]
+fn p32_firewall_rollback_uses_tmpfs_when_the_persistent_artifacts_are_unavailable() {
+    let mut world = World::firewall(&base());
+    assert_eq!(world.apply(100, &changed()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    advance_conntrack_clock(&world.machine);
+    let permanent = world.root().join("etc/panoptikon-routerd/nftables");
+    fs::rename(&permanent, permanent.with_extension("offline")).unwrap();
+    fs::write(&permanent, "").unwrap();
+    world.restart_guard();
+
+    world.wait();
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
+    running(&world, &base());
+    assert!(world
+        .root()
+        .join("run/panoptikon-routerd/firewall/artifacts")
+        .join(artifact(&base()).digest().as_str())
+        .join("apply.json")
+        .is_file());
 }
 
 #[test]

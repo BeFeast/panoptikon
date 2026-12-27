@@ -2,6 +2,7 @@
 //! Realtime is only used to interpret those timestamps, never for transaction deadlines.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::time::Instant;
 
 use routerd_protocol::common::Uuid;
@@ -57,6 +58,21 @@ enum Cleanup {
     Range { from: u64, through: u64 },
 }
 
+impl Cleanup {
+    fn range(start: Stamp, end: Stamp) -> Self {
+        Self::Range {
+            from: start.realtime.saturating_sub(CLOCK_TOLERANCE_NS),
+            through: end.realtime.saturating_add(CLOCK_TOLERANCE_NS),
+        }
+    }
+}
+
+enum ReceiptFile {
+    Missing,
+    Corrupt,
+    Valid(Receipt),
+}
+
 fn malformed() -> ProtocolError {
     error(
         ErrorCode::ApplyFailed,
@@ -71,18 +87,25 @@ fn child<'a, 'input>(
     parent.children().find(|node| node.has_tag_name(tag))
 }
 
-fn read(target: &TargetRoot) -> Result<Option<Receipt>, ProtocolError> {
-    let text = target::read(&target.at(RECEIPT)).map_err(|_| {
-        error(
+fn read(target: &TargetRoot) -> Result<ReceiptFile, ProtocolError> {
+    match target::read(&target.at(RECEIPT)) {
+        Ok(None) => Ok(ReceiptFile::Missing),
+        Ok(Some(text)) => {
+            Ok(serde_json::from_str(&text).map_or(ReceiptFile::Corrupt, ReceiptFile::Valid))
+        }
+        Err(fault)
+            if matches!(
+                fault.kind(),
+                ErrorKind::InvalidData | ErrorKind::FileTooLarge
+            ) =>
+        {
+            Ok(ReceiptFile::Corrupt)
+        }
+        Err(_) => Err(error(
             ErrorCode::ApplyFailed,
             "the conntrack receipt cannot be read",
-        )
-    })?;
-    text.map(|text| {
-        serde_json::from_str(&text)
-            .map_err(|_| error(ErrorCode::ApplyFailed, "the conntrack receipt is damaged"))
-    })
-    .transpose()
+        )),
+    }
 }
 
 fn save(target: &TargetRoot, receipt: &Receipt) -> Result<(), ProtocolError> {
@@ -110,8 +133,7 @@ fn clear(target: &TargetRoot) -> Result<(), ProtocolError> {
 }
 
 pub(super) fn confirmed(target: &TargetRoot, transaction: &Uuid) {
-    if read(target)
-        .is_ok_and(|receipt| receipt.is_some_and(|receipt| receipt.transaction == *transaction))
+    if matches!(read(target), Ok(ReceiptFile::Valid(receipt)) if receipt.transaction == *transaction)
     {
         let _ = clear(target);
     }
@@ -135,7 +157,7 @@ pub(super) fn arm(
     system: &impl SystemProbe,
     transaction: &Uuid,
 ) -> Result<(), ProtocolError> {
-    if read(target)?.is_some_and(|receipt| receipt.transaction == *transaction) {
+    if matches!(read(target)?, ReceiptFile::Valid(receipt) if receipt.transaction == *transaction) {
         return Ok(());
     }
     let start = timestamps(system)?.then(|| Stamp::sample(system)).flatten();
@@ -198,18 +220,23 @@ pub(super) fn cleanup(
     runner: &impl CommandRunner,
     transaction: Option<&Uuid>,
 ) -> Result<(), ProtocolError> {
-    let Some(mut receipt) = read(target)? else {
-        return Ok(());
-    };
-    if transaction.is_some_and(|transaction| receipt.transaction != *transaction) {
-        return Ok(());
-    }
     let deadline = Instant::now() + STEP_LIMIT;
     let run = |command| {
         runner
             .run(command, deadline.saturating_duration_since(Instant::now()))
             .map_err(|fault| error(ErrorCode::ApplyFailed, fault.describe(None)))
     };
+    let mut receipt = match read(target)? {
+        ReceiptFile::Missing => return Ok(()),
+        ReceiptFile::Corrupt => {
+            run(WriteCommand::FlushConntrack)?;
+            return clear(target);
+        }
+        ReceiptFile::Valid(receipt) => receipt,
+    };
+    if transaction.is_some_and(|transaction| receipt.transaction != *transaction) {
+        return Ok(());
+    }
     let operation = match (transaction, receipt.cleanup) {
         // With a damaged transaction record there is no safe attribution. A full flush
         // removes flows that could have been admitted by the unconfirmed firewall.
@@ -221,10 +248,7 @@ pub(super) fn cleanup(
                 .zip(Stamp::sample(system))
                 .filter(|(start, end)| start.continuous_to(*end));
             match range {
-                Some((start, end)) if timestamps(system)? => Cleanup::Range {
-                    from: start.realtime,
-                    through: end.realtime,
-                },
+                Some((start, end)) if timestamps(system)? => Cleanup::range(start, end),
                 _ => Cleanup::Flush,
             }
         }
@@ -304,6 +328,34 @@ mod tests {
         let untimed =
             "<conntrack><flow><meta direction=\"independent\"><id>1</id></meta></flow></conntrack>";
         assert!(select(untimed, 100, 150).unwrap().is_none());
+    }
+
+    #[test]
+    fn cutoff_includes_flows_within_clock_tolerance_at_both_ends() {
+        let start = Stamp {
+            realtime: 10_000_000_000,
+            boottime: 1_000_000_000,
+        };
+        let end = Stamp {
+            realtime: 11_000_000_000,
+            boottime: 2_000_000_000,
+        };
+        let lower = start.realtime - CLOCK_TOLERANCE_NS;
+        let upper = end.realtime + CLOCK_TOLERANCE_NS;
+        let entries: String = [(1, lower - 1), (2, lower), (3, upper), (4, upper + 1)]
+            .into_iter()
+            .map(|(id, timestamp)| format!(
+                "<flow><meta direction=\"independent\"><id>{id}</id><timestamp><start>{timestamp}</start></timestamp></meta></flow>"
+            ))
+            .collect();
+        let Cleanup::Range { from, through } = Cleanup::range(start, end) else {
+            panic!("expected a timestamp range");
+        };
+        let dump = format!("<conntrack>{entries}</conntrack>");
+        assert_eq!(
+            select(&dump, from, through).unwrap(),
+            Some(BTreeSet::from([2, 3]))
+        );
     }
 
     #[test]

@@ -559,10 +559,11 @@ jobs:
       - name: Test Core-routerd contract, engine, Core session, transport, adapters and daemon (routerd*)
         env:
           CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+          TOKIO_WORKER_THREADS: "2"
           # The tests with the real checkers fail without them, in place of being skipped.
           PANOPTIKON_REQUIRE_CHECKERS: "1"
         # A failed crate should not hide the others. Limit test threads to stay within the job PID cap.
-        run: cargo test -p 'routerd*' --no-fail-fast -- --test-threads=4
+        run: cargo test -p 'routerd*' --no-fail-fast -- --test-threads=2
 
       - name: Package Gateway fixture for Gateway Playwright tests
         env:

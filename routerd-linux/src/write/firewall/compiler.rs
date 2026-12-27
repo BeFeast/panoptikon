@@ -256,7 +256,6 @@ impl Ruleset {
         for chain in [INPUT, FORWARD] {
             self.accept(chain, [ct("state", json!(["established", "related"]))]);
         }
-        self.accept(INPUT, [meta("iifname", "lo")]);
     }
 }
 
@@ -525,6 +524,7 @@ pub(super) fn compile(
         ruleset.management(path)?;
     }
     ruleset.drop_invalid();
+    ruleset.accept(INPUT, [meta("iifname", "lo")]);
     if let Some(listeners) = listeners {
         ruleset.resolver(&listeners);
     }
@@ -750,11 +750,12 @@ mod tests {
     }
 
     #[test]
-    fn resolver_rejects_non_listeners_ahead_of_loopback_and_established() {
+    fn resolver_allows_loopback_and_checks_ingress_before_established() {
         let (mut resources, policy, host, zones) = example();
         let input = expressions(&compile(&resources, &policy, &host, &zones).unwrap(), INPUT);
         assert_eq!(input[4][0], ct("state", json!("invalid")));
-        for (offset, protocol) in [(5, "tcp"), (7, "udp")] {
+        assert_eq!(input[5], [meta("iifname", "lo"), json!({"accept": null})]);
+        for (offset, protocol) in [(6, "tcp"), (8, "udp")] {
             assert_eq!(
                 input[offset],
                 [
@@ -768,7 +769,7 @@ mod tests {
                 [header(protocol, "dport", 53), json!({"drop": null})]
             );
         }
-        assert_eq!(input[9][0], ct("state", json!(["established", "related"])));
+        assert_eq!(input[10][0], ct("state", json!(["established", "related"])));
         let mut conflicting = policy.clone();
         conflicting.management[2].ports.push(Port::new(53).unwrap());
         let error = compile(&resources, &conflicting, &host, &zones).unwrap_err();
@@ -796,7 +797,8 @@ mod tests {
             assert_eq!(input.len(), 8);
             assert_eq!(input[3][2], header("tcp", "dport", DNS_PORT));
             assert_eq!(input[4][0], ct("state", json!("invalid")));
-            assert_eq!(input[5][0], ct("state", json!(["established", "related"])));
+            assert_eq!(input[5], [meta("iifname", "lo"), json!({"accept": null})]);
+            assert_eq!(input[6][0], ct("state", json!(["established", "related"])));
         }
     }
 
