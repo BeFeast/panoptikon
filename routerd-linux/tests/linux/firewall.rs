@@ -70,7 +70,7 @@ fn firewall(doc: &mut Value) {
                 "id": uuid(7), "match": {
                     "from_zone": "guest", "to_zone": "wan", "protocol": "icmpv6",
                 },
-                "action": "reject",
+                "action": "reject", "log": true,
             },
             {
                 "id": uuid(8), "match": {
@@ -554,6 +554,38 @@ fn p32_a_flow_expiring_between_list_and_delete_does_not_stop_cleanup() {
     assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
     assert_eq!(world.machine.state().conntrack_expire_on_delete, None);
     running(&world, &base());
+}
+
+#[test]
+fn p32_an_unattributable_receipt_flushes_conntrack_after_restoring_the_firewall() {
+    use routerd_protocol::common::ResourceKind::*;
+
+    let mut world = World::firewall_adopted();
+    let platform = world.machine.state().nft.clone();
+    let resources = world.live.lock().observe().unwrap();
+    let prior = Image::of(&resources, |kind| {
+        matches!(kind, FirewallFilter | FirewallNat | DnsResolver | DhcpV4)
+    });
+    assert_eq!(world.apply(100, &base()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    assert!(world.live.lock().restore_transaction(&prior, None));
+    assert_eq!(world.machine.state().nft, platform);
+    assert!(world.machine.state().conntrack.is_empty());
+}
+
+#[test]
+fn p32_rollback_to_a_platform_firewall_does_not_need_the_address_probe() {
+    let mut world = World::firewall(&base_doc());
+    let platform = world.machine.state().nft.clone();
+    assert_eq!(world.apply(100, &base()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    advance_conntrack_clock(&world.machine);
+    world.machine.state().addresses = Value::Null;
+
+    world.wait();
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert_eq!(world.machine.state().nft, platform);
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
 }
 
 #[test]

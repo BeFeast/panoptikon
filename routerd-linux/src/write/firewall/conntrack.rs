@@ -51,7 +51,7 @@ struct Receipt {
     cleanup: Option<Cleanup>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Cleanup {
     Flush,
     Range { from: u64, through: u64 },
@@ -201,13 +201,7 @@ pub(super) fn cleanup(
     let Some(mut receipt) = read(target)? else {
         return Ok(());
     };
-    let Some(transaction) = transaction else {
-        return Err(error(
-            ErrorCode::ApplyFailed,
-            "cannot attribute the conntrack receipt to the reverting transaction",
-        ));
-    };
-    if receipt.transaction != *transaction {
+    if transaction.is_some_and(|transaction| receipt.transaction != *transaction) {
         return Ok(());
     }
     let deadline = Instant::now() + STEP_LIMIT;
@@ -216,25 +210,29 @@ pub(super) fn cleanup(
             .run(command, deadline.saturating_duration_since(Instant::now()))
             .map_err(|fault| error(ErrorCode::ApplyFailed, fault.describe(None)))
     };
-    let operation = match receipt.cleanup {
-        Some(operation) => operation,
-        None => {
+    let operation = match (transaction, receipt.cleanup) {
+        // With a damaged transaction record there is no safe attribution. A full flush
+        // removes flows that could have been admitted by the unconfirmed firewall.
+        (None, _) => Cleanup::Flush,
+        (Some(_), Some(operation)) => operation,
+        (Some(_), None) => {
             let range = receipt
                 .start
                 .zip(Stamp::sample(system))
                 .filter(|(start, end)| start.continuous_to(*end));
-            let operation = match range {
+            match range {
                 Some((start, end)) if timestamps(system)? => Cleanup::Range {
                     from: start.realtime,
                     through: end.realtime,
                 },
                 _ => Cleanup::Flush,
-            };
-            receipt.cleanup = Some(operation);
-            save(target, &receipt)?;
-            operation
+            }
         }
     };
+    if receipt.cleanup != Some(operation) {
+        receipt.cleanup = Some(operation);
+        save(target, &receipt)?;
+    }
     let ids = match operation {
         Cleanup::Flush => None,
         Cleanup::Range { from, through } => select_families(system, deadline, from, through)?,

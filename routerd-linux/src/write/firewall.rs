@@ -391,8 +391,12 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
         &self,
         resources: &Resources,
         deadline: Instant,
+        check_listeners: bool,
     ) -> Result<Option<NftArtifact>, ProtocolError> {
-        if !managed(resources) && !manages_nat(resources) && !manages_dns(resources) {
+        if !(managed(resources)
+            || manages_nat(resources)
+            || check_listeners && manages_dns(resources))
+        {
             return Ok(None);
         }
         let addresses = self.system.run_until(ReadCommand::Addresses, deadline)?;
@@ -483,7 +487,7 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
         }
         let deadline = Instant::now() + CHECK_LIMIT;
         let live = parse_ruleset(&self.read_live(deadline)?)?;
-        let Some(artifact) = self.compile(resources, deadline)? else {
+        let Some(artifact) = self.compile(resources, deadline, true)? else {
             if table_present(&live)? {
                 return Err(error(
                     ErrorCode::OperationUnsupported,
@@ -513,7 +517,7 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
         let live = self.read_live(deadline)?;
         let listing = parse_ruleset(&live)?;
         let had_table = table_present(&listing)?;
-        if let Some(artifact) = self.compile(resources, deadline)? {
+        if let Some(artifact) = self.compile(resources, deadline, checks)? {
             if checks {
                 artifact.check_candidate(&listing, &self.firewall.policy)?;
             } else {
@@ -521,11 +525,13 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
                 require_policy(&self.firewall.policy, artifact.ruleset())?;
             }
             if checks {
-                if let Some(previous) = self
-                    .active_digest()
-                    .filter(|digest| digest != artifact.digest())
-                {
-                    TargetRoot::prune(&self.target.at(ARTIFACTS), &[&previous, artifact.digest()]);
+                let parent = self.target.at(ARTIFACTS);
+                match self.active_digest() {
+                    Some(previous) if &previous != artifact.digest() => {
+                        TargetRoot::prune(&parent, &[&previous, artifact.digest()]);
+                    }
+                    None if !had_table => TargetRoot::prune(&parent, &[artifact.digest()]),
+                    _ => {}
                 }
             }
             let config = artifact.store(self.target)?;
@@ -584,7 +590,7 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
         let deadline = Instant::now() + CHECK_LIMIT;
         let verify = || {
             let live = self.read_live(deadline)?;
-            let target = self.compile(resources, deadline)?;
+            let target = self.compile(resources, deadline, false)?;
             Ok::<bool, ProtocolError>(match target {
                 Some(artifact) => {
                     self.active().is_some_and(|active| active == artifact)

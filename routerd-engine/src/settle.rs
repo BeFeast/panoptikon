@@ -155,6 +155,7 @@ fn select(store: &mut Store, management_present: bool) -> Result<Settled, Recove
         Ok(taken) => store.restore_image(&lkg, taken),
         Err(fault) => Err(*fault),
     };
+    let verify = !edge || tx.is_some() || previous.is_some();
     let transition = match &tx {
         Some(tx) => {
             let known = match tx {
@@ -176,7 +177,7 @@ fn select(store: &mut Store, management_present: bool) -> Result<Settled, Recove
         None => previous.and_then(|boot| boot.transition),
     };
     let boot = BootOk {
-        verify: !edge || tx.is_some(),
+        verify,
         taken: taken.unwrap_or_default(),
         transition,
     };

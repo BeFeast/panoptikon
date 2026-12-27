@@ -209,8 +209,8 @@ impl Ruleset {
                 output.push(header("tcp", "sport", ports.clone()));
                 output.push(established);
             } else {
-                input.push(meta("l4proto", "tcp"));
-                output.push(meta("l4proto", "tcp"));
+                input.push(meta("l4proto", 6));
+                output.push(meta("l4proto", 6));
                 input.push(established);
             }
             self.accept(INPUT, input);
@@ -342,12 +342,12 @@ fn address_set(networks: &[Network], family: Family) -> Option<Value> {
     one_or_set(distinct.into_iter().map(Network::expression))
 }
 
-fn transport(protocol: IpProtocol) -> &'static str {
+fn transport(protocol: IpProtocol) -> (&'static str, u8) {
     match protocol {
-        IpProtocol::Tcp => "tcp",
-        IpProtocol::Udp => "udp",
-        IpProtocol::Icmp => "icmp",
-        IpProtocol::Icmpv6 => "ipv6-icmp",
+        IpProtocol::Tcp => ("tcp", 6),
+        IpProtocol::Udp => ("udp", 17),
+        IpProtocol::Icmp => ("icmp", 1),
+        IpProtocol::Icmpv6 => ("icmpv6", 58),
     }
 }
 
@@ -428,17 +428,16 @@ impl Ruleset {
 
         for (family, mut rule) in variants {
             match (protocol, &ports) {
-                (Some(protocol @ ("tcp" | "udp")), Some(ports)) => {
+                (Some((protocol @ ("tcp" | "udp"), _)), Some(ports)) => {
                     rule.push(header(protocol, "dport", ports.clone()));
                 }
-                (Some(protocol), None) => rule.push(meta("l4proto", protocol)),
+                (Some((_, number)), None) => rule.push(meta("l4proto", number)),
                 (None, None) => {}
                 _ => return Err(invalid(at("destination_ports"), "ports need TCP or UDP")),
             }
-            // A family-specific reject already supplies the protocol dependency.
-            // For ICMP-only accept/drop, nft retains a family match after l4proto
-            // in the listing, so verify can also detect its removal.
-            if !prefixes && effect != RuleAction::Reject {
+            // A family-specific reject supplies its own protocol dependency. A log
+            // statement needs the family match before it, as do ordinary verdicts.
+            if !prefixes && (effect != RuleAction::Reject || log) {
                 rule.extend(family.map(Family::number));
             }
             if log {
@@ -872,7 +871,7 @@ mod tests {
         assert_eq!(
             input.last().unwrap(),
             &[
-                meta("l4proto", "icmp"),
+                meta("l4proto", 1),
                 json!({"log": {"prefix": "panoptikon "}}),
                 json!({"reject": {"type": "icmp", "expr": "port-unreachable"}}),
             ]
@@ -925,7 +924,7 @@ mod tests {
         assert_eq!(
             forward[6],
             [
-                meta("l4proto", "ipv6-icmp"),
+                meta("l4proto", 58),
                 Family::V6.number(),
                 json!({"drop": null})
             ]
@@ -933,7 +932,7 @@ mod tests {
         assert_eq!(
             forward[7],
             [
-                meta("l4proto", "icmp"),
+                meta("l4proto", 1),
                 Family::V4.number(),
                 json!({"accept": null})
             ]

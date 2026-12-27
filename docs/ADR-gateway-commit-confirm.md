@@ -711,10 +711,11 @@ forwarding rules. The document opens any DHCP service traffic it needs.
 - **Conntrack.** A same-boot receipt ties the kernel timestamp cutoff to the armed
   transaction before the firewall batch starts. On revert the guard restores the firewall,
   DNS and DHCP in that order, then deletes IPv4 and IPv6 entries created in the reverted
-  interval. A retry retains the upper cutoff. Missing or disabled timestamps and a detected
-  clock discontinuity require a full flush. Realtime is only interpreted as a conntrack
-  timestamp. Cleanup failure keeps the revert unverified so the guard retries. Confirm
-  discards the receipt once the LKG slot names the candidate.
+  interval. A retry retains the upper cutoff. Missing or disabled timestamps, a detected
+  clock discontinuity or a receipt that cannot be attributed after store damage require a
+  full flush. Realtime is only interpreted as a conntrack timestamp. Cleanup failure keeps
+  the revert unverified so the guard retries. Confirm discards the receipt once the LKG slot
+  names the candidate.
 
 DNS and DHCP artifacts and units:
 
