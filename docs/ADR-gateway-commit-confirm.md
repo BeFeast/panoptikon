@@ -83,9 +83,9 @@ ADR keeps what the lab proved and changes the parts listed in
 | Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. It shows the new values from the `state_diff` of the device. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. The web UI writes its request file and takes its approval. | A Core that sends plan and statement to the UI, a package | Core that talks to routerd. For a device that forwards packets: a routerd that uses the write path of CC-8a, and CC-8b to CC-8d, checked in CC-13 |
 | Values in a signed plan (`state_diff`) | `routerd-engine` describes every value that a change adds, removes or replaces, without secrets. `plan_digest` and the device signature cover it. On the simulated device, and for plans of the read-only Linux mode. See [section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has an unsigned one. The confirm UI shows either one, escaped. | The text of a signed plan from a live device in the confirm UI | Core that talks to routerd. For a device that forwards packets: a routerd that uses the write path of CC-8a, and CC-8b to CC-8d |
 | Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `tx.stage` and `tx.apply` over `admin.sock`, CC-8b to CC-8d for a device that forwards packets, Core |
-| Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
+| Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only. The CC-8b library compiles local management paths into nftables and checks the artifact and live readback. See [section 8.2](#82-how-it-is-enforced). | Local management of the paths on a forwarding device | Runtime integration, CC-8c, CC-8d and the lab |
 | Confirm UI (CC-7) | In the web UI, for Gateway changes: a countdown that does not read the wall clock, affected resources, management impact, external effects, health regressions, missing evidence, lost contact, the escaped `state_diff`, the request and the approval of the standalone signer, and the confirm with a passkey. The API of Gateway v0 sends only the deadline and a `state_diff`, so there the rest reads "not reported" and Confirm works as before. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). | The same with a live routerd behind Core | Core that talks to routerd. For a device that forwards packets: CC-8b to CC-8d |
-| Linux write path for DNS and DHCP (CC-8a) | A library, `LinuxServiceAdapter` in [`routerd-linux`](../routerd-linux/src/write/mod.rs): configuration of Unbound and dnsmasq from a document, the checkers of both, switch, restart, restore, `verify` and recovery. Tested with the engine and the guard on a host in a temporary directory. No program uses it, and `--mode linux-readonly` still refuses every change. See the [status in section 7.5](#75-status-of-the-linux-write-path). | A mode of `panoptikon-routerd` that uses it, units that wait for the network step | Packaging, the lab runs of P-18, P-19 and P-32. Firewall, NAT, interfaces, routes, WAN and VPN: CC-8b to CC-8d |
+| Linux write path (CC-8a, CC-8b) | The [`LinuxServiceAdapter`](../routerd-linux/src/write/mod.rs) library manages nftables filter and NAT, the Unbound resolver and dnsmasq DHCP. It checks compiled artifacts, compares live readback, restores in forward order and cleans up conntrack on revert. `--mode linux-readonly` refuses writes. See [section 7.5](#75-status-of-the-linux-write-path). | A mode of `panoptikon-routerd` and its guard, with packaged units ordered after the network step | Interfaces, routes and WAN (CC-8c), VPN (CC-8d), lab and recovery runs (CC-13) |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
 | Core and routerd split | Not in the repository | `panoptikon-core` and `panoptikon-routerd` on x86-64 | #884, this ADR, then implementation |
 | OpenWrt Edge | Not in the repository | Same state machine with an OpenWrt adapter and boot guard | [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886), CC-9, HIL |
@@ -685,11 +685,36 @@ marked as a regression ([section 9.4](#94-health-policy)).
 
 | | What |
 |---|---|
-| **Current**, as a library (CC-8a) | Steps 5, 6 and 9 of [section 7.1](#71-forward-order) for DNS and DHCP, and their restore. Nothing in this repository uses it at run time. |
+| **Current**, as a library (CC-8a and CC-8b) | Steps 1, 5, 6 and 9 of [section 7.1](#71-forward-order) and their restore. nftables, Unbound and dnsmasq have real artifact checks. Tests exercise the engine and guard with recorded host state. |
 | **Planned** | A mode of `panoptikon-routerd` and `panoptikon-guard` with this adapter, and units of Unbound and dnsmasq that wait for the network step ([section 5.4](#54-boot-sequence)). The health checks of [section 9.4](#94-health-policy). |
-| **Blocked** | Firewall, NAT and conntrack (CC-8b), interfaces, routes and WAN (CC-8c), WireGuard (CC-8d). The adapter answers them with `operation_unsupported`. Every claim about a real device, until the lab runs (CC-13). |
+| **Blocked** | Interfaces, routes and WAN (CC-8c), WireGuard (CC-8d), and a forwarding mode of routerd until those steps and the independent guard are integrated. Packet-path and recovery claims on a real device require the lab (CC-13). |
 
-How it works:
+The adapter's nftables mode takes the same operator-owned management policy and interface-to-zone
+bindings in routerd and in its guard. Bindings refer to existing interfaces. Documents may
+refer to zones for filters and NAT without taking ownership of links. IPv4 masquerade
+uses the named egress zones. IPv4 and IPv6 port forwards match traffic destined for a local
+address of the ingress interface and admit the matching translated flow after document
+forwarding rules. The document opens any DHCP service traffic it needs.
+
+- **Firewall artifact.** One deterministic JSON listing supplies both the policy check and
+  a single atomic nftables batch. The stored listing, batch and firewall sections have a
+  SHA-256 manifest. The batch owns `inet panoptikon` and preserves other tables. First
+  takeover requires a compatible platform ruleset. A table with that name needs the local
+  ownership marker. A managed filter stays under adapter control during ordinary transactions.
+  The guard can remove the owned table to restore the platform baseline after a first takeover.
+- **Firewall check and readback.** `nft -j -c -f` checks the batch and local policy checks the
+  prospective full ruleset before arming. The adapter reads `nft -j list ruleset` after apply
+  and again at confirm. It checks policy over the whole listing and compares the owned table
+  against the artifact, ignoring kernel handles and set element order. A resolver listener
+  change also schedules step 1, before step 5.
+- **Conntrack.** A same-boot receipt ties the kernel timestamp cutoff to the armed
+  transaction before the firewall batch starts. On revert the guard restores the firewall,
+  DNS and DHCP in that order, then deletes entries created in the reverted interval. A
+  retry retains the upper cutoff. Missing or disabled timestamps and a detected clock
+  discontinuity require a full flush. Realtime is only interpreted as a conntrack timestamp.
+  Failed cleanup keeps the revert unverified so the guard retries.
+
+DNS and DHCP artifacts and units:
 
 - **Artifact.** A section becomes one configuration file, next to the section itself and a
   manifest with the SHA-256 of both. The directory has the digest of the manifest as its
@@ -712,15 +737,16 @@ How it works:
   the change cannot be confirmed.
 - **Restore.** Without the checkers. A checker that has disappeared must not stop a revert.
   The artifact in use is kept on the disk during a change, so a revert needs no space there.
-- **Recovery.** Both daemons stop. The adapter cannot turn off forwarding, so it reports a
-  success only on a host that forwards nothing.
+- **Recovery.** Both daemons stop and the firewall stays in place for management. Success
+  requires IP forwarding to be disabled already. A recovery profile that takes WAN down
+  and disables forwarding belongs to the runtime integration and CC-8c.
 
-**The resolver needs a firewall.** Unbound answers every client whose query arrives at an address
-of a `listen` interface (`interface-action: allow`). Linux takes such a packet from any interface,
-so a guest network, or the WAN, can reach the resolver of the LAN too, and nothing here stops a
-document from naming the WAN interface itself. Therefore no program may use this adapter on a
-host that forwards packets before the firewall is a part of the same document (CC-8b) and
-`listen` is checked against the zones (CC-8c).
+**Resolver ingress.** The managed firewall admits TCP and UDP port 53 only on the
+interfaces in `dns.listen`. It drops port 53 on every other input interface ahead of the
+established, loopback and document rules. This protects the resolver from Linux's weak
+host model. An interface explicitly bound to the local WAN zone cannot be a listener.
+The DNS/DHCP-only configuration relies on the platform firewall. Complete validation of
+link and WAN identity and forwarding on a real device remain in CC-8c and CC-13.
 
 **Boot order.** The network step makes the drop-ins, and not the settle step. Until the units of
 Unbound and dnsmasq start after `panoptikon-net.service`, they start with the configuration of
@@ -783,7 +809,7 @@ every IPv6 peer. Without it nobody finds the device, and a filter with a drop po
 stops it. The compiler puts its rules next to the management rules, and the validator
 refuses a ruleset without them.
 
-**Current**, as a library with tests on golden rulesets that were written by hand:
+**Current**, as a library with policy fixtures, a compiled golden ruleset and kernel checks:
 
 - The document check, `LocalPolicy::check` in `routerd-engine`. The engine runs it for
   every plan, stage and apply.
@@ -798,16 +824,19 @@ refuses a ruleset without them.
   includes a jump, a named set, a limit or a verdict map that could meet management
   traffic.
 
-**Planned:** the compiler and its call of the ruleset check (CC-8b), the same check in
-`verify`, and the position check on OpenWrt (CC-9). **Blocked** until then: nothing here
-protects a real device, and the ruleset check has not been compared with a kernel.
+- The Linux compiler and `verify` run the policy check on the full prospective and live
+  listings respectively. The golden test checks and installs the batch in an isolated
+  kernel and verifies actual JSON readback.
+
+**Planned:** the Linux runtime integration and the position check on OpenWrt (CC-9).
+**Blocked:** management reachability claims on a forwarding device until the lab runs.
 
 Two limits of the ruleset check:
 
 - An interface that serves management ports and also carries the connection to Core needs
   two paths in local policy. Policy does not say which path Core is on.
-- It does not judge interface names in rules for other traffic. The compiler has the
-  list of names and has to do that (CC-8b).
+- The Linux compiler validates the interface names of firewall and NAT rules using local
+  zone bindings or document links, and the host's current interfaces.
 
 ### 8.3 Moving a management path
 
@@ -1928,7 +1957,8 @@ go into the schema file when issue A1 of #884 creates it.
 
 The open points of P§11.4 are answered in sections
 [5.1](#51-components-on-x86) (guard), [9](#9-confirmation-and-health) (evidence and
-health), [7](#7-apply-order-and-partial-failure) (order) and
+health), [7](#7-apply-order-and-partial-failure) (order, atomic firewall and NAT, and
+conntrack cleanup), [8](#8-management-reachability) (management rules) and
 [4.4](#44-storage-faults) and [5.5](#55-openwrt-edge) (storage and flash). On the last
 one, all changes keep the same 300 s default. An operator may choose a shorter
 window for one change. A device does not shorten it because a change looks harmless.
@@ -1974,7 +2004,7 @@ numbers refer to that table.
 | CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification. Implemented for the simulator, see sections [9.2](#92-path-evidence) and [9.3](#93-compromised-core-resolution-of-884-113). | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
 | CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect, the `state_diff` with bidi, C1, U+2028 and U+2029 characters escaped, the request and approval of the standalone signer, and the confirm with a passkey. Implemented in the web UI against a simulated API, see [section 9.3](#93-compromised-core-resolution-of-884-113). Not connected to routerd. | CC-6 | Playwright E2E, including lost contact and a wrong browser clock |
 | CC-8a | Linux write path: DNS and DHCP. Implemented as a library, see [section 7.5](#75-status-of-the-linux-write-path). No program uses it yet. | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
-| CC-8b | Linux write path: firewall and NAT, conntrack cleanup | CC-8a | P-12 to P-14, P-32, G-02, G-03 |
+| CC-8b | Linux write path: firewall and NAT, conntrack cleanup. Implemented as a library, see [section 7.5](#75-status-of-the-linux-write-path). | CC-8a | P-12 to P-14 and P-32 in the Linux adapter integration tests. Real nftables check and readback in CI. Packet-path and recovery lab runs G-02 and G-03 remain required. |
 | CC-8c | Linux write path: interfaces, routes, WAN | CC-8b | P-15 to P-17, G-04 |
 | CC-8d | Linux write path: WireGuard | CC-8c | Routes and management path rules, P-32 |
 | CC-9 | OpenWrt settle, guard and UCI write path, one target | CC-3, CC-6, B3, #886 | H-01 to H-09 |

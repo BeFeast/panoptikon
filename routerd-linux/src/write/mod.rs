@@ -614,8 +614,14 @@ impl<P: SystemProbe, R: CommandRunner> WriteAdapter for LinuxServiceAdapter<P, R
     ) -> Result<(), ProtocolError> {
         self.check_armed()?;
         if firewall::KINDS.contains(&kind) {
-            let firewall = self.firewall().ok_or_else(|| unsupported(kind))?;
-            return firewall.put(&image.resources, limit, None, true);
+            if self.firewall.is_none() {
+                return Err(unsupported(kind));
+            }
+            return Err(ProtocolError::at(
+                ErrorCode::WriteBlocked,
+                path(kind),
+                "a firewall apply needs a transaction identity for conntrack cleanup",
+            ));
         }
         let daemon = Daemon::of(kind).ok_or_else(|| unsupported(kind))?;
         self.put(image, daemon, limit, true)
@@ -684,16 +690,21 @@ impl<P: SystemProbe, R: CommandRunner> WriteAdapter for LinuxServiceAdapter<P, R
     /// Without the checkers. The daemon has run this before, and whether it does so again is
     /// what [`verify`](WriteAdapter::verify) tells.
     fn restore(&mut self, image: &Image) -> bool {
-        self.restore_image(image, None)
+        self.restore_image(image, Restore::Boot)
     }
 
     fn restore_transaction(&mut self, image: &Image, transaction: Option<&Uuid>) -> bool {
-        self.restore_image(image, Some(transaction))
+        self.restore_image(image, Restore::Revert(transaction))
     }
 }
 
+enum Restore<'a> {
+    Boot,
+    Revert(Option<&'a Uuid>),
+}
+
 impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
-    fn restore_image(&self, image: &Image, revert: Option<Option<&Uuid>>) -> bool {
+    fn restore_image(&self, image: &Image, restore: Restore<'_>) -> bool {
         if !self.can_write() {
             return false;
         }
@@ -708,8 +719,8 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
             // A failure in one resource must not prevent restoring the others.
             let _ = self.put(image, daemon, STEP_LIMIT, false);
         }
-        let cleaned = match (&firewall, put_firewall, revert) {
-            (Some(firewall), Some(Ok(())), Some(transaction)) => {
+        let cleaned = match (&firewall, put_firewall, restore) {
+            (Some(firewall), Some(Ok(())), Restore::Revert(transaction)) => {
                 firewall.cleanup(transaction).is_ok()
             }
             (_, Some(Err(_)), _) => false,

@@ -814,6 +814,17 @@ impl World {
         self.guard = Guard::new(live, Box::new(self.host.start_process()));
     }
 
+    /// Restart the user-space settle, network and guard steps of the same kernel boot.
+    pub fn reload_network(&mut self) {
+        self.routerd.kill();
+        let selected = settle(Box::new(self.host.start_process()), true);
+        assert!(matches!(selected.state, SafeState::Lkg(_)), "{selected:?}");
+        let mut adapter = armed_firewall(&self.machine, self.root());
+        let loaded = network_step(Box::new(self.host.start_process()), &mut adapter);
+        assert_eq!(loaded, selected.state);
+        self.restart_guard();
+    }
+
     fn tick(&mut self, time: Duration) -> Progress {
         self.host.advance(time);
         let now = self.now();

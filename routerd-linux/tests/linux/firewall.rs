@@ -6,7 +6,8 @@ use std::process::Command;
 
 use routerd_engine::adapter::{Adapter, WriteAdapter};
 use routerd_engine::engine::commit::Progress;
-use routerd_engine::store::Image;
+use routerd_engine::host::{File, Host};
+use routerd_engine::store::{BootOk, Image};
 use routerd_linux::write::{Daemon, NftArtifact, WritePoint};
 use routerd_linux::{HostProbe, SystemProbe, Tool};
 use routerd_protocol::common::IfName;
@@ -394,7 +395,7 @@ fn p32_a_fault_in_each_resource_restores_in_forward_order_and_cleans_conntrack()
     for timestamps in [Some(true), Some(false), None] {
         for fault in [None, Some(Daemon::Dns), Some(Daemon::Dhcp)] {
             let mut world = World::firewall(&base());
-            let expected_apply = match fault {
+            let expected_apply: &[&str] = match fault {
                 None => {
                     world.machine.state().nft_apply_fault = Some(FirewallFault::After);
                     &["apply firewall"][..]
@@ -555,6 +556,52 @@ fn p32_first_takeover_reverts_to_the_platform_and_dns_only_revert_skips_conntrac
         .any(|line| line.contains(" conntrack")));
     assert_eq!(world.machine.state().conntrack.len(), 3);
     running(&world, &base());
+}
+
+#[test]
+fn p32_same_boot_settle_preserves_cleanup_for_the_guard_retry() {
+    let mut world = World::firewall_adopted();
+    let boot_id = world.host.boot_id();
+    let platform = world.machine.state().nft.clone();
+    assert_eq!(world.apply(100, &base()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    advance_conntrack_clock(&world.machine);
+    world.machine.state().conntrack_cleanup_refuses = true;
+
+    world.reload_network();
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert!(!world.is_open());
+    assert_eq!(world.machine.state().nft, platform);
+    let boot_state = |world: &World| -> BootOk {
+        serde_json::from_str(&world.host.peek(File::BootOk).unwrap()).unwrap()
+    };
+    let first = boot_state(&world);
+    assert!(first.verify);
+    assert_eq!(first.reverted, Some(uuid(100)));
+    assert!(!first.taken.is_empty());
+    assert_eq!(world.machine.state().conntrack.len(), 3);
+
+    // A new settle has no pending tx.json to recover its identity and takeover baseline from.
+    world.reload_network();
+    assert_eq!(world.host.boot_id(), boot_id);
+    assert_eq!(boot_state(&world), first);
+    assert_eq!(world.machine.state().nft, platform);
+
+    world.machine.state().conntrack_cleanup_refuses = false;
+    world.step();
+    let verified = boot_state(&world);
+    assert!(!verified.verify);
+    assert_eq!(verified.reverted, None);
+    assert_eq!(
+        world
+            .machine
+            .state()
+            .conntrack
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [8]
+    );
 }
 
 #[test]
