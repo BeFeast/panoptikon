@@ -361,6 +361,7 @@ test.describe("Gateway confirm UI", () => {
     const hostile = "a\u202eb\u0085c\u2028d\u2029e\u0000f";
     const escaped = "a\\u{202E}b\\u{0085}c\\u{2028}d\\u{2029}e\\u{0000}f";
     gw.patchPending({
+      checks: [{ name: hostile, before: "pass\u202e", after: "pass", detail: hostile }],
       state_diff: `~ firewall.filter.rules[1].action: "drop" -> "accept"\n+ firewall.filter.rules[2].description: "${hostile}"`,
       rendered_diff: "",
       affected: [{ resource: "firewall.filter", summary: hostile }],
@@ -375,6 +376,7 @@ test.describe("Gateway confirm UI", () => {
       `+ firewall.filter.rules[2].description: "${escaped}"`,
     ]);
     await expect(details.getByTestId("details-external")).toContainText(escaped);
+    await expect(details.getByTestId("details-checks").getByRole("listitem")).toHaveText(`${escaped}: unknown → pass. ${escaped}`);
     for (const part of [details, banner(page)]) expect(await part.evaluate((el) => el.textContent)).not.toMatch(RAW_MARKS);
     await details.getByTestId("state-diff").scrollIntoViewIfNeeded();
     await page.waitForTimeout(600); // slide-in animation
@@ -394,6 +396,63 @@ test.describe("Gateway confirm UI", () => {
     const diff = page.getByTestId("change-json-diff");
     await expect(diff).toHaveText(`+ x: "${escaped}"`);
     expect(await diff.evaluate((el) => el.textContent)).not.toMatch(RAW_MARKS);
+  });
+
+  test("letters from right to left do not turn old and new values round", async ({ authenticatedPage: page }) => {
+    const gw = await openChange(page);
+    const [before, after] = ['"\u05e9\u05dc\u05d5\u05dd"', '"\u05d1\u05d3\u05d9\u05e7\u05d4"'];
+    gw.patchPending({
+      state_diff: `~ firewall.filter.rules[1].description: ${before} -> ${after}`,
+      rendered_diff: "",
+      affected: [{ resource: "firewall.filter", summary: "\u05d0" }, { resource: "firewall.filter", summary: "\u05d1" }],
+    });
+    const inOrder = async (row: ReturnType<Page["locator"]>) => {
+      await expect(row.locator("bdi")).toHaveText([before, after]);
+      const [first, second] = await Promise.all([0, 1].map((i) => row.locator("bdi").nth(i).boundingBox()));
+      expect(first!.y).toBe(second!.y);
+      expect(first!.x + first!.width).toBeLessThan(second!.x);
+    };
+    await banner(page).getByRole("button", { name: "Details" }).click();
+    const details = detailsPanel(page);
+    await inOrder(details.getByTestId("state-diff").getByRole("listitem"));
+    await page.waitForTimeout(600); // slide-in animation
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-right-to-left.png" });
+    await page.keyboard.press("Escape");
+    await banner(page).getByRole("button", { name: "Diff" }).click();
+    await expect(page.getByTestId("change-json-diff")).toHaveAttribute("dir", "ltr");
+    await inOrder(page.getByTestId("change-json-diff"));
+    await page.keyboard.press("Escape");
+
+    await rollbackButton(page).click();
+    const items = page.getByTestId("change-rolled-back").locator("bdi");
+    await expect(items).toHaveText(["Firewall", "\u05d0", "\u05d1"]);
+    expect((await items.nth(1).boundingBox())!.x).toBeLessThan((await items.nth(2).boundingBox())!.x);
+  });
+
+  test("the plan of the device wins over the text next to it, in Details and in Diff", async ({ authenticatedPage: page }) => {
+    const gw = await openChange(page);
+    const fields = signedFields();
+    gw.patchPending({ ...fields, state_diff: "+ harmless", rendered_diff: "+ harmless" });
+    await banner(page).getByRole("button", { name: "Details and approval" }).click();
+    const details = detailsPanel(page);
+    await expect(details.getByTestId("state-diff")).toHaveText(fields.plan.state_diff);
+    await page.keyboard.press("Escape");
+    await banner(page).getByRole("button", { name: "Diff" }).click();
+    await expect(page.getByTestId("change-json-diff")).toHaveText(fields.plan.state_diff);
+
+    // No values in the plan: the other text is not shown in their place.
+    const { state_diff: _, ...silent } = fields.plan;
+    gw.patchPending({ plan: silent });
+    await expect(page.getByTestId("change-json-diff")).toContainText("The device sent no values for this change");
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-plan-without-values.png" });
+    await page.keyboard.press("Escape");
+
+    // The signer refuses this plan, so there is no request.
+    gw.patchPending({ plan: { ...fields.plan, no_change: true, state_diff: "" } });
+    await banner(page).getByRole("button", { name: "Details and approval" }).click();
+    await expect(details.getByTestId("signing-unavailable")).toContainText("not valid or changes nothing");
+    await expect(details.getByRole("button", { name: "Copy JSON" })).toHaveCount(0);
+    await expect(details.getByRole("button", { name: "Confirm", exact: true })).toBeDisabled();
   });
 
   test("a request goes to the signer and its approval comes back with Confirm", async ({ authenticatedPage: page }) => {
@@ -456,25 +515,49 @@ test.describe("Gateway confirm UI", () => {
     await expect(confirm).toBeEnabled();
     await page.screenshot({ path: "tests/screenshots/gateway-confirm-approval-attached.png" });
 
-    // Another challenge, as after a restart of the device: the signature is for nothing.
-    const next = signedFields("f".repeat(32));
-    gw.patchPending(next);
-    await expect(input).toBeVisible();
-    await expect(confirm).toBeDisabled();
-
-    // The approval as a file. The device refuses it once, and then takes the next one.
+    // The approval as a file.
     const attach = (value: object) => details.getByTestId("approval-file").setInputFiles({
       name: "approval.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(value)),
     });
+    // Another challenge, as after a restart of the device, while the browser still reads the file.
+    await details.getByRole("button", { name: "Remove" }).click();
+    await input.fill("{");
+    await expect(error).toBeVisible();
+    await page.evaluate(() => {
+      const read = Blob.prototype.text;
+      Blob.prototype.text = function (this: Blob) {
+        return new Promise((resolve) => {
+          Object.assign(window, { finishReading: () => { Blob.prototype.text = read; resolve(read.call(this)); } });
+        });
+      };
+    });
+    await attach(approval);
+    const next = signedFields("f".repeat(32));
+    gw.patchPending(next);
+    await expect(error).toHaveCount(0);
+    await page.evaluate(() => (window as unknown as { finishReading(): void }).finishReading());
+    await page.waitForTimeout(500);
+    await expect(details.getByTestId("approval-attached")).toHaveCount(0);
+    await expect(confirm).toBeDisabled();
+
+    // An attached one goes too if the challenge changes.
+    await attach(approve(next.approval_statement));
+    await expect(details.getByTestId("approval-attached")).toBeVisible();
+    const last = signedFields("e".repeat(32));
+    gw.patchPending(last);
+    await expect(details.getByTestId("approval-attached")).toHaveCount(0);
+    await expect(confirm).toBeDisabled();
+
+    // The device refuses one, and then takes the next one.
     await page.route("**/api/v1/gateway/changes/*/confirm", (route) =>
-      route.fulfill({ status: 403, json: { code: "approval_invalid", message: "the signature does not fit this change" } }), { times: 1 });
+      route.fulfill({ status: 403, json: { code: "approval_invalid", message: "the signature does not fit this change\u202e" } }), { times: 1 });
     await attach(approval);
     await confirm.click();
-    await expect(page.getByText("the signature does not fit this change")).toBeVisible();
+    await expect(page.getByText("the signature does not fit this change\\u{202E}")).toBeVisible();
     await expect(input).toBeVisible();
     await expect(confirm).toBeDisabled();
 
-    const fresh = approve(next.approval_statement);
+    const fresh = approve(last.approval_statement);
     await attach(fresh);
     await confirm.click();
     await expect(banner(page)).toHaveAttribute("data-state", "confirmed");
@@ -541,10 +624,17 @@ test.describe("Gateway confirm UI", () => {
     gw.patchPending({ webauthn_challenge: challenge });
     const before = polled();
     await expect.poll(polled).toBeGreaterThan(before + 1);
+    // The old error does not stay with the new challenge.
+    await expect(details.getByTestId("passkey-error")).toHaveCount(0);
     await button.scrollIntoViewIfNeeded();
     await page.screenshot({ path: "tests/screenshots/gateway-confirm-passkey.png" });
 
-    await button.click();
+    // With a key for the host itself too, the one of the parent domain stays within reach.
+    gw.patchPending({ passkeys: [...passkeys, { credential_id: "AAAA", key_id: "a".repeat(64), rp_id: "gateway.example.test" }] });
+    await expect(details.getByRole("button", { name: /^Confirm with Passkey/ })).toHaveText([
+      "Confirm with Passkey of gateway.example.test", "Confirm with Passkey of example.test",
+    ]);
+    await details.getByRole("button", { name: "Confirm with Passkey of example.test" }).click();
     await expect(banner(page)).toHaveAttribute("data-state", "confirmed");
     await page.screenshot({ path: "tests/screenshots/gateway-confirm-passkey-confirmed.png" });
     const sent = gw.requests.filter((r) => r.path.endsWith("/confirm"));
@@ -560,7 +650,12 @@ test.describe("Gateway confirm UI", () => {
     expect(client).toMatchObject({ type: "webauthn.get", challenge, origin });
     expect(client.crossOrigin ?? false).toBe(false);
     expect(data.subarray(0, 32)).toEqual(sha256(rpId));
-    expect(data[32] & 0x05).toBe(0x05);
+    expect(client).not.toHaveProperty("topOrigin");
+    const has = (flag: number) => (data[32] & flag) === flag;
+    expect(has(0x01) && has(0x04)).toBe(true);
+    expect(has(0x40)).toBe(false);
+    expect(has(0x10) && !has(0x08)).toBe(false);
+    expect(has(0x80)).toBe(data.length > 37);
     const key = createPublicKey(publicKey.export({ type: "spki", format: "pem" }) as string);
     expect(verify("sha256", Buffer.concat([data, sha256(clientData)]), key, Buffer.from(approval.signature, "base64"))).toBe(true);
   });

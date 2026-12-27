@@ -29,6 +29,27 @@ export function escapeUntrustedText(text: string): string {
 
 const shown = (text: string | null | undefined) => (typeof text === "string" ? escapeUntrustedText(text) : undefined);
 
+/**
+ * A piece of a sentence. A `value` is text of somebody else, and it is shown
+ * in a `<bdi>`: escaping leaves the letters of a script that is written from
+ * right to left, and without it they would turn round what is next to them.
+ */
+export type Part = string | { value: string };
+
+export const partsText = (parts: Part[]) => parts.map((p) => (typeof p === "string" ? p : p.value)).join("");
+
+/**
+ * One line of a diff. A quoted value stays whole, whatever is in it, and what
+ * separates two values stays outside, so `"old" -> "new"` keeps its order.
+ */
+export function diffParts(line: string): Part[] {
+  if (!/[^\u0000-\u007f]/.test(line)) return [line];
+  return line
+    .split(/("(?:[^"\\]|\\.)*"| -> |: |[[\],])/)
+    .filter(Boolean)
+    .map((piece) => (/[^\u0000-\u007f]/.test(piece) ? { value: piece } : piece));
+}
+
 // ─── Wire fields ───────────────────────────────────────────────────────
 
 export type EvidenceType = "local" | "operator_signed" | "operator" | "health_policy";
@@ -181,13 +202,16 @@ function reportedAffected(list: NonNullable<GatewayConfirmFields["affected"]>, d
 
 function stateDiffOf(c: GatewayConfirmFields, signing: SigningInfo | null): GatewayConfirmInfo["stateDiff"] {
   // The plan has what the device has signed. It leaves the field out if it cannot tell all values.
-  if (signing?.request) {
-    const text = signing.request.plan.state_diff;
+  // The text next to a plan is never shown in its place, also if the plan cannot be used.
+  if ((c.plan ?? c.signing_request ?? null) !== null) {
+    const text = signing?.plan?.state_diff;
     return { text: typeof text === "string" ? escapeUntrustedText(text) : null, fromPlan: true };
   }
   if (c.state_diff === null) return { text: null, fromPlan: false };
   return typeof c.state_diff === "string" ? { text: escapeUntrustedText(c.state_diff), fromPlan: false } : null;
 }
+
+const checkResult = (v: unknown): CheckResult => (v === "pass" || v === "fail" ? v : "unknown");
 
 export function confirmInfo(
   c: GatewayConfirmFields & {
@@ -208,13 +232,13 @@ export function confirmInfo(
       : null,
     risk: shown(c.risk) ?? null,
     phase: c.phase ?? null,
-    requiredEvidence: Array.isArray(c.required_evidence) ? c.required_evidence.map(escapeUntrustedText) : null,
+    requiredEvidence: Array.isArray(c.required_evidence) ? c.required_evidence.map((e) => shown(e) ?? "unknown evidence") : null,
     checks: Array.isArray(c.checks)
       ? c.checks.map((k) => {
-          const before = k.before ?? "unknown";
-          const after = k.after ?? "unknown";
+          const before = checkResult(k.before);
+          const after = checkResult(k.after);
           return {
-            name: escapeUntrustedText(k.name),
+            name: shown(k.name) ?? "Unnamed check",
             before,
             after,
             detail: shown(k.detail),
@@ -252,8 +276,11 @@ export function needsSignature(info: GatewayConfirmInfo | null | undefined): boo
 }
 
 /** "DNS (Host override nas.home.test), NAT (TCP 443 on WAN)" */
-export function affectedText(affected: AffectedSurface[]): string {
-  return affected.map((a) => (a.items.length ? `${a.label} (${a.items.join(", ")})` : a.label)).join(", ");
+export function affectedParts(affected: AffectedSurface[]): Part[] {
+  const list = (all: Part[][]) => all.flatMap((parts, i) => (i ? [", ", ...parts] : parts));
+  return list(
+    affected.map((a) => [{ value: a.label }, ...(a.items.length ? [" (", ...list(a.items.map((value) => [{ value }])), ")"] : [])]),
+  );
 }
 
 export const DISRUPTION_LABELS: Record<string, string> = {
@@ -278,46 +305,52 @@ export interface ConfirmGate {
   /** Why Confirm is disabled, in the operator's words. Empty when it can succeed. */
   missing: string[];
   /** null while there is nothing to reach yet (still applying, or not a Gateway change). */
-  reach: { state: ReachState; text: string } | null;
+  reach: { state: ReachState; text: string; parts: Part[] } | null;
 }
 
 const CONSOLE_HINT = "Use the device's out-of-band console.";
 const CONSOLE_MISSING = "Access through the device console";
 
+const reachText = (state: ReachState, ...parts: Part[]) => ({ state, text: partsText(parts), parts });
+
 function reachOf(info: GatewayConfirmInfo | undefined, contactLost: boolean): ConfirmGate["reach"] {
   if (contactLost) {
-    return {
-      state: "lost",
-      text: `No contact with the Gateway. Reconnecting to verify reachability… Unless confirmed, the device reverts by itself when the window ends. If it stays unreachable: ${CONSOLE_HINT.toLowerCase()}`,
-    };
+    return reachText(
+      "lost",
+      `No contact with the Gateway. Reconnecting to verify reachability… Unless confirmed, the device reverts by itself when the window ends. If it stays unreachable: ${CONSOLE_HINT.toLowerCase()}`,
+    );
   }
   if (info?.localOnly) {
-    return {
-      state: "console",
-      text: "This change was started on the device and can only be decided there. Confirm it or roll it back on the device's local console.",
-    };
+    return reachText(
+      "console",
+      "This change was started on the device and can only be decided there. Confirm it or roll it back on the device's local console.",
+    );
   }
   const p = info?.path;
-  const detail = p?.detail ? ` ${p.detail}` : "";
+  const detail: Part[] = p?.detail ? [" ", { value: p.detail }] : [];
   if (!p) {
     if (info?.managementTouched) {
-      return { state: "second_path", text: `This change touches a management path and no independent path is verified. ${CONSOLE_HINT}` };
+      return reachText("second_path", `This change touches a management path and no independent path is verified. ${CONSOLE_HINT}`);
     }
-    return { state: "unreported", text: "This Gateway does not report a reachability check. Check access from a LAN client." };
+    return reachText("unreported", "This Gateway does not report a reachability check. Check access from a LAN client.");
   }
   switch (p.state) {
     case "verified":
-      return { state: "verified", text: `Reachable after the apply${p.path ? ` through ${p.path}` : ""}.${detail}` };
+      return reachText("verified", "Reachable after the apply", ...(p.path ? [" through ", { value: p.path }] : []), ".", ...detail);
     case "console_required":
-      return { state: "console", text: `Out-of-band console recovery required. ${CONSOLE_HINT}${detail}` };
+      return reachText("console", `Out-of-band console recovery required. ${CONSOLE_HINT}`, ...detail);
     case "insufficient":
-      return {
-        state: "second_path",
-        text: `${p.path ? `The path ${p.path} is` : "The path in use is"} part of this change. Reconnect through ${p.requiredPath ?? "a management path that the change does not touch"}.${detail}`,
-      };
+      return reachText(
+        "second_path",
+        ...(p.path ? ["The path ", { value: p.path }, " is"] : ["The path in use is"]),
+        " part of this change. Reconnect through ",
+        p.requiredPath ? { value: p.requiredPath } : "a management path that the change does not touch",
+        ".",
+        ...detail,
+      );
     default:
       // `reconnecting`, or a state this UI does not know: not verified.
-      return { state: "reconnecting", text: `Reconnecting to verify reachability…${detail}` };
+      return reachText("reconnecting", "Reconnecting to verify reachability…", ...detail);
   }
 }
 

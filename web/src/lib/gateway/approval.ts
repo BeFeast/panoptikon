@@ -70,6 +70,8 @@ export interface SigningFields {
 export interface SigningInfo {
   /** What `panoptikon-signer` can be asked to sign. */
   request: SignerRequest | null;
+  /** The plan as the device has signed it, also if there is no request or the plan cannot be approved. */
+  plan: Json | null;
   statement: ApprovalStatement | null;
   challenge: string | null;
   /** Empty if the Gateway names none. */
@@ -145,6 +147,8 @@ function fromBase64Url(value: string): Uint8Array<ArrayBuffer> | null {
 const BAD_STATEMENT = "The Gateway sent a confirm statement that this page does not understand.";
 const BAD_PLAN = "The Gateway sent a signed plan that this page does not understand.";
 const OTHER_CHANGE = "The Gateway sent something to sign that does not belong to this change.";
+const NOT_APPROVABLE = "The device says that this plan is not valid or changes nothing, so there is nothing to sign.";
+const NOTHING_TO_SIGN = "The Gateway sent a plan of the device, but nothing that could be signed for it.";
 
 function statementOf(v: unknown): ApprovalStatement | null {
   if (!isObject(v) || !hasExactly(v, Object.keys(STATEMENT))) return null;
@@ -154,19 +158,31 @@ function statementOf(v: unknown): ApprovalStatement | null {
 
 function planOf(v: unknown): Json | null {
   if (!isObject(v) || !hasExactly(v, PLAN, ["state_diff"])) return null;
-  const known = isObject(v.base) && isObject(v.device_signature) && (v.state_diff === undefined || typeof v.state_diff === "string");
+  const known =
+    isObject(v.base) &&
+    isObject(v.device_signature) &&
+    Array.isArray(v.diagnostics) &&
+    typeof v.valid === "boolean" &&
+    typeof v.no_change === "boolean" &&
+    (v.state_diff === undefined || typeof v.state_diff === "string");
   return known ? v : null;
 }
 
-/** The comparisons of `Request::verify` that need no key and no digest. */
-function planFits(plan: Json, s: ApprovalStatement): boolean {
+/** Whether the plan leads to this generation. A statement names both numbers, and so does the change. */
+function planLeadsTo(plan: Json, to: { generation?: number | null; base_generation?: number | null }): boolean {
   const base = plan.base as Json;
-  return (
-    plan.plan_digest === s.plan_digest &&
-    base.store_epoch === s.store_epoch &&
-    base.confirmed_generation === s.base_generation &&
-    base.head_generation === s.generation - 1
-  );
+  const from = to.base_generation ?? base.confirmed_generation;
+  const next = to.generation ?? (base.head_generation as number) + 1;
+  return base.confirmed_generation === from && base.head_generation === next - 1;
+}
+
+/** With `isApprovable`, the comparisons of `Request::verify` that need no key and no digest. */
+function planFits(plan: Json, s: ApprovalStatement): boolean {
+  return plan.plan_digest === s.plan_digest && (plan.base as Json).store_epoch === s.store_epoch && planLeadsTo(plan, s);
+}
+
+function isApprovable(plan: Json): boolean {
+  return plan.valid === true && plan.no_change === false && (plan.diagnostics as unknown[]).length === 0;
 }
 
 /** What this change offers to sign, or null if the Gateway reports nothing of it. */
@@ -177,15 +193,19 @@ export function signingInfo(
   const challenge = c.webauthn_challenge ?? null;
   let plan = c.plan ?? null;
   let statement = c.approval_statement ?? null;
-  if (whole === null && statement === null && challenge === null) return null;
+  if (whole === null && plan === null && statement === null && challenge === null) return null;
 
-  const failed = (error: string): SigningInfo => ({ request: null, statement: null, challenge: null, passkeys: [], error });
+  const failed = (error: string, known: Json | null = null): SigningInfo => ({
+    request: null, plan: known, statement: null, challenge: null, passkeys: [], error,
+  });
   if (whole !== null) {
     if (!isObject(whole) || !hasExactly(whole, ["format", "plan", "statement"]) || whole.format !== SIGNER_FORMAT) {
       return failed("The Gateway sent a signing request that this page does not understand.");
     }
     plan = whole.plan ?? null;
     statement = whole.statement ?? null;
+    if (plan === null) return failed(BAD_PLAN);
+    if (statement === null) return failed(BAD_STATEMENT);
   }
   const s = statement === null ? null : statementOf(statement);
   if (statement !== null && !s) return failed(BAD_STATEMENT);
@@ -194,12 +214,15 @@ export function signingInfo(
   if (s && ((c.generation ?? s.generation) !== s.generation || (c.base_generation ?? s.base_generation) !== s.base_generation)) {
     return failed(OTHER_CHANGE);
   }
-  if (s && p && !planFits(p, s)) return failed(OTHER_CHANGE);
+  if (p && (!planLeadsTo(p, c) || (s && !planFits(p, s)))) return failed(OTHER_CHANGE);
+  if (p && !isApprovable(p)) return failed(NOT_APPROVABLE, p);
+  if (p && !s && challenge === null) return failed(NOTHING_TO_SIGN, p);
   if (challenge !== null && (typeof challenge !== "string" || fromBase64Url(challenge)?.length !== 32)) {
-    return failed("The Gateway sent a passkey challenge that this page does not understand.");
+    return failed("The Gateway sent a passkey challenge that this page does not understand.", p);
   }
   return {
     request: s && p ? { format: SIGNER_FORMAT, plan: p, statement: s } : null,
+    plan: p,
     statement: s,
     challenge: challenge as string | null,
     passkeys: passkeysOf(c.passkeys),
@@ -223,12 +246,23 @@ export function approvalBinding(changeId: string, signing: SigningInfo | null | 
   return [changeId, statement, signing?.challenge ?? ""].join("\n");
 }
 
+type Bound = { id: string; gateway?: { signing: SigningInfo | null } };
+
+export const bindingOf = (change: Bound) => approvalBinding(change.id, change.gateway?.signing);
+
+/** Whether `change` is still the one, with the same thing to sign, that `binding` was made for. */
+export const isBoundTo = (change: Bound | null, binding: string) => change !== null && bindingOf(change) === binding;
+
 // ─── Approval ──────────────────────────────────────────────────────────
+
+/** An approval with all fields has less than 5 KiB. */
+export const MAX_APPROVAL = 16 * 1024;
 
 export type ParsedApproval = { ok: true; approval: Approval } | { ok: false; error: string };
 
 /** Read the JSON that `panoptikon-signer sign` writes. */
 export function parseApproval(input: string): ParsedApproval {
+  if (input.length > MAX_APPROVAL) return { ok: false, error: "This is too long for an approval." };
   let value: unknown;
   try {
     value = JSON.parse(input);
@@ -323,12 +357,19 @@ function isIpAddress(hostname: string): boolean {
   return hostname.includes(":") || /^(\d+|0x[0-9a-f]*)$/i.test(last);
 }
 
+/** `is_domain` in routerd-engine/src/webauthn.rs: the names that a passkey can be enrolled for. */
+function isDomain(name: string): boolean {
+  const label = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+  const labels = name.split(".");
+  return name.length <= 253 && labels.length >= 2 && labels.every((l) => label.test(l)) && !isIpAddress(name);
+}
+
 /** Why passkeys cannot be used on this page, or null (ADR §9.3: HTTPS and a full domain name). */
 export function passkeyBlock(page: PageContext): PasskeyBlock | null {
   if (isIpAddress(page.hostname)) return "ip";
   if (page.protocol !== "https:") return "http";
-  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(page.hostname)) return "single_label";
-  return page.isSecureContext && page.hasCredentials ? null : "unsupported";
+  if (!page.hostname.includes(".")) return "single_label";
+  return isDomain(page.hostname) && page.isSecureContext && page.hasCredentials ? null : "unsupported";
 }
 
 export const PASSKEY_BLOCK_TEXT: Record<PasskeyBlock, string> = {
@@ -346,23 +387,31 @@ function passkeysOf(v: unknown): Passkey[] {
       typeof p.credential_id === "string" &&
       fromBase64Url(p.credential_id) !== null &&
       text(SHA256)(p.key_id) &&
-      (p.rp_id === undefined || typeof p.rp_id === "string"),
+      (p.rp_id === undefined || (typeof p.rp_id === "string" && isDomain(p.rp_id))),
   );
 }
 
-/** The passkeys that a browser would use on this host. One prompt can ask for one relying party only. */
-export function passkeysFor(passkeys: Passkey[], hostname: string): { rpId: string; keys: Passkey[] } | null {
-  const rpOf = (p: Passkey) => p.rp_id ?? hostname;
-  const usable = passkeys.filter((p) => hostname === rpOf(p) || hostname.endsWith(`.${rpOf(p)}`));
-  if (usable.length === 0) return null;
-  const rpId = usable.map(rpOf).reduce((a, b) => (b.length > a.length ? b : a));
-  return { rpId, keys: usable.filter((p) => rpOf(p) === rpId) };
+export interface RelyingParty {
+  rpId: string;
+  keys: Passkey[];
+}
+
+/**
+ * The passkeys that a browser would use on this host, the closest relying
+ * party first. One prompt can ask for one relying party only, so with keys of
+ * a parent domain too the operator has to choose.
+ */
+export function passkeysFor(passkeys: Passkey[], hostname: string): RelyingParty[] {
+  const parties = new Map<string, Passkey[]>();
+  for (const p of passkeys) {
+    const rpId = p.rp_id ?? hostname;
+    if (hostname === rpId || hostname.endsWith(`.${rpId}`)) parties.set(rpId, [...(parties.get(rpId) ?? []), p]);
+  }
+  return Array.from(parties, ([rpId, keys]) => ({ rpId, keys })).sort((a, b) => b.rpId.length - a.rpId.length);
 }
 
 /** Ask the browser for a passkey signature over this change. Throws an `Error` with text for the operator. */
-export async function signWithPasskey(signing: SigningInfo, hostname: string, timeoutMs: number): Promise<Approval> {
-  const own = passkeysFor(signing.passkeys, hostname);
-  if (!own) throw new Error("No enrolled passkey belongs to this domain name.");
+export async function signWithPasskey(signing: SigningInfo, own: RelyingParty, timeoutMs: number): Promise<Approval> {
   const challenge = await passkeyChallenge(signing);
   let credential: PublicKeyCredential | null;
   try {

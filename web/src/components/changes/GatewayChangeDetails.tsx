@@ -1,13 +1,21 @@
 "use client";
 
-import { memo } from "react";
+import { Fragment, memo } from "react";
 import { Check, CircleDashed, RotateCcw, ShieldAlert, TerminalSquare, TriangleAlert, Unplug } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { restoreFailed, type Change } from "@/lib/changes";
-import { affectedText, DISRUPTION_LABELS, EVIDENCE_LABELS, type ConfirmGate, type GatewayConfirmInfo } from "@/lib/gateway/confirm";
-import { ChangeFieldsTable } from "./ChangeDiff";
+import {
+  affectedParts,
+  diffParts,
+  DISRUPTION_LABELS,
+  EVIDENCE_LABELS,
+  type ConfirmGate,
+  type GatewayConfirmInfo,
+  type Part,
+} from "@/lib/gateway/confirm";
+import { ChangeFieldsTable, Parts } from "./ChangeDiff";
 import { SignedApproval } from "./GatewayApproval";
 
 const WARN = "border-status-warning/50 bg-status-warning/15 text-status-warning";
@@ -34,8 +42,7 @@ export function AffectedBadges({ info, className }: { info: GatewayConfirmInfo; 
       {info.affected.map((a) => (
         <Badge key={a.surface} data-testid="change-affected-item" data-surface={a.surface} className="max-w-full">
           <span className="truncate" title={a.items.join(", ") || undefined}>
-            {a.label}
-            {a.items.length > 0 && `: ${a.items[0]}`}
+            <Parts parts={[{ value: a.label }, ...(a.items.length > 0 ? [": ", { value: a.items[0] }] : [])]} />
             {a.items.length > 1 && ` +${a.items.length - 1}`}
           </span>
         </Badge>
@@ -59,7 +66,12 @@ export function HealthRegressions({ info, className }: { info: GatewayConfirmInf
     >
       <TriangleAlert aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
       <span className="min-w-0 break-words">
-        Health regression (advisory): {regressions.map((k) => (k.detail ? `${k.name} (${k.detail})` : k.name)).join(", ")}
+        Health regression (advisory):{" "}
+        {regressions.map((k, i) => (
+          <Fragment key={i}>
+            <Parts parts={[i ? ", " : "", { value: k.name }, ...(k.detail ? [" (", { value: k.detail }, ")"] : [])]} />
+          </Fragment>
+        ))}
       </span>
     </p>
   );
@@ -93,7 +105,9 @@ export function ReachStatus({ reach, className }: { reach: NonNullable<ConfirmGa
       )}
     >
       <Icon aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-      <span>{reach.text}</span>
+      <span>
+        <Parts parts={reach.parts} />
+      </span>
     </p>
   );
 }
@@ -134,14 +148,19 @@ const StateDiff = memo(function StateDiff({ text }: { text: string }) {
             DIFF_TINT[line[0]],
           )}
         >
-          {line || " "}
+          <Parts parts={diffParts(line || " ")} />
         </li>
       ))}
     </ol>
   );
 });
 
-function StateDiffSection({ diff, pending }: { diff: NonNullable<GatewayConfirmInfo["stateDiff"]>; pending: boolean }) {
+export const NO_VALUES = "The device sent no values for this change, so nobody can see here what it sets.";
+const UNUSABLE_PLAN = "The signed plan of this change cannot be used here, so its values are not shown.";
+
+function StateDiffSection({ info, pending }: { info: GatewayConfirmInfo; pending: boolean }) {
+  const diff = info.stateDiff;
+  if (!diff) return null;
   // Gateway v0 sends an empty text for changes that it does not describe.
   if (diff.text === "" && !diff.fromPlan) return null;
   return (
@@ -150,7 +169,7 @@ function StateDiffSection({ diff, pending }: { diff: NonNullable<GatewayConfirmI
         <p data-testid="state-diff-missing" role={pending ? "alert" : undefined} className={cn("flex items-start gap-1.5 rounded border px-2 py-1 text-xs", WARN)}>
           <TriangleAlert aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>
-            The device sent no values for this change, so nobody can see here what it sets.
+            {info.signing?.error && !info.signing.plan ? UNUSABLE_PLAN : NO_VALUES}
             {pending && " Confirm only if you know the document from another source."}
           </span>
         </p>
@@ -170,17 +189,21 @@ function StateDiffSection({ diff, pending }: { diff: NonNullable<GatewayConfirmI
 
 const NOT_REPORTED = "Not reported by this Gateway.";
 
-function approvalText(info: GatewayConfirmInfo): string {
-  if (info.localOnly) return "Only on the device's local console. This Gateway refuses remote decisions for this change.";
+function approvalParts(info: GatewayConfirmInfo): Part[] {
+  if (info.localOnly) return ["Only on the device's local console. This Gateway refuses remote decisions for this change."];
   const a = info.approval;
   const kind = a?.type ? EVIDENCE_LABELS[a.type] ?? a.type.replace(/_/g, " ") : "approval";
   if (a?.accepted) {
-    return `Accepted: ${kind}${a.actor ? ` by ${a.actor}` : ""}${a.keyId ? `, key ${a.keyId.slice(0, 12)}` : ""}.`;
+    return [
+      "Accepted: ", { value: kind }, ...(a.actor ? [" by ", { value: a.actor }] : []),
+      ...(a.keyId ? [", key ", { value: a.keyId.slice(0, 12) }] : []), ".",
+    ];
   }
   if (info.requiredEvidence?.length) {
-    return `Accepts: ${info.requiredEvidence.map((e) => EVIDENCE_LABELS[e] ?? e.replace(/_/g, " ")).join(" or ")}.`;
+    const kinds = info.requiredEvidence.map((e) => ({ value: EVIDENCE_LABELS[e] ?? e.replace(/_/g, " ") }));
+    return ["Accepts: ", ...kinds.flatMap((k, i) => (i ? [" or ", k] : [k])), "."];
   }
-  return "This Gateway accepts the Confirm button as the approval.";
+  return ["This Gateway accepts the Confirm button as the approval."];
 }
 
 /** Side panel with everything the operator needs to decide on a Gateway change. */
@@ -212,7 +235,7 @@ export function GatewayChangeDetails({
           <SheetTitle className="text-mesh-text">{change.title}</SheetTitle>
           <SheetDescription>
             Gateway · {change.target}
-            {info.actor ? ` · submitted by ${info.actor}` : ""}
+            {info.actor && <Parts parts={[" · submitted by ", { value: info.actor }]} />}
           </SheetDescription>
         </SheetHeader>
 
@@ -244,7 +267,7 @@ export function GatewayChangeDetails({
             {change.fields.length > 0 && <ChangeFieldsTable fields={change.fields} className="mt-1" />}
           </Section>
 
-          {info.stateDiff && <StateDiffSection diff={info.stateDiff} pending={gate !== null} />}
+          <StateDiffSection info={info} pending={gate !== null} />
 
           {gate && !restoreFailed(change) && (
             <Section title="Confirm needs" testId="details-missing">
@@ -273,8 +296,7 @@ export function GatewayChangeDetails({
 
           <Section title="Approval" testId="details-approval">
             <p>
-              {approvalText(info)}
-              {info.risk ? ` Risk class: ${info.risk}.` : ""}
+              <Parts parts={[...approvalParts(info), ...(info.risk ? [" Risk class: ", { value: info.risk }, "."] : [])]} />
             </p>
             {gate && <SignedApproval change={change} />}
           </Section>
@@ -298,9 +320,9 @@ export function GatewayChangeDetails({
               <ul className="grid gap-1">
                 {info.checks.map((k) => (
                   <li key={k.name} data-regression={k.regression} className={k.regression ? "text-status-offline" : undefined}>
-                    <span className="font-semibold">{k.name}</span>: {k.before} → {k.after}
+                    <bdi className="font-semibold">{k.name}</bdi>: {k.before} → {k.after}
                     {k.regression ? " (regression)" : ""}
-                    {k.detail ? `. ${k.detail}` : ""}
+                    {k.detail && <Parts parts={[". ", { value: k.detail }]} />}
                   </li>
                 ))}
               </ul>
@@ -329,10 +351,13 @@ export function RolledBackSummary({ info }: { info: GatewayConfirmInfo }) {
       {info.affected.length > 0 && (
         <p className="flex items-start gap-1.5">
           <RotateCcw aria-hidden className="mt-0.5 h-3 w-3 shrink-0" />
-          <span>Rolled back: {affectedText(info.affected)}</span>
+          <span>
+            Rolled back: <Parts parts={affectedParts(info.affected)} />
+          </span>
         </p>
       )}
-      {effects.length > 0 && <p className="text-status-warning">Not undone: {effects.join("; ")}</p>}
+      {effects.length > 0 && <p className="text-status-warning">Not undone: <Parts parts={effects.flatMap((value, i) => (i ? ["; ", { value }] : [{ value }]))} />
+        </p>}
     </div>
   );
 }

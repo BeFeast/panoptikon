@@ -36,8 +36,8 @@ import {
   GatewayApiError,
   rollbackGatewayChange,
 } from "@/lib/gateway-ops";
-import { approvalBinding, type Approval } from "@/lib/gateway/approval";
-import { confirmGate, type ConfirmGate } from "@/lib/gateway/confirm";
+import { isBoundTo, bindingOf, type Approval } from "@/lib/gateway/approval";
+import { confirmGate, escapeUntrustedText, type ConfirmGate } from "@/lib/gateway/confirm";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
 const POLL_PENDING_MS = 1_000;
@@ -63,8 +63,9 @@ export interface ChangeContextValue {
   confirm: () => Promise<void>;
   /** A signed approval that Confirm sends. null once the change, or what has to be signed, is another one. */
   approval: Approval | null;
-  attachApproval: (approval: Approval | null) => void;
-  /** Confirm with an approval made for `binding` (`approvalBinding`), unless the change has moved on since. */
+  /** Attach an approval made for `binding` (`bindingOf`), or remove it. Ignored if the change has moved on since. */
+  attachApproval: (approval: Approval | null, binding: string) => void;
+  /** Confirm with an approval made for `binding`, unless the change has moved on since. */
   confirmWith: (approval: Approval, binding: string) => Promise<void>;
   rollback: () => Promise<void>;
   /** Start tracking a change applied elsewhere (e.g. another module's API). */
@@ -114,11 +115,9 @@ export function formatCountdown(ms: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-const bindingOf = (change: Change) => approvalBinding(change.id, change.gateway?.signing);
-
 function errorText(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
-  return msg.replace(/^API error \d+: /, "");
+  return escapeUntrustedText(msg.replace(/^API error \d+: /, ""));
 }
 
 export function ChangeProvider({ children }: { children: React.ReactNode }) {
@@ -146,6 +145,7 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
     const at = performance.now();
     pendingRef.current = change;
     setPendingState(change);
+    if (!change) setAttached(null);
     setCountdown((prev) => nextAnchor(prev, change, at));
     setContactLost(false);
   }, []);
@@ -316,24 +316,27 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
   );
 
   const approval = pending && attached?.binding === bindingOf(pending) ? attached.approval : null;
-  const attachApproval = useCallback((next: Approval | null) => {
-    const current = pendingRef.current;
-    setAttached(next && current ? { binding: bindingOf(current), approval: next } : null);
+  const attachApproval = useCallback((next: Approval | null, binding: string) => {
+    if (isBoundTo(pendingRef.current, binding)) setAttached(next && { binding, approval: next });
   }, []);
-  const confirm = useCallback(
-    () => act(confirmChange, (id) => confirmGatewayChange(id, approval), setWorking),
-    [act, approval],
-  );
-  const confirmWith = useCallback(
-    async (own: Approval, binding: string) => {
-      if (!pendingRef.current || bindingOf(pendingRef.current) !== binding) {
-        toast.error("The change has moved on since it was signed. Nothing was confirmed.");
+  const confirmBound = useCallback(
+    async (binding: string, own: Approval | null) => {
+      // A poll can bring another change, or another challenge, after what the operator sees was drawn.
+      if (!isBoundTo(pendingRef.current, binding)) {
+        toast.error("The change has moved on. Look at it again. Nothing was confirmed.");
         return;
       }
       await act(confirmChange, (id) => confirmGatewayChange(id, own), setWorking);
     },
     [act],
   );
+  const confirm = useCallback(
+    async () => {
+      if (pending) await confirmBound(bindingOf(pending), approval);
+    },
+    [approval, confirmBound, pending],
+  );
+  const confirmWith = useCallback((own: Approval, binding: string) => confirmBound(binding, own), [confirmBound]);
   const rollback = useCallback(() => act(rollbackChange, rollbackGatewayChange, setRollingBack), [act]);
   const dismissOutcome = useCallback(() => setOutcome(null), []);
 

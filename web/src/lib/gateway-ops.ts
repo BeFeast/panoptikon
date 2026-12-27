@@ -296,7 +296,7 @@ export async function gatewayCall<T>(
           await new Promise<void>((resolve) => setTimeout(resolve, delay));
           continue;
         }
-        throw new GatewayApiError(res.status, code, e.message ?? res.statusText);
+        throw new GatewayApiError(res.status, code, escapeUntrustedText(String(e.message ?? res.statusText)));
       }
       const gen = res.headers.get("x-panoptikon-generation");
       return {
@@ -538,10 +538,10 @@ const STEP_STATE: Record<GatewayChange["steps"][number]["status"], ChangeStep["s
   skipped: "skipped",
 };
 
-function defaultTitle(c: GatewayChange): string {
+function defaultTitle(c: GatewayChange, stateDiff: string | null | undefined): string {
   switch (c.operation) {
     case "apply_desired_state":
-      return summarizeStateDiff(c.state_diff) ?? "Gateway configuration change";
+      return summarizeStateDiff(stateDiff) ?? "Gateway configuration change";
     case "restore_generation":
       return "Restore an earlier generation";
     case "restart_service":
@@ -583,6 +583,10 @@ export function toChange(c: GatewayChange): Change {
         ? "direct command, no new generation"
         : `generation ${c.base_generation ?? "?"}`;
   const sub = submissionOf(c.id);
+  // A direct command opens no decision window.
+  const gateway = c.decision_scope === "none" ? undefined : confirmInfo(c);
+  // With a plan of the device, its text is the only one that names the change.
+  const planned = gateway?.stateDiff?.fromPlan ? gateway.stateDiff : null;
   const remainingMs =
     c.status !== "pending" ? null : c.remaining_ms ?? (c.deadline ? Math.max(0, (c.deadline - c.server_time) * 1000) : null);
   let result = "";
@@ -595,7 +599,7 @@ export function toChange(c: GatewayChange): Change {
     module: "gateway",
     target,
     op: c.operation,
-    title: sub?.title ?? defaultTitle(c),
+    title: escapeUntrustedText(sub?.title ?? defaultTitle(c, planned ? planned.text : c.state_diff)),
     summary: target,
     status,
     resolved_by: resolvedBy(c),
@@ -608,7 +612,7 @@ export function toChange(c: GatewayChange): Change {
       detail: s.duration_ms != null ? `${s.duration_ms} ms` : undefined,
     })),
     fields: sub?.fields ?? [],
-    diff: c.rendered_diff || c.state_diff || "",
+    diff: planned ? planned.text ?? "" : c.rendered_diff || c.state_diff || "",
     confirm_timeout_secs: window,
     created_at: iso(c.created_at),
     // Only an open decision window has a deadline; validating, applying or a
@@ -617,8 +621,7 @@ export function toChange(c: GatewayChange): Change {
     resolved_at: null,
     remaining_ms: remainingMs,
     server_time: iso(c.server_time),
-    // A direct command opens no decision window.
-    gateway: c.decision_scope === "none" ? undefined : confirmInfo(c),
+    gateway,
   };
 }
 

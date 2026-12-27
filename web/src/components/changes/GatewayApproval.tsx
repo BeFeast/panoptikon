@@ -14,21 +14,22 @@ import { Textarea } from "@/components/ui/textarea";
 import { copyToClipboard } from "@/lib/utils";
 import type { Change } from "@/lib/changes";
 import {
-  approvalBinding,
+  bindingOf,
   currentPage,
+  MAX_APPROVAL,
   parseApproval,
   PASSKEY_BLOCK_TEXT,
   passkeyBlock,
   passkeysFor,
   signerRequestText,
   signWithPasskey,
+  type RelyingParty,
   type SignerRequest,
   type SigningInfo,
 } from "@/lib/gateway/approval";
 import { confirmGate, needsSignature } from "@/lib/gateway/confirm";
 import { useChange, useChangeCountdown } from "./ChangeProvider";
 
-const MAX_APPROVAL_BYTES = 16 * 1024;
 const PASSKEY_TIMEOUT_MS = 120_000;
 const CONSOLE = "run ctl confirm on the device console";
 
@@ -47,7 +48,8 @@ function RequestButtons({ request }: { request: SignerRequest }) {
     a.href = url;
     a.download = `panoptikon-signing-request-generation-${request.statement.generation}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    // Safari can drop the download if the URL is gone at once.
+    setTimeout(() => URL.revokeObjectURL(url), 1_000);
   };
   return (
     <div className="flex flex-wrap gap-2">
@@ -68,7 +70,8 @@ function RequestButtons({ request }: { request: SignerRequest }) {
   );
 }
 
-function ApprovalInput() {
+/** `binding`: what the operator is asked to sign here. The key of this element, so it does not change. */
+function ApprovalInput({ binding }: { binding: string }) {
   const { attachApproval } = useChange();
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -81,12 +84,12 @@ function ApprovalInput() {
     }
     const parsed = parseApproval(text);
     setError(parsed.ok ? null : parsed.error);
-    if (parsed.ok) attachApproval(parsed.approval);
+    if (parsed.ok) attachApproval(parsed.approval, binding);
   };
   const takeFile = async (file: File | undefined) => {
     if (!file) return;
-    if (file.size > MAX_APPROVAL_BYTES) {
-      setError("This file is too large for an approval.");
+    if (file.size > MAX_APPROVAL) {
+      setError("This is too long for an approval.");
       return;
     }
     take(await file.text());
@@ -141,14 +144,17 @@ function passkeyProblem(signing: SigningInfo, hasNoValues: boolean): string | nu
   // The signer refuses such a plan too, and only it can compare the digest of a document.
   if (hasNoValues) return "There are no values of this change to show, so a passkey would sign what nobody can see.";
   if (signing.passkeys.length === 0) return "This Gateway names no enrolled passkey.";
-  return passkeysFor(signing.passkeys, page.hostname) ? null : "No enrolled passkey belongs to this domain name.";
+  return passkeysFor(signing.passkeys, page.hostname).length > 0 ? null : "No enrolled passkey belongs to this domain name.";
 }
 
 function PasskeyConfirm({ change, signing }: { change: Change; signing: SigningInfo }) {
   const { busy, contactLost, confirmWith } = useChange();
   const remaining = useChangeCountdown();
   const [asking, setAsking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const binding = bindingOf(change);
+  const [failure, setFailure] = useState<{ binding: string; text: string } | null>(null);
+  // What went wrong with an earlier challenge says nothing about this one.
+  const error = failure?.binding === binding ? failure.text : null;
   const problem = passkeyProblem(signing, typeof change.gateway?.stateDiff?.text !== "string");
   if (problem) {
     return (
@@ -159,25 +165,27 @@ function PasskeyConfirm({ change, signing }: { change: Change; signing: SigningI
   }
   // Everything but the signature has to be there before the browser asks for one.
   const ready = confirmGate(change, remaining, contactLost, true).canConfirm;
-  const sign = async () => {
-    const binding = approvalBinding(change.id, signing);
+  const parties = passkeysFor(signing.passkeys, window.location.hostname);
+  const sign = async (party: RelyingParty) => {
     setAsking(true);
-    setError(null);
+    setFailure(null);
     try {
       const timeout = Math.min(remaining ?? PASSKEY_TIMEOUT_MS, PASSKEY_TIMEOUT_MS);
-      await confirmWith(await signWithPasskey(signing, window.location.hostname, timeout), binding);
+      await confirmWith(await signWithPasskey(signing, party, timeout), binding);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "The browser could not use a passkey. Nothing was confirmed.");
+      setFailure({ binding, text: e instanceof Error ? e.message : "The browser could not use a passkey. Nothing was confirmed." });
     } finally {
       setAsking(false);
     }
   };
   return (
     <div className="grid gap-1.5">
-      <Button size="sm" className="w-fit" disabled={!ready || busy || asking} onClick={sign}>
-        <KeyRound aria-hidden className="h-3.5 w-3.5" />
-        {asking ? "Waiting for the passkey…" : "Confirm with Passkey"}
-      </Button>
+      {parties.map((party) => (
+        <Button key={party.rpId} size="sm" className="w-fit" disabled={!ready || busy || asking} onClick={() => sign(party)}>
+          <KeyRound aria-hidden className="h-3.5 w-3.5" />
+          {asking ? "Waiting for the passkey…" : `Confirm with Passkey${parties.length > 1 ? ` of ${party.rpId}` : ""}`}
+        </Button>
+      ))}
       <p className="text-xs">
         A passkey trusts what this page shows. Only panoptikon-signer checks the signature of the device on the plan.
       </p>
@@ -224,13 +232,13 @@ export function SignedApproval({ change }: { change: Change }) {
                 Approval attached: {approval.scheme}, key {approval.key_id.slice(0, 12)}. Confirm sends it, and the device
                 checks it.
               </span>
-              <Button size="sm" variant="ghost" onClick={() => attachApproval(null)}>
+              <Button size="sm" variant="ghost" onClick={() => attachApproval(null, bindingOf(change))}>
                 <X aria-hidden className="h-3.5 w-3.5" />
                 Remove
               </Button>
             </div>
           ) : (
-            <ApprovalInput key={approvalBinding(change.id, signing)} />
+            <ApprovalInput key={bindingOf(change)} binding={bindingOf(change)} />
           )}
         </div>
       )}

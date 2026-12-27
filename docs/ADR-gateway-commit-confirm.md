@@ -1079,7 +1079,8 @@ and U+2029. Otherwise a description can change how the values next to it look. T
 them as `\u{202E}`, in every text of a change and not only in this one. It escapes U+061C, U+200E,
 U+200F, U+202A to U+202E and U+2066 to U+2069, U+2028 and U+2029, U+007F to U+009F, and U+0000 to
 U+001F except the line feed and the tab. Letters of a script that is written from right to left stay
-as they are.
+as they are, but every value is isolated (`<bdi>`), so they cannot turn round the old and the new
+value next to them. The order within one value is that of its script.
 
 **A plan without a `state_diff` is not signed.** Core decides how long a document is, so it can
 always make one that the device does not describe. `sign` therefore refuses a plan without a
@@ -1105,12 +1106,13 @@ of the change resource are provisional:
 
 | Field | Content |
 |---|---|
-| `signing_request` | The whole request of the signer. Or `plan` and `approval_statement` with its two parts. |
+| `signing_request` | The whole request of the signer. Or `plan` and `approval_statement` with its two parts. If there is a plan, only its `state_diff` is shown, and never the one next to it, also if the plan has none or cannot be used. |
 | `webauthn_challenge` | Optional. The challenge in base64url without padding. If there is a statement, the page computes the challenge from it and refuses another one. |
-| `passkeys` | A list of `{credential_id, key_id, rp_id}`. An assertion names the credential and not the public key, so without this list the page cannot tell the `key_id`. `approvers.json` has no credential ID, so Core has to keep it from the registration. |
+| `passkeys` | A list of `{credential_id, key_id, rp_id}`. An assertion names the credential and not the public key, so without this list the page cannot tell the `key_id`. `approvers.json` has no credential ID, so Core has to keep it from the registration. An `rp_id` that no key can be enrolled for is ignored. If the host has keys of more than one relying party, there is a button for each, because one prompt can ask for one only. |
 
-- **Signer.** The page refuses a request that the signer would refuse for its form or because plan
-  and statement do not fit together, and one for another generation or for `apply`. It writes only
+- **Signer.** The page refuses a request that the signer would refuse for its form, because plan
+  and statement do not fit together, or because the plan is not valid or changes nothing. It also
+  refuses one for another generation or for `apply`. It writes only
   ASCII into the file. An approval is checked for its form when it is pasted or opened. It is sent as
   `{"approval": {...}}` with the confirm, and only for the statement that it was made for: a new
   challenge drops it, and so does the answer `approval_invalid`.

@@ -2,7 +2,12 @@
 
 import { cn } from "@/lib/utils";
 import { fieldLabel, formatFieldValue, type FieldChange } from "@/lib/changes";
-import { escapeUntrustedText } from "@/lib/gateway/confirm";
+import { diffParts, escapeUntrustedText, type Part } from "@/lib/gateway/confirm";
+
+/** Text with every value of somebody else in a `<bdi>`, so it cannot reorder what is next to it. */
+export function Parts({ parts }: { parts: Part[] }) {
+  return parts.map((p, i) => (typeof p === "string" ? p : <bdi key={i}>{p.value}</bdi>));
+}
 
 /** Per-field diff: label, old value struck through, → new value. */
 export function ChangeFieldsTable({
@@ -21,28 +26,32 @@ export function ChangeFieldsTable({
   const multi = showHost ?? new Set(fields.map((f) => f.host)).size > 1;
   return (
     <div data-testid="change-fields" className={cn("grid gap-1.5 text-sm", className)}>
-      {fields.map((f, i) => (
-        <div
-          key={`${f.host}-${f.field}-${i}`}
-          className="grid grid-cols-[minmax(7rem,11rem)_minmax(0,1fr)_auto_minmax(0,1fr)] items-baseline gap-x-3"
-        >
-          <span className="truncate text-mesh-text-dim" title={multi ? `${f.host} · ${fieldLabel(f.field)}` : undefined}>
-            {multi ? (
-              <>
-                <span className="font-mono text-mesh-text">{f.host}</span>
-                <span className="text-mesh-text-mute"> · {fieldLabel(f.field)}</span>
-              </>
-            ) : (
-              fieldLabel(f.field)
-            )}
-          </span>
-          <span className="break-all font-mono text-xs text-[color:var(--diff-del)] line-through decoration-1">
-            {f.before === null || f.before === undefined ? "—" : formatFieldValue(f.before)}
-          </span>
-          <span aria-hidden className="text-mesh-text-mute">→</span>
-          <span className="break-all font-mono text-xs text-[color:var(--diff-add)]">{formatFieldValue(f.after)}</span>
-        </div>
-      ))}
+      {fields.map((f, i) => {
+        const host = escapeUntrustedText(f.host);
+        const label = escapeUntrustedText(fieldLabel(f.field));
+        return (
+          <div
+            key={`${f.host}-${f.field}-${i}`}
+            className="grid grid-cols-[minmax(7rem,11rem)_minmax(0,1fr)_auto_minmax(0,1fr)] items-baseline gap-x-3"
+          >
+            <span className="truncate text-mesh-text-dim" title={multi ? `${host} · ${label}` : undefined}>
+              {multi ? (
+                <>
+                  <bdi className="font-mono text-mesh-text">{host}</bdi>
+                  <span className="text-mesh-text-mute"> · {label}</span>
+                </>
+              ) : (
+                label
+              )}
+            </span>
+            <span className="break-all font-mono text-xs text-[color:var(--diff-del)] line-through decoration-1">
+              {f.before === null || f.before === undefined ? "—" : escapeUntrustedText(formatFieldValue(f.before))}
+            </span>
+            <span aria-hidden className="text-mesh-text-mute">→</span>
+            <span className="break-all font-mono text-xs text-[color:var(--diff-add)]">{escapeUntrustedText(formatFieldValue(f.after))}</span>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -72,6 +81,7 @@ export function ChangeJsonDiff({
   return (
     <pre
       data-testid={testId}
+      dir="ltr"
       className={cn(
         "overflow-auto rounded-md border border-mesh-border bg-mesh-bg py-2 font-mono text-[11px] leading-relaxed",
         className,
@@ -93,7 +103,7 @@ export function ChangeJsonDiff({
               !add && !del && !hunk && "text-mesh-text-dim",
             )}
           >
-            {line || " "}
+            <Parts parts={diffParts(line || " ")} />
           </div>
         );
       })}
