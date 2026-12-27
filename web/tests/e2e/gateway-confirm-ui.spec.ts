@@ -5,6 +5,8 @@
  *
  * The Gateway is mocked: no shipped Gateway reports the optional fields yet.
  */
+import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { Page } from "@playwright/test";
 import { test, expect } from "../../e2e/fixtures";
 import { mockGateway, screenshotThemes, type GatewayMock } from "../../e2e/gateway-mock";
@@ -13,10 +15,12 @@ const banner = (page: Page) => page.getByTestId("change-banner");
 const confirmButton = (page: Page) => banner(page).getByRole("button", { name: "Confirm" });
 const rollbackButton = (page: Page) => banner(page).getByRole("button", { name: "Roll back" });
 
+const detailsPanel = (page: Page) => page.getByTestId("gateway-change-details");
+
 /** Open a real pending change through the UI: restore generation 3. */
-async function openChange(page: Page): Promise<GatewayMock> {
+async function openChange(page: Page, origin = ""): Promise<GatewayMock> {
   const gw = await mockGateway(page);
-  await page.goto("/gateway/history/?gen=3");
+  await page.goto(`${origin}/gateway/history/?gen=3`);
   await page.getByTestId("restore-generation").click();
   await page.getByTestId("gateway-apply-dialog").getByTestId("gateway-apply-submit").click();
   await expect(banner(page)).toHaveAttribute("data-state", "pending");
@@ -28,6 +32,49 @@ const AFFECTED = [
   { resource: "dhcp.v4", disruption: "none", summary: "DHCP range" },
   { resource: "dns.resolver", disruption: "none", summary: "Host override printer.home.test" },
 ];
+
+/** Direction marks, C0 without LF and tab, C1, and the line ends of Unicode. */
+const RAW_MARKS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/;
+
+/**
+ * What a Gateway with signed approvals reports for the change of `openChange`
+ * (generation 5 → 6). The signer reads the same fixture in its own tests.
+ */
+function signedFields(challenge = "0123456789abcdef0123456789abcdef") {
+  const { plan, statement } = JSON.parse(readFileSync("tests/fixtures/signer-request.json", "utf8"));
+  return {
+    state_diff: plan.state_diff,
+    risk: "high",
+    required_evidence: ["operator_signed", "local"],
+    path_evidence: { state: "verified", path: "the management interface" },
+    plan: { ...plan, base: { ...plan.base, confirmed_generation: 5, head_generation: 5 } },
+    approval_statement: { ...statement, generation: 6, base_generation: 5, challenge },
+  };
+}
+
+const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest();
+
+/** The bytes that an approver signs: domain, zero byte, canonical JSON (ADR §9.3). */
+function signedMessage(statement: Record<string, unknown>): Buffer {
+  const sorted = Object.fromEntries(Object.entries(statement).sort(([a], [b]) => (a < b ? -1 : 1)));
+  return Buffer.from(`${statement.purpose}\0${JSON.stringify(sorted)}`);
+}
+
+/**
+ * Serve the app under another origin. Chromium takes an HTTPS page that the
+ * test answers for a secure context, so the page needs no hook for tests.
+ * Call it before `openChange`: the mock has to come first.
+ */
+async function serveAt(page: Page, origin: string, baseURL: string) {
+  await page.route(
+    (url) => url.origin === origin,
+    async (route) => {
+      const url = new URL(route.request().url());
+      const headers = { ...route.request().headers(), "accept-encoding": "identity" };
+      await route.fulfill({ response: await route.fetch({ url: new URL(url.pathname + url.search, baseURL).href, headers }) });
+    },
+  );
+}
 
 test.describe("Gateway confirm UI", () => {
   test.beforeEach(() => test.setTimeout(60_000));
@@ -254,5 +301,288 @@ test.describe("Gateway confirm UI", () => {
     await expect(confirmButton(page)).toBeInViewport({ ratio: 1 });
     expect(await banner(page).evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     await page.screenshot({ path: "tests/screenshots/gateway-confirm-phone.png" });
+  });
+
+  test("a wrong or jumping browser clock does not move the countdown", async ({ authenticatedPage: page }) => {
+    await page.addInitScript(() => {
+      const RealDate = Date;
+      let skew = 0;
+      class SkewedDate extends RealDate {
+        constructor(...args: unknown[]) {
+          super(...((args.length ? args : [RealDate.now() + skew]) as [number]));
+        }
+        static now() {
+          return RealDate.now() + skew;
+        }
+      }
+      Object.assign(window, { Date: SkewedDate, setClockSkew: (ms: number) => { skew = ms; } });
+    });
+    const gw = await openChange(page);
+    const left = gw.countRemaining(200_000);
+    const countdown = page.getByTestId("change-countdown");
+    await expect(countdown).toHaveText(/^3:[12]\d$/);
+
+    const HOUR = 3_600_000;
+    const shown = async () => {
+      const [m, s] = (await countdown.textContent())!.split(":").map(Number);
+      return m * 60 + s;
+    };
+    const ticksRightAt = async (skew: number) => {
+      await page.evaluate((ms) => (window as unknown as { setClockSkew(ms: number): void }).setClockSkew(ms), skew);
+      expect(Math.abs((await page.evaluate(() => Date.now())) - Date.now() - skew)).toBeLessThan(HOUR / 2);
+      const first = await shown();
+      let last = first;
+      for (let i = 0; i < 3; i += 1) {
+        await page.waitForTimeout(1_000);
+        const now = await shown();
+        expect(Math.abs(now - left() / 1000)).toBeLessThan(3);
+        expect(now).toBeLessThanOrEqual(last);
+        last = now;
+      }
+      expect(last).toBeLessThan(first);
+      await expect(countdown).toHaveAttribute("data-urgency", "normal");
+      await expect(banner(page)).toHaveAttribute("data-state", "pending");
+    };
+    await ticksRightAt(2 * HOUR);
+    await expect(confirmButton(page)).toBeEnabled();
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-clock-ahead.png" });
+    await ticksRightAt(-2 * HOUR);
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-clock-behind.png" });
+
+    // Without contact nothing corrects the page: it counts alone.
+    gw.setUnreachable(true);
+    await expect(banner(page).getByTestId("change-reach")).toHaveAttribute("data-reach", "lost");
+    await ticksRightAt(2 * HOUR);
+    await ticksRightAt(-2 * HOUR);
+  });
+
+  test("the new values are shown with direction marks and control characters escaped", async ({ authenticatedPage: page }) => {
+    const gw = await openChange(page);
+    const hostile = "a\u202eb\u0085c\u2028d\u2029e\u0000f";
+    const escaped = "a\\u{202E}b\\u{0085}c\\u{2028}d\\u{2029}e\\u{0000}f";
+    gw.patchPending({
+      state_diff: `~ firewall.filter.rules[1].action: "drop" -> "accept"\n+ firewall.filter.rules[2].description: "${hostile}"`,
+      rendered_diff: "",
+      affected: [{ resource: "firewall.filter", summary: hostile }],
+      external_effects: [hostile],
+      path_evidence: { state: "verified", path: hostile },
+    });
+    await expect(banner(page).locator('[data-surface="firewall"]')).toHaveText(`Firewall: ${escaped}`);
+    await banner(page).getByRole("button", { name: "Details" }).click();
+    const details = detailsPanel(page);
+    await expect(details.getByTestId("state-diff").getByRole("listitem")).toHaveText([
+      '~ firewall.filter.rules[1].action: "drop" -> "accept"',
+      `+ firewall.filter.rules[2].description: "${escaped}"`,
+    ]);
+    await expect(details.getByTestId("details-external")).toContainText(escaped);
+    for (const part of [details, banner(page)]) expect(await part.evaluate((el) => el.textContent)).not.toMatch(RAW_MARKS);
+    await details.getByTestId("state-diff").scrollIntoViewIfNeeded();
+    await page.waitForTimeout(600); // slide-in animation
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-state-diff-escaped.png" });
+
+    // The device sent no values: a warning, and not an empty place.
+    gw.patchPending({ state_diff: null });
+    await expect(details.getByTestId("state-diff-missing")).toContainText("The device sent no values for this change");
+    await expect(details.getByTestId("state-diff")).toHaveCount(0);
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-state-diff-missing.png" });
+
+    // The Diff dialog shows the same text if there is no rendered configuration.
+    gw.patchPending({ state_diff: `+ x: "${hostile}"` });
+    await expect(details.getByTestId("state-diff")).toContainText(escaped);
+    await page.keyboard.press("Escape");
+    await banner(page).getByRole("button", { name: "Diff" }).click();
+    const diff = page.getByTestId("change-json-diff");
+    await expect(diff).toHaveText(`+ x: "${escaped}"`);
+    expect(await diff.evaluate((el) => el.textContent)).not.toMatch(RAW_MARKS);
+  });
+
+  test("a request goes to the signer and its approval comes back with Confirm", async ({ authenticatedPage: page }) => {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    const gw = await openChange(page);
+    const fields = signedFields();
+    gw.patchPending(fields);
+    await expect(banner(page).getByTestId("change-missing")).toContainText("signed operator approval");
+    await expect(confirmButton(page)).toBeDisabled();
+    await banner(page).getByRole("button", { name: "Details and approval" }).click();
+    const details = detailsPanel(page);
+    const confirm = details.getByRole("button", { name: "Confirm", exact: true });
+
+    // Both ways give the request of `panoptikon-signer`: three fields, the plan and the statement untouched.
+    const request = { format: "panoptikon-signer/request/v1", plan: fields.plan, statement: fields.approval_statement };
+    await details.getByRole("button", { name: "Copy JSON" }).click();
+    await expect.poll(async () => {
+      const text = await page.evaluate(() => navigator.clipboard.readText());
+      return text ? JSON.parse(text) : null;
+    }).toEqual(request);
+    const downloading = page.waitForEvent("download");
+    await details.getByRole("button", { name: "Download JSON" }).click();
+    const download = await downloading;
+    expect(download.suggestedFilename()).toBe("panoptikon-signing-request-generation-6.json");
+    const file = JSON.parse(readFileSync(await download.path(), "utf8"));
+    expect(file).toEqual(request);
+
+    // This page is open over HTTP.
+    await expect(details.getByTestId("passkey-unavailable")).toContainText("open over HTTP");
+    await expect(details.getByTestId("passkey-unavailable")).toContainText("panoptikon-signer, or run ctl confirm on the device console");
+    await expect(details.getByRole("button", { name: "Confirm with Passkey" })).toHaveCount(0);
+
+    // Sign as the signer does, from the file.
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const approve = (statement: Record<string, unknown>) => ({
+      key_id: sha256(publicKey.export({ type: "spki", format: "der" }).subarray(-32)).toString("hex"),
+      scheme: "ed25519",
+      signature: sign(null, signedMessage(statement), privateKey).toString("base64"),
+    });
+    const approval = approve(file.statement);
+    const input = details.getByTestId("approval-input");
+    const error = details.getByTestId("approval-error");
+    for (const [bad, reason] of [
+      ["{", "not JSON"],
+      [JSON.stringify([approval]), "one JSON object"],
+      [JSON.stringify({ ...approval, key_id: "xyz" }), "key_id"],
+      [JSON.stringify({ key_id: approval.key_id, scheme: "ed25519" }), "no signature"],
+      [JSON.stringify(request), "This is the request"],
+    ]) {
+      await input.fill(bad);
+      await expect(error).toContainText(reason);
+      await expect(confirm).toBeDisabled();
+    }
+    await input.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-approval-invalid.png" });
+
+    await input.fill(JSON.stringify(approval, null, 2));
+    await expect(details.getByTestId("approval-attached")).toContainText(`ed25519, key ${approval.key_id.slice(0, 12)}`);
+    await expect(confirm).toBeEnabled();
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-approval-attached.png" });
+
+    // Another challenge, as after a restart of the device: the signature is for nothing.
+    const next = signedFields("f".repeat(32));
+    gw.patchPending(next);
+    await expect(input).toBeVisible();
+    await expect(confirm).toBeDisabled();
+
+    // The approval as a file. The device refuses it once, and then takes the next one.
+    const attach = (value: object) => details.getByTestId("approval-file").setInputFiles({
+      name: "approval.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(value)),
+    });
+    await page.route("**/api/v1/gateway/changes/*/confirm", (route) =>
+      route.fulfill({ status: 403, json: { code: "approval_invalid", message: "the signature does not fit this change" } }), { times: 1 });
+    await attach(approval);
+    await confirm.click();
+    await expect(page.getByText("the signature does not fit this change")).toBeVisible();
+    await expect(input).toBeVisible();
+    await expect(confirm).toBeDisabled();
+
+    const fresh = approve(next.approval_statement);
+    await attach(fresh);
+    await confirm.click();
+    await expect(banner(page)).toHaveAttribute("data-state", "confirmed");
+    const sent = gw.requests.filter((r) => r.path.endsWith("/confirm"));
+    expect(sent.map((r) => r.body)).toEqual([{ approval: fresh }]);
+  });
+
+  test("a passkey signs exactly this change on an HTTPS page with a domain name", async ({ authenticatedPage: page, baseURL }) => {
+    const origin = "https://gateway.example.test";
+    const rpId = "example.test";
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const keyId = sha256(publicKey.export({ type: "spki", format: "der" }).subarray(-65)).toString("hex");
+    const credentialId = Buffer.from("e2e-passkey");
+    // A real assertion by the authenticator of Chromium, and not a stub.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("WebAuthn.enable");
+    const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: {
+        protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
+        isUserVerified: true, automaticPresenceSimulation: true,
+      },
+    });
+    await cdp.send("WebAuthn.addCredential", {
+      authenticatorId,
+      credential: {
+        credentialId: credentialId.toString("base64"), isResidentCredential: false, rpId, signCount: 0,
+        privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+      },
+    });
+
+    await serveAt(page, origin, baseURL!);
+    const gw = await openChange(page, origin);
+    const fields = signedFields();
+    const passkeys = [{ credential_id: credentialId.toString("base64url"), key_id: keyId, rp_id: rpId }];
+    // It starts with a challenge for something else.
+    gw.patchPending({ ...fields, path_evidence: { state: "reconnecting" }, passkeys, webauthn_challenge: "A".repeat(43) });
+    await banner(page).getByRole("button", { name: "Details and approval" }).click();
+    const details = detailsPanel(page);
+    const button = details.getByRole("button", { name: "Confirm with Passkey" });
+    // No prompt before everything else is there.
+    await expect(button).toBeDisabled();
+    gw.patchPending({ path_evidence: fields.path_evidence });
+    await expect(button).toBeEnabled();
+    await expect(details.getByRole("button", { name: "Confirm", exact: true })).toBeDisabled();
+    await expect(details.getByTestId("passkey-unavailable")).toHaveCount(0);
+
+    // That one is never signed.
+    await button.click();
+    await expect(details.getByTestId("passkey-error")).toContainText("does not belong to this change");
+    expect(gw.requests.filter((r) => r.path.endsWith("/confirm"))).toHaveLength(0);
+    const message = signedMessage(fields.approval_statement);
+    const challenge = sha256(message).toString("base64url");
+    // The second poll from now begins after the page has the right challenge.
+    const polled = () => gw.requests.filter((r) => r.path.startsWith("/changes/")).length;
+    gw.patchPending({ webauthn_challenge: challenge });
+    const before = polled();
+    await expect.poll(polled).toBeGreaterThan(before + 1);
+    await button.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-passkey.png" });
+
+    await button.click();
+    await expect(banner(page)).toHaveAttribute("data-state", "confirmed");
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-passkey-confirmed.png" });
+    const sent = gw.requests.filter((r) => r.path.endsWith("/confirm"));
+    expect(sent).toHaveLength(1);
+    const { approval } = sent[0].body as { approval: Record<string, string> };
+    expect(Object.keys(approval).sort()).toEqual(["authenticator_data", "client_data", "key_id", "scheme", "signature"]);
+    expect(approval).toMatchObject({ key_id: keyId, scheme: "webauthn" });
+
+    // The checks of routerd (ADR §9.3).
+    const clientData = Buffer.from(approval.client_data, "base64");
+    const data = Buffer.from(approval.authenticator_data, "base64");
+    const client = JSON.parse(clientData.toString("utf8"));
+    expect(client).toMatchObject({ type: "webauthn.get", challenge, origin });
+    expect(client.crossOrigin ?? false).toBe(false);
+    expect(data.subarray(0, 32)).toEqual(sha256(rpId));
+    expect(data[32] & 0x05).toBe(0x05);
+    const key = createPublicKey(publicKey.export({ type: "spki", format: "pem" }) as string);
+    expect(verify("sha256", Buffer.concat([data, sha256(clientData)]), key, Buffer.from(approval.signature, "base64"))).toBe(true);
+  });
+
+  test("a cancelled passkey prompt confirms nothing", async ({ authenticatedPage: page, baseURL }) => {
+    const origin = "https://gateway.example.test";
+    await page.addInitScript(() => {
+      navigator.credentials.get = () => Promise.reject(new DOMException("cancelled", "NotAllowedError"));
+    });
+    await serveAt(page, origin, baseURL!);
+    const gw = await openChange(page, origin);
+    gw.patchPending({ ...signedFields(), passkeys: [{ credential_id: "AAAA", key_id: "a".repeat(64), rp_id: "gateway.example.test" }] });
+    await banner(page).getByRole("button", { name: "Details and approval" }).click();
+    const details = detailsPanel(page);
+    await details.getByRole("button", { name: "Confirm with Passkey" }).click();
+    await expect(details.getByTestId("passkey-error")).toContainText("cancelled or timed out. Nothing was confirmed.");
+    await expect(details.getByRole("button", { name: "Confirm with Passkey" })).toBeEnabled();
+    await expect(details.getByRole("button", { name: "Confirm", exact: true })).toBeDisabled();
+    expect(gw.requests.filter((r) => r.path.endsWith("/confirm"))).toHaveLength(0);
+  });
+
+  test("a page opened by IP address explains why there is no passkey", async ({ authenticatedPage: page, baseURL }) => {
+    const origin = "https://192.0.2.10";
+    await serveAt(page, origin, baseURL!);
+    const gw = await openChange(page, origin);
+    gw.patchPending({ ...signedFields(), passkeys: [{ credential_id: "AAAA", key_id: "a".repeat(64) }] });
+    await banner(page).getByRole("button", { name: "Details and approval" }).click();
+    const note = detailsPanel(page).getByTestId("passkey-unavailable");
+    await expect(note).toContainText("open by IP address");
+    await expect(note).toContainText("panoptikon-signer, or run ctl confirm on the device console");
+    await expect(detailsPanel(page).getByRole("button", { name: "Confirm with Passkey" })).toHaveCount(0);
+    await note.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: "tests/screenshots/gateway-confirm-passkey-ip.png" });
   });
 });

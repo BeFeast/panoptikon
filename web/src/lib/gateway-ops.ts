@@ -10,7 +10,8 @@
  * shared `Change` shape the banner renders.
  */
 import type { Change, ChangeStep, FieldChange } from "./changes";
-import { confirmInfo, type GatewayConfirmFields } from "./gateway/confirm";
+import type { Approval } from "./gateway/approval";
+import { confirmInfo, escapeUntrustedText, type GatewayConfirmFields } from "./gateway/confirm";
 
 const PREFIX = "/api/v1/gateway";
 
@@ -116,7 +117,6 @@ export interface GatewayChange extends GatewayConfirmFields {
   created_at: number;
   deadline: number | null;
   steps: { name: string; status: "queued" | "running" | "succeeded" | "failed" | "skipped"; duration_ms?: number | null }[];
-  state_diff?: string;
   rendered_diff?: string;
   result?: CommandResult | null;
   failure: GatewayErrorBody | null;
@@ -441,7 +441,7 @@ export function summarizeStateDiff(diff: string | null | undefined): string | nu
   if (entries.size !== 1) return null;
   const [{ label, key, signs }] = Array.from(entries.values());
   const verb = signs.size === 1 && signs.has("+") ? "added" : signs.size === 1 && signs.has("-") ? "removed" : "changed";
-  return `${label} ${verb}: ${key}`;
+  return `${label} ${verb}: ${escapeUntrustedText(key)}`;
 }
 
 /** Changes whose rollback request from this tab the Gateway accepted. */
@@ -505,8 +505,10 @@ export async function fetchGatewayPending(): Promise<Change | null> {
   return null;
 }
 
-export async function confirmGatewayChange(id: string): Promise<Change> {
-  return toChange((await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}/confirm`, { method: "POST" })).data);
+/** The Gateway API v1 takes no fields here, so `approval` is sent only if there is one. */
+export async function confirmGatewayChange(id: string, approval?: Approval | null): Promise<Change> {
+  const body = approval ? { approval } : undefined;
+  return toChange((await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}/confirm`, { method: "POST", body })).data);
 }
 
 export async function rollbackGatewayChange(id: string): Promise<Change> {

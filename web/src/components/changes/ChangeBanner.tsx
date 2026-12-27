@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { MODULE_LABELS, pendingDoubt, restoreFailed, statusLabel, type Change, type ChangeStep, type PendingView } from "@/lib/changes";
+import { needsSignature } from "@/lib/gateway/confirm";
 import { formatCountdown, useChange, useChangeCountdown, useConfirmGate } from "./ChangeProvider";
 import { ChangeFieldsTable, ChangeJsonDiff } from "./ChangeDiff";
 import { AffectedBadges, GatewayChangeDetails, HealthRegressions, ReachStatus, RolledBackSummary } from "./GatewayChangeDetails";
@@ -190,7 +191,7 @@ function DecisionButtons() {
  * One component for every module (Ingress now, DNS / Gateway next).
  */
 export function ChangeBanner() {
-  const { pending, outcome, contactLost, dismissOutcome } = useChange();
+  const { pending, outcome, contactLost, approval, dismissOutcome } = useChange();
   const [diffOpen, setDiffOpen] = useState(false);
   // By id: the panel must not open by itself for the next change.
   const [detailsFor, setDetailsFor] = useState<string | null>(null);
@@ -310,7 +311,7 @@ export function ChangeBanner() {
         <div className="flex shrink-0 flex-wrap items-center gap-2 md:max-w-sm md:justify-end">
           {info && (
             <Button size="sm" variant={isPending ? "outline" : "ghost"} onClick={() => setDetailsFor(change.id)}>
-              Details
+              {isPending && info.signing && !approval && needsSignature(info) ? "Details and approval" : "Details"}
             </Button>
           )}
           {isPending ? (

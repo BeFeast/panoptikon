@@ -77,14 +77,14 @@ ADR keeps what the lab proved and changes the parts listed in
 | Revert timer | On the gateway, never in the Controller. A transient systemd watcher with `ExecStopPost`, plus a transient backstop timer 60 s after the deadline. | Static packaged guard and a static check timer | CC-2, CC-4 |
 | Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
-| Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. Also there: `ctl confirm`, `ctl revert`, `ctl status` and `ctl reset-exposure` for UID 0 through `admin.sock`, see [section 11.1](#111-ctl-on-the-device). | The same on a device that forwards packets, the confirm UI | CC-7, CC-8a |
-| Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | A page that asks for a passkey, the same rules on a device that forwards packets | CC-7, CC-8a |
+| Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. Also there: `ctl confirm`, `ctl revert`, `ctl status` and `ctl reset-exposure` for UID 0 through `admin.sock`, see [section 11.1](#111-ctl-on-the-device). | The same on a device that forwards packets, called by the confirm UI | Core that talks to routerd, CC-8a |
+| Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. The web UI can hand over a request, take an approval and ask for a passkey, see the row of the confirm UI. | A page that registers a passkey, the same rules on a device that forwards packets | Core that talks to routerd, CC-8a |
 | Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans, the record of every confirm and its backups with it. `panoptikon-signer` checks the signature of a plan. | Nothing more | None |
-| Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. It shows the new values from the `state_diff` of the device. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. | Transport of request and approval by the UI, a package | CC-7. For a device that forwards packets: CC-8a to CC-8d, checked in CC-13 |
-| Values in a signed plan (`state_diff`) | `routerd-engine` describes every value that a change adds, removes or replaces, without secrets. `plan_digest` and the device signature cover it. On the simulated device, and for plans of the read-only Linux mode. See [section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has an unsigned one. | The same text in the confirm UI | CC-7. For a device that forwards packets: CC-8a to CC-8d |
+| Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. It shows the new values from the `state_diff` of the device. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. The web UI writes its request file and takes its approval. | A Core that sends plan and statement to the UI, a package | Core that talks to routerd. For a device that forwards packets: CC-8a to CC-8d, checked in CC-13 |
+| Values in a signed plan (`state_diff`) | `routerd-engine` describes every value that a change adds, removes or replaces, without secrets. `plan_digest` and the device signature cover it. On the simulated device, and for plans of the read-only Linux mode. See [section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has an unsigned one. The confirm UI shows either one, escaped. | The text of a signed plan from a live device in the confirm UI | Core that talks to routerd. For a device that forwards packets: CC-8a to CC-8d |
 | Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `tx.stage` and `tx.apply` over `admin.sock`, CC-8a for a device that forwards packets, Core |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
-| UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
+| Confirm UI (CC-7) | In the web UI, for Gateway changes: a countdown that does not read the wall clock, affected resources, management impact, external effects, health regressions, missing evidence, lost contact, the escaped `state_diff`, the request and the approval of the standalone signer, and the confirm with a passkey. The API of Gateway v0 sends only the deadline and a `state_diff`, so there the rest reads "not reported" and Confirm works as before. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). | The same with a live routerd behind Core | Core that talks to routerd. For a device that forwards packets: CC-8a |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
 | Core and routerd split | Not in the repository | `panoptikon-core` and `panoptikon-routerd` on x86-64 | #884, this ADR, then implementation |
 | OpenWrt Edge | Not in the repository | Same state machine with an OpenWrt adapter and boot guard | [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886), CC-9, HIL |
@@ -1075,7 +1075,11 @@ description cannot look like a line of the signer.
 **Whoever shows this text has to escape it.** A description can have every character but ASCII
 control characters. The confirm UI (CC-7) and every other reader have to escape marks that change
 the direction (such as U+202E), C1 control characters (U+0080 to U+009F) and the line ends U+2028
-and U+2029. Otherwise a description can change how the values next to it look.
+and U+2029. Otherwise a description can change how the values next to it look. The confirm UI shows
+them as `\u{202E}`, in every text of a change and not only in this one. It escapes U+061C, U+200E,
+U+200F, U+202A to U+202E and U+2066 to U+2069, U+2028 and U+2029, U+007F to U+009F, and U+0000 to
+U+001F except the line feed and the tab. Letters of a script that is written from right to left stay
+as they are.
 
 **A plan without a `state_diff` is not signed.** Core decides how long a document is, so it can
 always make one that the device does not describe. `sign` therefore refuses a plan without a
@@ -1095,14 +1099,37 @@ device**. The claim for a device that forwards packets stays **blocked** on its 
 CC-8d) and on CC-13. For a plan without a `state_diff` it holds only as far as the operator got the
 expected digest from somewhere else.
 
-**Status of CC-5, CC-6 and CC-12 for approvals.**
+**The confirm UI (CC-7).** If a change needs `operator_signed` and Core reports what can be signed,
+the details of the change offer both ways. Core does not report it yet, so the names of these fields
+of the change resource are provisional:
+
+| Field | Content |
+|---|---|
+| `signing_request` | The whole request of the signer. Or `plan` and `approval_statement` with its two parts. |
+| `webauthn_challenge` | Optional. The challenge in base64url without padding. If there is a statement, the page computes the challenge from it and refuses another one. |
+| `passkeys` | A list of `{credential_id, key_id, rp_id}`. An assertion names the credential and not the public key, so without this list the page cannot tell the `key_id`. `approvers.json` has no credential ID, so Core has to keep it from the registration. |
+
+- **Signer.** The page refuses a request that the signer would refuse for its form or because plan
+  and statement do not fit together, and one for another generation or for `apply`. It writes only
+  ASCII into the file. An approval is checked for its form when it is pasted or opened. It is sent as
+  `{"approval": {...}}` with the confirm, and only for the statement that it was made for: a new
+  challenge drops it, and so does the answer `approval_invalid`.
+- **Passkey.** The button is there only on an HTTPS page with a domain name of at least two labels,
+  and only if the device sent its values. `localhost` does not count, because no key can be enrolled
+  for it. Otherwise the page says why, and names the signer and `ctl confirm`. The browser is asked
+  only when nothing but the signature is missing.
+- The page does not check the signature of the device, and says so. A page that a compromised Core
+  serves could claim anything about it.
+
+**Status of CC-5, CC-6, CC-7 and CC-12 for approvals.**
 
 | | What |
 |---|---|
 | **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` and `webauthn` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The `local` confirm: `ctl confirm` through `admin.sock`, which only UID 0 can use. It needs no key and no path evidence, also if the change touches every management path. `ctl reset-exposure` resets the exposure limit the same way, and the journal records it. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
 | **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans with their `state_diff`. `ctl --offline device-key` shows the device ID and the public half. |
 | **Current**, as a program for an operator | `panoptikon-signer`: `init`, `public-key`, `device enroll`, `device list`, `device remove`, `inspect`, `sign` and `digest`. Its `apply` and `confirm` approvals are accepted by the simulator mode of `panoptikon-routerd`, over the Unix socket and over mTLS. It is not packaged. |
-| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. A UI that exports the request for the signer and takes the approval back: until then the files are made and carried by hand or by a test. The `state_diff` in the confirm UI (CC-7). A change of the approver keys and of the local policy through `admin.sock`. |
+| **Current**, in the web UI | The escaped `state_diff` with a warning if the device sent none, the request file for `panoptikon-signer`, the import of its approval, and the confirm with a passkey. `panoptikon-signer` reads the request file in its own tests. A real Chromium with a virtual authenticator has made a passkey approval, and the test checks it by the rules above with code of its own, not with routerd. All of it runs against a simulated API: no Gateway sends these fields, and the proxy of the Controller refuses a confirm with an `approval`. |
+| **Planned** | Core that talks to routerd: it sends plan, statement and passkeys to the UI and hands the approval over as `tx.confirm`. The page that registers a passkey. A change of the approver keys and of the local policy through `admin.sock`. |
 | **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. So the claim that an approval protects a `high` change against a compromised Core is one for the simulated device only. A signer key in a hardware token is out of scope for now. |
 
 A change of the approver keys needs a stopped routerd, because `admin.sock` has no request for it
@@ -1872,7 +1899,7 @@ numbers refer to that table.
 | CC-4 | x86 packaging: settle, net, guard and check timer, recovery profile, `ctl` status, revert and offline mode | CC-2, B2 | P-04 to P-09, P-20 to P-26 in the lab, with a dummy resource |
 | CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit. Implemented for the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). | CC-2 | Test vectors, P-31 against the simulator |
 | CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification. Implemented for the simulator, see sections [9.2](#92-path-evidence) and [9.3](#93-compromised-core-resolution-of-884-113). | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
-| CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect, and the `state_diff` with bidi, C1, U+2028 and U+2029 characters escaped | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
+| CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect, the `state_diff` with bidi, C1, U+2028 and U+2029 characters escaped, the request and approval of the standalone signer, and the confirm with a passkey. Implemented in the web UI against a simulated API, see [section 9.3](#93-compromised-core-resolution-of-884-113). Not connected to routerd. | CC-6 | Playwright E2E, including lost contact and a wrong browser clock |
 | CC-8a | Linux write path: DNS and DHCP | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
 | CC-8b | Linux write path: firewall and NAT, conntrack cleanup | CC-8a | P-12 to P-14, P-32, G-02, G-03 |
 | CC-8c | Linux write path: interfaces, routes, WAN | CC-8b | P-15 to P-17, G-04 |

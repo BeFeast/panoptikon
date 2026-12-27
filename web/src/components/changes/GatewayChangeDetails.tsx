@@ -1,5 +1,6 @@
 "use client";
 
+import { memo } from "react";
 import { Check, CircleDashed, RotateCcw, ShieldAlert, TerminalSquare, TriangleAlert, Unplug } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -7,6 +8,7 @@ import { cn } from "@/lib/utils";
 import { restoreFailed, type Change } from "@/lib/changes";
 import { affectedText, DISRUPTION_LABELS, EVIDENCE_LABELS, type ConfirmGate, type GatewayConfirmInfo } from "@/lib/gateway/confirm";
 import { ChangeFieldsTable } from "./ChangeDiff";
+import { SignedApproval } from "./GatewayApproval";
 
 const WARN = "border-status-warning/50 bg-status-warning/15 text-status-warning";
 const BAD = "border-status-offline/50 bg-status-offline/15 text-status-offline";
@@ -105,6 +107,67 @@ function Section({ title, testId, children }: { title: string; testId: string; c
   );
 }
 
+const DIFF_TINT: Record<string, string> = {
+  "+": "border-[color:var(--diff-add)] bg-[color:var(--diff-add-bg)] text-[color:var(--diff-add)]",
+  "-": "border-[color:var(--diff-del)] bg-[color:var(--diff-del-bg)] text-[color:var(--diff-del)]",
+  "~": "border-status-warning text-mesh-text",
+};
+
+/**
+ * One row for each line of a `state_diff`, already escaped. The mark on the
+ * left and the hanging indent show where a line begins, so a long description
+ * that wraps cannot pass for another change. Memoized: the panel renders with
+ * every tick of the countdown and the text can have thousands of lines.
+ */
+const StateDiff = memo(function StateDiff({ text }: { text: string }) {
+  return (
+    <ol
+      data-testid="state-diff"
+      dir="ltr"
+      className="grid max-h-72 gap-px overflow-y-auto rounded-md border border-mesh-border bg-mesh-bg p-1 font-mono text-[11px] leading-relaxed"
+    >
+      {text.split("\n").map((line, i) => (
+        <li
+          key={i}
+          className={cn(
+            "whitespace-pre-wrap break-all border-l-2 border-mesh-border py-0.5 pl-6 pr-2 -indent-4 text-mesh-text-dim",
+            DIFF_TINT[line[0]],
+          )}
+        >
+          {line || " "}
+        </li>
+      ))}
+    </ol>
+  );
+});
+
+function StateDiffSection({ diff, pending }: { diff: NonNullable<GatewayConfirmInfo["stateDiff"]>; pending: boolean }) {
+  // Gateway v0 sends an empty text for changes that it does not describe.
+  if (diff.text === "" && !diff.fromPlan) return null;
+  return (
+    <Section title="New values" testId="details-state-diff">
+      {diff.text === null ? (
+        <p data-testid="state-diff-missing" role={pending ? "alert" : undefined} className={cn("flex items-start gap-1.5 rounded border px-2 py-1 text-xs", WARN)}>
+          <TriangleAlert aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            The device sent no values for this change, so nobody can see here what it sets.
+            {pending && " Confirm only if you know the document from another source."}
+          </span>
+        </p>
+      ) : diff.text === "" ? (
+        <p>The device says that no value in its configuration changes.</p>
+      ) : (
+        <>
+          <StateDiff text={diff.text} />
+          <p className="text-xs text-mesh-text-mute">
+            + new, - gone, ~ changed.{diff.fromPlan && " From the plan of the device. This page does not check its signature; panoptikon-signer does."}
+          </p>
+        </>
+      )}
+    </Section>
+  );
+}
+
 const NOT_REPORTED = "Not reported by this Gateway.";
 
 function approvalText(info: GatewayConfirmInfo): string {
@@ -181,6 +244,8 @@ export function GatewayChangeDetails({
             {change.fields.length > 0 && <ChangeFieldsTable fields={change.fields} className="mt-1" />}
           </Section>
 
+          {info.stateDiff && <StateDiffSection diff={info.stateDiff} pending={gate !== null} />}
+
           {gate && !restoreFailed(change) && (
             <Section title="Confirm needs" testId="details-missing">
               {gate.canConfirm ? (
@@ -211,6 +276,7 @@ export function GatewayChangeDetails({
               {approvalText(info)}
               {info.risk ? ` Risk class: ${info.risk}.` : ""}
             </p>
+            {gate && <SignedApproval change={change} />}
           </Section>
 
           <Section title="Effects a revert cannot undo" testId="details-external">

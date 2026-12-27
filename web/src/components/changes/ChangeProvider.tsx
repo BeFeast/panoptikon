@@ -36,6 +36,7 @@ import {
   GatewayApiError,
   rollbackGatewayChange,
 } from "@/lib/gateway-ops";
+import { approvalBinding, type Approval } from "@/lib/gateway/approval";
 import { confirmGate, type ConfirmGate } from "@/lib/gateway/confirm";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
@@ -60,6 +61,11 @@ export interface ChangeContextValue {
   /** Apply an Ingress change; it becomes the pending change. Throws on error. */
   apply: (req: IngressChangeRequest) => Promise<Change>;
   confirm: () => Promise<void>;
+  /** A signed approval that Confirm sends. null once the change, or what has to be signed, is another one. */
+  approval: Approval | null;
+  attachApproval: (approval: Approval | null) => void;
+  /** Confirm with an approval made for `binding` (`approvalBinding`), unless the change has moved on since. */
+  confirmWith: (approval: Approval, binding: string) => Promise<void>;
   rollback: () => Promise<void>;
   /** Start tracking a change applied elsewhere (e.g. another module's API). */
   track: (change: Change) => void;
@@ -100,13 +106,15 @@ export function useChangeCountdown(): number | null {
 export function useConfirmGate(): ConfirmGate | null {
   const ctx = useContext(ChangeContext);
   const remaining = useChangeCountdown();
-  return ctx?.pending ? confirmGate(ctx.pending, remaining, ctx.contactLost) : null;
+  return ctx?.pending ? confirmGate(ctx.pending, remaining, ctx.contactLost, ctx.approval !== null) : null;
 }
 
 export function formatCountdown(ms: number): string {
   const s = Math.ceil(ms / 1000);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
+
+const bindingOf = (change: Change) => approvalBinding(change.id, change.gateway?.signing);
 
 function errorText(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
@@ -120,6 +128,7 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
   const [contactLost, setContactLost] = useState(false);
   const [working, setWorking] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+  const [attached, setAttached] = useState<{ binding: string; approval: Approval } | null>(null);
   const busy = working || rollingBack;
   const [revision, setRevision] = useState(0);
   const pendingRef = useRef<Change | null>(null);
@@ -295,6 +304,8 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
           settle(next);
         }
       } catch (e) {
+        // The device refused this signature, so it cannot be sent again.
+        if (e instanceof GatewayApiError && e.code === "approval_invalid") setAttached(null);
         toast.error(errorText(e));
         await refresh();
       } finally {
@@ -304,7 +315,25 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
     [bump, refresh, setPending, settle],
   );
 
-  const confirm = useCallback(() => act(confirmChange, confirmGatewayChange, setWorking), [act]);
+  const approval = pending && attached?.binding === bindingOf(pending) ? attached.approval : null;
+  const attachApproval = useCallback((next: Approval | null) => {
+    const current = pendingRef.current;
+    setAttached(next && current ? { binding: bindingOf(current), approval: next } : null);
+  }, []);
+  const confirm = useCallback(
+    () => act(confirmChange, (id) => confirmGatewayChange(id, approval), setWorking),
+    [act, approval],
+  );
+  const confirmWith = useCallback(
+    async (own: Approval, binding: string) => {
+      if (!pendingRef.current || bindingOf(pendingRef.current) !== binding) {
+        toast.error("The change has moved on since it was signed. Nothing was confirmed.");
+        return;
+      }
+      await act(confirmChange, (id) => confirmGatewayChange(id, own), setWorking);
+    },
+    [act],
+  );
   const rollback = useCallback(() => act(rollbackChange, rollbackGatewayChange, setRollingBack), [act]);
   const dismissOutcome = useCallback(() => setOutcome(null), []);
 
@@ -319,12 +348,15 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
       revision,
       apply,
       confirm,
+      approval,
+      attachApproval,
+      confirmWith,
       rollback,
       track,
       refresh,
       dismissOutcome,
     }),
-    [pending, outcome, countdown, contactLost, busy, rollingBack, revision, apply, confirm, rollback, track, refresh, dismissOutcome],
+    [pending, outcome, countdown, contactLost, busy, rollingBack, revision, apply, confirm, approval, attachApproval, confirmWith, rollback, track, refresh, dismissOutcome],
   );
 
   return <ChangeContext.Provider value={value}>{children}</ChangeContext.Provider>;

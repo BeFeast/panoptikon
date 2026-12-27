@@ -2,6 +2,7 @@
 
 import { cn } from "@/lib/utils";
 import { fieldLabel, formatFieldValue, type FieldChange } from "@/lib/changes";
+import { escapeUntrustedText } from "@/lib/gateway/confirm";
 
 /** Per-field diff: label, old value struck through, → new value. */
 export function ChangeFieldsTable({
@@ -67,7 +68,7 @@ export function ChangeJsonDiff({
       </p>
     );
   }
-  const lines = diff.split("\n").filter((l, i) => !(i < 2 && (l.startsWith("---") || l.startsWith("+++"))));
+  const lines = escapeUntrustedText(diff).split("\n").filter((l, i) => !(i < 2 && (l.startsWith("---") || l.startsWith("+++"))));
   return (
     <pre
       data-testid={testId}

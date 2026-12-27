@@ -8,6 +8,26 @@
  * field never blocks Confirm; a reported one that is not satisfied does.
  */
 import { restoreFailed, stillApplying, type Change } from "../changes";
+import { signingInfo, type SigningFields, type SigningInfo } from "./approval";
+
+// ─── Text of somebody else ─────────────────────────────────────────────
+
+/**
+ * C0 without LF and tab, DEL and C1; the marks that change the direction; and
+ * the line ends U+2028 and U+2029.
+ */
+const UNTRUSTED =
+  /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
+
+/**
+ * Show such characters as `\u{202E}` (ADR §9.3). A description in a change can
+ * have them, and they would change how the values next to it look.
+ */
+export function escapeUntrustedText(text: string): string {
+  return text.replace(UNTRUSTED, (c) => `\\u{${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}}`);
+}
+
+const shown = (text: string | null | undefined) => (typeof text === "string" ? escapeUntrustedText(text) : undefined);
 
 // ─── Wire fields ───────────────────────────────────────────────────────
 
@@ -21,8 +41,14 @@ type CheckResult = "pass" | "fail" | "unknown";
  * §14). The ADRs leave the item shapes of `external_effects` and `checks`
  * open and name no field for the state of the path evidence or approval, so
  * `path_evidence` and `approval` are provisional until Core exposes them.
+ * So are the fields of `SigningFields`.
  */
-export interface GatewayConfirmFields {
+export interface GatewayConfirmFields extends SigningFields {
+  /**
+   * The values that change, as text. Gateway v0 always sends a string that
+   * nobody has signed. null = the device sent no values with its plan.
+   */
+  state_diff?: string | null;
   remaining_ms?: number | null;
   affected?: (string | { resource: string; disruption?: string; summary?: string })[];
   management_touched?: boolean;
@@ -47,6 +73,7 @@ export interface AffectedSurface {
   disruption: string | null;
 }
 
+/** Every text in here is escaped already, see `escapeUntrustedText`. Only `signing` is as it came. */
 export interface GatewayConfirmInfo {
   affected: AffectedSurface[];
   /** null = the Gateway does not report it. */
@@ -58,6 +85,14 @@ export interface GatewayConfirmInfo {
   checks: { name: string; before: CheckResult; after: CheckResult; detail?: string; regression: boolean }[];
   path: { state: string; path?: string; requiredPath?: string; detail?: string } | null;
   approval: { accepted: boolean; type?: string; actor?: string; keyId?: string } | null;
+  /**
+   * null = not reported. A `text` of null = the device sent no values.
+   * `fromPlan`: it is the text of the plan that the device has signed. This
+   * page does not check the signature.
+   */
+  stateDiff: { text: string | null; fromPlan: boolean } | null;
+  /** What an approver key can sign for this change. null = not reported. */
+  signing: SigningInfo | null;
   /** Who submitted the change. */
   actor: string | null;
   /** Started on the device: the API refuses remote decisions (409 `local_transaction`). */
@@ -107,7 +142,7 @@ function itemOf(path: string): string {
 /** Affected surfaces named by a Gateway `state_diff` (`+ dns.host_overrides[x].host: y`). */
 export function affectedFromDiff(diff: string | null | undefined): AffectedSurface[] {
   const out = new Map<string, AffectedSurface>();
-  for (const line of (diff ?? "").split("\n")) {
+  for (const line of escapeUntrustedText(diff ?? "").split("\n")) {
     const m = /^[+~-] ([a-z_]+(?:\.[a-z_]+)*(?:\[[^\]]+\])?)/.exec(line);
     if (!m) continue;
     // `- dhcp.reservations: []` only says that the list was empty before.
@@ -128,11 +163,12 @@ function reportedAffected(list: NonNullable<GatewayConfirmFields["affected"]>, d
   for (const raw of list) {
     const a = typeof raw === "string" ? { resource: raw } : raw;
     if (!a || typeof a.resource !== "string") continue;
-    const surface = surfaceOf(a.resource);
+    const surface = surfaceOf(escapeUntrustedText(a.resource));
     const entry = out.get(surface) ?? { surface, label: surfaceLabel(surface), items: [], disruption: null };
-    if (a.summary && !entry.items.includes(a.summary)) entry.items.push(a.summary);
+    const summary = shown(a.summary);
+    if (summary && !entry.items.includes(summary)) entry.items.push(summary);
     if (a.disruption && DISRUPTION_RANK.indexOf(a.disruption) >= DISRUPTION_RANK.indexOf(entry.disruption ?? "")) {
-      entry.disruption = a.disruption;
+      entry.disruption = escapeUntrustedText(a.disruption);
     }
     out.set(surface, entry);
   }
@@ -143,40 +179,76 @@ function reportedAffected(list: NonNullable<GatewayConfirmFields["affected"]>, d
   return Array.from(out.values());
 }
 
+function stateDiffOf(c: GatewayConfirmFields, signing: SigningInfo | null): GatewayConfirmInfo["stateDiff"] {
+  // The plan has what the device has signed. It leaves the field out if it cannot tell all values.
+  if (signing?.request) {
+    const text = signing.request.plan.state_diff;
+    return { text: typeof text === "string" ? escapeUntrustedText(text) : null, fromPlan: true };
+  }
+  if (c.state_diff === null) return { text: null, fromPlan: false };
+  return typeof c.state_diff === "string" ? { text: escapeUntrustedText(c.state_diff), fromPlan: false } : null;
+}
+
 export function confirmInfo(
-  c: GatewayConfirmFields & { state_diff?: string; actor?: string | null; decision_scope?: string },
+  c: GatewayConfirmFields & {
+    actor?: string | null;
+    decision_scope?: string;
+    generation?: number | null;
+    base_generation?: number | null;
+  },
 ): GatewayConfirmInfo {
-  const derived = affectedFromDiff(c.state_diff);
+  const signing = signingInfo(c);
+  const stateDiff = stateDiffOf(c, signing);
+  const derived = affectedFromDiff(stateDiff?.text);
   return {
     affected: Array.isArray(c.affected) ? reportedAffected(c.affected, derived) : derived,
     managementTouched: typeof c.management_touched === "boolean" ? c.management_touched : null,
     externalEffects: Array.isArray(c.external_effects)
-      ? c.external_effects.map((e) => (typeof e === "string" ? e : e.summary ?? e.message ?? e.code ?? "Unnamed effect"))
+      ? c.external_effects.map((e) => shown(typeof e === "string" ? e : e.summary ?? e.message ?? e.code) ?? "Unnamed effect")
       : null,
-    risk: c.risk ?? null,
+    risk: shown(c.risk) ?? null,
     phase: c.phase ?? null,
-    requiredEvidence: Array.isArray(c.required_evidence) ? c.required_evidence : null,
+    requiredEvidence: Array.isArray(c.required_evidence) ? c.required_evidence.map(escapeUntrustedText) : null,
     checks: Array.isArray(c.checks)
       ? c.checks.map((k) => {
           const before = k.before ?? "unknown";
           const after = k.after ?? "unknown";
-          return { name: k.name, before, after, detail: k.detail, regression: before === "pass" && after === "fail" };
+          return {
+            name: escapeUntrustedText(k.name),
+            before,
+            after,
+            detail: shown(k.detail),
+            regression: before === "pass" && after === "fail",
+          };
         })
       : [],
     path: c.path_evidence
       ? {
           state: c.path_evidence.state,
-          path: c.path_evidence.path,
-          requiredPath: c.path_evidence.required_path,
-          detail: c.path_evidence.detail,
+          path: shown(c.path_evidence.path),
+          requiredPath: shown(c.path_evidence.required_path),
+          detail: shown(c.path_evidence.detail),
         }
       : null,
     approval: c.approval
-      ? { accepted: c.approval.status === "accepted", type: c.approval.type, actor: c.approval.actor, keyId: c.approval.key_id }
+      ? {
+          accepted: c.approval.status === "accepted",
+          type: shown(c.approval.type),
+          actor: shown(c.approval.actor),
+          keyId: shown(c.approval.key_id),
+        }
       : null,
-    actor: c.actor ?? null,
+    stateDiff,
+    signing,
+    actor: shown(c.actor) ?? null,
     localOnly: c.decision_scope === "local",
   };
+}
+
+/** Whether only a signature of an approver key, or the console, lets this change be confirmed. */
+export function needsSignature(info: GatewayConfirmInfo | null | undefined): boolean {
+  const required = info?.requiredEvidence ?? [];
+  return !info?.localOnly && !info?.approval?.accepted && required.includes("operator_signed") && !required.includes("operator");
 }
 
 /** "DNS (Host override nas.home.test), NAT (TCP 443 on WAN)" */
@@ -249,7 +321,8 @@ function reachOf(info: GatewayConfirmInfo | undefined, contactLost: boolean): Co
   }
 }
 
-export function confirmGate(change: Change, remainingMs: number | null, contactLost = false): ConfirmGate {
+/** `signed`: this tab holds a signed approval for exactly this change and sends it with the confirm. */
+export function confirmGate(change: Change, remainingMs: number | null, contactLost = false, signed = false): ConfirmGate {
   // A failed restore can always be confirmed (keeps the current settings),
   // even when its apply never finished.
   if (restoreFailed(change)) return { canConfirm: true, missing: [], reach: null };
@@ -274,7 +347,7 @@ export function confirmGate(change: Change, remainingMs: number | null, contactL
     return { canConfirm: false, missing: [...missing.filter((m) => m !== CONSOLE_MISSING), local], reach };
   }
   const required = info?.requiredEvidence;
-  const accepted = info?.approval?.accepted === true;
+  const accepted = info?.approval?.accepted === true || (signed && needsSignature(info));
   // The click on Confirm is itself the `operator` evidence.
   if (!applying && !reverting && !accepted && required?.length && !required.includes("operator")) {
     missing.push(`Approval: ${required.map((e) => EVIDENCE_LABELS[e] ?? e.replace(/_/g, " ")).join(" or ")}`);
