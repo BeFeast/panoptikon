@@ -872,6 +872,7 @@ mod tests {
             input.last().unwrap(),
             &[
                 meta("l4proto", 1),
+                Family::V4.number(),
                 json!({"log": {"prefix": "panoptikon "}}),
                 json!({"reject": {"type": "icmp", "expr": "port-unreachable"}}),
             ]
