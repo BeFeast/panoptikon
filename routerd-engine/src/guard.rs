@@ -542,14 +542,18 @@ impl<A: WriteAdapter> Guard<A> {
         // Compare first. After a normal boot there is nothing to do.
         let done = match &found {
             Ok((lkg, image)) => {
-                (self.adapter.verify(image) || self.adapter.restore(image))
-                    && self.clear_taint(lkg).is_ok()
+                let restored = match &boot.reverted {
+                    Some(transaction) => self.adapter.restore_transaction(image, Some(transaction)),
+                    None => self.adapter.verify(image) || self.adapter.restore(image),
+                };
+                restored && self.clear_taint(lkg).is_ok()
             }
             Err(StoreFault::Corrupt) => return self.enter_recovery(),
             Err(_) => false,
         };
         let verified = BootOk {
             verify: false,
+            reverted: None,
             ..boot
         };
         if done {

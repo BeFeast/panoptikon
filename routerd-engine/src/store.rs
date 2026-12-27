@@ -373,6 +373,9 @@ pub struct BootOk {
     /// Sections that the transaction closed by the settle step had taken over from the
     /// platform. They go back too.
     pub taken: Vec<ResourceKind>,
+    /// A same-boot restart can leave transaction-specific effects in the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted: Option<Uuid>,
 }
 
 /// `guard.ack` on tmpfs.

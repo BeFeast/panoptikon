@@ -355,7 +355,12 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
             .active()
             .filter(|active| active.matches(&live, &self.firewall.policy))
         {
-            let section = active.section().ok_or_else(artifact_error)?;
+            let section = active.section().ok_or_else(|| {
+                error(
+                    ErrorCode::AdapterCheckFailed,
+                    "the firewall artifact cannot be read",
+                )
+            })?;
             resources.firewall_filter = section.firewall_filter;
             resources.firewall_nat = section.firewall_nat;
         }

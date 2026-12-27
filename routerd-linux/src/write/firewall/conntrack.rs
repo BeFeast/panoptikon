@@ -64,6 +64,13 @@ fn malformed() -> ProtocolError {
     )
 }
 
+fn child<'a, 'input>(
+    parent: roxmltree::Node<'a, 'input>,
+    tag: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    parent.children().find(|node| node.has_tag_name(tag))
+}
+
 fn read(target: &TargetRoot) -> Result<Option<Receipt>, ProtocolError> {
     let text = target::read(&target.at(RECEIPT)).map_err(|_| {
         error(
@@ -147,9 +154,6 @@ fn select(text: &str, from: u64, through: u64) -> Result<Option<BTreeSet<u32>>, 
                 node.has_tag_name("meta") && node.attribute("direction") == Some("independent")
             })
             .ok_or_else(malformed)?;
-        let child = |parent: roxmltree::Node<'_, '_>, tag: &str| {
-            parent.children().find(|node| node.has_tag_name(tag))
-        };
         let id: u32 = child(metadata, "id")
             .and_then(|node| node.text())
             .and_then(|value| value.parse().ok())

@@ -19,7 +19,8 @@
 //!    without that. So `Running` stays when the change has ended, also if step 2 was cut short.
 //!    It also writes it when it has verified the boot.
 
-use routerd_protocol::transaction::EndReason;
+use routerd_protocol::common::Uuid;
+use routerd_protocol::transaction::{EndReason, TransactionState};
 use routerd_protocol::ProtocolError;
 
 use crate::adapter::WriteAdapter;
@@ -107,6 +108,12 @@ pub fn settle(host: Box<dyn Host + Send>, management_present: bool) -> Settled {
 
 fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
     let failed = RecoveryReason::Store;
+    let previous = store
+        .read::<BootOk>(File::BootOk)
+        .ok()
+        .flatten()
+        .filter(|boot| boot.verify)
+        .zip(store.read::<Active>(File::Active).ok().flatten());
     // tmpfs survives a restart of user space only, and nothing in it holds any more.
     for file in [
         File::Running,
@@ -120,6 +127,9 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
         store.remove(file).map_err(failed)?;
     }
     let lkg = store.lkg().map_err(failed)?.ok_or(RecoveryReason::NoLkg)?;
+    let previous = previous.and_then(|(boot, active)| {
+        (active == Active::Generation(lkg.record.generation)).then_some(boot)
+    });
     let tx = match store.tx() {
         Ok(None) => None,
         Ok(Some(tx)) => Some(Some(tx)),
@@ -132,7 +142,9 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
     // that the candidate took over.
     let taken = match &tx {
         Some(tx) => store.taken(tx.as_ref(), &lkg),
-        None => Ok(Vec::new()),
+        None => Ok(previous
+            .as_ref()
+            .map_or_else(Vec::new, |boot| boot.taken.clone())),
     };
     let image = match &taken {
         Ok(taken) => store.restore_image(&lkg, taken),
@@ -187,6 +199,9 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
     let boot = BootOk {
         verify: !edge || tx.is_some(),
         taken: taken.unwrap_or_default(),
+        reverted: reverted(decided.as_ref())
+            .cloned()
+            .or_else(|| previous.and_then(|boot| boot.reverted)),
     };
     store
         .replace(File::Active, &Active::Generation(lkg.record.generation))
@@ -222,7 +237,13 @@ pub fn network_step<A: WriteAdapter>(host: Box<dyn Host + Send>, adapter: &mut A
     let mut store = Store::for_recovery(host);
     let state = selection(&store);
     if !state.is_refusal() {
-        put(&state, adapter);
+        let reverted = store
+            .read::<BootOk>(File::BootOk)
+            .ok()
+            .flatten()
+            .filter(|boot| boot.verify)
+            .and_then(|boot| boot.reverted);
+        put(&state, adapter, reverted.as_ref());
         // Last, see the module. If this fails, the host says so and the guard makes up for it.
         let _ = store.replace(File::Running, &true);
     }
@@ -310,13 +331,22 @@ pub fn enter_recovery<A: WriteAdapter>(
 /// Load what [`settle`] selected, in the same process. If this does not work, the guard sees
 /// the difference and repeats it.
 pub fn load<A: WriteAdapter>(settled: &Settled, adapter: &mut A) {
-    put(&settled.state, adapter);
+    put(&settled.state, adapter, reverted(settled.decided.as_ref()));
 }
 
-fn put<A: WriteAdapter>(state: &SafeState, adapter: &mut A) {
+fn reverted(decided: Option<&Decision>) -> Option<&Uuid> {
+    decided
+        .filter(|decision| decision.state == TransactionState::Reverted)
+        .map(|decision| &decision.transaction_id)
+}
+
+fn put<A: WriteAdapter>(state: &SafeState, adapter: &mut A, reverted: Option<&Uuid>) {
     match state {
         SafeState::Lkg(image) => {
-            adapter.restore(image);
+            match reverted {
+                Some(transaction) => adapter.restore_transaction(image, Some(transaction)),
+                None => adapter.restore(image),
+            };
         }
         SafeState::Recovery(_) => {
             // The adapter reports an error. There is nothing else that could be loaded here.
