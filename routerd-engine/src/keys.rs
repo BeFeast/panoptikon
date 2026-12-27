@@ -26,11 +26,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::canonical::sha256;
 use crate::confirm::{signed_message, ApprovalVerifier};
-use crate::engine::DeviceSigner;
+use crate::engine::{DevicePurpose, DeviceSigner};
 use crate::object::Object;
 use crate::webauthn::Passkey;
-
-const PLAN_DOMAIN: &str = "panoptikon-routerd/plan/v1";
 
 /// The y coordinates of the points of small order. A signature that fits one of these keys
 /// can be made without a private key.
@@ -74,7 +72,7 @@ pub(crate) fn message(domain: &str, canonical: &str) -> Vec<u8> {
 /// What the device signs for a plan. `text` is the result of
 /// [`signed_text`](crate::engine::signed_text).
 pub fn plan_message(text: &str) -> Vec<u8> {
-    message(PLAN_DOMAIN, text)
+    message(DevicePurpose::Plan.domain(), text)
 }
 
 /// A public key that only the owner of a private key can sign for.
@@ -114,6 +112,20 @@ impl PublicKey {
         UnparsedPublicKey::new(&ED25519, &self.bytes)
             .verify(message, &signature)
             .map_err(|_| invalid("the signature does not fit this change"))
+    }
+
+    /// Whether the device with this key has signed `text` for this purpose.
+    pub fn verify_device(
+        &self,
+        purpose: DevicePurpose,
+        text: &str,
+        signed: &DeviceSignature,
+    ) -> Result<(), ProtocolError> {
+        if signed.key_id != self.key_id {
+            return Err(invalid("it was signed with another key"));
+        }
+        self.verify(&message(purpose.domain(), text), &signed.signature)
+            .map_err(|_| invalid("the signature of the device does not fit"))
     }
 }
 
@@ -180,10 +192,10 @@ impl SigningKey {
 }
 
 impl DeviceSigner for SigningKey {
-    fn sign(&self, message: &str) -> Result<DeviceSignature, ProtocolError> {
+    fn sign(&self, purpose: DevicePurpose, text: &str) -> Result<DeviceSignature, ProtocolError> {
         Ok(DeviceSignature {
             key_id: self.public.key_id.clone(),
-            signature: self.sign(&plan_message(message))?,
+            signature: self.sign(&message(purpose.domain(), text))?,
         })
     }
 }
@@ -405,7 +417,7 @@ mod tests {
             enrolled().verify(&message, &approval).unwrap();
         }
 
-        let plan = DeviceSigner::sign(&key, "{\"valid\":true}").unwrap();
+        let plan = DeviceSigner::sign(&key, DevicePurpose::Plan, "{\"valid\":true}").unwrap();
         assert_eq!(plan.key_id.as_str(), KEY_ID);
         assert_eq!(plan.signature.as_str(), PLAN);
     }

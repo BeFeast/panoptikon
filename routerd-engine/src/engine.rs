@@ -3,6 +3,7 @@
 //! The write path is in [`commit`].
 
 pub mod commit;
+pub mod import;
 pub mod report;
 
 use std::collections::VecDeque;
@@ -58,8 +59,29 @@ const MAX_FINDINGS: usize = 100;
 
 /// The device key. Its private half stays with the implementation.
 pub trait DeviceSigner {
-    /// Sign the canonical JSON of a plan without its `device_signature`.
-    fn sign(&self, message: &str) -> Result<DeviceSignature, ProtocolError>;
+    /// Sign canonical JSON without its `device_signature`, for this purpose only.
+    fn sign(&self, purpose: DevicePurpose, text: &str) -> Result<DeviceSignature, ProtocolError>;
+}
+
+/// What the device signs. Each has a domain string of its own, so a signature for one is worth
+/// nothing for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePurpose {
+    Plan,
+    /// A record of what was confirmed, see [`provenance`](crate::provenance).
+    Provenance,
+    /// A backup as a whole.
+    Backup,
+}
+
+impl DevicePurpose {
+    pub fn domain(self) -> &'static str {
+        match self {
+            Self::Plan => "panoptikon-routerd/plan/v1",
+            Self::Provenance => "panoptikon-routerd/provenance/v1",
+            Self::Backup => "panoptikon-routerd/backup/v1",
+        }
+    }
 }
 
 /// How long finished transactions are remembered.
@@ -397,7 +419,9 @@ impl<A: Adapter> RouterdEngine<A> {
             external_effects: evaluation.plan.external_effects,
             device_signature: unsigned,
         };
-        report.device_signature = self.signer.sign(&signed_text(&report)?)?;
+        report.device_signature = self
+            .signer
+            .sign(DevicePurpose::Plan, &signed_text(&report)?)?;
         Ok(report)
     }
 

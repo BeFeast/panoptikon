@@ -16,7 +16,7 @@ use routerd_engine::settle::{network_step, settle, SafeState, Settled};
 use routerd_engine::store::{Image, Journal};
 use routerd_engine::{
     Approvers, EngineConfig, Guard, Host, LocalPolicy, Profile, ReplayLimits, RouterdEngine,
-    Session, Shared, SimulatedHost, SimulatorAdapter, SimulatorSigner, Store,
+    Session, Shared, SimulatedHost, SimulatorAdapter, Store,
 };
 use routerd_protocol::common::{Actor, Ip, Port, ResourceKind};
 use routerd_protocol::desired_state::{DesiredState, Resources};
@@ -38,6 +38,8 @@ pub const TARGETS: [Target; 2] = [Target::Linux, Target::OpenWrt];
 pub const WINDOW: u32 = 300;
 /// The approver that the device knows, see [`approver`].
 pub const OPERATOR: &str = "operator key";
+/// The key that the device signs with, see [`approver`].
+pub const DEVICE: &str = "the device";
 
 pub const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -347,7 +349,7 @@ impl World {
             policy: self.policy.clone(),
             history: store.history()?,
             replay: ReplayLimits::default(),
-            signer: Box::new(SimulatorSigner),
+            signer: Box::new(approver(DEVICE)),
         };
         let commit = CommitConfirm {
             store,

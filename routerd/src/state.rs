@@ -6,13 +6,26 @@
 //! device-key      private key of the device, only for this user
 //! approvers.json  public keys of those who may approve a change, and where their passkeys
 //!                 may be used, see `ctl`
+//! local-policy.json
+//!                 the management paths, in the form of `co_located`. An operator may keep
+//!                 the file here, so that a backup and an import know it
 //! events.json     events that Core does not have yet, from the last clean stop
+//! secrets/        one file for each filled secret slot, only for this user
 //! store/          the store of the simulated device
+//! factory-reset.json
+//!                 a factory reset has begun and has not ended
 //! ```
 //!
 //! The state directory has a trusted path, and its files belong to the user of routerd. That
 //! keeps other users away from the keys. It does not keep Core away if Core runs as the same
 //! user, so on a real device the two need accounts of their own.
+//!
+//! # Factory reset
+//!
+//! [`StateDir::factory_reset`] writes its marker before it deletes anything, and removes it when
+//! there is a new store. Whoever opens the directory to change something goes on with a reset
+//! that was interrupted, and everybody else refuses to read what is left. It can be repeated at
+//! any point, because every step is the same for a file that is gone already.
 //!
 //! [`FileHost`] is the [`Host`] of a simulated device that is all in one process. Its files
 //! are real and every write is durable. Its boot is the run of this process: the boot ID,
@@ -20,7 +33,7 @@
 //! the process. With a guard of its own the device has a
 //! [`ProcessHost`](crate::process_host::ProcessHost) in its place.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::DirBuilderExt;
@@ -34,7 +47,7 @@ use base64::Engine as _;
 use routerd_engine::host::{File, Host, Slot, StoreFault, Target};
 use routerd_engine::telemetry::SavedEvents;
 use routerd_engine::{Approvers, History, SigningKey, Store};
-use routerd_protocol::common::{Generation, Sha256, Uuid};
+use routerd_protocol::common::{Generation, Sha256, SlotName, Uuid};
 use routerd_protocol::Wire;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -51,19 +64,100 @@ const IDENTITY: &str = "identity.json";
 const IDENTITY_VERSION: u32 = 1;
 const DEVICE_KEY: &str = "device-key";
 const APPROVERS: &str = "approvers.json";
+const POLICY: &str = "local-policy.json";
 const EVENTS: &str = "events.json";
+const RESET: &str = "factory-reset.json";
+const RESET_VERSION: u32 = 1;
 const STORE: &str = "store";
+const NEW_STORE: &str = "store.new-";
+const SECRETS: &str = "secrets";
 /// Name of the directory above the state directory for [`fault`].
 #[cfg(test)]
 const ABOVE: &str = "..";
 /// The files that are replaced as a whole.
-const RECORDS: [&str; 4] = [IDENTITY, DEVICE_KEY, APPROVERS, EVENTS];
+const RECORDS: [&str; 6] = [IDENTITY, DEVICE_KEY, APPROVERS, POLICY, EVENTS, RESET];
+
+/// The state directory, to look at it while another process may have it open. What an
+/// interrupted factory reset has left says nothing, so that is an error.
+pub(crate) fn open_to_read(state: &Path) -> io::Result<Directory> {
+    let state = Directory::open(state)?;
+    if state.read(RESET)?.is_some() {
+        return Err(io::Error::other(
+            "a factory reset has begun and has not ended: it goes on when the device boots, or \
+             when `ctl --offline factory-reset` is repeated",
+        ));
+    }
+    Ok(state)
+}
 
 /// The store in a state directory that another process may have open.
 pub(crate) fn open_store(state: &Path) -> io::Result<Directory> {
-    Directory::open(state)?
+    open_to_read(state)?
         .subdirectory(STORE)?
         .ok_or_else(|| ErrorKind::NotFound.into())
+}
+
+/// The store to read it, without a runtime directory. It has no lock and no boot.
+pub(crate) fn store_to_read(state: &Directory) -> Result<Store> {
+    let store = state
+        .subdirectory(STORE)
+        .context("cannot open the store")?
+        .context("this device has no store yet")?;
+    Ok(Store::new(Box::new(FileHost::new(store))))
+}
+
+/// Whether `directory` is the state directory or one in it, where every name means something.
+pub(crate) fn is_part_of(state: &Directory, directory: &Directory) -> io::Result<bool> {
+    if state.is(directory)? {
+        return Ok(true);
+    }
+    for name in [STORE, SECRETS] {
+        if let Some(part) = state.subdirectory(name)? {
+            if part.is(directory)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The filled secret slots. `None` if there is no directory for them, as on a simulated device
+/// that was never reset. The values are not read.
+pub(crate) fn secret_slots(state: &Directory) -> Result<Option<BTreeSet<SlotName>>> {
+    let directory = state
+        .subdirectory(SECRETS)
+        .context("cannot open the secret slots")?;
+    let Some(directory) = directory else {
+        return Ok(None);
+    };
+    let mut filled = BTreeSet::new();
+    for name in directory.names().context("cannot read the secret slots")? {
+        if target_of(&name).is_some() {
+            continue;
+        }
+        let slot = SlotName::new(&*name)
+            .map_err(|_| anyhow!("a file in {SECRETS} does not have the name of a slot"))?;
+        if directory
+            .has_secret(&name)
+            .with_context(|| format!("cannot use the secret slot {slot}"))?
+        {
+            filled.insert(slot);
+        }
+    }
+    Ok(Some(filled))
+}
+
+/// The local policy that an operator keeps in the state directory.
+pub(crate) fn read_policy(state: &Directory) -> Result<Option<String>> {
+    state.read(POLICY).context("cannot read the local policy")
+}
+
+/// The marker of a factory reset.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetMarker {
+    version: u32,
+    keep_identity: bool,
 }
 
 /// Read a record that has to be one JSON object. For serde alone an array is a struct too,
@@ -225,8 +319,21 @@ pub struct StateDir {
 }
 
 impl StateDir {
-    /// Creates the directory, but not the ones above it.
+    /// Creates the directory, but not the ones above it. A factory reset that was interrupted
+    /// goes on first.
     pub fn open(path: &Path) -> Result<Self> {
+        let state = Self::open_as_it_is(path)?;
+        if let Some(marker) = state.reset_marker()? {
+            state
+                .finish_reset(marker.keep_identity)
+                .context("a factory reset has begun and cannot go on")?;
+            tracing::warn!("finished a factory reset that was interrupted");
+        }
+        Ok(state)
+    }
+
+    /// The same without a look at the marker. Only for a new factory reset.
+    pub(crate) fn open_as_it_is(path: &Path) -> Result<Self> {
         create_durably(path)?;
         let directory = Directory::open(path).context("cannot use the state directory")?;
         let lock = directory
@@ -254,6 +361,108 @@ impl StateDir {
             directory,
             _lock: lock,
         })
+    }
+
+    fn reset_marker(&self) -> Result<Option<ResetMarker>> {
+        let text = self
+            .directory
+            .read(RESET)
+            .context("cannot tell whether a factory reset has begun")?;
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        let marker: ResetMarker = parse_object(RESET, &text)?;
+        ensure!(
+            marker.version == RESET_VERSION,
+            "{RESET} is from another version, it was left as it is"
+        );
+        Ok(Some(marker))
+    }
+
+    /// Delete everything that makes this device the one it is, and begin with an empty store
+    /// that has a new epoch. Returns whether the device still has its ID and its key: a reset
+    /// before this one can have deleted them.
+    ///
+    /// After an error it may have begun. Then it goes on at the next [`open`](Self::open).
+    pub(crate) fn factory_reset(&self, keep_identity: bool) -> Result<bool> {
+        let keep_identity = match self.reset_marker() {
+            Ok(before) => keep_identity && before.is_none_or(|before| before.keep_identity),
+            Err(_) if !keep_identity => false,
+            Err(error) => {
+                return Err(error.context(
+                    "nobody can tell what a reset before this one has left of the identity, so \
+                     it cannot be kept",
+                ));
+            }
+        };
+        let marker = ResetMarker {
+            version: RESET_VERSION,
+            keep_identity,
+        };
+        let mut text = serde_json::to_vec(&marker).context("cannot encode the marker")?;
+        text.push(b'\n');
+        self.directory
+            .replace(RESET, &text)
+            .context("cannot store the marker of the reset, so nothing was deleted yet")?;
+        self.finish_reset(keep_identity)?;
+        Ok(keep_identity)
+    }
+
+    /// What follows the marker. Whatever is gone already is no error.
+    fn finish_reset(&self, keep_identity: bool) -> Result<()> {
+        // The secrets first. The directory stays: with it, no slot counts as filled.
+        let secrets = match self.directory.subdirectory(SECRETS) {
+            Ok(Some(secrets)) => Ok(secrets),
+            Ok(None) => self.directory.create_subdirectory(SECRETS),
+            Err(error) => Err(error),
+        };
+        secrets
+            .and_then(|secrets| secrets.remove_all())
+            .context("cannot empty the secret slots")?;
+        // Events mean that there was an identity, so they go before it.
+        let mut files = vec![APPROVERS, POLICY, EVENTS];
+        if !keep_identity {
+            files.extend([DEVICE_KEY, IDENTITY, OLD_DEVICE_ID]);
+        }
+        for name in files {
+            self.directory
+                .remove(name)
+                .with_context(|| format!("cannot remove {name}"))?;
+        }
+        let names = self
+            .directory
+            .names()
+            .context("cannot read the state directory")?;
+        let is_unfinished = |name: &&String| {
+            let id = name.strip_prefix(NEW_STORE);
+            id.is_some_and(|id| Uuid::new(id).is_ok())
+        };
+        // An interrupted reset can have left a store that is not complete.
+        let unfinished = names.iter().filter(is_unfinished).map(String::as_str);
+        for name in unfinished.chain([STORE]) {
+            self.directory
+                .remove_subdirectory(name)
+                .context("cannot remove the store")?;
+        }
+        self.create_store().context("cannot create a new store")?;
+        self.directory
+            .remove(RESET)
+            .context("cannot remove the marker of the reset")
+    }
+
+    /// The device key, see [`read_device_key`].
+    pub(crate) fn device_key(&self) -> Result<Option<SigningKey>> {
+        read_device_key(&self.directory)
+    }
+
+    /// The filled secret slots, see [`secret_slots`].
+    pub(crate) fn secret_slots(&self) -> Result<Option<BTreeSet<SlotName>>> {
+        secret_slots(&self.directory)
+    }
+
+    /// The local policy in this directory, see [`read_policy`].
+    pub(crate) fn policy(&self) -> Result<Option<String>> {
+        read_policy(&self.directory)
     }
 
     /// Who this device is. This stores nothing, see [`keep_identity`](Self::keep_identity).
@@ -408,7 +617,7 @@ impl StateDir {
     /// The store gets its name when it is complete, so there is never a part of one.
     /// Until then it has a name of its own, and only that directory is ever removed.
     fn create_store(&self) -> Result<()> {
-        let name = format!("{STORE}.new-{}", new_uuid());
+        let name = format!("{NEW_STORE}{}", new_uuid());
         let new = self.directory.create_subdirectory(&name)?;
         let result = Store::new(Box::new(FileHost::new(new)))
             .create(&new_uuid(), &History::adopted())
@@ -496,6 +705,7 @@ pub(crate) fn file_name(file: File) -> String {
         File::Document(n) => format!("gen-{n}.document"),
         File::Artifact(n) => format!("gen-{n}.artifact"),
         File::Manifest(n) => format!("gen-{n}.manifest"),
+        File::Provenance(n) => format!("gen-{n}.provenance"),
         File::Lkg(Slot::A) => "lkg.a".into(),
         File::Lkg(Slot::B) => "lkg.b".into(),
         File::LkgCopy => "lkg-copy".into(),
@@ -531,6 +741,7 @@ pub(crate) fn file_named(name: &str) -> Option<File> {
             "document" => Some(File::Document(number)),
             "artifact" => Some(File::Artifact(number)),
             "manifest" => Some(File::Manifest(number)),
+            "provenance" => Some(File::Provenance(number)),
             _ => None,
         }
     };
@@ -1015,6 +1226,237 @@ mod tests {
         assert_eq!(state.identity(None).unwrap().id, second.id);
     }
 
+    /// A device with everything that a reset has to delete.
+    fn used(path: &Path) -> (StateDir, DeviceIdentity) {
+        let (state, identity) = initialized(path);
+        state.store().unwrap();
+        fs::write(path.join("store/gen-7.document"), "precious").unwrap();
+        let mut approvers = Approvers::default();
+        approvers.enroll(approver("operator").public().clone());
+        state.keep_approvers(&approvers).unwrap();
+        save_no_events(&state);
+        state.directory.replace(POLICY, b"precious").unwrap();
+        let secrets = state.directory.create_subdirectory(SECRETS).unwrap();
+        secrets.replace("pppoe-user", b"precious").unwrap();
+        (state, identity)
+    }
+
+    /// The result of the first try that is not about the lock, see [`open`].
+    fn locked(open: impl Fn() -> Result<StateDir>) -> Result<StateDir> {
+        let begin = Instant::now();
+        loop {
+            match open() {
+                Err(error)
+                    if error.to_string().contains("another process uses")
+                        && begin.elapsed() < Duration::from_secs(30) =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn epoch(path: &Path) -> Uuid {
+        let store = Directory::open(&path.join(STORE)).unwrap();
+        Store::new(Box::new(FileHost::new(store))).epoch().unwrap()
+    }
+
+    /// Nothing of before is there, whoever has finished the reset.
+    fn assert_reset(path: &Path, before: &DeviceIdentity, keep: bool, old: &Uuid, what: &str) {
+        let mut names = Directory::open(path).unwrap().names().unwrap();
+        names.sort();
+        let mut expected = vec!["lock", SECRETS, STORE];
+        if keep {
+            expected.extend([IDENTITY, DEVICE_KEY]);
+        }
+        expected.sort_unstable();
+        assert_eq!(names, expected, "{what}");
+        assert_eq!(fs::read_dir(path.join(SECRETS)).unwrap().count(), 0);
+        assert!(!path.join("store/gen-7.document").exists(), "{what}");
+        assert_ne!(epoch(path), *old, "{what}");
+
+        let state = open(path);
+        assert_eq!(state.approvers().unwrap(), Approvers::default());
+        assert_eq!(state.secret_slots().unwrap(), Some(BTreeSet::new()));
+        assert_eq!(state.policy().unwrap(), None);
+        let now = state.identity(None).unwrap();
+        assert_eq!(now.recorded, keep, "{what}");
+        assert_eq!(now.id == before.id, keep, "{what}");
+        assert_eq!(now.key.public() == before.key.public(), keep, "{what}");
+        // It is adopted, and the next change is the first one.
+        let store = state.store().unwrap();
+        let history = Store::new(Box::new(FileHost::new(store))).history();
+        assert_eq!(history.unwrap(), History::adopted(), "{what}");
+    }
+
+    #[test]
+    fn a_factory_reset_deletes_what_makes_the_device_the_one_it_is() {
+        for keep in [false, true] {
+            let place = tempfile::tempdir().unwrap();
+            let path = place.path().join("state");
+            let (state, before) = used(&path);
+            let old = epoch(&path);
+            assert_eq!(state.factory_reset(keep).unwrap(), keep);
+            drop(state);
+            assert_reset(&path, &before, keep, &old, &format!("keep: {keep}"));
+        }
+    }
+
+    /// Every step of every write and every removal. Whatever is left is finished by the next one
+    /// who opens the directory, and until then nobody reads it.
+    #[test]
+    fn an_interrupted_factory_reset_goes_on() {
+        let removed = [
+            "pppoe-user",
+            APPROVERS,
+            POLICY,
+            EVENTS,
+            DEVICE_KEY,
+            IDENTITY,
+            "gen-7.document",
+            "journal",
+            STORE,
+            RESET,
+        ]
+        .map(|name| (name, Step::Remove));
+        // The first two are of the marker and of the new store, and the last one gives that its
+        // name.
+        let written = [RESET, "head"].map(|name| Step::ALL.map(|step| (name, step)));
+        let points = written
+            .into_iter()
+            .flatten()
+            .chain(removed)
+            .chain([(STORE, Step::Rename)]);
+        for (name, step) in points {
+            for (how, keep) in [
+                (How::Fail, false),
+                (How::Die, false),
+                (How::Fail, true),
+                (How::Die, true),
+            ] {
+                if keep && [DEVICE_KEY, IDENTITY].contains(&name) {
+                    continue;
+                }
+                let what = format!("{name} {step:?} {how:?} keep: {keep}");
+                let place = tempfile::tempdir().unwrap();
+                let path = place.path().join("state");
+                let (state, before) = used(&path);
+                let old = epoch(&path);
+                interrupt(name, step, how, || state.factory_reset(keep).map(drop));
+                drop(state);
+
+                if name == RESET && step != Step::SyncDirectory && step != Step::Remove {
+                    // It has not begun.
+                    assert_eq!(epoch(&path), old, "{what}");
+                    let state = open(&path);
+                    assert_eq!(state.identity(None).unwrap().id, before.id, "{what}");
+                    assert_eq!(temporary(&path), 0, "{what}");
+                    assert!(path.join("secrets/pppoe-user").exists(), "{what}");
+                    continue;
+                }
+                assert!(path.join(RESET).exists(), "{what}");
+                for error in [
+                    open_to_read(&path).map(drop).unwrap_err(),
+                    open_store(&path).map(drop).unwrap_err(),
+                ] {
+                    assert!(error.to_string().contains("factory reset"), "{error}");
+                }
+                drop(open(&path));
+                assert_reset(&path, &before, keep, &old, &what);
+            }
+        }
+    }
+
+    /// Interrupted again and again, at another step each time.
+    #[test]
+    fn a_factory_reset_can_be_interrupted_more_than_once() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let (state, before) = used(&path);
+        let old = epoch(&path);
+        interrupt(APPROVERS, Step::Remove, How::Die, || {
+            state.factory_reset(false).map(drop)
+        });
+        drop(state);
+        for (name, step) in [
+            (IDENTITY, Step::Remove),
+            (STORE, Step::Remove),
+            (STORE, Step::Rename),
+            (RESET, Step::Remove),
+        ] {
+            interrupt(name, step, How::Die, || {
+                drop(open(&path));
+                Ok(())
+            });
+            assert!(path.join(RESET).exists());
+        }
+        drop(open(&path));
+        assert_reset(&path, &before, false, &old, "in the end");
+    }
+
+    #[test]
+    fn a_new_reset_cannot_keep_what_the_last_one_has_begun_to_delete() {
+        for (first, second, kept) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let place = tempfile::tempdir().unwrap();
+            let path = place.path().join("state");
+            let (state, before) = used(&path);
+            let old = epoch(&path);
+            interrupt(APPROVERS, Step::Remove, How::Fail, || {
+                state.factory_reset(first).map(drop)
+            });
+            assert_eq!(state.factory_reset(second).unwrap(), kept);
+            drop(state);
+            assert_reset(&path, &before, kept, &old, &format!("{first} {second}"));
+        }
+
+        // Nobody can tell what a damaged marker means, so nothing goes on by itself.
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let (state, before) = used(&path);
+        let old = epoch(&path);
+        drop(state);
+        let newer = "{\"version\":2,\"keep_identity\":true}";
+        let more = "{\"version\":1,\"keep_identity\":true,\"more\":1}";
+        for damaged in ["", "{}", "[1,true]", newer, more] {
+            fs::write(path.join(RESET), damaged).unwrap();
+            let error = locked(|| StateDir::open(&path)).err().unwrap();
+            assert!(format!("{error:#}").contains(RESET), "{error:#}");
+            assert_eq!(epoch(&path), old, "{damaged}");
+        }
+        let state = locked(|| StateDir::open_as_it_is(&path)).unwrap();
+        assert!(state.factory_reset(true).is_err());
+        assert_eq!(epoch(&path), old);
+        assert!(!state.factory_reset(false).unwrap());
+        drop(state);
+        assert_reset(&path, &before, false, &old, "damaged marker");
+    }
+
+    #[test]
+    fn a_secret_slot_is_filled_by_a_file_that_nobody_else_can_read() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = open(&path);
+        assert_eq!(state.secret_slots().unwrap(), None);
+        let secrets = state.directory.create_subdirectory(SECRETS).unwrap();
+        secrets.replace("filled", b"precious").unwrap();
+        secrets.replace("empty", b"").unwrap();
+        fs::write(path.join(format!("secrets/late.{}.tmp", new_uuid())), "x").unwrap();
+        let filled = BTreeSet::from([SlotName::new("filled").unwrap()]);
+        assert_eq!(state.secret_slots().unwrap(), Some(filled));
+
+        let file = path.join("secrets/filled");
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+        assert!(state.secret_slots().is_err());
+        fs::remove_file(&file).unwrap();
+        fs::write(path.join("secrets/No Slot"), "x").unwrap();
+        assert!(state.secret_slots().is_err());
+    }
+
     /// Not with the helper that opens again after an error, because it would hide these.
     #[test]
     fn a_new_state_directory_is_used_only_when_its_entry_is_durable() {
@@ -1231,6 +1673,7 @@ mod tests {
             File::Head,
             File::Document(generation(12)),
             File::Manifest(generation(12)),
+            File::Provenance(generation(12)),
             File::Lkg(Slot::B),
             File::Journal,
         ];

@@ -289,6 +289,23 @@ fn read_image(store: &Store, active: Option<Active>) -> Result<Image, RecoveryRe
     store.restore_image(&lkg, &boot.taken).map_err(failed)
 }
 
+/// Leave the last-known-good configuration for the recovery profile now, on a device that runs.
+/// It lasts until the next boot, and no change is accepted meanwhile. The caller has the engine
+/// lock.
+///
+/// The guard looks at `active` before anything else, so from the first write on it restores
+/// nothing any more.
+pub fn enter_recovery<A: WriteAdapter>(
+    host: Box<dyn Host + Send>,
+    adapter: &mut A,
+) -> Result<(), StoreFault> {
+    let mut store = Store::for_recovery(host);
+    store.replace(File::Active, &Active::Recovery)?;
+    store.remove(File::BootOk)?;
+    adapter.enter_recovery();
+    Ok(())
+}
+
 /// Load what [`settle`] selected, in the same process. If this does not work, the guard sees
 /// the difference and repeats it.
 pub fn load<A: WriteAdapter>(settled: &Settled, adapter: &mut A) {

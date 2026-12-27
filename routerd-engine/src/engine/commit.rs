@@ -24,6 +24,7 @@ use crate::adapter::{Adapter, WriteAdapter, STEP_LIMIT};
 use crate::canonical::digest;
 use crate::confirm::{check_path, signed_message, CommitConfirm, Session};
 use crate::host::{CrashPoint, File, StoreFault};
+use crate::provenance::{Provenance, SignedProvenance};
 use crate::sections::is_managed;
 use crate::store::{millis, Decision, Event, GuardAck, Image, RevertRequest, Store, TxRecord};
 
@@ -1072,7 +1073,9 @@ impl<A: Adapter> RouterdEngine<A> {
             return refuse(ErrorCode::TransactionExpired, "the confirm window is over");
         }
 
-        let evidence = self.check_evidence(session, params, transaction, challenge, &tx)?;
+        let (evidence, approval) =
+            self.check_evidence(session, params, transaction, challenge, &tx)?;
+        let provenance = self.provenance(transaction, challenge, evidence, approval)?;
 
         let Some(writes) = &mut self.writes else {
             return not_armed();
@@ -1090,7 +1093,7 @@ impl<A: Adapter> RouterdEngine<A> {
 
         // The checks above can take longer than the window. The guard cannot step in while
         // this process has the lock, so the store looks at the clock once more.
-        if !writes.store(|store| store.commit(&tx, evidence))? {
+        if !writes.store(|store| store.commit(&tx, evidence, provenance))? {
             return refuse(ErrorCode::TransactionExpired, "the confirm window is over");
         }
         let survived = writes.store(|store| store.host_mut().reached(CrashPoint::K8));
@@ -1117,7 +1120,44 @@ impl<A: Adapter> RouterdEngine<A> {
         Ok(())
     }
 
-    /// Find one piece of evidence that holds. Otherwise return why the first did not.
+    /// The signed record of this confirm. It is stored only by the commit point.
+    fn provenance(
+        &mut self,
+        transaction: &TransactionStatus,
+        challenge: &Challenge,
+        evidence_type: EvidenceType,
+        approval: Option<Approval>,
+    ) -> Result<SignedProvenance, ProtocolError> {
+        let generation = transaction.generation;
+        let schema = self.candidate(generation)?.schema;
+        let adapter_version = self.adapter.probe().backend.adapter_version;
+        let statement = self.statement(ApprovalPurpose::Confirm, transaction, challenge.clone())?;
+        let (manifest_digest, journal_hash) = self
+            .writes()?
+            .store(|store| store.provenance_facts(generation, &transaction.document_digest))?;
+        let record = Provenance {
+            device_id: statement.device_id,
+            store_epoch: statement.store_epoch,
+            boot_id: statement.boot_id,
+            transaction_id: statement.transaction_id,
+            generation,
+            base_generation: statement.base_generation,
+            document_digest: statement.document_digest,
+            manifest_digest,
+            plan_digest: statement.plan_digest,
+            challenge: statement.challenge,
+            schema,
+            routerd_version: env!("CARGO_PKG_VERSION").to_owned(),
+            adapter_version,
+            evidence_type,
+            approval,
+            journal_hash,
+        };
+        record.sign(self.signer.as_ref())
+    }
+
+    /// Find one piece of evidence that holds, with the approval that was checked for it.
+    /// Otherwise return why the first did not.
     fn check_evidence(
         &self,
         session: Session<'_>,
@@ -1125,7 +1165,7 @@ impl<A: Adapter> RouterdEngine<A> {
         transaction: &TransactionStatus,
         challenge: &Challenge,
         tx: &TxRecord,
-    ) -> Result<EvidenceType, ProtocolError> {
+    ) -> Result<(EvidenceType, Option<Approval>), ProtocolError> {
         let Some(writes) = &self.writes else {
             return not_armed();
         };
@@ -1173,7 +1213,11 @@ impl<A: Adapter> RouterdEngine<A> {
                 )
             });
             match checked {
-                Ok(()) => return Ok(evidence.kind),
+                Ok(()) => {
+                    let signed = evidence.kind == EvidenceType::OperatorSigned;
+                    let approval = evidence.approval.clone().filter(|_| signed);
+                    return Ok((evidence.kind, approval));
+                }
                 Err(error) => first = first.or(Some(error)),
             }
         }
@@ -1202,7 +1246,11 @@ impl<A: Adapter> RouterdEngine<A> {
     }
 
     /// Record a decision that only a person at the device can make.
-    fn local_decision(&mut self, auth: &AuthContext, event: Event) -> Result<(), ProtocolError> {
+    pub(super) fn local_decision(
+        &mut self,
+        auth: &AuthContext,
+        event: Event,
+    ) -> Result<(), ProtocolError> {
         if auth.principal != Principal::LocalAdmin {
             return refuse(
                 ErrorCode::GrantMissing,

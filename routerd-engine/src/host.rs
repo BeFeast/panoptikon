@@ -30,6 +30,8 @@ pub enum File {
     Artifact(Generation),
     /// Written last. A generation without it is incomplete.
     Manifest(Generation),
+    /// Who confirmed it. Written after the confirm, see [`provenance`](crate::provenance).
+    Provenance(Generation),
     Lkg(Slot),
     LkgCopy,
     /// The open transaction.

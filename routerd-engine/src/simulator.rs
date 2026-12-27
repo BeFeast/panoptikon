@@ -14,7 +14,7 @@ use routerd_protocol::{ErrorCode, ProtocolError};
 
 use crate::adapter::{Adapter, Context, Link, Probe, WriteAdapter};
 use crate::diff::{ResourcePlan, APPLY_ORDER};
-use crate::engine::DeviceSigner;
+use crate::engine::{DevicePurpose, DeviceSigner};
 use crate::sections::{capability, copy, is_managed, managed};
 use crate::store::Image;
 
@@ -496,8 +496,8 @@ impl WriteAdapter for SimulatorAdapter {
 pub struct SimulatorSigner;
 
 impl DeviceSigner for SimulatorSigner {
-    fn sign(&self, message: &str) -> Result<DeviceSignature, ProtocolError> {
-        let digest = crate::canonical::digest(&message)?;
+    fn sign(&self, purpose: DevicePurpose, text: &str) -> Result<DeviceSignature, ProtocolError> {
+        let digest = crate::canonical::digest(&(purpose.domain(), text))?;
         Ok(DeviceSignature {
             key_id: Sha256::new("0".repeat(64))?,
             signature: Signature::new(format!("simulated-not-a-signature:{digest}"))?,

@@ -1,5 +1,6 @@
 //! The engine with its device, and in the simulator the guard and the boot.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ use crate::random::{new_uuid, Challenges};
 use crate::shared_device::SharedDevice;
 use crate::state::{FileHost, StateDir};
 
-/// Ports and filled secret slots of the simulated device.
+/// Ports of the simulated device, and its secret slots that are filled before the first reset.
 const PORTS: [&str; 2] = ["eth0", "eth1"];
 const SECRETS: [&str; 2] = ["pppoe-user", "pppoe-password"];
 
@@ -110,15 +111,33 @@ pub struct Keys {
     pub device: SigningKey,
 }
 
-/// The simulated device with nothing configured.
+/// The secret slots that are filled, as the state directory tells, see
+/// [`secret_slots`](crate::state).
+pub(crate) fn filled_slots(stored: Option<BTreeSet<SlotName>>) -> Result<BTreeSet<SlotName>> {
+    match stored {
+        Some(stored) => Ok(stored),
+        None => Ok(SECRETS
+            .into_iter()
+            .map(SlotName::new)
+            .collect::<Result<_, _>>()?),
+    }
+}
+
+/// The simulated device with nothing configured, and with the slots of one that was never
+/// reset. Only the check of a document looks at the slots.
 pub fn simulated_adapter() -> Result<SimulatorAdapter> {
+    simulated_adapter_with(filled_slots(None)?)
+}
+
+/// The same with these secret slots filled.
+pub(crate) fn simulated_adapter_with(filled: BTreeSet<SlotName>) -> Result<SimulatorAdapter> {
     let ports = PORTS
         .into_iter()
         .map(IfName::new)
         .collect::<Result<Vec<_>, _>>()?;
     let mut adapter = SimulatorAdapter::new(Profile::Linux, ports);
-    for slot in SECRETS {
-        adapter.provision_secret(SlotName::new(slot)?);
+    for slot in filled {
+        adapter.provision_secret(slot);
     }
     Ok(adapter)
 }
@@ -178,7 +197,8 @@ impl Device<Shared<SimulatorAdapter>> {
         saved: Option<SavedEvents>,
     ) -> Result<Self> {
         let host = state.host()?;
-        let mut adapter = Shared::new(simulated_adapter()?);
+        let slots = filled_slots(state.secret_slots()?)?;
+        let mut adapter = Shared::new(simulated_adapter_with(slots)?);
         let settled = settle(Box::new(host.clone()), true);
         if let SafeState::Recovery(reason) = settled.state {
             bail!("the store has no usable configuration ({reason:?}), it was left as it is");
@@ -227,7 +247,8 @@ impl Device<SharedDevice> {
             "the guard is working on the device"
         );
         let boot_id = host.boot_id();
-        let adapter = SharedDevice::open(simulated_adapter()?, runtime)?;
+        let slots = filled_slots(state.secret_slots()?)?;
+        let adapter = SharedDevice::open(simulated_adapter_with(slots)?, runtime)?;
         Ok(Self {
             engine: simulated_engine(adapter, Box::new(host), &id, keys, saved, co_located)?,
             guard: None,

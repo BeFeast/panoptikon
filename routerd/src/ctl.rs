@@ -9,6 +9,10 @@
 //! ctl --offline --state-dir DIR approver remove --key-id ID
 //! ctl --offline --state-dir DIR device-key
 //! ctl --offline --state-dir DIR new-device-key
+//! ctl --offline --state-dir DIR backup --output FILE
+//! ctl --offline --state-dir DIR --runtime-dir DIR import --input FILE
+//!                                            [--device-public-key KEY | --unsigned]
+//! ctl --offline --state-dir DIR --runtime-dir DIR factory-reset --yes [--keep-identity]
 //! ```
 //!
 //! `status` only reads, takes no lock and works next to routerd and the guard. `resolve` is
@@ -23,6 +27,13 @@
 //! An error of a write can come after the file was replaced. The way to know is to look. A
 //! change of the approvers can be repeated, but each `new-device-key` makes another key.
 //!
+//! `backup` writes the last-known-good document with the signed record of its confirm, see
+//! [`backup`](crate::backup). It only reads the device and needs neither Core nor a stopped
+//! routerd. `import` checks such a file and stores its document as a new generation that was
+//! never active. It applies nothing: that generation is staged, applied and confirmed like every
+//! other change. `factory-reset` deletes what makes the device the one it is, see
+//! [`state`](crate::state). Core has no request for any of the three.
+//!
 //! It runs as the user of routerd, because the store takes no files of another user.
 //!
 //! # Storage that hangs
@@ -35,8 +46,10 @@
 //! engine lock and the lock of the state directory, and a change of the keys only the latter. A
 //! decision that is cut short can be repeated.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::fs::File as OsFile;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -48,19 +61,32 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use routerd_engine::confirm::ConfirmRules;
+use routerd_engine::engine::import::{Import, Imported};
+use routerd_engine::host::{File, Host};
 use routerd_engine::inspect::{inspect, Inspection, Unknown};
+use routerd_engine::settle::enter_recovery;
 use routerd_engine::store::{Event, TaintDecision};
 use routerd_engine::taint::{self, Keep, Refusal};
-use routerd_engine::{Passkey, PublicKey, Store};
-use routerd_protocol::common::Sha256;
+use routerd_engine::{Approvers, Passkey, PublicKey, Store};
+use routerd_protocol::common::{Actor, Sha256};
+use routerd_protocol::handshake::{AuthContext, Grant, Principal, Transport};
 use rustix::process::{getpid, getppid, set_parent_process_death_signal, Pid, Signal};
 use serde_json::{json, Value};
 
-use crate::device::simulated_adapter;
+use crate::backup::{Backup, Unsigned, MAX_BACKUP};
+use crate::clock;
+use crate::co_located::{CoLocated, PolicyFile};
+use crate::device::{
+    filled_slots, simulated_adapter, simulated_adapter_with, simulated_engine, Keys,
+};
 use crate::files::Directory;
 use crate::process_host::ProcessHost;
+use crate::random::new_uuid;
 use crate::shared_device::SharedDevice;
-use crate::state::{open_store, read_approvers, read_device_key, StateDir};
+use crate::state::{
+    is_part_of, open_store, open_to_read, read_approvers, read_device_key, read_policy,
+    secret_slots, store_to_read, StateDir,
+};
 use crate::store_io::{Budget, OpenStore, Patience, StoreFiles};
 
 pub const STATUS_PATIENCE: Patience = Patience {
@@ -72,6 +98,8 @@ pub const RESOLVE_PATIENCE: Patience = Patience {
     operation: Duration::from_secs(10),
     total: Duration::from_secs(60),
 };
+/// How often a backup looks again if routerd confirms a change meanwhile.
+const BACKUP_ATTEMPTS: usize = 4;
 /// How long the guard may need the engine lock for a look at the store.
 const LOCK_PATIENCE: Duration = Duration::from_secs(3);
 
@@ -137,6 +165,43 @@ enum Action {
     /// new key. routerd has to be stopped. Each run makes another key, so after an error look
     /// at `device-key` first
     NewDeviceKey,
+    /// Write the last-known-good configuration to a file, with the signed record of its confirm,
+    /// the local policy and the names of the secret slots. It has no secret value and no private
+    /// key. Changes nothing on the device, and routerd can go on
+    Backup {
+        /// New file, in a directory that belongs to this user and that nobody else can write to
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+    },
+    /// Check a backup and store its document as a new generation. It is not applied: stage it
+    /// with its number (`restore_generation`), and then apply and confirm it like every other
+    /// change. The policy and the slots in the file are only shown. routerd has to be stopped,
+    /// and the device has to be booted
+    Import {
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// The backup is from the device with this Ed25519 public key, 32 bytes in base64
+        /// [default: the key of this device]
+        #[arg(long, value_name = "KEY", value_parser = public_key)]
+        device_public_key: Option<PublicKey>,
+        /// Accept a file without a valid signature. The journal records it. Nobody can tell
+        /// then who has written the document
+        #[arg(long, conflicts_with = "device_public_key")]
+        unsigned: bool,
+    },
+    /// Delete the configuration, all generations, the journal, the local policy, the approver
+    /// keys, the secrets, the ID and the key of this device. It enters the recovery profile at
+    /// once, and boots without a configuration. Nothing brings this back but a backup. routerd
+    /// has to be stopped. After an error or an interruption it goes on when the device boots, or
+    /// when this is repeated
+    FactoryReset {
+        /// Really do it. This is not asked again
+        #[arg(long, visible_alias = "confirm", required = true)]
+        yes: bool,
+        /// Keep the ID and the private key of the device. Core still sees that it was reset
+        #[arg(long)]
+        keep_identity: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -209,8 +274,8 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     state_dir: PathBuf,
 
-    /// Runtime directory that routerd shares with `panoptikon-guard`. `status` and `resolve`
-    /// need it
+    /// Runtime directory that routerd shares with `panoptikon-guard`. `status`, `resolve`,
+    /// `import` and `factory-reset` need it
     #[arg(long, value_name = "DIR")]
     runtime_dir: Option<PathBuf>,
 
@@ -331,14 +396,20 @@ pub fn status(open: OpenStore, runtime: &Path, json: bool) -> Result<Answer> {
     })
 }
 
-/// Decide about a tainted device.
-pub fn resolve(open: OpenStore, runtime: &Path, keep: Keep, patience: Patience) -> Result<Answer> {
-    let mut host = ProcessHost::check(open, Budget::new(patience), runtime)?;
+/// Get the engine lock, on a device without a routerd.
+fn lock_alone(host: &mut ProcessHost) -> Result<()> {
     ensure!(host.wait_for_lock(LOCK_PATIENCE), Refusal::Busy);
     // It has the generations in memory and would not learn of a new one.
     let running = host.routerd_is_running();
     let running = running.context("cannot tell whether routerd is running")?;
     ensure!(!running, "routerd is running, stop it first");
+    Ok(())
+}
+
+/// Decide about a tainted device.
+pub fn resolve(open: OpenStore, runtime: &Path, keep: Keep, patience: Patience) -> Result<Answer> {
+    let mut host = ProcessHost::check(open, Budget::new(patience), runtime)?;
+    lock_alone(&mut host)?;
     let device = SharedDevice::open(simulated_adapter()?, runtime)?;
     let resolved = taint::resolve(device, Box::new(host), keep)?;
     let generation = resolved.generation;
@@ -360,9 +431,10 @@ const NO_APPROVER: &str = "No approver key is enrolled, so no signature can conf
 
 fn approver(state: &Path, action: ApproverAction) -> Result<Answer> {
     // First, because the other one creates a missing directory.
-    let directory = Directory::open(state).context("cannot use the state directory")?;
+    Directory::open(state).context("cannot use the state directory")?;
     let output = match action {
         ApproverAction::List => {
+            let directory = open_to_read(state).context("cannot use the state directory")?;
             let approvers = read_approvers(&directory)?;
             let mut text = String::new();
             for key in approvers.keys() {
@@ -442,12 +514,259 @@ fn new_device_key(state: &Path) -> Result<Answer> {
 }
 
 fn device_key(state: &Path) -> Result<Answer> {
-    let directory = Directory::open(state).context("cannot use the state directory")?;
+    let directory = open_to_read(state).context("cannot use the state directory")?;
     let key = read_device_key(&directory)?
         .context("this device has no key yet, routerd makes it at its first start")?;
     let public = key.public();
     Ok(Answer {
         output: format!("{} {public}\n", public.key_id()),
+        ..Answer::default()
+    })
+}
+
+fn backup(state: &Path, output: &Path) -> Result<Answer> {
+    let directory = open_to_read(state).context("cannot use the state directory")?;
+    let name = output.file_name().and_then(|name| name.to_str());
+    let name = name.context("--output does not name a file")?;
+    let above = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let target = Directory::open(above.unwrap_or(Path::new(".")))
+        .context("cannot use the directory of the output")?;
+    ensure!(
+        !is_part_of(&directory, &target)?,
+        "a backup in the state directory would be no backup, use another directory"
+    );
+    ensure!(
+        !target.names()?.iter().any(|other| other == name),
+        "there is something with the name of the output, which is left as it is"
+    );
+
+    let store = store_to_read(&directory)?;
+    let mut found = None;
+    for _ in 0..BACKUP_ATTEMPTS {
+        let lkg = store.lkg()?.context("there is no usable record of it")?;
+        let document = store.lkg_document(&lkg);
+        // If routerd has confirmed something meanwhile, the generation can be gone.
+        if store.lkg()?.as_ref() == Some(&lkg) {
+            found = Some((lkg, document?));
+            break;
+        }
+    }
+    let (lkg, document) = found.context("the device changed while it was read, try it again")?;
+    let document = document.context(
+        "nothing was confirmed on this device yet. It has the configuration of the platform, \
+         and there is no document for that",
+    )?;
+    let generation = lkg.record.generation;
+    let provenance = lkg.record.provenance.map(|provenance| *provenance);
+    let policy = read_policy(&directory)?
+        .map(|text| PolicyFile::parse(text.as_bytes()))
+        .transpose()?;
+    let slots = filled_slots(secret_slots(&directory)?)?;
+    let key = read_device_key(&directory)?;
+    let made = Backup::new(document, provenance, policy, slots, key.as_ref())?;
+
+    let mut answer = Answer::default();
+    if lkg.other_damaged {
+        answer.errors.push_str(
+            "Warning: one of the two last-known-good records is damaged. It may have been the \
+             newer one, so this can be the configuration before the last one.\n",
+        );
+    }
+    let verified = match &key {
+        Some(key) => made.verify(key.public()),
+        None => Err(Unsigned("this device has no key".to_owned())),
+    };
+    if let Err(Unsigned(reason)) = &verified {
+        writeln!(
+            answer.errors,
+            "Warning: this backup has no valid signature ({reason}), so an import needs \
+             --unsigned. A backup after the next confirm has one."
+        )?;
+    }
+    target
+        .replace(name, made.encode()?.as_bytes())
+        .context("the backup may be there or not")?;
+    writeln!(answer.output, "Generation {generation} is in the backup.")?;
+    if let (Some(key), Ok(())) = (&key, verified) {
+        writeln!(
+            answer.output,
+            "It is signed. To import it on a device with another key, note this public key \
+             somewhere else than in the backup:\n  --device-public-key {}",
+            key.public()
+        )?;
+    }
+    Ok(answer)
+}
+
+fn read_backup(path: &Path) -> Result<Backup> {
+    let file = OsFile::open(path).context("cannot open the backup")?;
+    let found = file.metadata().context("cannot read the backup")?;
+    ensure!(found.is_file(), "the backup is not a file");
+    let mut text = Vec::new();
+    file.take(MAX_BACKUP + 1)
+        .read_to_end(&mut text)
+        .context("cannot read the backup")?;
+    ensure!(text.len() as u64 <= MAX_BACKUP, "the backup is too long");
+    Backup::decode(&text)
+}
+
+fn import(
+    state: &Path,
+    runtime: &Path,
+    input: &Path,
+    key: Option<PublicKey>,
+    unsigned: bool,
+    open: OpenStore,
+) -> Result<Answer> {
+    let backup = read_backup(input)?;
+    // First, because the other one creates a missing directory.
+    Directory::open(state).context("cannot use the state directory")?;
+    let (identity, own_key, policy, slots) = {
+        let state = StateDir::open(state)?;
+        let own = state.device_key()?;
+        (
+            state.identity(None)?,
+            own.map(|key| key.public().clone()),
+            state.policy()?,
+            state.secret_slots()?,
+        )
+        // The lock is free again, and the store below needs it.
+    };
+    let is_named = key.is_some();
+    let checked = match key.or(own_key) {
+        Some(key) => backup.verify(&key).map(|()| key.key_id().clone()),
+        None => Err(Unsigned("this device has no key yet".to_owned())),
+    };
+    let signed_by = match checked {
+        Ok(key_id) => Some(key_id),
+        Err(_) if unsigned => None,
+        Err(Unsigned(reason)) => {
+            let whose = if is_named {
+                "the device that --device-public-key names"
+            } else {
+                "this device. For a backup of another one, or from before a reset, use \
+                 --device-public-key"
+            };
+            bail!(
+                "refused, the backup has no valid signature: {reason}. The key is that of {whose}"
+            )
+        }
+    };
+
+    let policy = policy
+        .map(|text| CoLocated::new(text.as_bytes(), None))
+        .transpose()?;
+    let has_policy = policy.is_some();
+    let mut host = ProcessHost::check(open, Budget::new(RESOLVE_PATIENCE), runtime)?;
+    lock_alone(&mut host)?;
+    // An engine would take over an open change.
+    ensure!(
+        host.read(File::Tx)?.is_none(),
+        "a change is open, confirm or revert it first"
+    );
+    let device = SharedDevice::open(simulated_adapter_with(filled_slots(slots)?)?, runtime)?;
+    let keys = Keys {
+        approvers: Approvers::default(),
+        device: identity.key,
+    };
+    let mut engine = simulated_engine(device, Box::new(host), &identity.id, keys, None, policy)?;
+    let auth = AuthContext {
+        principal: Principal::LocalAdmin,
+        grants: BTreeSet::from([Grant::Observe, Grant::Plan, Grant::Change, Grant::Decide]),
+        // For the audit only, and nothing here writes one.
+        transport: Transport::UnixSocket,
+    };
+    let request = Import {
+        transaction_id: new_uuid(),
+        document: backup.document.clone(),
+        signed_by: signed_by.clone(),
+        actor: Actor::new("ctl")?,
+    };
+    let imported = engine
+        .import(&auth, request, clock::boottime())
+        .map_err(|error| anyhow!("refused, {}: {}", error.code.as_str(), error.message))?;
+    let mut output = String::new();
+    match imported {
+        Imported::Refused(findings) => {
+            let mut text = "refused, the document does not fit this device:".to_owned();
+            for finding in findings {
+                let place = finding.path().unwrap_or_default();
+                write!(
+                    text,
+                    "\n  {} {place}: {}",
+                    finding.code.as_str(),
+                    finding.message
+                )?;
+            }
+            bail!(text);
+        }
+        Imported::NoChange => output
+            .push_str("This is the last-known-good configuration already. Nothing was imported.\n"),
+        Imported::Stored(generation) => {
+            match &signed_by {
+                Some(key_id) => {
+                    writeln!(output, "The backup is signed by the device key {key_id}.")?
+                }
+                None => output.push_str(
+                    "The backup has NO valid signature. The journal records that you have \
+                     accepted it.\n",
+                ),
+            }
+            writeln!(
+                output,
+                "Stored as generation {generation}. The device runs what it ran before. To use \
+                 it, stage a change with `restore_generation` {generation}, and then apply and \
+                 confirm it."
+            )?;
+        }
+    }
+    if backup.local_policy.is_some() && !has_policy {
+        output.push_str(
+            "The backup has a local policy and this device has none. It was not imported.\n",
+        );
+    }
+    Ok(Answer {
+        output,
+        ..Answer::default()
+    })
+}
+
+fn factory_reset(path: &Path, runtime: &Path, keep_identity: bool) -> Result<Answer> {
+    // First, because the other one creates a missing directory.
+    Directory::open(path).context("cannot use the state directory")?;
+    // No routerd can start from here on.
+    let state = StateDir::open_as_it_is(path)?;
+    // It can be the store that is damaged, so nothing here may need it.
+    let no_store: OpenStore = Box::new(|| Err(io::Error::other("the store is being deleted")));
+    let mut host = ProcessHost::check(no_store, Budget::new(RESOLVE_PATIENCE), runtime)?;
+    ensure!(host.wait_for_lock(LOCK_PATIENCE), Refusal::Busy);
+    let _lock = host.lock_handle()?;
+    let mut device = SharedDevice::open(simulated_adapter()?, runtime)?;
+    // Before the marker, so that nobody who finds one runs the old configuration. An open change
+    // ends here too: the guard restores nothing in the recovery profile.
+    enter_recovery(Box::new(host), &mut device)
+        .context("cannot enter the recovery profile, so nothing was deleted")?;
+    let kept = state.factory_reset(keep_identity).context(
+        "the device is in the recovery profile. Repeat this, or boot the device: it goes on with \
+         the reset if that has begun, and otherwise has its last configuration again",
+    )?;
+    let mut output = "The device is reset and in the recovery profile. Boot it to begin without \
+                      a configuration.\n"
+        .to_owned();
+    output.push_str(if kept {
+        "It has its ID and its key still. "
+    } else if keep_identity {
+        "Its ID and its key are gone, because a reset before this one had begun to delete them. "
+    } else {
+        "It gets a new ID and a new key at the next start. "
+    });
+    output.push_str(
+        "Then store the local policy, fill the secret slots and enroll the approvers again.\n",
+    );
+    Ok(Answer {
+        output,
         ..Answer::default()
     })
 }
@@ -487,6 +806,10 @@ fn describe(event: &Event) -> Result<String> {
         Event::TaintResolved(decision) => {
             format!("store and device agree again: {}", side(decision))
         }
+        Event::BackupImported(import) => match &import.signed_by {
+            Some(key_id) => format!("backup imported, signed by the device key {key_id}"),
+            None => "backup WITHOUT a valid signature imported by an operator".to_owned(),
+        },
         other => name(json!(other)),
     })
 }
@@ -619,15 +942,28 @@ fn text(found: &Inspection, routerd_running: Option<bool>) -> Result<String> {
 fn act(cli: Cli) -> Answer {
     let notes = Notes::default();
     let open = |alone| opener(cli.state_dir.clone(), alone, notes.clone());
-    let runtime = runtime(&cli);
+    let runtime = runtime(&cli).map(Path::to_owned);
     let result = match cli.action {
-        Action::Status { json } => runtime.and_then(|dir| status(open(false), dir, json)),
+        Action::Status { json } => runtime.and_then(|dir| status(open(false), &dir, json)),
         Action::Resolve { keep } => {
-            runtime.and_then(|dir| resolve(open(true), dir, keep.into(), RESOLVE_PATIENCE))
+            runtime.and_then(|dir| resolve(open(true), &dir, keep.into(), RESOLVE_PATIENCE))
         }
         Action::Approver(action) => approver(&cli.state_dir, action),
         Action::DeviceKey => device_key(&cli.state_dir),
         Action::NewDeviceKey => new_device_key(&cli.state_dir),
+        Action::Backup { output } => backup(&cli.state_dir, &output),
+        Action::Import {
+            input,
+            device_public_key,
+            unsigned,
+        } => runtime.and_then(|dir| {
+            let key = device_public_key;
+            import(&cli.state_dir, &dir, &input, key, unsigned, open(true))
+        }),
+        // `yes` is required, so it is there.
+        Action::FactoryReset { keep_identity, .. } => {
+            runtime.and_then(|dir| factory_reset(&cli.state_dir, &dir, keep_identity))
+        }
     };
     let mut answer = result.unwrap_or_else(|error| Answer {
         errors: format!("{error:#}\n"),
@@ -698,7 +1034,8 @@ fn receive(command: &mut Command, limit: Duration) -> Result<Answer> {
              and an approver may be stored or not, see `approver list`. Both can be repeated. \
              A device may have its new key or not: before `new-device-key` is repeated, compare \
              `ctl --offline --state-dir DIR device-key` with the previous fingerprint, because \
-             each run makes another key",
+             each run makes another key. A backup may be there or not. A factory reset that has \
+             begun goes on when it is repeated or when the device boots",
             limit.as_secs()
         ))
     });
@@ -723,7 +1060,7 @@ pub fn end_with(parent: i32) -> Result<()> {
 fn runtime(cli: &Cli) -> Result<&Path> {
     cli.runtime_dir
         .as_deref()
-        .context("`status` and `resolve` need --runtime-dir")
+        .context("`status`, `resolve`, `import` and `factory-reset` need --runtime-dir")
 }
 
 fn check(cli: &Cli) -> Result<()> {
@@ -735,7 +1072,13 @@ fn check(cli: &Cli) -> Result<()> {
         cli.runtime_dir.as_ref() != Some(&cli.state_dir),
         "the state directory cannot be the runtime directory"
     );
-    if matches!(cli.action, Action::Status { .. } | Action::Resolve { .. }) {
+    if matches!(
+        cli.action,
+        Action::Status { .. }
+            | Action::Resolve { .. }
+            | Action::Import { .. }
+            | Action::FactoryReset { .. }
+    ) {
         runtime(cli)?;
     }
     Ok(())
@@ -759,8 +1102,11 @@ pub fn main(arguments: Vec<OsString>) -> ExitCode {
             Action::Status { .. }
             | Action::Approver(_)
             | Action::DeviceKey
-            | Action::NewDeviceKey => STATUS_LIMIT,
-            Action::Resolve { .. } => RESOLVE_LIMIT,
+            | Action::NewDeviceKey
+            | Action::Backup { .. } => STATUS_LIMIT,
+            Action::Resolve { .. } | Action::Import { .. } | Action::FactoryReset { .. } => {
+                RESOLVE_LIMIT
+            }
         };
         // Not the path, which can be another program by now.
         let mut command = Command::new("/proc/self/exe");
@@ -887,9 +1233,50 @@ mod tests {
             "--offline --state-dir /s --runtime-dir /s",
             "--offline --state-dir /s",
         ] {
-            let cli = parse(&format!("{HIDDEN} 1 {arguments} status")).unwrap();
-            assert!(check(&cli).is_err(), "{arguments}");
+            for action in ["status", "import --input f", "factory-reset --yes"] {
+                let cli = parse(&format!("{HIDDEN} 1 {arguments} {action}")).unwrap();
+                assert!(check(&cli).is_err(), "{arguments} {action}");
+            }
         }
+    }
+
+    #[test]
+    fn a_reset_and_an_unsigned_import_have_to_be_asked_for() {
+        let base = "--offline --state-dir /s --runtime-dir /r";
+        let key = "--device-public-key 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+        for refused in [
+            "factory-reset",
+            "factory-reset --keep-identity",
+            "factory-reset --yes=no",
+            "import",
+            "import --unsigned",
+            "backup",
+            "import --input f --device-public-key x",
+            &format!("import --input f --unsigned {key}"),
+        ] {
+            assert!(parse(&format!("{base} {refused}")).is_err(), "{refused}");
+        }
+        for (text, kept) in [
+            ("--yes", false),
+            ("--confirm", false),
+            ("--yes --keep-identity", true),
+        ] {
+            let cli = parse(&format!("{base} factory-reset {text}")).unwrap();
+            assert!(matches!(
+                cli.action,
+                Action::FactoryReset { yes: true, keep_identity } if keep_identity == kept
+            ));
+        }
+        let cli = parse(&format!("{base} import --input f")).unwrap();
+        assert!(matches!(
+            cli.action,
+            Action::Import {
+                unsigned: false,
+                device_public_key: None,
+                ..
+            }
+        ));
+        parse(&format!("{base} import --input f {key}")).unwrap();
     }
 
     #[test]

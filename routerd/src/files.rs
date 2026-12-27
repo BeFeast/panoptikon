@@ -83,9 +83,12 @@ pub(crate) mod fault {
         Rename,
         /// The new file or directory has its name already.
         SyncDirectory,
+        /// Before a file or a directory is removed. Not a step of a write.
+        Remove,
     }
 
     impl Step {
+        /// Those of a write.
         pub const ALL: [Self; 4] = [Self::Write, Self::Sync, Self::Rename, Self::SyncDirectory];
     }
 
@@ -151,14 +154,48 @@ impl Directory {
         let Some(directory) = self.subdirectory(name)? else {
             return Ok(());
         };
-        for file in directory.names()? {
-            unlinkat(&directory.0, &file, AtFlags::empty())?;
-        }
+        directory.remove_all()?;
+        #[cfg(test)]
+        fault::reach(name, fault::Step::Remove)?;
         Ok(unlinkat(&self.0, name, AtFlags::REMOVEDIR)?)
+    }
+
+    /// Remove every file durably. It is an error if there is a directory.
+    pub fn remove_all(&self) -> io::Result<()> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&self.0)? {
+            // Also those that are not UTF-8.
+            names.push(entry?.file_name().to_owned());
+        }
+        names.retain(|name| ![&b"."[..], b".."].contains(&name.to_bytes()));
+        for name in names {
+            #[cfg(test)]
+            fault::reach(&name.to_string_lossy(), fault::Step::Remove)?;
+            unlinkat(&self.0, &name, AtFlags::empty())?;
+        }
+        self.sync()
+    }
+
+    /// Whether these are the same directory, whatever their paths are.
+    pub fn is(&self, other: &Self) -> io::Result<bool> {
+        let (own, other) = (self.0.metadata()?, other.0.metadata()?);
+        Ok((own.dev(), own.ino()) == (other.dev(), other.ino()))
+    }
+
+    /// Whether there is a file with this name that has something in it. Like for
+    /// [`read_secret`](Self::read_secret), nobody else may be able to read it.
+    pub fn has_secret(&self, name: &str) -> io::Result<bool> {
+        match open(&self.0, name, OFlags::RDONLY) {
+            Ok(file) => Ok(check_mode(file, false, 0o077)?.metadata()?.len() > 0),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Give an entry another name, durably.
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        #[cfg(test)]
+        fault::reach(to, fault::Step::Rename)?;
         renameat(&self.0, from, &self.0, to)?;
         self.sync()
     }
@@ -224,6 +261,8 @@ impl Directory {
 
     /// Remove a file durably. It may be missing.
     pub fn remove(&self, name: &str) -> io::Result<()> {
+        #[cfg(test)]
+        fault::reach(name, fault::Step::Remove)?;
         match unlinkat(&self.0, name, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => self.sync(),
             Err(error) => Err(error.into()),

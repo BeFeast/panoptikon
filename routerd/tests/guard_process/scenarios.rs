@@ -730,3 +730,31 @@ fn a_running_file_that_cannot_be_written_is_reported() {
     let _guard = place.guard();
     wait("running file", || running.exists().then_some(()));
 }
+
+/// The guard runs and has the way back in memory. After a reset it must not use it.
+#[test]
+fn a_factory_reset_ends_an_open_change_and_nothing_restores_it() {
+    let place = Place::new();
+    let _guard = place.guard();
+    let mut routerd = place.routerd_with_lkg();
+    assert_eq!(routerd.ask("change 2 300"), "pending");
+    routerd.process.kill();
+    let backup = place.path("backup");
+    let backup = backup.to_str().unwrap();
+    let (code, text) = place.ctl(&["backup", "--output", backup]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = place.ctl(&["import", "--input", backup, "--unsigned"]);
+    assert!(code == 1 && text.contains("a change is open"), "{text}");
+    assert!(place.is_open() && place.runs(2));
+
+    let (code, text) = place.ctl(&["factory-reset", "--yes"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!place.is_open());
+    // The guard looks every second.
+    sleep(Duration::from_secs(2));
+    let live = fs::read_to_string(place.path("run/simulated-device")).unwrap();
+    let live: Value = serde_json::from_str(&live).unwrap();
+    assert_eq!(live["recovery"], true);
+    assert!(!place.runs(1) && !place.runs(2));
+    assert_eq!(place.lkg(), 0);
+}

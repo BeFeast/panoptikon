@@ -22,6 +22,7 @@ use crate::confirm::ConfirmRules;
 use crate::diff::APPLY_ORDER;
 use crate::history::{History, StoredGeneration};
 use crate::host::{File, Host, Slot, StoreFault, Target};
+use crate::provenance::SignedProvenance;
 use crate::sections::{copy, is_managed, to_map};
 use crate::taint::Keep;
 
@@ -112,6 +113,10 @@ pub struct LkgRecord {
     pub artifact_digest: Sha256,
     /// What confirmed it. Kept here because the journal entry comes later.
     pub evidence: Option<EvidenceType>,
+    /// The signed record of the confirm. There is none if the generation was not confirmed by
+    /// a transaction, or by a version from before there were such records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Box<SignedProvenance>>,
 }
 
 /// The slot that counts.
@@ -161,6 +166,17 @@ pub struct Decision {
     pub exposure_ms: Option<u64>,
 }
 
+/// A document of a backup that an operator has accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRecord {
+    /// The transaction that stores it. Its `staged` entry follows and has the generation.
+    pub transaction_id: Uuid,
+    pub document_digest: Sha256,
+    /// The key that has signed the backup. `None` if the operator has accepted a file without
+    /// a valid signature.
+    pub signed_by: Option<Sha256>,
+}
+
 /// Which side is right after the store and the live state came apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintDecision {
@@ -202,6 +218,8 @@ pub enum Event {
     /// The two agree again on this generation, and this side took effect. It is the LKG of
     /// before if the machine was reset before the slot was written.
     TaintResolved(TaintDecision),
+    /// An operator imports a backup. It is recorded before the document is stored.
+    BackupImported(ImportRecord),
 }
 
 impl Event {
@@ -214,7 +232,8 @@ impl Event {
             | Self::ExposureReset
             | Self::TaintCleared
             | Self::TaintDecided(_)
-            | Self::TaintResolved(_) => true,
+            | Self::TaintResolved(_)
+            | Self::BackupImported(_) => true,
         }
     }
 }
@@ -479,6 +498,7 @@ impl Store {
             generation: history.confirmed,
             artifact_digest: confirmed,
             evidence: None,
+            provenance: None,
         };
         self.replace(File::Lkg(Slot::A), &record)?;
         let lkg = self.lkg()?.ok_or(StoreFault::Corrupt)?;
@@ -555,6 +575,32 @@ impl Store {
 
     pub(crate) fn document(&self, number: Generation) -> Result<DesiredState, StoreFault> {
         self.generation(number).map(|(_, document)| document)
+    }
+
+    /// The document of the last-known-good generation. The configuration of the platform,
+    /// which is generation 0, has none.
+    pub fn lkg_document(&self, lkg: &Lkg) -> Result<Option<DesiredState>, StoreFault> {
+        let number = lkg.record.generation;
+        if number == Generation::MIN {
+            return Ok(None);
+        }
+        self.document(number).map(Some)
+    }
+
+    /// What the record of a confirm says about the store: the digest of the manifest, and the
+    /// hash of the last journal entry. `Corrupt` if the generation has another document.
+    pub(crate) fn provenance_facts(
+        &self,
+        generation: Generation,
+        document_digest: &Sha256,
+    ) -> Result<(Sha256, Option<Sha256>), StoreFault> {
+        let manifest: Manifest = self
+            .read(File::Manifest(generation))?
+            .ok_or(StoreFault::Corrupt)?;
+        if manifest.generation != generation || manifest.document_digest != *document_digest {
+            return Err(StoreFault::Corrupt);
+        }
+        Ok((digest(&manifest).map_err(corrupt)?, self.journal()?.last))
     }
 
     /// The base of a generation and its document. The configuration of the platform has no
@@ -699,7 +745,7 @@ impl Store {
             .list()?
             .into_iter()
             .filter(|file| match file {
-                File::Document(n) | File::Artifact(n) | File::Manifest(n) => {
+                File::Document(n) | File::Artifact(n) | File::Manifest(n) | File::Provenance(n) => {
                     !keep(*n) && !named.contains(n)
                 }
                 _ => false,
@@ -779,12 +825,20 @@ impl Store {
     /// Everything before the write can take long, so the window is checked right before
     /// it. `false` means that the window is over and nothing was written. Once the write
     /// has started, only the slot decides.
+    ///
+    /// The signed record of the confirm is in the same write, so neither exists without the
+    /// other.
     pub(crate) fn commit(
         &mut self,
         tx: &TxRecord,
         evidence: EvidenceType,
+        provenance: SignedProvenance,
     ) -> Result<bool, StoreFault> {
         let (slot, record) = self.next_lkg(tx.generation, evidence)?;
+        let record = LkgRecord {
+            provenance: Some(Box::new(provenance)),
+            ..record
+        };
         if !self.in_window(tx) {
             return Ok(false);
         }
@@ -818,6 +872,7 @@ impl Store {
             generation,
             artifact_digest,
             evidence: Some(evidence),
+            provenance: None,
         };
         Ok((slot, record))
     }
@@ -1055,6 +1110,10 @@ impl Store {
                 // Nothing is left to copy from. The outcome does not depend on it.
                 Ok(()) | Err(StoreFault::Corrupt) => {}
                 Err(fault) => return Err(fault),
+            }
+            // The slot is used again after the next confirm.
+            if let Some(provenance) = &lkg.record.provenance {
+                self.replace(File::Provenance(lkg.record.generation), provenance)?;
             }
         }
         let mut decision = None;
