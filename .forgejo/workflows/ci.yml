@@ -540,7 +540,7 @@ jobs:
           printf '#!/bin/sh\nexit 101\n' | $SUDO tee /usr/sbin/policy-rc.d > /dev/null
           $SUDO chmod 0755 /usr/sbin/policy-rc.d
           $SUDO apt-get update -qq
-          $SUDO apt-get install -y -qq --no-install-recommends nftables unbound dnsmasq-base
+          $SUDO apt-get install -y -qq --no-install-recommends nftables unbound dnsmasq-base tini
           if ! unshare -Urn -- true 2>/dev/null; then
             # A guest kernel checks nftables without granting network capabilities to the job.
             $SUDO apt-get install -y -qq --no-install-recommends \
@@ -562,8 +562,9 @@ jobs:
           TOKIO_WORKER_THREADS: "2"
           # The tests with the real checkers fail without them, in place of being skipped.
           PANOPTIKON_REQUIRE_CHECKERS: "1"
-        # A failed crate should not hide the others. Limit test threads to stay within the job PID cap.
-        run: cargo test -p 'routerd*' --no-fail-fast -- --test-threads=2
+        # The daemon tests deliberately orphan children. Reap them within this step and
+        # limit test threads to stay within the job PID cap.
+        run: tini -s -- cargo test -p 'routerd*' --no-fail-fast -- --test-threads=2
 
       - name: Package Gateway fixture for Gateway Playwright tests
         env:
