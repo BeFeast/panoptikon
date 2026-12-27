@@ -4,6 +4,7 @@ mod compiler;
 mod conntrack;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use routerd_engine::canonical::{sha256, to_canonical};
@@ -103,12 +104,81 @@ fn replacement(objects: &[Value]) -> Result<String, ProtocolError> {
 
 type OwnedRules = BTreeMap<(String, String), Vec<Value>>;
 
+/// nft can merge adjoining CIDRs in an anonymous address set on readback.
+fn address_intervals(value: &Value, ipv4: bool) -> Option<Value> {
+    let number = |value: &Value| match value.as_str()?.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) if ipv4 => Some(u128::from(u32::from(ip))),
+        IpAddr::V6(ip) if !ipv4 => Some(u128::from(ip)),
+        _ => None,
+    };
+    let interval = |value: &Value| {
+        if let Some(prefix) = value.get("prefix") {
+            let address = number(&prefix["addr"])?;
+            let length = u32::try_from(prefix["len"].as_u64()?).ok()?;
+            let bits: u32 = if ipv4 { 32 } else { 128 };
+            let host_bits = bits.checked_sub(length)?;
+            let hosts = u128::MAX.checked_shr(128 - host_bits).unwrap_or(0);
+            return Some((address & !hosts, address | hosts));
+        }
+        if let Some(range) = value.get("range").and_then(Value::as_array) {
+            let [first, last] = range.as_slice() else {
+                return None;
+            };
+            let (first, last) = (number(first)?, number(last)?);
+            return (first <= last).then_some((first, last));
+        }
+        let address = number(value)?;
+        Some((address, address))
+    };
+    let members = match value.get("set") {
+        Some(set) => set.as_array()?.as_slice(),
+        None => std::slice::from_ref(value),
+    };
+    let mut intervals: Vec<_> = members.iter().map(interval).collect::<Option<_>>()?;
+    intervals.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(previous) = merged
+            .last_mut()
+            .filter(|last| start <= last.1.saturating_add(1))
+        {
+            previous.1 = previous.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Some(json!(merged
+        .into_iter()
+        .map(|(start, end)| [start.to_string(), end.to_string()])
+        .collect::<Vec<_>>()))
+}
+
 /// Ignore assigned handles and set element order. Preserve expression and rule order within
 /// each chain. nft can group rules by chain in a different order than the compiler.
 fn canonical_owned(ruleset: &Value) -> Option<OwnedRules> {
+    fn normalize_address_match(fields: &mut serde_json::Map<String, Value>) {
+        let Some(expression) = fields.get_mut("match").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let Some(payload) = expression.get("left").and_then(|left| left.get("payload")) else {
+            return;
+        };
+        let ipv4 = match (payload["protocol"].as_str(), payload["field"].as_str()) {
+            (Some("ip"), Some("saddr" | "daddr")) => true,
+            (Some("ip6"), Some("saddr" | "daddr")) => false,
+            _ => return,
+        };
+        if let Some(right) = expression.get_mut("right") {
+            if let Some(ranges) = address_intervals(right, ipv4) {
+                *right = json!({"address_intervals": ranges});
+            }
+        }
+    }
+
     fn normalize(value: &mut Value) {
         match value {
             Value::Object(fields) => {
+                normalize_address_match(fields);
                 for (key, value) in fields {
                     normalize(value);
                     if key == "set" {

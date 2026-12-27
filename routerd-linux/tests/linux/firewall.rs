@@ -48,7 +48,7 @@ fn firewall(doc: &mut Value) {
             {
                 "id": uuid(2), "match": {
                     "from_zone": "lan", "to_zone": "wan", "protocol": "tcp",
-                    "source": ["192.0.2.0/24", "2001:db8::/64"],
+                    "source": ["192.0.2.0/25", "192.0.2.128/26", "2001:db8::/64"],
                     "destination_ports": [80, 443],
                 },
                 "action": "accept",
@@ -306,7 +306,7 @@ fn p14_confirmed_access_loss_is_restorable_from_console() {
 fn changing_only_dns_listeners_applies_the_firewall_first() {
     let mut world = World::firewall(&base());
     let mut doc = base();
-    doc["resources"]["dns.resolver"]["listen"] = json!(["eth2"]);
+    doc["resources"]["dns.resolver"]["listen"] = json!(["eth1", "eth2"]);
     assert_eq!(world.apply(100, &doc), Progress::CloseSessions);
     assert_eq!(
         step_log(&world.machine),
