@@ -78,6 +78,8 @@ async function serveAt(page: Page, origin: string, baseURL: string) {
 
 test.describe("Gateway confirm UI", () => {
   test.beforeEach(() => test.setTimeout(60_000));
+  // The page polls until it closes, and a request that `serveAt` still carries would fail the test.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
 
   test("a Gateway without the new fields: resources from the diff, Confirm enabled", async ({ authenticatedPage: page }) => {
     const gw = await openChange(page);
