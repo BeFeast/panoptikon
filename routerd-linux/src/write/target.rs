@@ -416,6 +416,8 @@ impl TargetRoot {
 
     /// Remove every artifact but these. The one that the daemon reads has to be one of them, so
     /// that a revert needs no space on the disk. An error leaves some, which does no harm.
+    ///
+    /// Only in a step, which has the engine lock. It would remove what another one is writing.
     pub(super) fn clean(&self, daemon: Daemon, keep: &[&Sha256]) {
         let entries = fs::read_dir(self.at(Self::artifacts(daemon)));
         for entry in entries.into_iter().flatten().flatten() {
