@@ -476,6 +476,42 @@ fn a_connection_from_the_device_itself_or_beside_the_policy_shows_no_path() {
     assert_eq!(world.lkg(), 2);
 }
 
+/// The addresses of DHCP, PPPoE and WireGuard are in no document and in no policy. A reverse
+/// proxy that connects from one of them fits a declared path in everything else.
+#[test]
+fn an_address_that_only_the_platform_knows_is_an_own_address_too() {
+    let mut world = World::new(Target::Linux);
+    let transaction = world.pending(100, &candidate(Target::Linux, 1));
+    let good = world.signed();
+    let confirm = |world: &mut World, peer: &str| {
+        let evidence = ConfirmEvidence {
+            path: Some(world.connect_from(peer, "192.0.2.1", 443)),
+            ..good.clone()
+        };
+        let params = world.confirm_request(&transaction, evidence);
+        world.send_confirm(&core(1), &params)
+    };
+    let refused = |world: &mut World, peer: &str, reason: &str| {
+        let error = confirm(world, peer).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PathEvidenceInsufficient);
+        assert!(error.message.contains(reason), "{peer}: {error}");
+        assert_eq!(world.lkg(), 1);
+    };
+    // The second one is a whole prefix that ends on this device.
+    let own = ["192.0.2.200/32", "192.0.2.208/29", "2001:db8:1::9/128"];
+    world.sockets.set_own(Some(&own));
+    for peer in ["192.0.2.200", "::ffff:192.0.2.200", "192.0.2.215"] {
+        refused(&mut world, peer, "from this device");
+    }
+    // Nobody knows whether this is the operator.
+    world.sockets.set_own(None);
+    refused(&mut world, "192.0.2.50", "its own");
+    // A neighbour of an own address is not this device.
+    world.sockets.set_own(Some(&own));
+    confirm(&mut world, "192.0.2.201").unwrap();
+    assert_eq!(world.lkg(), 2);
+}
+
 /// The LAN with the management address, and the guest network with another one.
 #[test]
 fn a_change_of_one_management_path_is_confirmed_over_the_other() {

@@ -7,7 +7,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use routerd_protocol::common::{Challenge, Ip, Uuid};
+use routerd_protocol::common::{Challenge, Ip, Prefix, Uuid};
 use routerd_protocol::desired_state::Resources;
 use routerd_protocol::handshake::AuthContext;
 use routerd_protocol::transaction::{Approval, ApprovalPurpose, ApprovalStatement, PathEvidence};
@@ -27,12 +27,20 @@ pub trait ApprovalVerifier {
     fn verify(&self, message: &[u8], approval: &Approval) -> Result<(), ProtocolError>;
 }
 
-/// Looks up connections on a co-located Gateway.
+/// Looks up connections and addresses on a co-located Gateway.
 pub trait SocketTable {
     /// Whether this connection exists and is established. If the table can tell when it was
     /// accepted, that has to fit too. The one of Linux cannot, so there the age of a
     /// connection is the word of Core. An error is a `false`.
     fn is_established(&self, path: &PathEvidence) -> bool;
+
+    /// Every address that this device has right now, whoever configured it: DHCP, PPPoE,
+    /// WireGuard or a container runtime. A single address has the full prefix length. A shorter
+    /// prefix means that all of its addresses are on this device, and not only one in it.
+    ///
+    /// It has no default, because a table without this would accept a reverse proxy on the
+    /// device. An error refuses the evidence.
+    fn own_addresses(&self) -> Result<Vec<Prefix>, ProtocolError>;
 }
 
 /// Source of 128 unpredictable bits.
@@ -116,14 +124,15 @@ fn address(ip: &Ip) -> Option<IpAddr> {
 /// proxy here can also connect to an address of the LAN, and the kernel then takes one of its
 /// own addresses for the other end.
 ///
-/// The own addresses are those of the interfaces in the documents and those of the management
-/// paths, which are known too if no document has the interfaces. Any other address that the
-/// platform has assigned is not known here.
+/// The own addresses are those that the device has (`observed`), those of the interfaces in the
+/// documents and those of the management paths. The last two count also while the device does not
+/// have them.
 fn is_from_here(
     peer: IpAddr,
     local: IpAddr,
     policy: &LocalPolicy,
     resources: [&Resources; 2],
+    observed: &[Prefix],
 ) -> bool {
     let is_local_only = |ip: IpAddr| ip.is_loopback() || ip.is_unspecified();
     let peer_net = Net::new(peer, None);
@@ -138,10 +147,12 @@ fn is_from_here(
         .flat_map(|item| &item.addresses)
         .chain(declared)
         .filter_map(Net::parse);
+    let mut observed = observed.iter().filter_map(Net::parse);
     is_local_only(peer)
         || is_local_only(local)
         || peer == local
         || own.any(|own| peer_net == Some(own.to_host()))
+        || observed.any(|own| peer_net.is_some_and(|peer| own.contains(&peer)))
 }
 
 fn carries(path: &ManagementPath, peer: IpAddr, local: IpAddr, evidence: &PathEvidence) -> bool {
@@ -186,7 +197,10 @@ pub(crate) fn check_path(
     let Some((peer, local)) = ends else {
         return refuse("the connection has no addresses");
     };
-    if is_from_here(peer, local, policy, [base, candidate]) {
+    let Ok(observed) = sockets.own_addresses() else {
+        return refuse("the device cannot tell which addresses are its own");
+    };
+    if is_from_here(peer, local, policy, [base, candidate], &observed) {
         return refuse(
             "the connection comes from this device, as through a reverse proxy, and shows no path",
         );
@@ -229,6 +243,11 @@ impl SocketTable for SimulatedSockets {
     fn is_established(&self, path: &PathEvidence) -> bool {
         self.0.contains(path)
     }
+
+    /// A simulated device has only the addresses in its documents and its policy.
+    fn own_addresses(&self) -> Result<Vec<Prefix>, ProtocolError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Predictable challenges, for tests only. Two sources with different seeds never
@@ -258,7 +277,7 @@ impl ChallengeSource for SimulatedChallenges {
 
 #[cfg(test)]
 mod tests {
-    use routerd_protocol::common::{IfName, MacAddr, NonEmpty, Port, Prefix};
+    use routerd_protocol::common::{IfName, MacAddr, NonEmpty, Port};
     use routerd_protocol::desired_state::Section;
 
     use super::*;

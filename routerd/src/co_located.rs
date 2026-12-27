@@ -27,6 +27,7 @@ use routerd_engine::{LocalPolicy, ManagementPath};
 use routerd_linux::HostSockets;
 use routerd_protocol::common::{IfName, MacAddr, NonEmpty, Port, Prefix};
 use routerd_protocol::transaction::PathEvidence;
+use routerd_protocol::ProtocolError;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +94,11 @@ impl SocketTable for ListedSockets {
         listed
             .and_then(|text| serde_json::from_slice::<Vec<PathEvidence>>(&text).ok())
             .is_some_and(|listed| listed.contains(path))
+    }
+
+    /// The simulated device has only the addresses in its documents and its policy.
+    fn own_addresses(&self) -> Result<Vec<Prefix>, ProtocolError> {
+        Ok(Vec::new())
     }
 }
 

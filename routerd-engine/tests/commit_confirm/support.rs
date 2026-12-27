@@ -18,7 +18,7 @@ use routerd_engine::{
     Approvers, EngineConfig, Guard, Host, LocalPolicy, Profile, ReplayLimits, RouterdEngine,
     Session, Shared, SimulatedHost, SimulatorAdapter, Store,
 };
-use routerd_protocol::common::{Actor, Ip, Port, ResourceKind};
+use routerd_protocol::common::{Actor, Ip, Port, Prefix, ResourceKind};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::handshake::{AuthContext, Principal};
 use routerd_protocol::transaction::{
@@ -26,7 +26,7 @@ use routerd_protocol::transaction::{
     ConfirmWindowSeconds, EvidenceType, PathEvidence, PlanReport, TransactionState,
     TransactionStatus,
 };
-use routerd_protocol::{ProtocolError, Wire};
+use routerd_protocol::{ErrorCode, ProtocolError, Wire};
 use serde_json::{json, Value};
 
 use crate::base::{approver, confirmed, device, lan_policy, linux_json, openwrt_json, source};
@@ -87,18 +87,42 @@ pub fn low_risk(target: Target, n: u64) -> Value {
     doc
 }
 
-#[derive(Clone, Default)]
-pub struct Sockets(Arc<Mutex<Vec<PathEvidence>>>);
+#[derive(Clone)]
+pub struct Sockets {
+    connections: Arc<Mutex<Vec<PathEvidence>>>,
+    /// `None` if the device cannot tell.
+    own: Arc<Mutex<Option<Vec<Prefix>>>>,
+}
+
+impl Default for Sockets {
+    fn default() -> Self {
+        Self {
+            connections: Arc::default(),
+            own: Arc::new(Mutex::new(Some(Vec::new()))),
+        }
+    }
+}
 
 impl Sockets {
     pub fn add(&self, path: PathEvidence) {
-        self.0.lock().unwrap().push(path);
+        self.connections.lock().unwrap().push(path);
+    }
+
+    /// The addresses that the platform has assigned.
+    pub fn set_own(&self, addresses: Option<&[&str]>) {
+        let parse = |own: &[&str]| own.iter().map(|a| Prefix::new(*a).unwrap()).collect();
+        *self.own.lock().unwrap() = addresses.map(parse);
     }
 }
 
 impl SocketTable for Sockets {
     fn is_established(&self, path: &PathEvidence) -> bool {
-        self.0.lock().unwrap().contains(path)
+        self.connections.lock().unwrap().contains(path)
+    }
+
+    fn own_addresses(&self) -> Result<Vec<Prefix>, ProtocolError> {
+        let own = self.own.lock().unwrap().clone();
+        own.ok_or_else(|| ProtocolError::new(ErrorCode::AdapterCheckFailed, "injected fault"))
     }
 }
 
