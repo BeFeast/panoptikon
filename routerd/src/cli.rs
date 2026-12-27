@@ -45,7 +45,7 @@ impl Mode {
 #[command(
     name = "panoptikon-routerd",
     version,
-    after_help = "`panoptikon-routerd ctl --help` is about looking at a device and its keys without the daemon."
+    after_help = "`panoptikon-routerd ctl --help` is about a device, its open change and its keys, with the daemon or without it."
 )]
 pub struct Cli {
     #[arg(long, value_enum, default_value = "simulator")]
@@ -70,6 +70,11 @@ pub struct Cli {
     /// Primary group that Core runs as [default: the number of the UID]
     #[arg(long, value_name = "GID", requires = "unix_socket")]
     pub allowed_peer_gid: Option<u32>,
+
+    /// Listen for `panoptikon-routerd ctl --admin-socket` on this socket. Absolute path. Only UID 0
+    /// has access to it, and no option changes that
+    #[arg(long, value_name = "PATH")]
+    pub admin_socket: Option<PathBuf>,
 
     #[command(flatten)]
     pub mtls: MtlsArgs,
@@ -184,6 +189,8 @@ pub enum DeviceConfig {
 pub struct Config {
     pub device: DeviceConfig,
     pub local: Option<(SocketConfig, LocalSocketPolicy)>,
+    /// For the local administrator. It does not count as a transport.
+    pub admin: Option<SocketConfig>,
     pub remote: Option<RemoteConfig>,
 }
 
@@ -286,6 +293,10 @@ impl Cli {
             self.simulated_connections.is_none() || self.mode == Mode::Simulator,
             "--simulated-connections is only for the simulator"
         );
+        ensure!(
+            self.admin_socket.is_none() || self.admin_socket != self.unix_socket,
+            "--admin-socket and --unix-socket are two sockets"
+        );
         let grants: BTreeSet<Grant> = self.grants.into_iter().collect();
         let local = self
             .unix_socket
@@ -342,6 +353,10 @@ impl Cli {
         Ok(Config {
             device,
             local,
+            admin: self.admin_socket.map(|path| SocketConfig {
+                path,
+                mode: SocketMode::Owner,
+            }),
             remote,
         })
     }
@@ -394,6 +409,8 @@ mod tests {
         refused(&["--unix-socket", "/run/x/s"]);
         refused(&["--mtls-connect", "127.0.0.1:1"]);
         assert!(refused(&["--state-dir", "/x"]).contains("no way to connect"));
+        let admin = ["--state-dir", "/x", "--admin-socket", "/run/x/a"];
+        assert!(refused(&admin).contains("no way to connect"));
         let socket = ["--unix-socket", "/run/x/s", "--allowed-peer-uid", "7"];
         assert!(refused(&socket).contains("--state-dir"));
         let linux = [&socket[..], &["--mode", "linux-readonly"]].concat();
@@ -407,6 +424,24 @@ mod tests {
         let co_located = ["--co-located-policy", "/z"];
         refused(&[&socket[..], &runtime[..2], &co_located].concat());
         refused(&[&socket[..], &runtime, &["--simulated-connections", "/z"]].concat());
+    }
+
+    /// Whoever could name another user here could give it the console.
+    #[test]
+    fn the_admin_socket_has_a_path_and_nothing_else() {
+        let core = ["--unix-socket", "/run/x/s", "--allowed-peer-uid", "7"];
+        let base = [&core[..], &["--state-dir", "/x", "--admin-socket"]].concat();
+        let config = parse(&[&base[..], &["/run/x/a"]].concat()).unwrap();
+        let expected = SocketConfig {
+            path: "/run/x/a".into(),
+            mode: SocketMode::Owner,
+        };
+        assert_eq!(config.admin, Some(expected));
+        assert!(refused(&[&base[..], &["/run/x/s"]].concat()).contains("two sockets"));
+        let command = Cli::command();
+        let options = command.get_arguments().filter_map(|a| a.get_long());
+        let about_it: Vec<_> = options.filter(|name| name.contains("admin")).collect();
+        assert_eq!(about_it, ["admin-socket"]);
     }
 
     #[test]

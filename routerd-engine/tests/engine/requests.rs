@@ -38,6 +38,7 @@ fn requests(engine: &Engine) -> Vec<(&'static str, Value)> {
         ("tx.get", transaction),
         ("tx.confirm", decide),
         ("tx.revert", revert),
+        ("exposure.reset", json!({})),
         (
             "action.run",
             json!({"action_id": uuid(5), "actor": "operator",
@@ -69,6 +70,8 @@ fn every_operation_is_answered_or_refused_and_none_changes_anything() {
         let response = call(&mut engine, &core(1), op, params.clone());
         let expected = match op {
             "tx.stage" | "tx.apply" | "tx.confirm" | "tx.revert" => Some(ErrorCode::WriteBlocked),
+            // This is Core, and it has every grant.
+            "exposure.reset" => Some(ErrorCode::GrantMissing),
             "logs.read" | "action.run" | "telemetry.subscribe" | "identity.core_pin" => {
                 Some(ErrorCode::OperationUnsupported)
             }

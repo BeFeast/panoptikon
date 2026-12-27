@@ -5,7 +5,9 @@
 //!
 //! * [`policy`] decides who a peer is and what it may do, as a pure function.
 //! * [`unix`] is the local transport: the socket file, the listener of routerd and the
-//!   connecting side of Core. The kernel names the peer (`SO_PEERCRED`).
+//!   connecting side of Core. The kernel names the peer (`SO_PEERCRED`). The break-glass
+//!   `admin.sock` is a second socket of this kind. It lets in UID 0 only, and the one of Core
+//!   never does.
 //! * [`mtls`] is the remote transport: Core listens and routerd dials. Certificates name
 //!   both peers, and the pin of the key decides.
 //! * [`admission`] is the result of the decision, which is made before a byte of the
@@ -22,8 +24,8 @@
 //!
 //! # What is not here
 //!
-//! The break-glass `admin.sock`, which is the only socket for UID 0, and the rule that a
-//! new session of a Core replaces the old one. Both belong to the daemon. So does closing
+//! The rule that a new session replaces the old one of the same peer, and never one of the
+//! other peer. It belongs to the daemon. So does closing
 //! a live session whose pin was removed: it calls [`authorize_peer`] again for
 //! [`Connection::peer`] when its policy changes. Approver keys, risk relaxations and
 //! exposure limits are local policy too, and `routerd-engine` enforces them.
@@ -55,9 +57,9 @@ pub use identity::{DeviceCa, DeviceIdentity, DeviceKey};
 pub use link::{CoreLink, LinkEnd, RouterdLink};
 pub use mtls::{CoreListener, RouterdDialer, TlsCredentials};
 pub use policy::{
-    authorize_peer, AuthError, DevicePolicy, LocalSocketPolicy, PeerAudit, PeerIdentity,
-    RemoteCorePolicy,
+    authorize_peer, AdminSocketPolicy, AuthError, DevicePolicy, LocalSocketPolicy, PeerAudit,
+    PeerIdentity, RemoteCorePolicy,
 };
 pub use registry::{DeviceRegistry, RegistryState, RegistryStore};
 pub use renew::RenewalLink;
-pub use unix::{connect, RouterdListener, SocketConfig, SocketMode};
+pub use unix::{connect, connect_admin, AdminListener, RouterdListener, SocketConfig, SocketMode};

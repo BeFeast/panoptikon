@@ -48,7 +48,8 @@ const OPERATIONS: [&str; 6] = [
     "config.plan",
 ];
 
-/// Added when the engine has commit-confirm and the device can write.
+/// Added when the engine has commit-confirm and the device can write. `exposure.reset` is not in
+/// the report, because no Core can use it.
 const WRITE_OPERATIONS: [&str; 5] = ["tx.stage", "tx.apply", "tx.get", "tx.confirm", "tx.revert"];
 
 /// Added when the engine has telemetry.
@@ -359,6 +360,10 @@ impl<A: Adapter> RouterdEngine<A> {
             }
             Operation::TxRevert(params) if self.writes.is_some() => {
                 object(&self.revert(auth, params, now)?)
+            }
+            Operation::ExposureReset(_) => {
+                self.reset_exposure(auth, now)?;
+                object(&self.status_at(session.opened))
             }
             Operation::TxStage(_)
             | Operation::TxApply(_)

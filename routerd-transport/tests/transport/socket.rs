@@ -4,11 +4,13 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{symlink, FileTypeExt, PermissionsExt};
 use std::path::Path;
 
+use routerd_protocol::handshake::Principal;
 use routerd_protocol::RouterdFrame;
 use routerd_transport::policy::Decision;
 use routerd_transport::unix::{BindError, ConnectError};
 use routerd_transport::{
-    connect, Admission, AuthError, PeerIdentity, RouterdListener, SocketConfig, SocketMode,
+    connect, connect_admin, AdminListener, AdminSocketPolicy, Admission, AuthError, PeerIdentity,
+    RouterdListener, SocketConfig, SocketMode,
 };
 use tokio::net::UnixStream;
 
@@ -38,6 +40,67 @@ async fn a_real_root_is_refused_even_if_the_policy_names_it() {
     }
 }
 
+async fn admin_socket(place: &mut Place) -> AdminListener {
+    place.config.mode = SocketMode::Owner;
+    let listener = AdminListener::bind(&place.config, AdminSocketPolicy).await;
+    listener.unwrap()
+}
+
+/// Needs to be root, as in CI.
+#[tokio::test]
+async fn a_real_root_is_the_local_administrator() {
+    if own().uid != 0 {
+        return;
+    }
+    let mut place = Place::new();
+    let listener = admin_socket(&mut place).await;
+    let _admin = connect_admin(place.path()).await.unwrap();
+    let peer = accepted(listener.accept().await.unwrap());
+    assert_eq!(peer.auth.principal, Principal::LocalAdmin);
+}
+
+/// The owner of the socket can open it, and is refused by its UID.
+#[tokio::test]
+async fn the_admin_socket_refuses_its_own_user() {
+    if !is_ordinary_user("socket::the_admin_socket_refuses_its_own_user") {
+        return;
+    }
+    let mut place = Place::new();
+    let listener = admin_socket(&mut place).await;
+    for _ in 0..2 {
+        let mut peer = connect_admin(place.path()).await.unwrap();
+        let Admission::Refused(audit) = listener.accept().await.unwrap() else {
+            panic!("an ordinary user was let in");
+        };
+        let reason = AuthError::NotRoot;
+        assert_eq!(audit.decision, Decision::Refused { reason });
+        match &read_frames(&mut peer).await[..] {
+            [RouterdFrame::Close(close)] => assert_refusal(close),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_administrator_looks_who_could_have_put_the_socket_there() {
+    let mut place = Place::new();
+    let _listener = admin_socket(&mut place).await;
+    let directory = place.path().parent().unwrap();
+    for (bits, is_safe) in [
+        (0o700, true),
+        (0o2750, true),
+        (0o770, false),
+        (0o1777, false),
+    ] {
+        fs::set_permissions(directory, Permissions::from_mode(bits)).unwrap();
+        match connect_admin(place.path()).await {
+            Ok(_) => assert!(is_safe, "{bits:o}"),
+            Err(ConnectError::UnsafeDirectory(_)) => assert!(!is_safe, "{bits:o}"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_refusal_does_not_stop_the_listener() {
     if !is_ordinary_user("socket::a_refusal_does_not_stop_the_listener") {
@@ -57,14 +120,17 @@ async fn a_refusal_does_not_stop_the_listener() {
 
 #[tokio::test]
 async fn others_have_no_access_to_the_files() {
-    for (kind, bits) in [(SocketMode::Group, 0o660), (SocketMode::Owner, 0o600)] {
+    for (kind, bits, directory) in [
+        (SocketMode::Group, 0o660, 0o750),
+        (SocketMode::Owner, 0o600, 0o700),
+    ] {
         let mut place = Place::new();
         place.config.mode = kind;
         let listener = place.listen(own_policy()).await;
         let found = fs::symlink_metadata(place.path()).unwrap();
         assert!(found.file_type().is_socket());
         assert_eq!(mode(place.path()), bits);
-        assert_eq!(mode(place.path().parent().unwrap()) & 0o777, 0o750);
+        assert_eq!(mode(place.path().parent().unwrap()) & 0o777, directory);
         assert_eq!(listener.path(), place.path());
         drop(listener);
         assert!(!place.path().exists(), "the file goes away with it");

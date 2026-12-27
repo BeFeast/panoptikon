@@ -1312,12 +1312,7 @@ impl<A: Adapter> RouterdEngine<A> {
         auth: &AuthContext,
         event: Event,
     ) -> Result<(), ProtocolError> {
-        if auth.principal != Principal::LocalAdmin {
-            return refuse(
-                ErrorCode::GrantMissing,
-                "only possible on the device itself",
-            );
-        }
+        check_local(auth)?;
         let writes = self.writes()?;
         writes.lock()?;
         let result = writes.store(|store| {
@@ -1351,16 +1346,28 @@ impl<A: Adapter> RouterdEngine<A> {
         self.local_decision(auth, Event::TaintCleared)
     }
 
-    /// Reset the exposure limit on the device.
+    /// `exposure.reset`: count the unconfirmed changes from zero again. The journal records it.
+    /// Core cannot do this on any device, so that is what it is told.
     pub fn reset_exposure(
         &mut self,
         auth: &AuthContext,
         now: Duration,
     ) -> Result<(), ProtocolError> {
+        check_local(auth)?;
         self.writes()?;
         self.advance(now);
         self.local_decision(auth, Event::ExposureReset)
     }
+}
+
+fn check_local(auth: &AuthContext) -> Result<(), ProtocolError> {
+    if auth.principal == Principal::LocalAdmin {
+        return Ok(());
+    }
+    refuse(
+        ErrorCode::GrantMissing,
+        "only possible on the device itself",
+    )
 }
 
 /// Whether a session was opened after the apply had finished.

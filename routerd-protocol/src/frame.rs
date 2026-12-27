@@ -90,7 +90,7 @@ fn to_map(params: &impl Serialize) -> Result<Map<String, Value>, ProtocolError> 
 
 macro_rules! operations {
     ($($(#[$meta:meta])* $variant:ident($params:ty) = $name:literal, $grant:ident;)*) => {
-        /// Everything Core can ask for. There is no raw, debug or passthrough entry.
+        /// Everything a peer can ask for. There is no raw, debug or passthrough entry.
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum Operation {
             $($(#[$meta])* $variant($params),)*
@@ -143,6 +143,8 @@ operations! {
     TxGet(TransactionRef) = "tx.get", Observe;
     TxConfirm(ConfigConfirm) = "tx.confirm", Decide;
     TxRevert(ConfigRevert) = "tx.revert", Decide;
+    /// Only for the local administrator. routerd refuses it to Core, whatever its grants are.
+    ExposureReset(NoParams) = "exposure.reset", Decide;
     ActionRun(ActionParams) = "action.run", Action;
     TelemetrySubscribe(SubscribeParams) = "telemetry.subscribe", Observe;
     IdentityCorePin(CorePinParams) = "identity.core_pin", Identity;
@@ -553,7 +555,7 @@ mod tests {
             let e = Operation::from_parts(name, Value::Object(Map::new())).unwrap_err();
             assert_eq!(e.code, ErrorCode::OperationUnsupported, "{name}");
         }
-        assert_eq!(Operation::NAMES.len(), 15);
+        assert_eq!(Operation::NAMES.len(), 16);
     }
 
     #[test]

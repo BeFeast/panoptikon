@@ -325,6 +325,7 @@ fn changes_something(operation: &Operation) -> bool {
         | Operation::TxApply(_)
         | Operation::TxConfirm(_)
         | Operation::TxRevert(_)
+        | Operation::ExposureReset(_)
         | Operation::ActionRun(_)
         | Operation::IdentityCorePin(_) => true,
         Operation::CapabilitiesGet(_)

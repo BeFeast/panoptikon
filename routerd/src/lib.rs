@@ -27,8 +27,9 @@
 //! * [`process_host`] has the files, the lock, the clock and the boot of the kernel.
 //! * [`store_io`] gives up on storage that hangs, and [`fence`] kills the right routerd.
 //! * [`shared_device`] is the simulated device in a file.
-//! * [`ctl`] shows such a device and decides about a tainted one while routerd is stopped. It
-//!   also has the keys of the approvers, with or without `--runtime-dir`, and it makes and
+//! * [`ctl`] shows such a device and decides about a tainted one while routerd is stopped. With
+//!   a running routerd it is the console of any device, see [`online`]: it shows the open change
+//!   and confirms or reverts it over `admin.sock`, which only UID 0 can use. It also has the keys of the approvers, with or without `--runtime-dir`, and it makes and
 //!   imports a [`backup`] and resets the device to nothing.
 //!
 //! `panoptikon-signer` is a program for the operator and not for the device: [`signer`] checks a
@@ -42,8 +43,8 @@
 //! * Proof on storage that really hangs. The tests of this crate let the I/O thread wait in
 //!   the kernel and keep the lock taken. `tests/lab/p35_stalled_store.sh` is for a routerd
 //!   in `D` state, in a VM that can be thrown away.
-//! * `admin.sock` and with it `ctl` through a running routerd, enrollment and renewal of
-//!   certificates, and `core_instance_conflict`.
+//! * The keys, the local policy and `resolve` over `admin.sock`. They need `ctl --offline` still.
+//! * Enrollment and renewal of certificates, and `core_instance_conflict`.
 //! * The page that asks for a passkey, and anything that carries a request from Core to the
 //!   signer and the approval back. For now an operator copies the files.
 //! * A command that stores the local policy or fills a secret slot. [`co_located`] takes a policy
@@ -66,6 +67,7 @@ pub mod exact;
 pub mod fence;
 pub mod files;
 pub mod guard_process;
+pub mod online;
 pub mod process_host;
 pub mod random;
 pub mod reader;

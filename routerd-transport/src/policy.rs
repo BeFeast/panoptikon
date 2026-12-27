@@ -114,7 +114,7 @@ impl TryFrom<String> for CertSerial {
 /// The one Core that may use the local control socket.
 ///
 /// There is no switch to let UID 0 in, and a policy that names it accepts nobody. Root has
-/// its own break-glass socket. Do not use the overflow UID (`nobody`, 65534) for Core: the
+/// its own break-glass socket with an [`AdminSocketPolicy`]. Do not use the overflow UID (`nobody`, 65534) for Core: the
 /// kernel reports every user it cannot map into this namespace as that one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalSocketPolicy {
@@ -125,6 +125,19 @@ pub struct LocalSocketPolicy {
     pub allowed_gid: u32,
     /// What Core may do. No grant implies another one.
     pub grants: BTreeSet<Grant>,
+}
+
+/// The break-glass socket: UID 0 and nobody else, as principal `local:admin`.
+///
+/// There is nothing to configure, so no command line and no file can let another user in. The
+/// GID does not matter, because root can have any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminSocketPolicy;
+
+impl AdminSocketPolicy {
+    /// What `ctl` needs to look and to decide. It cannot stage or apply over this socket yet,
+    /// where an apply would need no approval.
+    pub const GRANTS: [Grant; 2] = [Grant::Observe, Grant::Decide];
 }
 
 /// How many keys of one peer can be active: the one in use, and the next one while the key
@@ -183,6 +196,8 @@ pub struct AuthorizedDevice {
 pub enum AuthError {
     #[error("UID 0 has no access to the Core socket")]
     RootRefused,
+    #[error("only UID 0 has access to the admin socket")]
+    NotRoot,
     #[error("the UID of the peer is not the one of Core")]
     WrongUid,
     #[error("the GID of the peer is not the one of Core")]
@@ -277,6 +292,24 @@ impl PeerPolicy for LocalSocketPolicy {
         Ok(AuthContext {
             principal: Principal::Core(self.core_id.clone()),
             grants: self.grants.clone(),
+            transport: Transport::UnixSocket,
+        })
+    }
+}
+
+impl PeerPolicy for AdminSocketPolicy {
+    type Granted = AuthContext;
+
+    fn decide(&self, peer: &PeerIdentity) -> Result<AuthContext, AuthError> {
+        let PeerIdentity::UnixSocket(peer) = peer else {
+            return Err(AuthError::WrongTransport);
+        };
+        if peer.uid != 0 {
+            return Err(AuthError::NotRoot);
+        }
+        Ok(AuthContext {
+            principal: Principal::LocalAdmin,
+            grants: BTreeSet::from(Self::GRANTS),
             transport: Transport::UnixSocket,
         })
     }

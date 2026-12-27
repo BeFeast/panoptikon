@@ -18,9 +18,11 @@ use crate::setup::own;
 const BINARY: &str = "ROUTERD_TEST_BINARY";
 const GUARD: &str = "ROUTERD_TEST_GUARD";
 const SIGNER: &str = "ROUTERD_TEST_SIGNER";
+/// An ordinary user for the tests that start as root.
+pub const USER: u32 = 47_113;
 const PATIENCE: Duration = Duration::from_secs(30);
 
-fn binary() -> PathBuf {
+pub fn binary() -> PathBuf {
     std::env::var_os(BINARY).map_or_else(
         || env!("CARGO_BIN_EXE_panoptikon-routerd").into(),
         PathBuf::from,
@@ -44,7 +46,6 @@ pub fn signer_binary() -> PathBuf {
 /// Whether the test can go on here. The socket never lets root in, and CI runs as root. In
 /// that case the test runs again as an ordinary user, and the caller returns.
 pub fn is_ordinary_user(test: &str) -> bool {
-    const USER: u32 = 47_113;
     if own().uid != 0 {
         return true;
     }
@@ -190,6 +191,21 @@ impl Place {
         command
             .args(["ctl", "--offline", "--state-dir"])
             .arg(self.path("state"))
+            .args(arguments)
+            .stdin(Stdio::null());
+        command
+    }
+
+    pub fn admin_socket(&self) -> PathBuf {
+        self.path("run/admin.sock")
+    }
+
+    /// `panoptikon-routerd ctl` through the running daemon.
+    pub fn console(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(binary());
+        command
+            .args(["ctl", "--admin-socket"])
+            .arg(self.admin_socket())
             .args(arguments)
             .stdin(Stdio::null());
         command

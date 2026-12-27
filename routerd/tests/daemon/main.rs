@@ -15,6 +15,7 @@ mod setup;
 #[allow(dead_code, unused_imports)]
 mod support;
 
+mod admin;
 mod conformance;
 mod core;
 mod daemon;
