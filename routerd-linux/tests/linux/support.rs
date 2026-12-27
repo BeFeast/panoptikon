@@ -77,8 +77,8 @@ impl Recorded {
 }
 
 impl SystemProbe for Recorded {
-    fn installed(&self, tool: Tool) -> bool {
-        self.tools.contains(&tool)
+    fn location(&self, tool: Tool) -> Option<&'static str> {
+        self.tools.contains(&tool).then(|| tool.paths()[0])
     }
 
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {

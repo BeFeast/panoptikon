@@ -206,7 +206,12 @@ impl From<ProbeError> for ProtocolError {
 /// Read access to a host. [`HostProbe`](crate::HostProbe) is the real one, and tests use
 /// recorded output.
 pub trait SystemProbe {
-    fn installed(&self, tool: Tool) -> bool;
+    /// The first of [`Tool::paths`] at which the program is, `None` if it is not installed.
+    fn location(&self, tool: Tool) -> Option<&'static str>;
+
+    fn installed(&self, tool: Tool) -> bool {
+        self.location(tool).is_some()
+    }
 
     /// Standard output of the command. A tool that is not installed is
     /// [`ProbeError::Missing`].

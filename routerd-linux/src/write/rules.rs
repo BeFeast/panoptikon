@@ -42,10 +42,11 @@ fn managed<T>(section: &Option<Section<T>>) -> Option<&T> {
 }
 
 fn parse(ip: &Ip) -> Option<IpAddr> {
-    let ip: IpAddr = ip.as_str().parse().ok()?;
-    Some(ip.to_canonical())
+    ip.as_str().parse().ok()
 }
 
+/// `None` also for an IPv4 address in the form of an IPv6 one, as in the engine. dnsmasq would
+/// not take that form.
 fn parse_v4(ip: &Ip) -> Option<Ipv4Addr> {
     match parse(ip)? {
         IpAddr::V4(ip) => Some(ip),
@@ -113,6 +114,17 @@ impl<'a> Host<'a> {
         Some(link)
     }
 
+    /// The address, with a finding if it is not one for DHCP.
+    fn v4(&mut self, ip: &Ip, path: impl Fn() -> String) -> Option<Ipv4Addr> {
+        let found = parse_v4(ip);
+        self.require(
+            found.is_some(),
+            path,
+            "DHCP for IPv4 needs an IPv4 address here",
+        );
+        found
+    }
+
     fn is_own(&self, ip: IpAddr) -> bool {
         let mut own = self.links.iter().flat_map(|link| &link.addresses);
         ip.is_loopback() || own.any(|address| address.ip == ip)
@@ -122,6 +134,11 @@ impl<'a> Host<'a> {
         let Some(ip) = parse(ip) else {
             return;
         };
+        self.require(
+            !matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some()),
+            &path,
+            "an IPv4 address has to be written as one",
+        );
         self.require(
             !ip.is_unspecified() && !ip.is_multicast(),
             &path,
@@ -183,11 +200,13 @@ impl<'a> Host<'a> {
             ranges.push((first, last));
             for (j, reservation) in scope.reservations.iter().enumerate() {
                 let path = |field: &str| path(&format!("reservations/{j}/{field}"));
-                self.require(
-                    reserved.insert(parse_v4(&reservation.ip)),
-                    || path("ip"),
-                    "the address is reserved twice",
-                );
+                if let Some(ip) = self.v4(&reservation.ip, || path("ip")) {
+                    self.require(
+                        reserved.insert(ip),
+                        || path("ip"),
+                        "the address is reserved twice",
+                    );
+                }
                 let name = reservation.hostname.as_ref().map(|name| name.as_str());
                 self.require(
                     !name.is_some_and(is_dnsmasq_keyword),
@@ -195,6 +214,24 @@ impl<'a> Host<'a> {
                     "dnsmasq would not take this for a name",
                 );
             }
+            // Without a ping dnsmasq would not notice that somebody has the address.
+            let gateway = scope.gateway.as_ref();
+            let gateway = gateway.and_then(|ip| self.v4(ip, || path("gateway")));
+            self.require(
+                !gateway.is_some_and(|ip| (start..=end).contains(&ip)),
+                || path("gateway"),
+                "a client could get the address of the gateway",
+            );
+            let mut own = self.links.iter().flat_map(|link| &link.addresses);
+            let has_own = own.any(|own| match own.ip {
+                IpAddr::V4(ip) => (start..=end).contains(&ip),
+                IpAddr::V6(_) => false,
+            });
+            self.require(
+                !has_own,
+                || path("range_start"),
+                "the range has an address of this device",
+            );
             if let Some(link) = self.listener(&scope.interface, || path("interface")) {
                 self.scope(scope, link, (start, end), &path);
             }
@@ -228,29 +265,32 @@ impl<'a> Host<'a> {
         let Some(subnet) = subnet else {
             return;
         };
-        let inside = |ip: &Ip| parse_v4(ip).is_some_and(|ip| subnet.has(ip));
-        if let Some(gateway) = &scope.gateway {
+        // What is not IPv4 has a finding already.
+        if let Some(gateway) = scope.gateway.as_ref().and_then(parse_v4) {
             self.require(
-                inside(gateway),
+                subnet.has(gateway),
                 || path("gateway"),
                 "the gateway is outside the prefix of the range",
             );
         }
         for (j, reservation) in scope.reservations.iter().enumerate() {
+            let Some(ip) = parse_v4(&reservation.ip) else {
+                continue;
+            };
             let path = || path(&format!("reservations/{j}/ip"));
             self.require(
-                inside(&reservation.ip),
+                subnet.has(ip),
                 path,
                 "the address is outside the prefix of the range",
             );
-            let own = parse(&reservation.ip).is_some_and(|ip| self.is_own(ip));
+            let own = self.is_own(ip.into());
             self.require(!own, path, "the device itself has this address");
         }
     }
 
     /// Clients that are sent to this device need a resolver there.
     fn dns_server(&mut self, server: &Ip, dns: Option<&DnsResolver>, path: impl Fn() -> String) {
-        let Some(ip) = parse(server) else {
+        let Some(ip) = self.v4(server, &path).map(IpAddr::V4) else {
             return;
         };
         // dnsmasq replaces 0.0.0.0 with its own address.

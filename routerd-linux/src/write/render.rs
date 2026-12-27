@@ -6,15 +6,15 @@
 //! end a line, a string or an argument.
 
 use std::fmt::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use routerd_protocol::common::Ip;
 use routerd_protocol::desired_state::{DhcpScope, DhcpV4, DnsResolver, DnsUpstream};
 use routerd_protocol::{ErrorCode, ProtocolError};
 
 const HEADER: &str = "# Written by panoptikon-routerd. Changes here are lost.\n";
-/// The package keeps the root key here, and Unbound follows its rollovers.
-const TRUST_ANCHOR: &str = "/var/lib/unbound/root.key";
+/// The package puts the root key here at its first start, and Unbound follows its rollovers.
+pub(super) const TRUST_ANCHOR: &str = "/var/lib/unbound/root.key";
 const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 /// The file of the package, so that leases survive a change of the configuration.
 const LEASES: &str = "/var/lib/misc/dnsmasq.leases";
@@ -25,14 +25,17 @@ const MAX_LEASES: u32 = 1_000_000;
 const DNS_PORT: u16 = 53;
 const DNS_OVER_TLS_PORT: u16 = 853;
 
+fn internal(message: &str) -> ProtocolError {
+    ProtocolError::new(ErrorCode::Internal, message)
+}
+
 /// A value as a part of a line.
 fn word(value: &str) -> Result<&str, ProtocolError> {
     let safe = |b: u8| b.is_ascii_alphanumeric() || b"._:-".contains(&b);
     if !value.is_empty() && value.bytes().all(safe) {
         Ok(value)
     } else {
-        Err(ProtocolError::new(
-            ErrorCode::Internal,
+        Err(internal(
             "a value cannot be written to a configuration file",
         ))
     }
@@ -40,9 +43,26 @@ fn word(value: &str) -> Result<&str, ProtocolError> {
 
 /// An address in its one usual form.
 fn address(ip: &Ip) -> Result<IpAddr, ProtocolError> {
-    ip.as_str().parse().map_err(|_| {
-        ProtocolError::new(ErrorCode::Internal, "an address of the document is not one")
-    })
+    let ip = ip.as_str().parse();
+    ip.map_err(|_| internal("an address of the document is not one"))
+}
+
+/// An address that Unbound sends queries to. It would send none to `::ffff:192.0.2.1`.
+fn server(ip: &Ip) -> Result<IpAddr, ProtocolError> {
+    match address(ip)? {
+        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => {
+            Err(internal("an IPv4 address is written as an IPv6 one"))
+        }
+        ip => Ok(ip),
+    }
+}
+
+/// An address for dnsmasq, which serves only IPv4 here.
+fn v4(ip: &Ip) -> Result<Ipv4Addr, ProtocolError> {
+    match address(ip)? {
+        IpAddr::V4(ip) => Ok(ip),
+        IpAddr::V6(_) => Err(internal("an address for DHCP is not IPv4")),
+    }
 }
 
 macro_rules! line {
@@ -85,8 +105,8 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
     }
     let servers = dns.upstreams.iter().map(|upstream| &upstream.address);
     let servers = servers.chain(dns.domain_overrides.iter().map(|domain| &domain.server));
-    for server in servers {
-        if address(server)?.to_canonical().is_loopback() {
+    for ip in servers {
+        if server(ip)?.is_loopback() {
             // A forwarder on this device, which Unbound does not ask otherwise.
             out.push_str("\tdo-not-query-localhost: no\n");
             break;
@@ -118,7 +138,7 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
         let name = word(domain.domain.as_str())?;
         let port = domain.port.map_or(DNS_PORT, |port| port.get());
         line!(out, "forward-zone:\n\tname: \"{name}.\"");
-        line!(out, "\tforward-addr: {}@{port}", address(&domain.server)?);
+        line!(out, "\tforward-addr: {}@{port}", server(&domain.server)?);
     }
     if !dns.upstreams.is_empty() {
         out.push_str("forward-zone:\n\tname: \".\"\n");
@@ -126,14 +146,13 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
             out.push_str("\tforward-tls-upstream: yes\n");
         }
         for upstream in &dns.upstreams {
-            let (ip, port) = (address(&upstream.address)?, upstream_port(upstream));
+            let (ip, port) = (server(&upstream.address)?, upstream_port(upstream));
             match &upstream.tls_name {
                 Some(name) => line!(out, "\tforward-addr: {ip}@{port}#{}", word(name.as_str())?),
                 // For the whole zone it is all or nothing, and a query must not leave
                 // unencrypted, or fail, because of another server in the list.
                 None if encrypted => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Internal,
+                    return Err(internal(
                         "encrypted and unencrypted upstream servers cannot be mixed",
                     ))
                 }
@@ -146,14 +165,8 @@ pub(super) fn unbound(dns: &DnsResolver) -> Result<String, ProtocolError> {
 
 /// Addresses that a scope can give out.
 fn size(scope: &DhcpScope) -> Result<u32, ProtocolError> {
-    let bits = |ip: &Ip| match address(ip)? {
-        IpAddr::V4(ip) => Ok(u32::from(ip)),
-        IpAddr::V6(_) => Err(ProtocolError::new(
-            ErrorCode::Internal,
-            "a DHCP range is not IPv4",
-        )),
-    };
-    let range = bits(&scope.range_end)?.saturating_sub(bits(&scope.range_start)?);
+    let (first, last) = (v4(&scope.range_start)?, v4(&scope.range_end)?);
+    let range = u32::from(last).saturating_sub(first.into());
     let reserved = u32::try_from(scope.reservations.len()).unwrap_or(u32::MAX);
     Ok(range.saturating_add(1).saturating_add(reserved))
 }
@@ -177,7 +190,7 @@ pub(super) fn dnsmasq(dhcp: &DhcpV4) -> Result<String, ProtocolError> {
     for (i, scope) in dhcp.scopes.iter().enumerate() {
         let tag = format!("scope{i}");
         line!(out, "interface={}", word(scope.interface.as_str())?);
-        let (start, end) = (address(&scope.range_start)?, address(&scope.range_end)?);
+        let (start, end) = (v4(&scope.range_start)?, v4(&scope.range_end)?);
         let lease = scope.lease_seconds.get();
         line!(out, "dhcp-range=set:{tag},{start},{end},{lease}");
         // Without a value the option is not sent. By itself dnsmasq would name this device,
@@ -186,16 +199,16 @@ pub(super) fn dnsmasq(dhcp: &DhcpV4) -> Result<String, ProtocolError> {
             let values: String = values.into_iter().map(|v| format!(",{v}")).collect();
             line!(out, "dhcp-option=tag:{tag},option:{name}{values}");
         };
-        let gateway = scope.gateway.iter().map(|ip| Ok(address(ip)?.to_string()));
+        let gateway = scope.gateway.iter().map(|ip| Ok(v4(ip)?.to_string()));
         option("router", gateway.collect::<Result<_, ProtocolError>>()?);
         let servers = scope.dns_servers.iter().flatten();
-        let servers = servers.map(|ip| Ok(address(ip)?.to_string()));
+        let servers = servers.map(|ip| Ok(v4(ip)?.to_string()));
         option("dns-server", servers.collect::<Result<_, ProtocolError>>()?);
         if let Some(domain) = &scope.domain {
             option("domain-name", vec![word(domain.as_str())?.to_owned()]);
         }
         for reservation in &scope.reservations {
-            let (mac, ip) = (word(reservation.mac.as_str())?, address(&reservation.ip)?);
+            let (mac, ip) = (word(reservation.mac.as_str())?, v4(&reservation.ip)?);
             match &reservation.hostname {
                 Some(name) => line!(out, "dhcp-host={mac},{ip},{}", word(name.as_str())?),
                 None => line!(out, "dhcp-host={mac},{ip}"),

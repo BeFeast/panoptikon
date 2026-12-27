@@ -25,6 +25,12 @@
 //!
 //! # What it does not do
 //!
+//! It does not protect the resolver. Unbound answers every client whose query arrives at an
+//! address of a `listen` interface. Linux accepts such a packet on every interface, so a client
+//! in another network, or on the WAN, can reach the resolver of the LAN too. Only a firewall can
+//! prevent that. A program must not use this adapter on a host that forwards packets before the
+//! firewall is in the same document (CC-8b) and `listen` is checked against the zones (CC-8c).
+//!
 //! It does not test whether a query or a lease works. It does not open a firewall, and it does
 //! not turn off forwarding, so [`enter_recovery`](WriteAdapter::enter_recovery) is a success only
 //! on a host that forwards nothing.
@@ -165,6 +171,29 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
         )
     }
 
+    /// Whether a daemon runs that is not settled.
+    fn is_up(&self, daemon: Daemon) -> Result<bool, ProtocolError> {
+        match self.health(daemon)? {
+            ServiceHealth::Active => Ok(true),
+            ServiceHealth::Inactive | ServiceHealth::Failed => Ok(false),
+            ServiceHealth::Changing | ServiceHealth::Unknown => {
+                let switch = self.target.switch(daemon)?;
+                let is_ours = switch != Switch::Off || self.target.loaded(daemon)? != Loaded::Never;
+                if is_ours {
+                    return Ok(true);
+                }
+                if !self.reader.system().installed(daemon.tool()) {
+                    return Ok(false);
+                }
+                Err(ProtocolError::at(
+                    ErrorCode::Busy,
+                    path(daemon.kind()),
+                    format!("nobody can tell yet whether {} runs", daemon.unit()),
+                ))
+            }
+        }
+    }
+
     /// What a daemon should run for these sections.
     fn wanted(resources: &Resources, daemon: Daemon) -> Running {
         if let Some(section) = managed_section(resources, daemon) {
@@ -248,7 +277,10 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
 
         // From here on it is not known what the daemon runs, until the last line.
         self.target.set_loaded(daemon, &Loaded::Unsettled)?;
-        self.target.set_switch(daemon, Some(digest))?;
+        // Without the program the restart fails, and that error says more.
+        let program = self.reader.system().location(daemon.tool());
+        let program = program.unwrap_or(daemon.tool().paths()[0]);
+        self.target.set_switch(daemon, Some((digest, program)))?;
         self.reached(daemon, WritePoint::Swapped)?;
         self.start(daemon, deadline)?;
         self.target
@@ -352,6 +384,7 @@ fn unsupported(kind: ResourceKind) -> ProtocolError {
 impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
     /// The report of the read-only adapter, with write access for DNS and DHCP if their daemon
     /// is installed. A checker that is missing changes nothing here, because its error says more.
+    /// DNSSEC needs the root key, which the package of Unbound puts in its place.
     fn probe(&self) -> Probe {
         let mut probe = self.reader.probe_capabilities();
         if !self.can_write() {
@@ -373,17 +406,13 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
             resource.access = Access::Write;
             resource.reason = None;
             resource.features = match daemon {
-                Daemon::Dns => vec![
-                    "host_overrides",
-                    "domain_overrides",
-                    "dnssec",
-                    "dns_over_tls",
-                ],
+                Daemon::Dns => {
+                    let dnssec = self.target.has_trust_anchor().then_some("dnssec");
+                    let others = ["host_overrides", "domain_overrides", "dns_over_tls"];
+                    others.into_iter().chain(dnssec).map(id).collect()
+                }
                 Daemon::Dhcp => Vec::new(),
-            }
-            .into_iter()
-            .map(id)
-            .collect();
+            };
             resource.constraints = BTreeMap::new();
         }
         probe.recovery.revert_survives = self.revert_survives.clone();
@@ -392,17 +421,18 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
     }
 
     /// DNS and DHCP are `Managed` only while the daemon runs an intact artifact of this adapter
-    /// that it has loaded. Everything else that runs is `Unmanaged`.
+    /// that it has loaded. Everything else that runs is `Unmanaged`, and what does not run is not
+    /// there. A revert of the first change goes by this, so it is an error while a service of the
+    /// platform is on its way up or down.
     fn observe(&self) -> Result<Resources, ProtocolError> {
         let mut resources = self.reader.observe()?;
         for daemon in Daemon::ALL {
-            let running = self.running(daemon)?;
-            let (dns, dhcp) = match running {
+            let unmanaged = || (Some(Section::Unmanaged), Some(Section::Unmanaged));
+            let (dns, dhcp) = match self.running(daemon)? {
                 Running::Ours(section) => (section.dns_resolver, section.dhcp_v4),
-                Running::Platform | Running::Unsettled => {
-                    (Some(Section::Unmanaged), Some(Section::Unmanaged))
-                }
-                Running::Nothing => (None, None),
+                Running::Platform => unmanaged(),
+                Running::Unsettled if self.is_up(daemon)? => unmanaged(),
+                Running::Unsettled | Running::Nothing => (None, None),
             };
             match daemon {
                 Daemon::Dns => resources.dns_resolver = dns,

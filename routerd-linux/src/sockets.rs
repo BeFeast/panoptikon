@@ -14,8 +14,10 @@
 //!
 //! The addresses are those of this network namespace. A proxy in a container has an address of
 //! its own, and to the kernel that is another machine. Such a network must not be a peer of a
-//! management path.
+//! management path. A whole IPv6 prefix that is routed to this host (`ip -6 route add local`) is
+//! not in the list either. For IPv4 it is.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -110,14 +112,18 @@ fn has(table: &str, path: &PathEvidence) -> bool {
 /// Other tables than `main` and `local` count only with single addresses. A VRF has its own
 /// there. A transparent proxy has a route for all of IPv4 there, and that is no address.
 ///
+/// Each prefix once: a kernel without policy routing shows the same routes in both tables.
 /// `None` if there is not one, because then the format is not the known one.
-fn own_v4(table: &str) -> Option<Vec<(IpAddr, u8)>> {
-    let mut own = Vec::new();
+fn own_v4(table: &str) -> Option<BTreeSet<(IpAddr, u8)>> {
+    let mut own = BTreeSet::new();
     let (mut is_main, mut leaf) = (false, None);
     for line in table.lines() {
         let line = line.trim();
         if let Some(name) = line.strip_suffix(':') {
             (is_main, leaf) = (matches!(name, "Main" | "Local"), None);
+        } else if line.starts_with("+--") {
+            // An inner node, which has no routes.
+            leaf = None;
         } else if let Some(address) = line.strip_prefix("|-- ") {
             leaf = Some(address.parse::<Ipv4Addr>().ok()?);
         } else if let Some(route) = line.strip_prefix('/') {
@@ -125,7 +131,7 @@ fn own_v4(table: &str) -> Option<Vec<(IpAddr, u8)>> {
             let length: u8 = fields.next()?.parse().ok()?;
             let is_local = fields.nth(1)? == "LOCAL";
             if is_local && (length == 32 || is_main) {
-                own.push((leaf?.into(), length));
+                own.insert((leaf?.into(), length));
             }
         }
     }
@@ -173,7 +179,8 @@ impl SocketTable for HostSockets {
             ProtocolError::new(ErrorCode::AdapterCheckFailed, message)
         };
         let v4 = read(ROUTES_V4).ok().and_then(|table| own_v4(&table));
-        let mut own = v4.ok_or_else(|| unknown(ROUTES_V4))?;
+        let v4 = v4.ok_or_else(|| unknown(ROUTES_V4))?;
+        let mut own: Vec<_> = v4.into_iter().collect();
         match read(ADDRESSES_V6) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             table => {
@@ -189,7 +196,7 @@ impl SocketTable for HostSockets {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 
     use routerd_protocol::common::{Ip, Port};
 
@@ -304,8 +311,8 @@ Id 100:
         let expected = [
             "127.0.0.0/8",
             "192.0.2.1/32",
-            "203.0.113.7/32",
             "198.51.100.9/32",
+            "203.0.113.7/32",
         ];
         assert_eq!(own, expected);
         // Nothing at all, no local route, and lines that are cut or hold something else.
@@ -316,6 +323,7 @@ Id 100:
             "Local:\n|-- 192.0.2\n/32 host LOCAL",
             "Local:\n|-- 192.0.2.1\n/x host LOCAL",
             "Local:\n|-- 192.0.2.1\n/32 host",
+            "Local:\n|-- 192.0.2.1\n+-- 192.0.2.0/24 2 0 2\n/32 host LOCAL",
         ] {
             assert_eq!(own_v4(bad), None, "{bad}");
         }
@@ -375,7 +383,9 @@ Id 100:
             let client = TcpStream::connect(own).unwrap();
             let (server, _) = listener.accept().unwrap();
             assert!(HostSockets.is_established(&path));
-            // The end that closes first is in TIME-WAIT, and the other one is gone.
+            // Not only closed: a program that another test starts at this moment has a copy of
+            // the socket until its `execve`, and the connection would last as long as that.
+            server.shutdown(Shutdown::Both).unwrap();
             drop(server);
             drop(client);
             assert!(!HostSockets.is_established(&path));

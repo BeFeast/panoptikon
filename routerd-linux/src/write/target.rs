@@ -17,9 +17,9 @@
 //! switch the unit reads that one again.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +40,8 @@ const MANIFEST: &str = "manifest.json";
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Prefix of a directory that is not complete.
 const PARTIAL: &str = ".partial-";
+/// Prefix of a directory with a file to check. The number of the process follows.
+const SCRATCH: &str = "check-";
 /// In place of a digest, while the daemon may run anything.
 const UNSETTLED: &str = "unsettled";
 /// Directory for the PID file, which systemd makes.
@@ -146,7 +148,8 @@ fn failed(what: &str, error: &io::Error) -> ProtocolError {
     ProtocolError::new(ErrorCode::ApplyFailed, format!("{what}: {}", error.kind()))
 }
 
-/// Create the directories that are missing, each one durable in its parent.
+/// Create the directories that are missing, each one durable in its parent. The daemons read
+/// them as other users, whatever the umask of this process is.
 fn make_directory(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
@@ -154,9 +157,11 @@ fn make_directory(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         make_directory(parent)?;
         match DirBuilder::new().mode(0o755).create(path) {
-            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
-            _ => sync(parent)?,
+            Ok(()) => fs::set_permissions(path, Permissions::from_mode(0o755))?,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
+        sync(parent)?;
     }
     Ok(())
 }
@@ -171,11 +176,13 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
         .create_new(true)
         .mode(0o644)
         .open(path)?;
+    // As for the directories.
+    file.set_permissions(Permissions::from_mode(0o644))?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
 
-/// A name that no other process uses.
+/// A name that no other process uses. The number after the prefix is that of this process.
 fn unique(prefix: &str) -> String {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
@@ -229,6 +236,20 @@ impl Drop for Scratch {
     }
 }
 
+/// Remove the scratch directories of processes that were killed.
+fn remove_left_overs(parent: &Path) {
+    let is_left = |name: &str| {
+        let process = name.strip_prefix(SCRATCH)?.split_once('-')?.0;
+        let process: u32 = process.parse().ok()?;
+        Some(!Path::new("/proc").join(process.to_string()).exists())
+    };
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().and_then(is_left) == Some(true) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// The directory that stands for `/`. Tests have one of their own.
 #[derive(Debug, Clone)]
 pub struct TargetRoot(PathBuf);
@@ -250,6 +271,12 @@ impl TargetRoot {
     /// `path` as the daemons see it, which is without the root.
     fn at(&self, path: &str) -> PathBuf {
         self.0.join(path.trim_start_matches('/'))
+    }
+
+    /// Whether the root key is there. With DNSSEC and without it Unbound does not start.
+    pub(super) fn has_trust_anchor(&self) -> bool {
+        let key = read(&self.at(render::TRUST_ANCHOR));
+        key.is_ok_and(|key| key.is_some_and(|key| !key.trim().is_empty()))
     }
 
     fn artifacts(daemon: Daemon) -> &'static str {
@@ -283,7 +310,12 @@ impl TargetRoot {
 
     /// Text of the switch: a drop-in for the unit of the package, with paths as the daemon
     /// sees them.
-    fn drop_in(daemon: Daemon, digest: &Sha256) -> String {
+    ///
+    /// The other commands of the packages are for the configuration of the platform. Those of
+    /// Unbound also copy and mount files for the chroot of that one. They would run at every
+    /// revert too. One of them puts the root key in its place, so that has to happen before.
+    /// `ExecReload` stays, because it only sends a signal.
+    fn drop_in(daemon: Daemon, digest: &Sha256, program: &str) -> String {
         let config = format!(
             "{}/{digest}/{}",
             Self::artifacts(daemon),
@@ -292,14 +324,16 @@ impl TargetRoot {
         let header = "# Written by panoptikon-routerd. A reboot removes it.\n[Service]\n";
         match daemon {
             Daemon::Dns => {
-                format!("{header}ExecStart=\nExecStart=/usr/sbin/unbound -d -p -c {config}\n")
+                format!(
+                    "{header}ExecStartPre=\nExecStart=\nExecStart={program} -d -p -c {config}\n\
+                     ExecStopPost=\n"
+                )
             }
             // With this type systemd knows whether dnsmasq has accepted its configuration.
-            // The other commands of the package are for its own configuration.
             Daemon::Dhcp => format!(
                 "{header}Type=forking\nPIDFile=/run/{DNSMASQ_RUNTIME}/dnsmasq.pid\n\
                  RuntimeDirectory={DNSMASQ_RUNTIME}\nExecStartPre=\nExecStart=\n\
-                 ExecStart=/usr/sbin/dnsmasq --conf-file={config} \
+                 ExecStart={program} --conf-file={config} \
                  --pid-file=/run/{DNSMASQ_RUNTIME}/dnsmasq.pid\nExecStartPost=\nExecStop=\n"
             ),
         }
@@ -318,20 +352,23 @@ impl TargetRoot {
             .split_once(&before)
             .and_then(|(_, rest)| rest.get(..64))
             .and_then(|digest| Sha256::new(digest).ok())
-            .filter(|digest| Self::drop_in(daemon, digest) == text);
+            .filter(|digest| {
+                let mut programs = daemon.tool().paths().iter();
+                programs.any(|program| Self::drop_in(daemon, digest, program) == text)
+            });
         Ok(digest.map_or(Switch::Unknown, Switch::Artifact))
     }
 
     /// Let the daemon read this artifact from its next start on, or the configuration of the
-    /// platform.
+    /// platform. `program` is where the daemon is.
     pub(super) fn set_switch(
         &self,
         daemon: Daemon,
-        digest: Option<&Sha256>,
+        artifact: Option<(&Sha256, &str)>,
     ) -> Result<(), ProtocolError> {
         let path = self.switch_path(daemon);
-        match digest {
-            Some(digest) => replace(&path, &Self::drop_in(daemon, digest)),
+        match artifact {
+            Some((digest, program)) => replace(&path, &Self::drop_in(daemon, digest, program)),
             None => remove(&path),
         }
         .map_err(|error| failed("the configuration cannot be switched", &error))
@@ -433,8 +470,9 @@ impl TargetRoot {
 
     /// The configuration of an artifact in a directory of its own, for a checker.
     pub(super) fn scratch(&self, artifact: &Artifact) -> Result<Scratch, ProtocolError> {
-        let name = unique("check-");
-        let directory = self.at("/run/panoptikon-routerd").join(name);
+        let parent = self.at("/run/panoptikon-routerd");
+        remove_left_overs(&parent);
+        let directory = parent.join(unique(SCRATCH));
         let config = ConfigPath(directory.join(artifact.daemon.config_name()));
         let scratch = Scratch { directory, config };
         make_directory(&scratch.directory)

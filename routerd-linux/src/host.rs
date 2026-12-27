@@ -135,8 +135,8 @@ fn collect(
 }
 
 impl SystemProbe for HostProbe {
-    fn installed(&self, tool: Tool) -> bool {
-        find(tool).is_some()
+    fn location(&self, tool: Tool) -> Option<&'static str> {
+        find(tool)
     }
 
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {

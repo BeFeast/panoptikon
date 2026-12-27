@@ -36,7 +36,8 @@ pub trait SocketTable {
 
     /// Every address that this device has right now, whoever configured it: DHCP, PPPoE,
     /// WireGuard or a container runtime. A single address has the full prefix length. A shorter
-    /// prefix means that all of its addresses are on this device, and not only one in it.
+    /// prefix means that all of its addresses are on this device, and not only one in it. An IPv4
+    /// address has to be one, and not an IPv6 address such as `::ffff:192.0.2.1`.
     ///
     /// It has no default, because a table without this would accept a reverse proxy on the
     /// device. An error refuses the evidence.

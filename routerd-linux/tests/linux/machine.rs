@@ -39,11 +39,23 @@ use crate::support::{core, uuid, Recorded};
 
 pub const PLATFORM: &str = "the configuration of the platform";
 
+pub const TRUST_ANCHOR: &str = "/var/lib/unbound/root.key";
+
+/// What the package of Unbound does at its first start: the public key of the DNS root.
+pub fn add_trust_anchor(root: &Path) {
+    let key = root.join(&TRUST_ANCHOR[1..]);
+    fs::create_dir_all(key.parent().unwrap()).unwrap();
+    let ds = "E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D";
+    fs::write(key, format!(". IN DS 20326 8 2 {ds}\n")).unwrap();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
     Active,
     Inactive,
     Failed,
+    /// On its way up or down.
+    Changing,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +74,8 @@ pub struct State {
     pub tools: BTreeSet<Tool>,
     pub addresses: Value,
     pub forwards: bool,
+    /// The distribution has its programs in `/usr/bin`.
+    pub in_usr_bin: bool,
     /// Commands in their order, without paths.
     pub log: Vec<String>,
     /// The checker of this daemon refuses a file with this text.
@@ -104,6 +118,7 @@ impl Machine {
             tools: Tool::ALL.into_iter().collect(),
             addresses: addresses(),
             forwards: false,
+            in_usr_bin: false,
             log: Vec::new(),
             check_refuses: None,
             load_refuses: None,
@@ -163,8 +178,15 @@ impl State {
 }
 
 impl SystemProbe for Machine {
-    fn installed(&self, tool: Tool) -> bool {
-        self.state().tools.contains(&tool)
+    fn location(&self, tool: Tool) -> Option<&'static str> {
+        let state = self.state();
+        let paths = tool.paths();
+        let path = if state.in_usr_bin {
+            paths.last()
+        } else {
+            paths.first()
+        };
+        path.copied().filter(|_| state.tools.contains(&tool))
     }
 
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {
@@ -176,6 +198,7 @@ impl SystemProbe for Machine {
                     Health::Active => "active",
                     Health::Inactive => "inactive",
                     Health::Failed => "failed",
+                    Health::Changing => "activating",
                 };
                 let (dns, dhcp) = (word(Daemon::Dns), word(Daemon::Dhcp));
                 Ok(format!("active\n{dns}\n{dhcp}\nactive\ninactive\n"))
@@ -212,6 +235,11 @@ impl CommandRunner for Machine {
                 assert!(config.as_path().starts_with(&state.root), "{config:?}");
                 log(&mut state, "check", daemon);
                 if state.real_checkers {
+                    // The root key of this host may not be there. The rest is as rendered.
+                    let text = fs::read_to_string(config.as_path()).unwrap();
+                    let key = state.root.join(&TRUST_ANCHOR[1..]);
+                    let text = text.replace(TRUST_ANCHOR, key.to_str().unwrap());
+                    fs::write(config.as_path(), text).unwrap();
                     drop(state);
                     return check_on_host(daemon, config, limit);
                 }

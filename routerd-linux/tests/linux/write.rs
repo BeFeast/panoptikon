@@ -5,6 +5,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 
 use routerd_engine::engine::commit::Progress;
@@ -233,6 +235,35 @@ fn p18_a_document_that_does_not_fit_the_host_writes_nothing() {
             |r| r["dhcp.v4"]["scopes"][0]["range_start"] = json!("192.0.2.0"),
             "dhcp.v4/scopes/0/range_start",
         ),
+        // An address that somebody has. dnsmasq does not look.
+        (
+            |r| r["dhcp.v4"]["scopes"][0]["gateway"] = json!("192.0.2.150"),
+            "dhcp.v4/scopes/0/gateway",
+        ),
+        (
+            |r| r["dhcp.v4"]["scopes"][0]["range_start"] = json!("192.0.2.1"),
+            "dhcp.v4/scopes/0/range_start",
+        ),
+        // IPv4 in the form of IPv6, which neither daemon would understand.
+        (
+            |r| r["dhcp.v4"]["scopes"][0]["gateway"] = json!("::ffff:192.0.2.1"),
+            "dhcp.v4/scopes/0/gateway",
+        ),
+        (
+            |r| r["dhcp.v4"]["scopes"][0]["reservations"][0]["ip"] = json!("::ffff:192.0.2.20"),
+            "dhcp.v4/scopes/0/reservations/0/ip",
+        ),
+        (
+            |r| r["dns.resolver"]["upstreams"][0]["address"] = json!("::ffff:203.0.113.53"),
+            "dns.resolver/upstreams/0/address",
+        ),
+        (
+            |r| {
+                let mapped = json!([{"domain": "a.test", "server": "::ffff:203.0.113.53"}]);
+                r["dns.resolver"]["domain_overrides"] = mapped;
+            },
+            "dns.resolver/domain_overrides/0/server",
+        ),
         (
             |r| r["dhcp.v4"]["scopes"][0]["gateway"] = json!("198.51.100.1"),
             "dhcp.v4/scopes/0/gateway",
@@ -289,6 +320,93 @@ fn p18_a_document_that_does_not_fit_the_host_writes_nothing() {
     assert!(log.iter().all(|line| line.starts_with("check ")), "{log:?}");
     assert_eq!(tree(world.root()), before);
     assert_runs_base(&world);
+}
+
+/// Two reservations that are not IPv4 have nothing in common.
+#[test]
+fn p18_addresses_that_are_not_ipv4_are_not_the_same_one() {
+    let (root, machine) = bare();
+    let adapter = armed(&machine, root.path());
+    let doc = edited(|r| {
+        let list = &mut r["dhcp.v4"]["scopes"][0]["reservations"];
+        list[0]["ip"] = json!("2001:db8::20");
+        push(
+            list,
+            json!({"mac": "02:00:00:00:00:02", "ip": "::ffff:192.0.2.21"}),
+        );
+    });
+    let found = findings(&adapter, &doc);
+    let paths: Vec<_> = found.iter().map(|(_, path, _)| path.as_str()).collect();
+    let expected = [
+        "dhcp.v4/scopes/0/reservations/0/ip",
+        "dhcp.v4/scopes/0/reservations/1/ip",
+    ];
+    assert_eq!(paths, expected, "{found:?}");
+    assert!(found
+        .iter()
+        .all(|(.., text)| text.contains("needs an IPv4 address")));
+}
+
+/// The renderer does not rely on the rules.
+#[test]
+fn p18_no_file_has_an_address_that_its_daemon_does_not_take() {
+    let cases: [(Daemon, Edit); 6] = [
+        (Daemon::Dhcp, |r| {
+            r["dhcp.v4"]["scopes"][0]["gateway"] = json!("::ffff:192.0.2.1");
+        }),
+        (Daemon::Dhcp, |r| {
+            r["dhcp.v4"]["scopes"][0]["range_end"] = json!("::ffff:192.0.2.199");
+        }),
+        (Daemon::Dhcp, |r| {
+            r["dhcp.v4"]["scopes"][0]["dns_servers"] = json!(["::ffff:192.0.2.1"]);
+        }),
+        (Daemon::Dhcp, |r| {
+            r["dhcp.v4"]["scopes"][0]["reservations"][0]["ip"] = json!("::ffff:192.0.2.20");
+        }),
+        (Daemon::Dns, |r| {
+            r["dns.resolver"]["upstreams"][0]["address"] = json!("::ffff:203.0.113.53");
+        }),
+        (Daemon::Dns, |r| {
+            let mapped = json!([{"domain": "a.test", "server": "::ffff:203.0.113.53"}]);
+            r["dns.resolver"]["domain_overrides"] = mapped;
+        }),
+    ];
+    for (daemon, edit) in cases {
+        let resources = document(&edited(edit)).resources;
+        assert!(
+            Artifact::compile(daemon, &resources).is_err(),
+            "{resources:?}"
+        );
+    }
+}
+
+/// Without the root key Unbound would not start, so the device does not offer DNSSEC.
+#[test]
+fn p18_dnssec_needs_the_root_key() {
+    let mut world = World::running(&base_doc());
+    let mut doc = both_changed();
+    doc["resources"]["dns.resolver"]["dnssec"] = json!(true);
+    let offers = |world: &World| {
+        let report = world.engine.capabilities().unwrap();
+        let dns = report.resource("dns.resolver").unwrap();
+        dns.features
+            .iter()
+            .any(|feature| feature.as_str() == "dnssec")
+    };
+    let key = world.root().join(&TRUST_ANCHOR[1..]);
+    fs::create_dir_all(key.parent().unwrap()).unwrap();
+    for empty in [None, Some(""), Some("\n")] {
+        if let Some(text) = empty {
+            fs::write(&key, text).unwrap();
+        }
+        assert!(!offers(&world));
+        let error = world.try_stage(100, &doc).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CapabilityMissing);
+    }
+    add_trust_anchor(world.root());
+    assert!(offers(&world));
+    assert_eq!(world.apply(101, &doc), Progress::CloseSessions);
+    world.confirm(101).unwrap();
 }
 
 /// The rules of the engine still hold with this adapter.
@@ -522,6 +640,64 @@ fn a_revert_gives_the_services_back_to_the_platform() {
     assert_eq!(running.dhcp_v4, None);
 }
 
+/// dnsmasq of the platform does not run, and somebody has left files of an earlier attempt. A
+/// revert must not start it.
+#[test]
+fn a_service_that_did_not_run_is_not_started_by_a_revert() {
+    for (health, left_over) in [
+        (Health::Inactive, true),
+        (Health::Failed, true),
+        (Health::Failed, false),
+    ] {
+        let mut world = World::adopted();
+        world
+            .machine
+            .state()
+            .units
+            .get_mut(&Daemon::Dhcp)
+            .unwrap()
+            .health = health;
+        if left_over {
+            let target = TargetRoot::new(world.root()).unwrap();
+            let path = target.switch_path(Daemon::Dhcp);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "[Service]\nUser=root\n").unwrap();
+        }
+        assert_eq!(world.live.lock().observe().unwrap().dhcp_v4, None);
+        assert_eq!(world.apply(100, &base_doc()), Progress::CloseSessions);
+        world.wait();
+        assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+        assert_eq!(world.machine.runs(Daemon::Dhcp), None);
+        assert_eq!(world.machine.runs(Daemon::Dns).as_deref(), Some(PLATFORM));
+    }
+}
+
+/// While it starts or stops nobody knows what a revert would have to bring back.
+#[test]
+fn a_service_of_the_platform_that_changes_is_not_taken_over() {
+    let mut world = World::adopted();
+    let set = |world: &World, health| {
+        world
+            .machine
+            .state()
+            .units
+            .get_mut(&Daemon::Dhcp)
+            .unwrap()
+            .health = health;
+    };
+    set(&world, Health::Changing);
+    let error = world.try_stage(100, &base_doc()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Busy);
+    assert!(error.may_retry());
+    set(&world, Health::Inactive);
+    assert_eq!(world.apply(101, &base_doc()), Progress::CloseSessions);
+    // It is ours now, so the same state is a difference and no error.
+    set(&world, Health::Changing);
+    assert!(world.drift().contains(&"dhcp.v4".to_owned()) || world.is_open());
+    assert!(world.live.lock().observe().is_ok());
+    assert!(!world.live.lock().verify(&image(&base_doc())));
+}
+
 /// The switch is on tmpfs, so a power cut takes an unconfirmed change with it. What the disk
 /// keeps does nothing.
 #[test]
@@ -554,11 +730,11 @@ fn p19_a_configuration_that_only_the_daemon_refuses_goes_back() {
         let failed = world.machine.state().units[&daemon].health;
         assert_eq!(failed, Health::Failed, "{daemon:?}");
         let running = world.live.lock().observe().unwrap();
-        let is_managed = match daemon {
-            Daemon::Dns => running.dns_resolver != Some(Section::Unmanaged),
-            Daemon::Dhcp => running.dhcp_v4 != Some(Section::Unmanaged),
+        let is_there = match daemon {
+            Daemon::Dns => running.dns_resolver.is_some(),
+            Daemon::Dhcp => running.dhcp_v4.is_some(),
         };
-        assert!(!is_managed, "{daemon:?} counts as running");
+        assert!(!is_there, "{daemon:?} counts as running");
         let snapshot = world.live.lock().reader().snapshot();
         let readings = snapshot.service_readings();
         let service = daemon.service().name();
@@ -923,6 +1099,104 @@ fn recovery_stops_both_services_and_forgets_their_configuration() {
     assert_eq!(switches(&world), [false, false]);
 }
 
+/// The packages do things around the start that are for their own configuration.
+#[test]
+fn a_switch_replaces_every_command_of_the_package() {
+    for in_usr_bin in [false, true] {
+        let (root, machine) = bare();
+        machine.state().in_usr_bin = in_usr_bin;
+        let mut adapter = armed(&machine, root.path());
+        let base = image(&base_doc());
+        assert!(adapter.restore(&base) && adapter.verify(&base));
+        let target = TargetRoot::new(root.path()).unwrap();
+        let bin = if in_usr_bin { "/usr/bin" } else { "/usr/sbin" };
+        let digest = |daemon| {
+            let artifact = Artifact::compile(daemon, &base.resources).unwrap();
+            artifact.unwrap().digest().clone()
+        };
+        let dns = format!(
+            "# Written by panoptikon-routerd. A reboot removes it.\n\
+             [Service]\n\
+             ExecStartPre=\n\
+             ExecStart=\n\
+             ExecStart={bin}/unbound -d -p -c /etc/unbound/panoptikon-routerd/{}/unbound.conf\n\
+             ExecStopPost=\n",
+            digest(Daemon::Dns)
+        );
+        let dhcp = format!(
+            "# Written by panoptikon-routerd. A reboot removes it.\n\
+             [Service]\n\
+             Type=forking\n\
+             PIDFile=/run/panoptikon-dnsmasq/dnsmasq.pid\n\
+             RuntimeDirectory=panoptikon-dnsmasq\n\
+             ExecStartPre=\n\
+             ExecStart=\n\
+             ExecStart={bin}/dnsmasq \
+             --conf-file=/etc/panoptikon-routerd/dnsmasq/{}/dnsmasq.conf \
+             --pid-file=/run/panoptikon-dnsmasq/dnsmasq.pid\n\
+             ExecStartPost=\n\
+             ExecStop=\n",
+            digest(Daemon::Dhcp)
+        );
+        for (daemon, text) in [(Daemon::Dns, dns), (Daemon::Dhcp, dhcp)] {
+            let found = fs::read_to_string(target.switch_path(daemon)).unwrap();
+            assert_eq!(found, text);
+        }
+    }
+}
+
+/// The umask belongs to the whole process, so this test starts itself again with another one.
+#[test]
+fn the_daemons_can_read_the_files_whatever_the_umask_is() {
+    const INNER: &str = "PANOPTIKON_TEST_UMASK";
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    if std::env::var_os(INNER).is_none() {
+        let name = "write::the_daemons_can_read_the_files_whatever_the_umask_is";
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 077; exec \"$0\" --exact \"$1\""])
+            .arg(std::env::current_exe().unwrap())
+            .arg(name)
+            .env(INNER, "1")
+            .status();
+        assert!(status.unwrap().success());
+        return;
+    }
+    let world = World::running(&base_doc());
+    fs::create_dir(world.root().join("control")).unwrap();
+    assert_eq!(
+        mode(&world.root().join("control")),
+        0o700,
+        "the umask is not set"
+    );
+    let made = tree(world.root());
+    assert!(made.len() > 10);
+    for (path, content) in made {
+        if !path.ends_with("control") {
+            let expected = if content.is_some() { 0o644 } else { 0o755 };
+            assert_eq!(mode(&path), expected, "{path:?}");
+        }
+    }
+}
+
+/// A process that was killed in a check could not clean up. The next check does it.
+#[test]
+fn files_to_check_do_not_pile_up() {
+    let (root, machine) = bare();
+    let adapter = armed(&machine, root.path());
+    let run = root.path().join("run/panoptikon-routerd");
+    // Linux has no process with this number, and always one with the number 1.
+    let (dead, alive, other) = ("check-4194305-0", "check-1-0", "services");
+    for name in [dead, alive, other] {
+        fs::create_dir_all(run.join(name)).unwrap();
+    }
+    assert_eq!(findings(&adapter, &base_doc()), []);
+    let left = tree(&run).into_keys();
+    let left: Vec<_> = left
+        .map(|path| path.file_name().unwrap().to_owned())
+        .collect();
+    assert_eq!(left, [alive, other]);
+}
+
 #[test]
 fn a_root_directory_has_to_be_absolute() {
     assert!(TargetRoot::new("relative/path").is_err());
@@ -955,8 +1229,13 @@ fn unbound_checkconf_accepts_what_is_rendered() {
     let resources = &mut doc["resources"];
     resources["dhcp.v4"] = json!({"managed": false});
     resources["dns.resolver"]["listen"] = json!(["lo"]);
-    // The key of the root is made by the package at the first start of Unbound.
-    resources["dns.resolver"]["dnssec"] = json!(false);
+    assert_eq!(resources["dns.resolver"]["dnssec"], true);
+    // It does look at the key.
+    let found = findings(&adapter, &doc);
+    assert!(found[0].2.contains("auto-trust-anchor-file"), "{found:?}");
+    add_trust_anchor(root.path());
+    assert_eq!(findings(&adapter, &doc), []);
+    doc["resources"]["dns.resolver"]["dnssec"] = json!(false);
     assert_eq!(findings(&adapter, &doc), []);
 
     // The real one says no too, and says why.
