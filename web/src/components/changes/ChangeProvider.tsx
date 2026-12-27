@@ -36,7 +36,8 @@ import {
   GatewayApiError,
   rollbackGatewayChange,
 } from "@/lib/gateway-ops";
-import { confirmGate, type ConfirmGate } from "@/lib/gateway/confirm";
+import { isBoundTo, bindingOf, type Approval } from "@/lib/gateway/approval";
+import { confirmGate, escapeUntrustedText, type ConfirmGate } from "@/lib/gateway/confirm";
 import { useModuleConfiguration } from "@/modules/useModuleConfiguration";
 
 const POLL_PENDING_MS = 1_000;
@@ -60,6 +61,12 @@ export interface ChangeContextValue {
   /** Apply an Ingress change; it becomes the pending change. Throws on error. */
   apply: (req: IngressChangeRequest) => Promise<Change>;
   confirm: () => Promise<void>;
+  /** A signed approval that Confirm sends. null once the change, or what has to be signed, is another one. */
+  approval: Approval | null;
+  /** Attach an approval made for `binding` (`bindingOf`), or remove it. Ignored if the change has moved on since. */
+  attachApproval: (approval: Approval | null, binding: string) => void;
+  /** Confirm with an approval made for `binding`, unless the change has moved on since. */
+  confirmWith: (approval: Approval, binding: string) => Promise<void>;
   rollback: () => Promise<void>;
   /** Start tracking a change applied elsewhere (e.g. another module's API). */
   track: (change: Change) => void;
@@ -100,7 +107,7 @@ export function useChangeCountdown(): number | null {
 export function useConfirmGate(): ConfirmGate | null {
   const ctx = useContext(ChangeContext);
   const remaining = useChangeCountdown();
-  return ctx?.pending ? confirmGate(ctx.pending, remaining, ctx.contactLost) : null;
+  return ctx?.pending ? confirmGate(ctx.pending, remaining, ctx.contactLost, ctx.approval !== null) : null;
 }
 
 export function formatCountdown(ms: number): string {
@@ -110,7 +117,7 @@ export function formatCountdown(ms: number): string {
 
 function errorText(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
-  return msg.replace(/^API error \d+: /, "");
+  return escapeUntrustedText(msg.replace(/^API error \d+: /, ""));
 }
 
 export function ChangeProvider({ children }: { children: React.ReactNode }) {
@@ -120,6 +127,7 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
   const [contactLost, setContactLost] = useState(false);
   const [working, setWorking] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+  const [attached, setAttached] = useState<{ binding: string; approval: Approval } | null>(null);
   const busy = working || rollingBack;
   const [revision, setRevision] = useState(0);
   const pendingRef = useRef<Change | null>(null);
@@ -137,6 +145,7 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
     const at = performance.now();
     pendingRef.current = change;
     setPendingState(change);
+    if (!change) setAttached(null);
     setCountdown((prev) => nextAnchor(prev, change, at));
     setContactLost(false);
   }, []);
@@ -295,6 +304,8 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
           settle(next);
         }
       } catch (e) {
+        // The device refused this signature, so it cannot be sent again.
+        if (e instanceof GatewayApiError && e.code === "approval_invalid") setAttached(null);
         toast.error(errorText(e));
         await refresh();
       } finally {
@@ -304,7 +315,28 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
     [bump, refresh, setPending, settle],
   );
 
-  const confirm = useCallback(() => act(confirmChange, confirmGatewayChange, setWorking), [act]);
+  const approval = pending && attached?.binding === bindingOf(pending) ? attached.approval : null;
+  const attachApproval = useCallback((next: Approval | null, binding: string) => {
+    if (isBoundTo(pendingRef.current, binding)) setAttached(next && { binding, approval: next });
+  }, []);
+  const confirmBound = useCallback(
+    async (binding: string, own: Approval | null) => {
+      // A poll can bring another change, or another challenge, after what the operator sees was drawn.
+      if (!isBoundTo(pendingRef.current, binding)) {
+        toast.error("The change has moved on. Look at it again. Nothing was confirmed.");
+        return;
+      }
+      await act(confirmChange, (id) => confirmGatewayChange(id, own), setWorking);
+    },
+    [act],
+  );
+  const confirm = useCallback(
+    async () => {
+      if (pending) await confirmBound(bindingOf(pending), approval);
+    },
+    [approval, confirmBound, pending],
+  );
+  const confirmWith = useCallback((own: Approval, binding: string) => confirmBound(binding, own), [confirmBound]);
   const rollback = useCallback(() => act(rollbackChange, rollbackGatewayChange, setRollingBack), [act]);
   const dismissOutcome = useCallback(() => setOutcome(null), []);
 
@@ -319,12 +351,15 @@ export function ChangeProvider({ children }: { children: React.ReactNode }) {
       revision,
       apply,
       confirm,
+      approval,
+      attachApproval,
+      confirmWith,
       rollback,
       track,
       refresh,
       dismissOutcome,
     }),
-    [pending, outcome, countdown, contactLost, busy, rollingBack, revision, apply, confirm, rollback, track, refresh, dismissOutcome],
+    [pending, outcome, countdown, contactLost, busy, rollingBack, revision, apply, confirm, approval, attachApproval, confirmWith, rollback, track, refresh, dismissOutcome],
   );
 
   return <ChangeContext.Provider value={value}>{children}</ChangeContext.Provider>;

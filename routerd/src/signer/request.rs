@@ -440,6 +440,15 @@ mod tests {
         Request::decode(indented.as_bytes()).unwrap();
     }
 
+    /// `web/tests/unit/gateway-confirm.test.ts` checks that the UI writes exactly this file.
+    #[test]
+    fn the_request_file_of_the_confirm_ui_is_understood() {
+        let file = include_str!("../../../web/tests/fixtures/signer-request.json");
+        let request = Request::decode(file.as_bytes()).unwrap();
+        assert_eq!(request.statement.purpose, ApprovalPurpose::Confirm);
+        assert_eq!(request.plan.plan_digest, request.statement.plan_digest);
+    }
+
     #[test]
     fn a_plan_needs_the_signature_of_the_pinned_device() {
         let is_unsigned = |request: &Value| {

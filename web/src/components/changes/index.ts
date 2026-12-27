@@ -6,6 +6,7 @@
  *   Diff / Roll back / Confirm, then the outcome).
  * - <GatewayChangeDetails>: the side panel of a Gateway change (affected
  *   resources, path evidence, approval, health, what a revert cannot undo).
+ * - <SignedApproval>: in that panel, the signer handoff and the passkey.
  * - <ApplyChangeDialog>: the Apply modal for a planned change.
  * - <GatewayApplyDialog>: the same for a Gateway change (`planGatewayChange`).
  * - <ChangeFieldsTable>, <ChangeJsonDiff>: the "What changes" pieces.

@@ -10,7 +10,8 @@
  * shared `Change` shape the banner renders.
  */
 import type { Change, ChangeStep, FieldChange } from "./changes";
-import { confirmInfo, type GatewayConfirmFields } from "./gateway/confirm";
+import type { Approval } from "./gateway/approval";
+import { confirmInfo, escapeUntrustedText, type GatewayConfirmFields } from "./gateway/confirm";
 
 const PREFIX = "/api/v1/gateway";
 
@@ -116,7 +117,6 @@ export interface GatewayChange extends GatewayConfirmFields {
   created_at: number;
   deadline: number | null;
   steps: { name: string; status: "queued" | "running" | "succeeded" | "failed" | "skipped"; duration_ms?: number | null }[];
-  state_diff?: string;
   rendered_diff?: string;
   result?: CommandResult | null;
   failure: GatewayErrorBody | null;
@@ -296,7 +296,7 @@ export async function gatewayCall<T>(
           await new Promise<void>((resolve) => setTimeout(resolve, delay));
           continue;
         }
-        throw new GatewayApiError(res.status, code, e.message ?? res.statusText);
+        throw new GatewayApiError(res.status, code, escapeUntrustedText(String(e.message ?? res.statusText)));
       }
       const gen = res.headers.get("x-panoptikon-generation");
       return {
@@ -441,7 +441,7 @@ export function summarizeStateDiff(diff: string | null | undefined): string | nu
   if (entries.size !== 1) return null;
   const [{ label, key, signs }] = Array.from(entries.values());
   const verb = signs.size === 1 && signs.has("+") ? "added" : signs.size === 1 && signs.has("-") ? "removed" : "changed";
-  return `${label} ${verb}: ${key}`;
+  return `${label} ${verb}: ${escapeUntrustedText(key)}`;
 }
 
 /** Changes whose rollback request from this tab the Gateway accepted. */
@@ -505,8 +505,10 @@ export async function fetchGatewayPending(): Promise<Change | null> {
   return null;
 }
 
-export async function confirmGatewayChange(id: string): Promise<Change> {
-  return toChange((await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}/confirm`, { method: "POST" })).data);
+/** The Gateway API v1 takes no fields here, so `approval` is sent only if there is one. */
+export async function confirmGatewayChange(id: string, approval?: Approval | null): Promise<Change> {
+  const body = approval ? { approval } : undefined;
+  return toChange((await gatewayCall<GatewayChange>(`/changes/${encodeURIComponent(id)}/confirm`, { method: "POST", body })).data);
 }
 
 export async function rollbackGatewayChange(id: string): Promise<Change> {
@@ -536,10 +538,10 @@ const STEP_STATE: Record<GatewayChange["steps"][number]["status"], ChangeStep["s
   skipped: "skipped",
 };
 
-function defaultTitle(c: GatewayChange): string {
+function defaultTitle(c: GatewayChange, stateDiff: string | null | undefined): string {
   switch (c.operation) {
     case "apply_desired_state":
-      return summarizeStateDiff(c.state_diff) ?? "Gateway configuration change";
+      return summarizeStateDiff(stateDiff) ?? "Gateway configuration change";
     case "restore_generation":
       return "Restore an earlier generation";
     case "restart_service":
@@ -549,7 +551,7 @@ function defaultTitle(c: GatewayChange): string {
     case "local_recovery":
       return "Local recovery on the Gateway";
     default:
-      return c.operation.replace(/_/g, " ");
+      return escapeUntrustedText(c.operation.replace(/_/g, " "));
   }
 }
 
@@ -581,6 +583,10 @@ export function toChange(c: GatewayChange): Change {
         ? "direct command, no new generation"
         : `generation ${c.base_generation ?? "?"}`;
   const sub = submissionOf(c.id);
+  // A direct command opens no decision window.
+  const gateway = c.decision_scope === "none" ? undefined : confirmInfo(c);
+  // With a plan of the device, its text is the only one that names the change.
+  const planned = gateway?.stateDiff?.fromPlan ? gateway.stateDiff : null;
   const remainingMs =
     c.status !== "pending" ? null : c.remaining_ms ?? (c.deadline ? Math.max(0, (c.deadline - c.server_time) * 1000) : null);
   let result = "";
@@ -593,20 +599,20 @@ export function toChange(c: GatewayChange): Change {
     module: "gateway",
     target,
     op: c.operation,
-    title: sub?.title ?? defaultTitle(c),
+    title: escapeUntrustedText(sub?.title ?? defaultTitle(c, planned ? planned.text : c.state_diff)),
     summary: target,
     status,
     resolved_by: resolvedBy(c),
-    result,
+    result: escapeUntrustedText(result),
     host_ids: [],
     steps: c.steps.map((s) => ({
       key: s.name,
-      label: STEP_LABELS[s.name] ?? s.name.replace(/_/g, " "),
+      label: STEP_LABELS[s.name] ?? escapeUntrustedText(s.name.replace(/_/g, " ")),
       state: STEP_STATE[s.status] ?? "active",
       detail: s.duration_ms != null ? `${s.duration_ms} ms` : undefined,
     })),
     fields: sub?.fields ?? [],
-    diff: c.rendered_diff || c.state_diff || "",
+    diff: planned ? planned.text ?? "" : c.rendered_diff || c.state_diff || "",
     confirm_timeout_secs: window,
     created_at: iso(c.created_at),
     // Only an open decision window has a deadline; validating, applying or a
@@ -615,8 +621,7 @@ export function toChange(c: GatewayChange): Change {
     resolved_at: null,
     remaining_ms: remainingMs,
     server_time: iso(c.server_time),
-    // A direct command opens no decision window.
-    gateway: c.decision_scope === "none" ? undefined : confirmInfo(c),
+    gateway,
   };
 }
 

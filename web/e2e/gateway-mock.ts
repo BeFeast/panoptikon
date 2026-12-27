@@ -121,6 +121,11 @@ export interface GatewayMock {
   expirePending(): void;
   /** Merge fields into the pending change (the optional ones of ADR #836 §9.5). */
   patchPending(fields: Record<string, unknown>): void;
+  /**
+   * Report `remaining_ms` of the pending change from now on, counted down on
+   * the monotonic clock of the test. Returns what is left.
+   */
+  countRemaining(ms: number): () => number;
   /** While true, every Gateway call answers 502 like a Controller without contact. */
   setUnreachable(down: boolean): void;
 }
@@ -424,6 +429,13 @@ export async function mockGateway(page: Page, opts: { canWrite?: boolean; legacy
     patchPending: (fields) => {
       if (!pendingId) throw new Error("mock: no pending change");
       Object.assign(changes.get(pendingId)!, fields);
+    },
+    countRemaining: (ms) => {
+      if (!pendingId) throw new Error("mock: no pending change");
+      const end = performance.now() + ms;
+      const left = () => Math.max(0, Math.round(end - performance.now()));
+      Object.defineProperty(changes.get(pendingId)!, "remaining_ms", { get: left, enumerable: true, configurable: true });
+      return left;
     },
     setUnreachable: (down) => {
       unreachable = down;
