@@ -84,13 +84,19 @@ fn another_value_in_the_same_field_is_another_plan() {
 /// Every resource that a plan names has a line, and there is no line for another one.
 #[test]
 fn the_values_are_those_of_the_affected_resources() {
-    let all = linux_json();
-    let resources = all["resources"].as_object().unwrap();
-    for name in resources.keys() {
+    // Without the interfaces the rest is not valid.
+    for name in [
+        "routes",
+        "firewall.filter",
+        "firewall.nat",
+        "dhcp.v4",
+        "dns.resolver",
+    ] {
         let report = plan(
             &mut linux(),
             &edited(|r| r[name] = json!({"managed": false})),
         );
+        assert!(report.valid, "{name}: {:?}", codes(&report));
         let text = report.state_diff.unwrap();
         let first = format!("- {name}: handed back to the platform");
         assert_eq!(text.as_str().lines().next(), Some(first.as_str()));
@@ -101,7 +107,7 @@ fn the_values_are_those_of_the_affected_resources() {
             .iter()
             .map(|a| a.resource.as_str())
             .collect();
-        assert_eq!(affected, [name.as_str()]);
+        assert_eq!(affected, [name]);
     }
 }
 
@@ -445,6 +451,7 @@ fn cross_resource_mistakes_are_found() {
         let report = plan(&mut engine, &edited(edit));
         let expected = (ErrorCode::SchemaInvalid, format!("/resources/{path}"));
         assert!(!report.valid, "{path}");
+        assert_eq!(report.state_diff, None, "{path}");
         assert_eq!(report.risk, RiskClass::High, "{path}");
         assert!(
             codes(&report).contains(&expected),

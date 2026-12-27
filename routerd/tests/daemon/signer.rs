@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use tokio::time::sleep;
 
 use crate::base::{approver, document, linux_json, uuid};
-use crate::core::{confirm_statement, RawCore};
+use crate::core::{confirm_statement, stage_params, RawCore};
 use crate::daemon::{is_ordinary_user, refused, signer_binary, Place};
 use crate::process::{code, end};
 use crate::simulator::APPROVER;
@@ -438,6 +438,104 @@ async fn core_cannot_hide_a_value_over_tls() {
     core_cannot_hide_a_value(Site::remote().await).await;
 }
 
+/// Core makes the document so long that the device does not describe the values.
+async fn core_cannot_get_a_signature_for_values_that_nobody_sees(site: Site) {
+    let place = &site.place;
+    introduce(place);
+    let daemon = place.start(&mut site.command());
+    pin_device(place);
+
+    let mut long = linux_json();
+    let hosts = (0..3000).map(|n| {
+        json!({"name": format!("host-{n}.example.test"),
+        "addresses": ["192.0.2.30"]})
+    });
+    long["resources"]["dns.resolver"]["host_overrides"] = hosts.collect();
+    let mut core = site.raw().await;
+    let report: PlanReport = plan(&mut core, &long).await.into_result().unwrap();
+    assert!(report.valid && report.state_diff.is_none());
+    let status = core.ask("status.get", json!({})).await.result.unwrap();
+    let mut params = stage_params(uuid(100), &status["revision"]);
+    let state = document(&long);
+    params["desired"] = json!({"state": state, "digest": digest(&state).unwrap()});
+    let answer = core.ask("tx.stage", params).await;
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+    let staged = core.transaction(uuid(100)).await;
+    let statement = core.statement(&staged).await;
+    drop(core);
+
+    let file = request(place, &report, &statement);
+    let shown = inspect(place, &file);
+    let (_, end) = shown.split_once("Document digest:").unwrap();
+    assert!(
+        end.contains("WARNING") && end.contains("NOT shown"),
+        "{shown}"
+    );
+    let approval = place.path("approval.json");
+    let sign = |more: &[&str]| {
+        let mut command = signer(place, &["sign", "--request"]);
+        command.arg(&file).args(more);
+        command
+    };
+    let with = |digest: &str| ["--yes", "--expected-document-digest", digest].map(str::to_owned);
+    // The document that the operator has.
+    let exact = digest(&state).unwrap();
+    let wrong = digest(&document(&linux_json())).unwrap();
+    let place_of = approval.to_str().unwrap();
+    for (arguments, reason) in [
+        (&[][..], "nobody can see the new values"),
+        (&["--yes"], "nobody can see the new values"),
+        (
+            &["--yes", "--output", place_of],
+            "nobody can see the new values",
+        ),
+        (
+            &["--expected-document-digest", exact.as_str()],
+            "there is no terminal",
+        ),
+        (
+            &["--yes", "--expected-document-digest", "x"],
+            "64 lowercase hexadecimal",
+        ),
+    ] {
+        let output = sign(arguments).output().unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(reason), "{reason}: {text}");
+        assert!(!text.contains("Affected resources"), "{text}");
+    }
+    let wrong = with(wrong.as_str());
+    let wrong = wrong.each_ref().map(String::as_str);
+    assert!(refused(&mut sign(&wrong)).contains("about another document"));
+    assert!(!approval.exists());
+    let exact = with(exact.as_str());
+    let exact = exact.each_ref().map(String::as_str);
+    let approval: Approval = serde_json::from_slice(&done(&mut sign(&exact)).stdout).unwrap();
+    // The device takes it.
+    let mut core = site.raw().await;
+    let answer = core.ask("tx.apply", apply(&staged, Some(approval))).await;
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+    drop(core);
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn core_cannot_get_a_signature_for_values_that_nobody_sees_over_the_socket() {
+    if is_ordinary_user(
+        "signer::core_cannot_get_a_signature_for_values_that_nobody_sees_over_the_socket",
+    ) {
+        core_cannot_get_a_signature_for_values_that_nobody_sees(Site::local()).await;
+    }
+}
+
+#[tokio::test]
+async fn core_cannot_get_a_signature_for_values_that_nobody_sees_over_tls() {
+    core_cannot_get_a_signature_for_values_that_nobody_sees(Site::remote().await).await;
+}
+
 /// A device with a staged change, its plan, and the statement that applies it.
 async fn staged(place: &Place) -> (PlanReport, ApprovalStatement) {
     introduce(place);
@@ -667,6 +765,13 @@ async fn an_operator_has_to_agree_at_a_terminal() {
     let (output, screen) = answer(&mut sign(), "apply\n");
     assert!(output.status.success(), "{screen}");
     serde_json::from_slice::<Approval>(&output.stdout).unwrap();
+
+    // With the values too, a digest has to be the one of this document.
+    let wrong = "2".repeat(64);
+    let text = refused(sign().args(["--yes", "--expected-document-digest", &wrong]));
+    assert!(text.contains("about another document"), "{text}");
+    let exact = statement.document_digest.as_str();
+    done(sign().args(["--yes", "--expected-document-digest", exact]));
 
     // A script cannot agree by accident.
     let mut child = sign()

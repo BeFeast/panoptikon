@@ -18,8 +18,9 @@
 //! - The text is complete or there is none. A text that is cut somewhere could end before the
 //!   line that matters, and Core decides how much comes before it.
 //!
-//! The reader has to escape it for a terminal: a description can have every character but ASCII
-//! control characters.
+//! The reader has to escape it, for a terminal and for a page: a description can have every
+//! character but ASCII control characters, also marks that change the direction (`U+202E`), C1
+//! control characters (`U+009B`) and line ends (`U+2028`, `U+2029`).
 //!
 //! # Secrets
 //!
@@ -287,8 +288,10 @@ impl Lines {
         if old == new || self.is_too_long() {
             return;
         }
+        // Something with another form than the table says is not left out. It is redacted below.
+        let both = |has_form: fn(&Value) -> bool| [old, new].into_iter().flatten().all(has_form);
         match shape {
-            Object(known) => {
+            Object(known) if both(Value::is_object) => {
                 let (before, after) = (
                     old.and_then(Value::as_object),
                     new.and_then(Value::as_object),
@@ -297,13 +300,13 @@ impl Lines {
                     return self.object(path, known, None, before, after);
                 }
             }
-            List(key, known) => {
+            List(key, known) if both(Value::is_array) => {
                 let (before, after) = (items(old), items(new));
                 if !before.is_empty() || !after.is_empty() {
                     return self.list(path, key, known, before, after);
                 }
             }
-            Plain | Secret => {}
+            _ => {}
         }
         let shown = |value: Option<&Value>| value.map(|value| shown(shape, value));
         self.replace(path, shown(old), shown(new));
@@ -334,9 +337,8 @@ impl Lines {
     fn list(&mut self, path: &str, key: &str, known: Fields, old: &[Value], new: &[Value]) {
         let (Some(before), Some(after)) = (keys(old, key), keys(new, key)) else {
             for at in 0..old.len().max(new.len()) {
-                let old = old.get(at).and_then(Value::as_object);
-                let new = new.get(at).and_then(Value::as_object);
-                self.object(&format!("{path}[#{}]", at + 1), known, None, old, new);
+                let path = format!("{path}[#{}]", at + 1);
+                self.compare(&path, &Object(known), old.get(at), new.get(at));
             }
             return;
         };
@@ -362,7 +364,11 @@ impl Lines {
             if before.is_none() {
                 self.push('+', &path, &format!("added as {place}"));
             } else if in_order.next() == Some(false) {
-                self.push('~', &path, &format!("moved to {place}"));
+                self.push(
+                    '~',
+                    &path,
+                    &format!("moved from {} to {place}", was[name] + 1),
+                );
             }
             let before = before.and_then(Value::as_object);
             self.object(&path, known, Some(key), before, new[at].as_object());
@@ -386,8 +392,10 @@ fn others(map: Option<&Map<String, Value>>, known: Fields) -> BTreeMap<&String, 
 fn keys<'a>(list: &'a [Value], key: &str) -> Option<Vec<&'a str>> {
     // Not `#`, which is for numbers, and nothing that could end the name.
     let is_name = |name: &&str| {
-        name.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
     };
     let names: Option<Vec<&str>> = list
         .iter()
@@ -594,7 +602,7 @@ mod tests {
         moved.rotate_right(1);
         assert_eq!(
             lines(place, json!(moved)),
-            [format!("~ {RULE}4]: moved to 1 of 4")]
+            [format!("~ {RULE}4]: moved from 4 to 1 of 4")]
         );
         let mut removed = rules.clone();
         removed.remove(3);
@@ -734,6 +742,57 @@ mod tests {
             json!({"rules": [{"id": "a]b", "action": 1}]}),
         );
         assert!(named.starts_with("+ x.rules[#1].id: "), "{named}");
+        let unnamed = show(FILTER, json!({}), json!({"rules": [{"id": ""}]}));
+        assert_eq!(unnamed, "+ x.rules[#1].id: \"\"");
+
+        // An object or a list on one side, and something else on the other one or on both.
+        let rules = |rules: Value| json!({ "rules": rules });
+        let item = json!({"id": "1", "action": "drop"});
+        for (old, new, expected) in [
+            (json!([]), json!([MARKER]), "+ x.rules[#1]: <redacted>"),
+            (json!([MARKER]), json!([]), "- x.rules[#1]: <redacted>"),
+            (
+                json!(["a"]),
+                json!([MARKER]),
+                "~ x.rules[#1]: <redacted> -> <redacted>",
+            ),
+            (
+                json!([item]),
+                json!([MARKER]),
+                "~ x.rules[#1]: <redacted> -> <redacted>",
+            ),
+            (
+                json!([item]),
+                json!([item, [MARKER]]),
+                "+ x.rules[#2]: <redacted>",
+            ),
+            (
+                json!(MARKER),
+                json!([item]),
+                "~ x.rules: <redacted> -> <redacted>",
+            ),
+            (
+                json!([item]),
+                json!(MARKER),
+                "~ x.rules: <redacted> -> <redacted>",
+            ),
+            (
+                json!([]),
+                json!({ "a": MARKER }),
+                "~ x.rules: [] -> <redacted>",
+            ),
+        ] {
+            assert_eq!(show(FILTER, rules(old), rules(new)), expected);
+        }
+        let zone = json!({"from_zone": "lan"});
+        for (old, new, expected) in [
+            (json!(MARKER), zone.clone(), "<redacted> -> <redacted>"),
+            (zone, json!([MARKER]), "<redacted> -> <redacted>"),
+            (json!({}), json!(MARKER), "{} -> <redacted>"),
+        ] {
+            let text = show(FILTER, rule(old), rule(new));
+            assert_eq!(text, format!("~ x.rules[1].match: {expected}"));
+        }
     }
 
     /// The full document uses every field of the schema.

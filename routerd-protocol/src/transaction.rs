@@ -588,7 +588,8 @@ pub struct PlanReport {
     pub affected: Vec<AffectedResource>,
     pub diagnostics: Vec<ProtocolError>,
     /// Every value that the change adds, removes and replaces, as text for people. It never has a
-    /// secret. Empty if there is no difference, and absent if the device cannot tell all of it.
+    /// secret. Empty if there is no difference. Absent if the document is not valid, or if the
+    /// device cannot tell all of it. Escape it before it is shown.
     #[serde(
         default,
         deserialize_with = "present",

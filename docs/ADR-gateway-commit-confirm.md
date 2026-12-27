@@ -1034,10 +1034,10 @@ Two rules keep a compromised Core from showing the wrong one:
   Core could apply the harmful part of a document without an approval, and get a signed plan for
   all of it that shows the harmless rest only.
 
-Then it shows the new values, the device and its key, the purpose, both generations, the risk class, the
-management path, the affected resources, the external effects, the digests and the challenge.
-Everything but printable ASCII in a text of the plan is escaped. The operator types `confirm` or
-`apply`, at a terminal. `--yes` skips the question and is for tests. `boot_id`,
+Then it shows the new values, the device and its key, the purpose, both generations, the risk
+class, the management path, the affected resources, the external effects, the digests and the
+challenge. Everything but printable ASCII in a text of the plan is escaped. The operator types
+`confirm` or `apply`, at a terminal. `--yes` skips the question and is for tests. `boot_id`,
 `transaction_id` and `challenge` are not in a plan. Only the device can check them, and it
 compares the signature with its own.
 
@@ -1061,7 +1061,8 @@ are the expected ones. So the device describes the values in `state_diff`, and t
   a later schema, is `<redacted>`.
 - It is complete or absent. It is absent if it is longer than 262144 bytes as a JSON string, or than
   half a frame of the device. A text that is cut could end before the line that matters, and Core
-  decides how much comes before it. An empty text means that no value differs. Three things are
+  decides how much comes before it. It is also absent if the document is not valid, because nobody
+  can approve that, and the findings need the space in the frame. An empty text means that no value differs. Three things are
   not in it: the `requires` list of a document, which changes nothing on the device, whether a
   section is absent or `managed: false`, which means the same, and what the platform had configured
   in a section that routerd takes over.
@@ -1069,14 +1070,27 @@ are the expected ones. So the device describes the values in `state_diff`, and t
   the signer and for `tx.apply`.
 
 The signer escapes the text and breaks its long lines itself. Every row has a mark, so a long
-description cannot look like a line of the signer. For a plan without a `state_diff` it begins with a
-warning: then only the document digest is there, to compare with a document from a source other than
-Core.
+description cannot look like a line of the signer.
+
+**Whoever shows this text has to escape it.** A description can have every character but ASCII
+control characters. The confirm UI (CC-7) and every other reader have to escape marks that change
+the direction (such as U+202E), C1 control characters (U+0080 to U+009F) and the line ends U+2028
+and U+2029. Otherwise a description can change how the values next to it look.
+
+**A plan without a `state_diff` is not signed.** Core decides how long a document is, so it can
+always make one that the device does not describe. `sign` therefore refuses a plan without a
+`state_diff`, in every risk class and also with `--yes`. The one way around it is
+`--expected-document-digest`, with the SHA-256 of the canonical JSON (RFC 8785) of the document. The
+operator computes it from a document that they have from a source other than Core. The digest that
+`inspect` shows is the one that Core asks for, so to copy it from there proves nothing. If the option
+is given, another document is refused in any case, also if there is a `state_diff`. `inspect` still
+shows a plan without a `state_diff`, with a warning at the end, next to the digest.
 
 **Gate.** Until the device signed a `state_diff` and the signer showed it, nobody could claim that an
 approval protects a `high` change against a compromised Core. Both are **current on the simulated
 device**. The claim for a device that forwards packets stays **blocked** on its write path (CC-8a to
-CC-8d) and on CC-13, and it never holds for a plan without a `state_diff`.
+CC-8d) and on CC-13. For a plan without a `state_diff` it holds only as far as the operator got the
+expected digest from somewhere else.
 
 **Status of CC-5, CC-6 and CC-12 for approvals.**
 
@@ -1124,7 +1138,7 @@ about this part. It has to be tested with the packages (CC-4), before anybody cl
 
 | Remaining risk | Limit |
 |---|---|
-| A passkey user trusts a page served by the compromised Core. It can show a harmless diff and request a signature for a harmful one. | One real user gesture per change, no unattended confirm. The standalone signer shows the plan that the device signed. It removes this risk for the changed resources, the risk class, the effects and the values. If the plan has no `state_diff`, it does not for the values, and says so. Local policy can require it for `high`. |
+| A passkey user trusts a page served by the compromised Core. It can show a harmless diff and request a signature for a harmful one. | One real user gesture per change, no unattended confirm. The standalone signer shows the plan that the device signed. It removes this risk for the changed resources, the risk class, the effects and the values. It refuses a plan without a `state_diff`, unless the operator brings the digest of the document. Local policy can require it for `high`. |
 | Core applies a harmful policy without confirming it, again and again | **Exposure limit.** After three reverted transactions in a row without an approval, or 3600 s of pending time in total (proposed), routerd refuses `tx.apply` from Core with `unconfirmed_budget` unless the request carries a signed `apply` approval. A remote Edge therefore stays manageable without a visit. Only a change confirmed with `operator_signed` or `local`, or `ctl`, resets the counters. They survive a reboot. |
 | Harm inside one window | Up to the length of the window. Local policy can require the signed `apply` approval for every change. Off by default, since it doubles the prompts. |
 | A passkey enrolled through a Core that was already compromised | Enroll on the console, or compare the fingerprint on a second device |
@@ -1812,7 +1826,7 @@ numbers refer to that table.
 | CC-4 | x86 packaging: settle, net, guard and check timer, recovery profile, `ctl` status, revert and offline mode | CC-2, B2 | P-04 to P-09, P-20 to P-26 in the lab, with a dummy resource |
 | CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit. Implemented for the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). | CC-2 | Test vectors, P-31 against the simulator |
 | CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification. Implemented for the simulator, see sections [9.2](#92-path-evidence) and [9.3](#93-compromised-core-resolution-of-884-113). | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
-| CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
+| CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect, and the `state_diff` with bidi, C1, U+2028 and U+2029 characters escaped | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
 | CC-8a | Linux write path: DNS and DHCP | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
 | CC-8b | Linux write path: firewall and NAT, conntrack cleanup | CC-8a | P-12 to P-14, P-32, G-02, G-03 |
 | CC-8c | Linux write path: interfaces, routes, WAN | CC-8b | P-15 to P-17, G-04 |
@@ -1820,8 +1834,8 @@ numbers refer to that table.
 | CC-9 | OpenWrt settle, guard and UCI write path, one target | CC-3, CC-6, B3, #886 | H-01 to H-09 |
 | CC-10 | Backup, provenance, import and factory reset. Implemented for the simulator, see sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). | CC-4, CC-5 | P-34, altered and unsigned files refused |
 | CC-11 | Recovery runbooks per target and the lockout drill | CC-4, CC-8b, CC-9 | P-14 and H-10 run from the written steps only |
-| CC-12 | Standalone signer. Implemented as `panoptikon-signer` and tested against the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). It shows the values from the signed `state_diff`, which the engine makes for the simulator too. | CC-5 | Shows and signs only a plan with a valid device signature that describes this very transaction |
-| CC-13 | Release gate: full matrix with repetition, report stored with the release | CC-8a to CC-8d, CC-10, CC-11. The signed `state_diff` that the signer shows is there. | All P rows pass. The capability list is derived from the report. No claim of protection against a compromised Core for `high` changes whose plan has no `state_diff`. |
+| CC-12 | Standalone signer. Implemented as `panoptikon-signer` and tested against the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). It shows the values from the signed `state_diff`, which the engine makes for the simulator too, and refuses a plan without one unless the operator brings the document digest. | CC-5 | Shows and signs only a plan with a valid device signature that describes this very transaction |
+| CC-13 | Release gate: full matrix with repetition, report stored with the release | CC-8a to CC-8d, CC-10, CC-11. The signed `state_diff` that the signer shows is there. | All P rows pass. The capability list is derived from the report. No claim of protection against a compromised Core for `high` changes whose plan has no `state_diff`, except by an expected document digest from another source. |
 
 **Acceptance criteria for every child:**
 

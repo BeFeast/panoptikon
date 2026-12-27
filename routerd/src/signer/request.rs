@@ -33,7 +33,7 @@ use anyhow::{ensure, Context, Result};
 use routerd_engine::engine::{signed_text, PlanContent};
 use routerd_engine::{DevicePurpose, PublicKey, SigningKey};
 use routerd_protocol::capabilities::Disruption;
-use routerd_protocol::common::MAX_FRAME_BYTES;
+use routerd_protocol::common::{Sha256, MAX_FRAME_BYTES};
 use routerd_protocol::transaction::{
     Approval, ApprovalPurpose, ApprovalStatement, PlanReport, RiskClass,
 };
@@ -159,9 +159,10 @@ impl Request {
 
 const NO_VALUES: &str = "\
 WARNING: the device has sent no differences, so the new values are NOT shown.
-The resources and fields below are signed, but whoever made this request can
-have put any values into them. Sign it only if the document digest below is the
-one of a document that you have from somewhere else.";
+The resources and fields above are signed, but whoever made this request can
+have put any values into them, and can have made it too long on purpose.
+`sign` refuses it without --expected-document-digest. Compute that from a
+document that you have from somewhere else, and do not copy it from here.";
 
 /// Longest row of a difference without its mark. With it a row fits in 80 columns.
 const ROW: usize = 72;
@@ -196,13 +197,34 @@ impl Verified {
         self.statement.purpose
     }
 
-    /// Only for somebody who has seen the [`summary`](Self::summary) and agrees.
-    pub fn sign(&self, key: &SigningKey) -> Result<Approval> {
+    /// Whether the operator can know what is in the document: from the differences, or because
+    /// they have it and bring its digest. Core decides how long a document is, so it can always
+    /// get a plan without differences.
+    pub fn check_document(&self, expected: Option<&Sha256>) -> Result<()> {
+        match expected {
+            Some(expected) => ensure!(
+                *expected == self.statement.document_digest,
+                "refused, this request is about another document than --expected-document-digest"
+            ),
+            None => ensure!(
+                self.plan.state_diff.is_some(),
+                "refused, the device has sent no differences, so nobody can see the new values. \
+                 If you have the document from somewhere else than this request, compute its \
+                 digest and use --expected-document-digest. `inspect` shows the rest of the plan"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Only for somebody who has seen the [`summary`](Self::summary) and agrees. `expected` is
+    /// for [`check_document`](Self::check_document).
+    pub fn sign(&self, key: &SigningKey, expected: Option<&Sha256>) -> Result<Approval> {
+        self.check_document(expected)?;
         Ok(key.approve(&self.statement)?)
     }
 
     /// What an operator has to know, with the longest part first, so that the rest is next to
-    /// the question.
+    /// the question. A warning comes last, where it cannot leave the screen.
     pub fn summary(&self) -> Result<String> {
         let Self {
             plan,
@@ -218,13 +240,13 @@ impl Verified {
             Some(diff) => {
                 writeln!(
                     out,
-                    "Differences, as the device describes them (+ new, - gone, ~ changed):"
+                    "Differences (+ new, - gone, ~ changed, `:` goes on with the row above):"
                 )?;
                 for line in diff.split('\n') {
                     write_rows(&mut out, line)?;
                 }
             }
-            None => writeln!(out, "{NO_VALUES}")?,
+            None => writeln!(out, "No differences, see the WARNING at the end.")?,
         }
         writeln!(out, "\nPlan with a valid signature of a pinned device")?;
         writeln!(out, "  Device:           {}", statement.device_id)?;
@@ -285,6 +307,9 @@ impl Verified {
         writeln!(out, "  Boot:             {}", statement.boot_id)?;
         writeln!(out, "  Transaction:      {}", statement.transaction_id)?;
         writeln!(out, "  Challenge:        {}", statement.challenge)?;
+        if plan.state_diff.is_none() {
+            writeln!(out, "\n{NO_VALUES}")?;
+        }
         Ok(out)
     }
 }
@@ -293,7 +318,6 @@ impl Verified {
 mod tests {
     use routerd_engine::confirm::{signed_message, ApprovalVerifier};
     use routerd_engine::{Approvers, DeviceSigner};
-    use routerd_protocol::common::Sha256;
     use serde_json::{json, Value};
 
     use super::*;
@@ -403,7 +427,7 @@ mod tests {
             let verified = check(&request).unwrap();
             assert_eq!(word(verified.purpose()), purpose);
             let operator = approver("operator");
-            let approval = verified.sign(&operator).unwrap();
+            let approval = verified.sign(&operator, Some(&sha256("1"))).unwrap();
             let mut approvers = Approvers::default();
             approvers.enroll(operator.public().clone());
             let own: ApprovalStatement =
@@ -769,10 +793,20 @@ mod tests {
         };
         let none = summary(None);
         assert!(
-            none.starts_with("WARNING: the device has sent no differences"),
+            none.starts_with("No differences, see the WARNING"),
             "{none}"
         );
-        assert!(none.contains("the new values are NOT shown"), "{none}");
+        // Next to the question, which has two more rows, together with the digest.
+        let rows: Vec<_> = none.lines().collect();
+        let screen = rows[rows.len() - 22..].join("\n");
+        for part in [
+            "WARNING: the device has sent no differences, so the new values are NOT shown.",
+            "--expected-document-digest",
+            &format!("Document digest:  {}", sha256("1")),
+        ] {
+            assert!(screen.contains(part), "{part}: {none}");
+        }
+        assert!(NO_VALUES.lines().all(|row| row.len() < 80));
         let empty = summary(Some(""));
         assert!(
             empty.contains("no value in its configuration changes"),
@@ -780,6 +814,39 @@ mod tests {
         );
         assert!(!empty.contains("WARNING"), "{empty}");
         assert!(!summary(Some(VALUES)).contains("WARNING"));
+    }
+
+    /// Core can make a document so long that the device does not describe it.
+    #[test]
+    fn without_values_only_somebody_who_has_the_document_can_sign() {
+        let operator = approver("operator");
+        for risk in ["low", "high"] {
+            let mut without = plan();
+            without["risk"] = json!(risk);
+            let mut with_values = without.clone();
+            with_values["state_diff"] = json!(VALUES);
+            let mut empty = without.clone();
+            empty["state_diff"] = json!("");
+            let sign = |plan: &Value, expected: Option<&str>| {
+                let verified = check(&request(signed(plan.clone(), DEVICE))).unwrap();
+                let expected = expected.map(sha256);
+                let checked = verified.check_document(expected.as_ref());
+                let signed = verified.sign(&operator, expected.as_ref());
+                assert_eq!(checked.is_ok(), signed.is_ok());
+                signed.map(drop).map_err(|error| error.to_string())
+            };
+            let blind = sign(&without, None).unwrap_err();
+            assert!(blind.contains("nobody can see the new values"), "{blind}");
+            // The digest is what the operator has to bring.
+            assert!(!blind.contains(sha256("1").as_str()), "{blind}");
+            for plan in [&without, &with_values, &empty] {
+                let other = sign(plan, Some("2")).unwrap_err();
+                assert!(other.contains("about another document"), "{other}");
+                sign(plan, Some("1")).unwrap();
+            }
+            sign(&with_values, None).unwrap();
+            sign(&empty, None).unwrap();
+        }
     }
 
     /// A terminal would begin a new line in the middle of a description, without the mark.
