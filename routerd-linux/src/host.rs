@@ -1,5 +1,6 @@
 //! The real host.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -43,7 +44,7 @@ impl HostProbe {
     }
 }
 
-fn find(tool: Tool) -> Option<&'static str> {
+pub(crate) fn find(tool: Tool) -> Option<&'static str> {
     tool.paths().iter().copied().find(|path| {
         fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
@@ -62,22 +63,37 @@ fn read_all(source: impl Read, limit: usize, name: &'static str) -> Result<Strin
     String::from_utf8(bytes).map_err(|_| ProbeError::Malformed(name, "not UTF-8"))
 }
 
-/// Output and exit code, `None` for a signal. The child is gone when this returns.
-fn capture(
+/// What a program writes to. The other one is thrown away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Output,
+    Error,
+}
+
+/// Text of the stream and exit code, `None` for a signal. The child is gone when this returns.
+pub(crate) fn capture(
     path: &Path,
-    args: &[&str],
+    args: &[impl AsRef<OsStr>],
+    stream: Stream,
     name: &'static str,
     timeout: Duration,
     limit: usize,
 ) -> Result<(String, Option<i32>), ProbeError> {
     let deadline = Instant::now() + timeout;
+    let pipe = |wanted| {
+        if stream == wanted {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
     let mut child = Command::new(path)
         .args(args)
         .env_clear()
         .current_dir("/")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(pipe(Stream::Output))
+        .stderr(pipe(Stream::Error))
         .spawn()
         .map_err(|e| ProbeError::Io(name, e.kind()))?;
     let result = collect(&mut child, name, deadline, limit);
@@ -95,14 +111,15 @@ fn collect(
     deadline: Instant,
     limit: usize,
 ) -> Result<(String, Option<i32>), ProbeError> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(ProbeError::Io(name, ErrorKind::BrokenPipe))?;
+    let source: Box<dyn Read + Send> = match (child.stdout.take(), child.stderr.take()) {
+        (Some(output), None) => Box::new(output),
+        (None, Some(errors)) => Box::new(errors),
+        _ => return Err(ProbeError::Io(name, ErrorKind::BrokenPipe)),
+    };
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         // Nobody listens after a timeout.
-        let _ = sender.send(read_all(stdout, limit, name));
+        let _ = sender.send(read_all(source, limit, name));
     });
     let output = receiver
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -118,8 +135,8 @@ fn collect(
 }
 
 impl SystemProbe for HostProbe {
-    fn installed(&self, tool: Tool) -> bool {
-        find(tool).is_some()
+    fn location(&self, tool: Tool) -> Option<&'static str> {
+        find(tool)
     }
 
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {
@@ -129,7 +146,14 @@ impl SystemProbe for HostProbe {
         if time.is_zero() {
             return Err(ProbeError::Timeout(name));
         }
-        let (output, code) = capture(Path::new(path), command.args(), name, time, MAX_OUTPUT)?;
+        let (output, code) = capture(
+            Path::new(path),
+            command.args(),
+            Stream::Output,
+            name,
+            time,
+            MAX_OUTPUT,
+        )?;
         match code {
             Some(0) => Ok(output),
             Some(_) if command.accepts_failure() => Ok(output),
@@ -157,7 +181,23 @@ mod tests {
         timeout: Duration,
         limit: usize,
     ) -> Result<(String, Option<i32>), ProbeError> {
-        capture(Path::new(path), args, "test", timeout, limit)
+        capture(
+            Path::new(path),
+            args,
+            Stream::Output,
+            "test",
+            timeout,
+            limit,
+        )
+    }
+
+    #[test]
+    fn only_the_wanted_stream_is_read() {
+        let script = ["-c", "echo out; echo error >&2; exit 3"];
+        for (stream, text) in [(Stream::Output, "out\n"), (Stream::Error, "error\n")] {
+            let found = capture(Path::new("/bin/sh"), &script, stream, "test", TIMEOUT, 100);
+            assert_eq!(found, Ok((text.to_owned(), Some(3))));
+        }
     }
 
     #[test]

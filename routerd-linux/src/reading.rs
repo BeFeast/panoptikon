@@ -1,6 +1,6 @@
 //! The host at one moment.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::host::HostProbe;
@@ -12,7 +12,7 @@ use crate::system::{ProbeError, ReadCommand, SystemFile, SystemProbe, Tool};
 /// Taking the reading is what waits, so it can happen in another thread.
 #[derive(Debug, Clone)]
 pub struct Reading {
-    tools: BTreeSet<Tool>,
+    tools: BTreeMap<Tool, &'static str>,
     commands: BTreeMap<ReadCommand, Result<String, ProbeError>>,
     files: BTreeMap<SystemFile, Result<String, ProbeError>>,
 }
@@ -23,7 +23,9 @@ impl Reading {
         let files = SystemFile::ALL.into_iter();
         let commands = ReadCommand::ALL.into_iter();
         Self {
-            tools: tools.filter(|tool| system.installed(*tool)).collect(),
+            tools: tools
+                .filter_map(|tool| Some((tool, system.location(tool)?)))
+                .collect(),
             files: files.map(|file| (file, system.read(file))).collect(),
             commands: commands
                 .map(|command| (command, system.run(command)))
@@ -51,8 +53,8 @@ impl Reading {
 }
 
 impl SystemProbe for Reading {
-    fn installed(&self, tool: Tool) -> bool {
-        self.tools.contains(&tool)
+    fn location(&self, tool: Tool) -> Option<&'static str> {
+        self.tools.get(&tool).copied()
     }
 
     fn run(&self, command: ReadCommand) -> Result<String, ProbeError> {

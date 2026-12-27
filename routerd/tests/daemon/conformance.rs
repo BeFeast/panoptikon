@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use routerd_core_client::manager::Answer;
-use routerd_engine::confirm::signed_message;
+use routerd_engine::confirm::{signed_message, SocketTable};
 use routerd_protocol::common::{Generation, Ip, Port};
 use routerd_protocol::handshake::CloseCode;
 use routerd_protocol::results::ObservedState;
@@ -565,10 +565,18 @@ async fn the_connections_are_those_of_the_kernel() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    for (path, reason) in [
+    // The addresses of this host are in no document of the simulated device.
+    let own = routerd_linux::HostSockets.own_addresses().unwrap();
+    let hosts = own
+        .iter()
+        .filter_map(|own| own.as_str().strip_suffix("/32"));
+    let own = hosts.filter(|ip| !ip.starts_with("127."));
+    let proxies = own.map(|ip| (connection(ip, "192.0.2.1", 443), "this device"));
+    let cases = [
         (operator(), "no such connection"),
         (connection("127.0.0.1", "127.0.0.1", port), "this device"),
-    ] {
+    ];
+    for (path, reason) in cases.into_iter().chain(proxies) {
         let approval = approver(APPROVER)
             .approve(&confirm_statement(&pending))
             .unwrap();

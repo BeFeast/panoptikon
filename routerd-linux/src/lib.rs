@@ -1,4 +1,10 @@
-//! Read-only Linux adapter of the **planned** `panoptikon-routerd`.
+//! Linux adapters of the **planned** `panoptikon-routerd`.
+//!
+//! Two of them, and only the first one is used at run time:
+//!
+//! * [`LinuxReadOnlyAdapter`] reads. It is the subject of this page.
+//! * [`LinuxServiceAdapter`] can also change DNS and DHCP, see [`write`]. It is a library with
+//!   tests in temporary directories. No program makes one yet.
 //!
 //! [`LinuxReadOnlyAdapter`] tells the engine what a Linux host can do and what it runs.
 //! It cannot change the host and needs no privilege.
@@ -12,7 +18,8 @@
 //! and within one deadline.
 //!
 //! [`HostSockets`] is not part of the adapter. It reads the two TCP tables of the kernel and
-//! tells whether a connection exists, for the path evidence of a confirm.
+//! tells whether a connection exists, and it lists the addresses of the host, for the path
+//! evidence of a confirm.
 //!
 //! # What it reports
 //!
@@ -37,6 +44,7 @@ mod reading;
 mod sockets;
 mod state;
 mod system;
+pub mod write;
 
 pub use adapter::LinuxReadOnlyAdapter;
 pub use host::HostProbe;
@@ -47,3 +55,4 @@ pub use state::{
     VlanTag, UNASSIGNED_ZONE,
 };
 pub use system::{ProbeError, ReadCommand, Service, SystemFile, SystemProbe, Tool};
+pub use write::LinuxServiceAdapter;

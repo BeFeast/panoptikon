@@ -1,7 +1,9 @@
-//! The TCP connections of this host, for the path evidence of a co-located Core.
+//! The TCP connections and the addresses of this host, for the path evidence of a co-located
+//! Core.
 //!
-//! [`HostSockets`] reads `/proc/net/tcp` and `/proc/net/tcp6` at every question. It opens no
-//! socket and needs no privilege. It sees the network namespace of this process, so Core has
+//! [`HostSockets`] reads `/proc/net/tcp` and `/proc/net/tcp6` at every question, and for the
+//! addresses `/proc/net/fib_trie` and `/proc/net/if_inet6`. It opens no socket, starts no
+//! program and needs no privilege. It sees the network namespace of this process, so Core has
 //! to be in the same one.
 //!
 //! # What it cannot tell
@@ -9,15 +11,27 @@
 //! The kernel shows no time at which a connection was accepted. That time is the word of
 //! Core, and the engine compares it with the apply. The evidence is against accidents: a
 //! hostile Core is stopped by the signed approval.
+//!
+//! The addresses are those of this network namespace. A proxy in a container has an address of
+//! its own, and to the kernel that is another machine. Such a network must not be a peer of a
+//! management path. A whole IPv6 prefix that is routed to this host (`ip -6 route add local`) is
+//! not in the list either. For IPv4 it is.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use routerd_engine::confirm::SocketTable;
+use routerd_protocol::common::Prefix;
 use routerd_protocol::transaction::PathEvidence;
+use routerd_protocol::{ErrorCode, ProtocolError};
 
-/// The only files this reads.
+/// The IPv4 routes of the kernel, with those to the device itself.
+const ROUTES_V4: &str = "/proc/net/fib_trie";
+/// Exists exactly if the kernel has IPv6.
+const ADDRESSES_V6: &str = "/proc/net/if_inet6";
+/// The files with connections.
 const TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
 /// More than 100 000 connections.
 const MAX_TABLE: u64 = 32 * 1024 * 1024;
@@ -92,6 +106,49 @@ fn has(table: &str, path: &PathEvidence) -> bool {
     })
 }
 
+/// Every IPv4 prefix whose addresses are on this host. The kernel has such a route for each
+/// address of an interface that is up, whoever added it.
+///
+/// Other tables than `main` and `local` count only with single addresses. A VRF has its own
+/// there. A transparent proxy has a route for all of IPv4 there, and that is no address.
+///
+/// Each prefix once: a kernel without policy routing shows the same routes in both tables.
+/// `None` if there is not one, because then the format is not the known one.
+fn own_v4(table: &str) -> Option<BTreeSet<(IpAddr, u8)>> {
+    let mut own = BTreeSet::new();
+    let (mut is_main, mut leaf) = (false, None);
+    for line in table.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_suffix(':') {
+            (is_main, leaf) = (matches!(name, "Main" | "Local"), None);
+        } else if line.starts_with("+--") {
+            // An inner node, which has no routes.
+            leaf = None;
+        } else if let Some(address) = line.strip_prefix("|-- ") {
+            leaf = Some(address.parse::<Ipv4Addr>().ok()?);
+        } else if let Some(route) = line.strip_prefix('/') {
+            let mut fields = route.split_ascii_whitespace();
+            let length: u8 = fields.next()?.parse().ok()?;
+            let is_local = fields.nth(1)? == "LOCAL";
+            if is_local && (length == 32 || is_main) {
+                own.insert((leaf?.into(), length));
+            }
+        }
+    }
+    (!own.is_empty()).then_some(own)
+}
+
+/// Every IPv6 address of this host, one in a line. `None` for a line in another form.
+fn own_v6(table: &str) -> Option<Vec<(IpAddr, u8)>> {
+    let address = |line: &str| {
+        let text = line.split_ascii_whitespace().next()?;
+        let digits = (text.len() == 32 && is_hex(text)).then_some(text)?;
+        let bits = u128::from_str_radix(digits, 16).ok()?;
+        Some((IpAddr::from(bits.to_be_bytes()), 128))
+    };
+    table.lines().map(address).collect()
+}
+
 fn read(path: &str) -> io::Result<String> {
     let mut text = String::new();
     let read = File::open(path)?
@@ -115,11 +172,31 @@ impl SocketTable for HostSockets {
             .iter()
             .any(|table| read(table).is_ok_and(|table| has(&table, path)))
     }
+
+    fn own_addresses(&self) -> Result<Vec<Prefix>, ProtocolError> {
+        let unknown = |file| {
+            let message = format!("the addresses in {file} cannot be read");
+            ProtocolError::new(ErrorCode::AdapterCheckFailed, message)
+        };
+        let v4 = read(ROUTES_V4).ok().and_then(|table| own_v4(&table));
+        let v4 = v4.ok_or_else(|| unknown(ROUTES_V4))?;
+        let mut own: Vec<_> = v4.into_iter().collect();
+        match read(ADDRESSES_V6) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            table => {
+                let v6 = table.ok().and_then(|table| own_v6(&table));
+                own.extend(v6.ok_or_else(|| unknown(ADDRESSES_V6))?);
+            }
+        }
+        own.into_iter()
+            .map(|(ip, length)| Prefix::new(format!("{ip}/{length}")))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 
     use routerd_protocol::common::{Ip, Port};
 
@@ -199,6 +276,97 @@ mod tests {
         }
     }
 
+    const FIB: &str = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     |-- 192.0.2.0
+        /24 link UNICAST
+Local:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 127.0.0.0
+        /8 host LOCAL
+     |-- 192.0.2.1
+        /32 host LOCAL
+        /32 link UNICAST
+     |-- 192.0.2.255
+        /32 link BROADCAST
+     |-- 203.0.113.7
+        /32 host LOCAL
+Id 100:
+     |-- 0.0.0.0
+        /0 host LOCAL
+     |-- 198.51.100.9
+        /32 host LOCAL
+";
+
+    #[test]
+    fn the_own_addresses_are_the_local_routes() {
+        let own: Vec<String> = own_v4(FIB)
+            .unwrap()
+            .into_iter()
+            .map(|(ip, length)| format!("{ip}/{length}"))
+            .collect();
+        let expected = [
+            "127.0.0.0/8",
+            "192.0.2.1/32",
+            "198.51.100.9/32",
+            "203.0.113.7/32",
+        ];
+        assert_eq!(own, expected);
+        // Nothing at all, no local route, and lines that are cut or hold something else.
+        for bad in [
+            "",
+            "Main:\n|-- 192.0.2.0\n/24 link UNICAST",
+            "Local:\n/32 host LOCAL",
+            "Local:\n|-- 192.0.2\n/32 host LOCAL",
+            "Local:\n|-- 192.0.2.1\n/x host LOCAL",
+            "Local:\n|-- 192.0.2.1\n/32 host",
+            "Local:\n|-- 192.0.2.1\n+-- 192.0.2.0/24 2 0 2\n/32 host LOCAL",
+        ] {
+            assert_eq!(own_v4(bad), None, "{bad}");
+        }
+
+        let line = "20010db8000000000000000000000009 04 80 00 80     wg0\n";
+        let expected = ("2001:db8::9".parse().unwrap(), 128);
+        assert_eq!(own_v6(line), Some(vec![expected]));
+        assert_eq!(own_v6(""), Some(Vec::new()));
+        for bad in [
+            "\n",
+            "2001:db8::9 04 80",
+            "+0010db8000000000000000000000009 04",
+        ] {
+            assert_eq!(own_v6(bad), None, "{bad}");
+        }
+    }
+
+    /// The real files. The kernel picks the address that this host has towards another
+    /// network, whoever has configured it. No packet is sent.
+    #[test]
+    fn every_address_that_the_kernel_uses_is_an_own_one() {
+        let own: Vec<String> = HostSockets
+            .own_addresses()
+            .unwrap()
+            .iter()
+            .map(|prefix| prefix.as_str().to_owned())
+            .collect();
+        assert!(own.contains(&"127.0.0.1/32".to_owned()), "{own:?}");
+        for (any, other, length) in [
+            ("0.0.0.0:0", "192.0.2.1:9", 32),
+            ("[::]:0", "[2001:db8::1]:9", 128),
+        ] {
+            let Ok(socket) = UdpSocket::bind(any) else {
+                continue;
+            };
+            // Without a route there is no such address.
+            if socket.connect(other).is_ok() {
+                let ip = socket.local_addr().unwrap().ip();
+                assert!(own.contains(&format!("{ip}/{length}")), "{ip} {own:?}");
+            }
+        }
+    }
+
     /// The real files, with a connection of this process on each kind of socket.
     #[test]
     fn a_connection_of_this_host_is_found_while_it_lasts() {
@@ -215,7 +383,9 @@ mod tests {
             let client = TcpStream::connect(own).unwrap();
             let (server, _) = listener.accept().unwrap();
             assert!(HostSockets.is_established(&path));
-            // The end that closes first is in TIME-WAIT, and the other one is gone.
+            // Not only closed: a program that another test starts at this moment has a copy of
+            // the socket until its `execve`, and the connection would last as long as that.
+            server.shutdown(Shutdown::Both).unwrap();
             drop(server);
             drop(client);
             assert!(!HostSockets.is_established(&path));

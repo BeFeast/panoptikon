@@ -77,14 +77,15 @@ ADR keeps what the lab proved and changes the parts listed in
 | Revert timer | On the gateway, never in the Controller. A transient systemd watcher with `ExecStopPost`, plus a transient backstop timer 60 s after the deadline. | Static packaged guard and a static check timer | CC-2, CC-4 |
 | Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
-| Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. Also there: `ctl confirm`, `ctl revert`, `ctl status` and `ctl reset-exposure` for UID 0 through `admin.sock`, see [section 11.1](#111-ctl-on-the-device). | The same on a device that forwards packets, called by the confirm UI | Core that talks to routerd, CC-8a |
-| Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. The web UI can hand over a request, take an approval and ask for a passkey, see the row of the confirm UI. | A page that registers a passkey, the same rules on a device that forwards packets | Core that talks to routerd, CC-8a |
+| Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. Also there: `ctl confirm`, `ctl revert`, `ctl status` and `ctl reset-exposure` for UID 0 through `admin.sock`, see [section 11.1](#111-ctl-on-the-device). | The same on a device that forwards packets, called by the confirm UI | Core that talks to routerd, a routerd that uses the write path of CC-8a, CC-8b to CC-8d |
+| Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. The web UI can hand over a request, take an approval and ask for a passkey, see the row of the confirm UI. | A page that registers a passkey, the same rules on a device that forwards packets | Core that talks to routerd, a routerd that uses the write path of CC-8a, CC-8b to CC-8d |
 | Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans, the record of every confirm and its backups with it. `panoptikon-signer` checks the signature of a plan. | Nothing more | None |
-| Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. It shows the new values from the `state_diff` of the device. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. The web UI writes its request file and takes its approval. | A Core that sends plan and statement to the UI, a package | Core that talks to routerd. For a device that forwards packets: CC-8a to CC-8d, checked in CC-13 |
-| Values in a signed plan (`state_diff`) | `routerd-engine` describes every value that a change adds, removes or replaces, without secrets. `plan_digest` and the device signature cover it. On the simulated device, and for plans of the read-only Linux mode. See [section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has an unsigned one. The confirm UI shows either one, escaped. | The text of a signed plan from a live device in the confirm UI | Core that talks to routerd. For a device that forwards packets: CC-8a to CC-8d |
-| Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `tx.stage` and `tx.apply` over `admin.sock`, CC-8a for a device that forwards packets, Core |
+| Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. It shows the new values from the `state_diff` of the device. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. The web UI writes its request file and takes its approval. | A Core that sends plan and statement to the UI, a package | Core that talks to routerd. For a device that forwards packets: a routerd that uses the write path of CC-8a, and CC-8b to CC-8d, checked in CC-13 |
+| Values in a signed plan (`state_diff`) | `routerd-engine` describes every value that a change adds, removes or replaces, without secrets. `plan_digest` and the device signature cover it. On the simulated device, and for plans of the read-only Linux mode. See [section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has an unsigned one. The confirm UI shows either one, escaped. | The text of a signed plan from a live device in the confirm UI | Core that talks to routerd. For a device that forwards packets: a routerd that uses the write path of CC-8a, and CC-8b to CC-8d |
+| Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `tx.stage` and `tx.apply` over `admin.sock`, CC-8b to CC-8d for a device that forwards packets, Core |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
-| Confirm UI (CC-7) | In the web UI, for Gateway changes: a countdown that does not read the wall clock, affected resources, management impact, external effects, health regressions, missing evidence, lost contact, the escaped `state_diff`, the request and the approval of the standalone signer, and the confirm with a passkey. The API of Gateway v0 sends only the deadline and a `state_diff`, so there the rest reads "not reported" and Confirm works as before. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). | The same with a live routerd behind Core | Core that talks to routerd. For a device that forwards packets: CC-8a |
+| Confirm UI (CC-7) | In the web UI, for Gateway changes: a countdown that does not read the wall clock, affected resources, management impact, external effects, health regressions, missing evidence, lost contact, the escaped `state_diff`, the request and the approval of the standalone signer, and the confirm with a passkey. The API of Gateway v0 sends only the deadline and a `state_diff`, so there the rest reads "not reported" and Confirm works as before. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). | The same with a live routerd behind Core | Core that talks to routerd. For a device that forwards packets: CC-8b to CC-8d |
+| Linux write path for DNS and DHCP (CC-8a) | A library, `LinuxServiceAdapter` in [`routerd-linux`](../routerd-linux/src/write/mod.rs): configuration of Unbound and dnsmasq from a document, the checkers of both, switch, restart, restore, `verify` and recovery. Tested with the engine and the guard on a host in a temporary directory. No program uses it, and `--mode linux-readonly` still refuses every change. See the [status in section 7.5](#75-status-of-the-linux-write-path). | A mode of `panoptikon-routerd` that uses it, units that wait for the network step | Packaging, the lab runs of P-18, P-19 and P-32. Firewall, NAT, interfaces, routes, WAN and VPN: CC-8b to CC-8d |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
 | Core and routerd split | Not in the repository | `panoptikon-core` and `panoptikon-routerd` on x86-64 | #884, this ADR, then implementation |
 | OpenWrt Edge | Not in the repository | Same state machine with an OpenWrt adapter and boot guard | [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886), CC-9, HIL |
@@ -606,7 +607,8 @@ what the kernel and the daemons will see.
 - For a changed resource, a checker that is missing, was skipped or ran without
   kernel access is a failure. **Current** in the engine: an adapter names the
   resources that it can check, and a change of any other one fails with
-  `adapter_check_failed`. No adapter for a real platform names one yet.
+  `adapter_check_failed`. The write adapter for Linux names DNS and DHCP if
+  `unbound-checkconf` and `dnsmasq` are installed. The read-only ones name none.
 - `nft -f` replaces the ruleset in one kernel transaction. The kernel uses the old
   ruleset or the new one, never a mix. No other resource has this property, which
   is why [section 7](#7-apply-order-and-partial-failure) exists.
@@ -678,6 +680,66 @@ marked as a regression ([section 9.4](#94-health-policy)).
 | Dynamic DNS published a new address | Updates started by a changed DDNS setting wait until confirm. An update caused by a new WAN address does not wait. |
 | Sessions that ended with a link or WAN restart | Lost. `disruption` in the plan announces it. |
 | Lease database | Not part of a generation. The restored daemon reads it and drops leases outside its ranges. |
+
+### 7.5 Status of the Linux write path
+
+| | What |
+|---|---|
+| **Current**, as a library (CC-8a) | Steps 5, 6 and 9 of [section 7.1](#71-forward-order) for DNS and DHCP, and their restore. Nothing in this repository uses it at run time. |
+| **Planned** | A mode of `panoptikon-routerd` and `panoptikon-guard` with this adapter, and units of Unbound and dnsmasq that wait for the network step ([section 5.4](#54-boot-sequence)). The health checks of [section 9.4](#94-health-policy). |
+| **Blocked** | Firewall, NAT and conntrack (CC-8b), interfaces, routes and WAN (CC-8c), WireGuard (CC-8d). The adapter answers them with `operation_unsupported`. Every claim about a real device, until the lab runs (CC-13). |
+
+How it works:
+
+- **Artifact.** A section becomes one configuration file, next to the section itself and a
+  manifest with the SHA-256 of both. The directory has the digest of the manifest as its
+  name. The same section always gives the same files. Only letters, digits and `. _ : -`
+  of a value get into a file.
+- **Switch.** One drop-in for the unit of the package, below `/run/systemd/system`, names the
+  file. Replacing it is one `rename`. It is on tmpfs, so a reboot forgets a change that
+  nobody has confirmed. It takes the place of the `active` link of
+  [section 4.1](#41-layout) for these two daemons, because the AppArmor profile of Debian
+  lets Unbound read only below `/etc/unbound` and `/var/lib/unbound`. The configuration of
+  the platform is never touched, and a revert of the first change gives it back. The drop-in
+  also clears the commands that the packages run around the start. Those of Unbound copy and
+  mount files for the chroot of the platform's configuration, and they would run at every
+  revert.
+- **Restart, not reload.** A reload is a signal, and nobody learns whether the daemon took
+  the new file. dnsmasq does not read its configuration again at all. A restart fails if the
+  daemon does. The cache of Unbound is lost, as with its reload. Leases stay.
+- **Verify.** The switch, the digest of every file, a note on tmpfs that the daemon has
+  loaded this artifact, and the state of the service. A daemon that ends later is drift, so
+  the change cannot be confirmed.
+- **Restore.** Without the checkers. A checker that has disappeared must not stop a revert.
+  The artifact in use is kept on the disk during a change, so a revert needs no space there.
+- **Recovery.** Both daemons stop. The adapter cannot turn off forwarding, so it reports a
+  success only on a host that forwards nothing.
+
+**The resolver needs a firewall.** Unbound answers every client whose query arrives at an address
+of a `listen` interface (`interface-action: allow`). Linux takes such a packet from any interface,
+so a guest network, or the WAN, can reach the resolver of the LAN too, and nothing here stops a
+document from naming the WAN interface itself. Therefore no program may use this adapter on a
+host that forwards packets before the firewall is a part of the same document (CC-8b) and
+`listen` is checked against the zones (CC-8c).
+
+**Boot order.** The network step makes the drop-ins, and not the settle step. Until the units of
+Unbound and dnsmasq start after `panoptikon-net.service`, they start with the configuration of
+the platform after a reboot, and the network step replaces it a moment later. The packaging has
+to avoid a deadlock there: the network step waits for its `systemctl restart`, and a unit that is
+ordered after that service would wait for the network step.
+
+**What a document means here:**
+
+- **`dnssec`** is offered only if `/var/lib/unbound/root.key` exists. The package of Unbound puts
+  it there when it starts with its own configuration. This adapter never does.
+- **`domain_overrides`** are not validated with DNSSEC on (`domain-insecure`). A private zone has
+  no signature that its public parent knows.
+- **`host_overrides`** replace the types of address that they have. For a name with an IPv4
+  override alone, a query for IPv6 gets an empty answer and is not sent on. Names below it are.
+- **Refused:** encrypted and unencrypted upstream servers in one list, because Unbound encrypts
+  a zone or does not. A resolver without an interface. A DHCP range with the gateway or an
+  address of the device, because dnsmasq does not look whether somebody has an address. An IPv4
+  address in the form `::ffff:192.0.2.1`.
 
 ## 8. Management reachability
 
@@ -816,7 +878,8 @@ transport.
 | Evidence | Why |
 |---|---|
 | None | Core's own session shows nothing |
-| A loopback address at either end, a peer that is the address it connects to, or a peer with an address of an interface in the base or the candidate, or of a declared management path | It comes from this device, as through a local reverse proxy. This holds also if local policy names such an address. |
+| Any, while the device cannot list its own addresses | Nobody can tell where the connection comes from |
+| A loopback address at either end, a peer that is the address it connects to, or a peer with an address that the device has right now, that an interface has in the base or the candidate, or that a declared management path has | It comes from this device, as through a local reverse proxy. This holds also if local policy names such an address. |
 | Accepted at or before the end of the apply, or later than now | It does not show the new rules |
 | Not in the socket table, or not established | It does not exist |
 | No declared management path has its local address, port and peer | Nobody promised to keep this path |
@@ -830,13 +893,20 @@ It needs no privilege and it has to share the network namespace with Core. The k
 there whether a connection is established, and not when it was accepted. That time is the
 word of Core. A table that cannot be read has no connections.
 
+**Own addresses on Linux.** routerd reads them at each confirm too, from the local routes in
+`/proc/net/fib_trie` and from `/proc/net/if_inet6`. So the addresses of DHCP, PPPoE and
+WireGuard count, which are in no document. They are those of one network namespace. A proxy in a
+container has another address, so the network of a container runtime must not be a peer of a
+management path. A whole IPv6 prefix that is routed to the device is not in the list. For IPv4
+it is.
+
 **Status of CC-6 for sessions and path evidence:**
 
 | | What |
 |---|---|
 | **Current**, in the simulator mode of `panoptikon-routerd` | Sessions end with `post_apply`, and only a connection from after the apply shows the challenge, over both transports. With `--co-located-policy` a confirm needs path evidence, checked against the socket table of the host or, in tests, against a list. The option needs a guard of its own (`--runtime-dir`), because only then do the device and Core have the same clock. |
-| **Current**, as a library | The check of the evidence in `routerd-engine` and the socket table in `routerd-linux`, tested with recorded tables and with connections on loopback |
-| **Planned** | The addresses that the platform has assigned to interfaces which no document manages, such as those of DHCP and PPPoE. Until then only a declared management address is known to be an own one there (before CC-8a). Management paths in a local policy that `ctl` keeps on the device. For the simulator they are in a file on the command line. Core closing the connections of its own clients and reporting the one of the operator (CC-7). The same rules on a device with a packet path (CC-8a). |
+| **Current**, as a library | The check of the evidence in `routerd-engine`, and the socket table and the own addresses of the host in `routerd-linux`, tested with recorded tables and with connections on loopback |
+| **Planned** | Management paths in a local policy that `ctl` keeps on the device. For the simulator they are in a file on the command line. Core closing the connections of its own clients and reporting the one of the operator (CC-7). The same rules on a device with a packet path (CC-8b to CC-8d). |
 | **Blocked** | Any claim that this protects access to a real device. The tests cut a channel by not coming back on it. No packet filter took part. |
 
 ### 9.3 Compromised Core: resolution of #884 §11.3
@@ -1097,8 +1167,8 @@ shows a plan without a `state_diff`, with a warning at the end, next to the dige
 
 **Gate.** Until the device signed a `state_diff` and the signer showed it, nobody could claim that an
 approval protects a `high` change against a compromised Core. Both are **current on the simulated
-device**. The claim for a device that forwards packets stays **blocked** on its write path (CC-8a to
-CC-8d) and on CC-13. For a plan without a `state_diff` it holds only as far as the operator got the
+device**. The claim for a device that forwards packets stays **blocked** on its write path (CC-8b
+to CC-8d, and a routerd that uses the one of CC-8a) and on CC-13. For a plan without a `state_diff` it holds only as far as the operator got the
 expected digest from somewhere else.
 
 **The confirm UI (CC-7).** If a change needs `operator_signed` and Core reports what can be signed,
@@ -1133,7 +1203,7 @@ of the change resource are provisional:
 | **Current**, as a program for an operator | `panoptikon-signer`: `init`, `public-key`, `device enroll`, `device list`, `device remove`, `inspect`, `sign` and `digest`. Its `apply` and `confirm` approvals are accepted by the simulator mode of `panoptikon-routerd`, over the Unix socket and over mTLS. It is not packaged. |
 | **Current**, in the web UI | The escaped `state_diff` with a warning if the device sent none, the request file for `panoptikon-signer`, the import of its approval, and the confirm with a passkey. `panoptikon-signer` reads the request file in its own tests. A real Chromium with a virtual authenticator has made a passkey approval, and the test checks it by the rules above with code of its own, not with routerd. All of it runs against a simulated API: no Gateway sends these fields, and the proxy of the Controller refuses a confirm with an `approval`. |
 | **Planned** | Core that talks to routerd: it sends plan, statement and passkeys to the UI and hands the approval over as `tx.confirm`. The page that registers a passkey. A change of the approver keys and of the local policy through `admin.sock`. |
-| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. So the claim that an approval protects a `high` change against a compromised Core is one for the simulated device only. A signer key in a hardware token is out of scope for now. |
+| **Blocked** | Any claim for a device that forwards packets. No program has a write path to a real network configuration. The one for DNS and DHCP (CC-8a) is a library, and the others are CC-8b to CC-8d. So the claim that an approval protects a `high` change against a compromised Core is one for the simulated device only. A signer key in a hardware token is out of scope for now. |
 
 A change of the approver keys needs a stopped routerd, because `admin.sock` has no request for it
 yet. The new list counts from the next start.
@@ -1356,7 +1426,7 @@ with the same library.
 | **Current**, through `admin.sock` | `status` with any routerd that has `--admin-socket PATH`. `confirm`, `revert` and `reset-exposure` on the simulated device. With `linux-readonly` no change is ever open, and `reset-exposure` is refused with `operation_unsupported`. |
 | **Current**, only as `ctl --offline` | `status`, `resolve`, `backup`, `import` and `factory-reset` on the simulated device, and `approver`, `device-key` and `new-device-key` on the state directory of any routerd |
 | **Planned** | `restore` and `recovery`. The approver keys, the local policy and `resolve` through `admin.sock`. A packaged path for the socket |
-| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. |
+| **Blocked** | Any claim for a device that forwards packets. No program has a write path to a real network configuration. The one for DNS and DHCP (CC-8a) is a library, and the others are CC-8b to CC-8d. |
 
 **`admin.sock`.** `panoptikon-routerd --admin-socket PATH` makes a second Unix socket next to the way
 to Core. `ctl --admin-socket PATH` uses it.
@@ -1670,7 +1740,7 @@ confirm. `ctl backup` warns about that.
 |---|---|
 | **Current**, on the simulated device | The provenance record with every confirm. `ctl --offline backup --output FILE`, also next to a running routerd. It makes a new file in one step and never replaces one, also not one that another process makes at the same moment. `ctl --offline import --input FILE`, with `--device-public-key KEY` or `--unsigned`. |
 | **Planned** | An import that goes on to apply and confirm at the console. `admin.sock` can confirm and has no `change` grant yet, which `ctl restore` needs too. A command that stores the local policy: until then an operator keeps it as `local-policy.json` in the state directory, in the form of `--co-located-policy`, and routerd does not take it from there by itself. A command that fills a secret slot: until then that is a file in `secrets/`. A copy of the backup in Core. |
-| **Blocked** | Any claim for a device that forwards packets, before CC-8a. P-34 in the lab. |
+| **Blocked** | Any claim for a device that forwards packets, before CC-8b to CC-8d. P-34 in the lab. |
 
 `import` does the first part of the way, and Core does the rest:
 
@@ -1751,8 +1821,8 @@ before a device may advertise writes.
 ## 13. Test matrix
 
 All rows are **planned**. P-02, P-03, P-10, P-13 and P-31 also run in CI against the simulated
-device, over the Unix socket and mTLS, and P-34 over the Unix socket. That shows the protocol and
-does not pass a row. The release gates of [`test-plan.md`](./test-plan.md)
+device, over the Unix socket and mTLS, and P-34 over the Unix socket. P-18, P-19 and P-32 run in CI for DNS and DHCP on a host in a
+temporary directory. That shows the protocol and the adapter and does not pass a row. The release gates of [`test-plan.md`](./test-plan.md)
 stay blocked until their rows pass. No row runs against a production router, the
 Controller-mode host or any network with real clients.
 
@@ -1903,7 +1973,7 @@ numbers refer to that table.
 | CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit. Implemented for the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). | CC-2 | Test vectors, P-31 against the simulator |
 | CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification. Implemented for the simulator, see sections [9.2](#92-path-evidence) and [9.3](#93-compromised-core-resolution-of-884-113). | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
 | CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect, the `state_diff` with bidi, C1, U+2028 and U+2029 characters escaped, the request and approval of the standalone signer, and the confirm with a passkey. Implemented in the web UI against a simulated API, see [section 9.3](#93-compromised-core-resolution-of-884-113). Not connected to routerd. | CC-6 | Playwright E2E, including lost contact and a wrong browser clock |
-| CC-8a | Linux write path: DNS and DHCP | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
+| CC-8a | Linux write path: DNS and DHCP. Implemented as a library, see [section 7.5](#75-status-of-the-linux-write-path). No program uses it yet. | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
 | CC-8b | Linux write path: firewall and NAT, conntrack cleanup | CC-8a | P-12 to P-14, P-32, G-02, G-03 |
 | CC-8c | Linux write path: interfaces, routes, WAN | CC-8b | P-15 to P-17, G-04 |
 | CC-8d | Linux write path: WireGuard | CC-8c | Routes and management path rules, P-32 |

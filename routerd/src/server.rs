@@ -1042,7 +1042,9 @@ mod tests {
     /// needs the console. Everything there is far from the time that a handshake has.
     #[tokio::test]
     async fn a_host_that_hangs_does_not_hold_up_the_console() {
-        const PROMPT: Duration = Duration::from_secs(2);
+        // Less than the time that a reading may take, and enough for a machine under load.
+        const PROMPT: Duration = Duration::from_secs(5);
+        assert!(PROMPT < crate::reader::PATIENCE);
         let place = tempfile::tempdir().unwrap();
         let mut server = server(&place);
         let remote = Remote::new().await;

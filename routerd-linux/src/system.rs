@@ -1,4 +1,5 @@
-//! Everything the adapter may ask the host, as closed sets.
+//! Everything the adapters may ask the host, as closed sets. What the write adapter may change
+//! is in [`write`](crate::write).
 
 use routerd_protocol::{ErrorCode, ProtocolError};
 
@@ -11,16 +12,20 @@ pub enum Tool {
     UnboundControl,
     Dnsmasq,
     Pppd,
+    Unbound,
+    UnboundCheckconf,
 }
 
 impl Tool {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Ip,
         Self::Nft,
         Self::Systemctl,
         Self::UnboundControl,
         Self::Dnsmasq,
         Self::Pppd,
+        Self::Unbound,
+        Self::UnboundCheckconf,
     ];
 
     pub fn name(self) -> &'static str {
@@ -31,6 +36,8 @@ impl Tool {
             Self::UnboundControl => "unbound-control",
             Self::Dnsmasq => "dnsmasq",
             Self::Pppd => "pppd",
+            Self::Unbound => "unbound",
+            Self::UnboundCheckconf => "unbound-checkconf",
         }
     }
 
@@ -43,6 +50,10 @@ impl Tool {
             Self::UnboundControl => &["/usr/sbin/unbound-control", "/usr/bin/unbound-control"],
             Self::Dnsmasq => &["/usr/sbin/dnsmasq", "/usr/bin/dnsmasq"],
             Self::Pppd => &["/usr/sbin/pppd", "/usr/bin/pppd"],
+            Self::Unbound => &["/usr/sbin/unbound", "/usr/bin/unbound"],
+            Self::UnboundCheckconf => {
+                &["/usr/sbin/unbound-checkconf", "/usr/bin/unbound-checkconf"]
+            }
         }
     }
 }
@@ -132,15 +143,21 @@ pub enum SystemFile {
     ConntrackMax,
     /// Exists exactly if the kernel has IPv6.
     Ipv6Addresses,
+    /// `0` if the kernel forwards no IPv4 packets.
+    Ipv4Forwarding,
+    /// The same for IPv6. It does not exist on a kernel without IPv6.
+    Ipv6Forwarding,
     KernelRelease,
     OsRelease,
 }
 
 impl SystemFile {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::ConntrackCount,
         Self::ConntrackMax,
         Self::Ipv6Addresses,
+        Self::Ipv4Forwarding,
+        Self::Ipv6Forwarding,
         Self::KernelRelease,
         Self::OsRelease,
     ];
@@ -150,6 +167,8 @@ impl SystemFile {
             Self::ConntrackCount => "/proc/sys/net/netfilter/nf_conntrack_count",
             Self::ConntrackMax => "/proc/sys/net/netfilter/nf_conntrack_max",
             Self::Ipv6Addresses => "/proc/net/if_inet6",
+            Self::Ipv4Forwarding => "/proc/sys/net/ipv4/ip_forward",
+            Self::Ipv6Forwarding => "/proc/sys/net/ipv6/conf/all/forwarding",
             Self::KernelRelease => "/proc/sys/kernel/osrelease",
             Self::OsRelease => "/etc/os-release",
         }
@@ -187,7 +206,12 @@ impl From<ProbeError> for ProtocolError {
 /// Read access to a host. [`HostProbe`](crate::HostProbe) is the real one, and tests use
 /// recorded output.
 pub trait SystemProbe {
-    fn installed(&self, tool: Tool) -> bool;
+    /// The first of [`Tool::paths`] at which the program is, `None` if it is not installed.
+    fn location(&self, tool: Tool) -> Option<&'static str>;
+
+    fn installed(&self, tool: Tool) -> bool {
+        self.location(tool).is_some()
+    }
 
     /// Standard output of the command. A tool that is not installed is
     /// [`ProbeError::Missing`].
