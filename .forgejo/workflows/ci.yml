@@ -530,6 +530,18 @@ jobs:
           CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
         run: cargo test -p panoptikon-gw -- --test-threads=2
 
+      # The Linux write adapter asks both checkers about the files it renders. policy-rc.d
+      # keeps the packages from starting a service in the job container.
+      - name: Install the checkers of Unbound and dnsmasq
+        run: |
+          set -euo pipefail
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+          export DEBIAN_FRONTEND=noninteractive
+          printf '#!/bin/sh\nexit 101\n' | $SUDO tee /usr/sbin/policy-rc.d > /dev/null
+          $SUDO chmod 0755 /usr/sbin/policy-rc.d
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq --no-install-recommends unbound dnsmasq-base
+
       # The unit tests, the wire fixtures in routerd-protocol/tests, and
       # the engine, Core session and transport tests (Unix socket, and mutual TLS on the
       # loopback interface), which run on a simulated device without privileges. As root, the socket tests start themselves again as an
@@ -541,6 +553,8 @@ jobs:
       - name: Test Core-routerd contract, engine, Core session, transport, adapters and daemon (routerd*)
         env:
           CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
+          # The tests with the real checkers fail without them, in place of being skipped.
+          PANOPTIKON_REQUIRE_CHECKERS: "1"
         run: cargo test -p 'routerd*'
 
       - name: Package Gateway fixture for Gateway Playwright tests
