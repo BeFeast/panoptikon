@@ -803,6 +803,63 @@ fn verify_looks_at_the_files_the_switch_and_the_service() {
     assert!(!world.live.lock().verify(&foreign));
 }
 
+/// The files say that all is well before the daemon was started with them. Whoever stopped
+/// there must not leave that impression.
+#[test]
+fn a_switch_without_a_restart_is_not_verified() {
+    let world = World::running(&base_doc());
+    let mut live = world.live.lock();
+    let base = image(&base_doc());
+    let kind = ResourceKind::DnsResolver;
+    // The daemon runs the candidate, and the step has failed after that.
+    world.machine.state().fails_after = Some((Daemon::Dns, WritePoint::Restarted));
+    live.apply_step(&image(&both_changed()), kind, SECOND * 9)
+        .unwrap_err();
+    world.machine.state().fails_after = Some((Daemon::Dns, WritePoint::Swapped));
+    assert!(!live.restore(&base));
+    assert!(world
+        .machine
+        .runs(Daemon::Dns)
+        .unwrap()
+        .contains("192.0.2.66"));
+    assert!(live.restore(&base));
+
+    // The same on the way to the platform, after somebody else has made a switch.
+    let (root, machine) = bare();
+    let mut adapter = armed(&machine, root.path());
+    let path = TargetRoot::new(root.path())
+        .unwrap()
+        .switch_path(Daemon::Dns);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[Service]\nUser=root\n").unwrap();
+    let resources = Resources {
+        dns_resolver: Some(Section::Unmanaged),
+        ..Resources::default()
+    };
+    let platform = Image::of(&resources, |k| k == kind);
+    assert!(!adapter.verify(&platform));
+    machine.state().fails_after = Some((Daemon::Dns, WritePoint::Swapped));
+    assert!(!adapter.restore(&platform));
+    assert!(adapter.restore(&platform));
+}
+
+/// The step itself reports a daemon that is gone, and does not leave it to the comparison.
+#[test]
+fn a_step_fails_if_the_daemon_does_not_stay() {
+    let (root, machine) = bare();
+    let mut adapter = armed(&machine, root.path());
+    for daemon in Daemon::ALL {
+        machine.state().ends_at_once = Some(daemon);
+        let step = adapter.apply_step(&image(&base_doc()), daemon.kind(), SECOND * 9);
+        let error = step.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ApplyFailed);
+        assert!(
+            error.message.contains("does not run after its start"),
+            "{error}"
+        );
+    }
+}
+
 /// A restore leaves a daemon alone that runs the right configuration already.
 #[test]
 fn a_restore_restarts_only_what_differs() {
