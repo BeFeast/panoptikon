@@ -68,7 +68,7 @@ use routerd_engine::store::Lkg;
 use routerd_engine::store::{Event, TaintDecision};
 use routerd_engine::taint::{self, Keep, Refusal};
 use routerd_engine::{Approvers, Passkey, PublicKey, SigningKey, Store};
-use routerd_protocol::common::{Actor, Sha256, SlotName};
+use routerd_protocol::common::{Actor, Sha256, SlotName, Uuid};
 use routerd_protocol::desired_state::DesiredState;
 use routerd_protocol::handshake::{AuthContext, Grant, Principal, Transport};
 use routerd_protocol::ProtocolError;
@@ -86,8 +86,8 @@ use crate::process_host::{open_runtime, ProcessHost};
 use crate::random::new_uuid;
 use crate::shared_device::SharedDevice;
 use crate::state::{
-    file_name, is_part_of, open_store, open_to_read, read_approvers, read_device_key, read_policy,
-    refuse_reset, secret_slots, store_to_read, StateDir,
+    file_name, is_part_of, open_store, open_to_read, read_approvers, read_device_key,
+    read_identity, read_policy, refuse_reset, secret_slots, store_to_read, StateDir,
 };
 use crate::store_io::{Budget, OpenStore, Patience, StoreFiles};
 
@@ -161,12 +161,13 @@ enum Action {
     /// Show or change whose signature can confirm a change. Core cannot do this
     #[command(subcommand)]
     Approver(ApproverAction),
-    /// Show the public key that this device signs its plans with, and the ID of the key
+    /// Show the ID of this device, and the ID and the public half of the key that it signs its
+    /// plans with. `panoptikon-signer device enroll` needs the first and the last one
     DeviceKey,
     /// Give this device a new private key: because the old one is lost or known to others, or
-    /// because the device is from before there were device keys. Every signer has to learn the
-    /// new key. routerd has to be stopped. Each run makes another key, so after an error look
-    /// at `device-key` first
+    /// because the device is from before there were device keys. Prints the same line as
+    /// `device-key`, because every signer has to learn the new key. routerd has to be stopped.
+    /// Each run makes another key, so after an error look at `device-key` first
     NewDeviceKey,
     /// Write the last-known-good configuration to a file, with the signed record of its confirm,
     /// the local policy and the names of the secret slots. It has no secret value and no private
@@ -530,23 +531,24 @@ fn approver(state: &Path, action: ApproverAction) -> Result<Answer> {
 fn new_device_key(state: &Path) -> Result<Answer> {
     // First, because the other one creates a missing directory.
     Directory::open(state).context("cannot use the state directory")?;
-    let key = StateDir::open(state)?.replace_device_key()?;
+    let identity = StateDir::open(state)?.replace_device_key()?;
+    Ok(identity_line(&identity.id, &identity.key))
+}
+
+/// As `panoptikon-signer device list` shows it, so that both can be compared.
+fn identity_line(device_id: &Uuid, key: &SigningKey) -> Answer {
     let public = key.public();
-    Ok(Answer {
-        output: format!("{} {public}\n", public.key_id()),
+    Answer {
+        output: format!("{device_id} {} {public}\n", public.key_id()),
         ..Answer::default()
-    })
+    }
 }
 
 fn device_key(state: &Path) -> Result<Answer> {
     let directory = open_to_read(state).context("cannot use the state directory")?;
-    let key = read_device_key(&directory)?
+    let (device_id, key) = read_identity(&directory)?
         .context("this device has no key yet, routerd makes it at its first start")?;
-    let public = key.public();
-    Ok(Answer {
-        output: format!("{} {public}\n", public.key_id()),
-        ..Answer::default()
-    })
+    Ok(identity_line(&device_id, &key))
 }
 
 /// What a backup is made of.

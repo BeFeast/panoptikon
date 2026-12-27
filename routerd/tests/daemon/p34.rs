@@ -91,7 +91,7 @@ fn import(place: &Place, name: &str, more: &[&str]) -> Command {
 
 fn device_key(place: &Place) -> PublicKey {
     let shown = printed(&mut place.ctl(&["device-key"]));
-    let (_, key) = shown.trim().split_once(' ').unwrap();
+    let (_, key) = shown.trim().rsplit_once(' ').unwrap();
     PublicKey::try_from(key.to_owned()).unwrap()
 }
 

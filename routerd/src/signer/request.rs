@@ -33,7 +33,7 @@ use anyhow::{ensure, Context, Result};
 use routerd_engine::engine::{signed_text, PlanContent};
 use routerd_engine::{DevicePurpose, PublicKey, SigningKey};
 use routerd_protocol::capabilities::Disruption;
-use routerd_protocol::common::MAX_FRAME_BYTES;
+use routerd_protocol::common::{Sha256, MAX_FRAME_BYTES};
 use routerd_protocol::transaction::{
     Approval, ApprovalPurpose, ApprovalStatement, PlanReport, RiskClass,
 };
@@ -157,6 +157,33 @@ impl Request {
     }
 }
 
+const NO_VALUES: &str = "\
+WARNING: the device has sent no differences, so the new values are NOT shown.
+The resources and fields above are signed, but whoever made this request can
+have put any values into them, and can have made it too long on purpose.
+`sign` refuses it without --expected-document-digest. Compute that from a
+document that you have from somewhere else, and do not copy it from here.";
+
+/// Longest row of a difference without its mark. With it a row fits in 80 columns.
+const ROW: usize = 72;
+
+/// Show one line of the device. Core chooses some of the text, such as the description of a rule.
+/// A terminal breaks a long line, and what comes then would look like a line of this program. So
+/// it is broken here, and every row has a mark: `|` for a new line and `:` for the rest of it.
+fn write_rows(out: &mut String, line: &str) -> std::fmt::Result {
+    // Only ASCII from here on, so every place is one between two characters.
+    let line = Shown(line).to_string();
+    let (mut mark, mut rest) = ('|', line.as_str());
+    while rest.len() > ROW {
+        // After a space, but not after the sign at the begin.
+        let space = rest[..ROW].rfind(' ').filter(|at| *at > 1);
+        let (row, more) = rest.split_at(space.map_or(ROW, |at| at + 1));
+        writeln!(out, "  {mark} {row}")?;
+        (mark, rest) = (':', more);
+    }
+    writeln!(out, "  {mark} {rest}")
+}
+
 /// The word that an operator types to agree.
 pub fn word(purpose: ApprovalPurpose) -> &'static str {
     match purpose {
@@ -170,13 +197,34 @@ impl Verified {
         self.statement.purpose
     }
 
-    /// Only for somebody who has seen the [`summary`](Self::summary) and agrees.
-    pub fn sign(&self, key: &SigningKey) -> Result<Approval> {
+    /// Whether the operator can know what is in the document: from the differences, or because
+    /// they have it and bring its digest. Core decides how long a document is, so it can always
+    /// get a plan without differences.
+    pub fn check_document(&self, expected: Option<&Sha256>) -> Result<()> {
+        match expected {
+            Some(expected) => ensure!(
+                *expected == self.statement.document_digest,
+                "refused, this request is about another document than --expected-document-digest"
+            ),
+            None => ensure!(
+                self.plan.state_diff.is_some(),
+                "refused, the device has sent no differences, so nobody can see the new values. \
+                 If you have the document from somewhere else than this request, compute its \
+                 digest and use --expected-document-digest. `inspect` shows the rest of the plan"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Only for somebody who has seen the [`summary`](Self::summary) and agrees. `expected` is
+    /// for [`check_document`](Self::check_document).
+    pub fn sign(&self, key: &SigningKey, expected: Option<&Sha256>) -> Result<Approval> {
+        self.check_document(expected)?;
         Ok(key.approve(&self.statement)?)
     }
 
     /// What an operator has to know, with the longest part first, so that the rest is next to
-    /// the question.
+    /// the question. A warning comes last, where it cannot leave the screen.
     pub fn summary(&self) -> Result<String> {
         let Self {
             plan,
@@ -184,18 +232,21 @@ impl Verified {
             device,
         } = self;
         let mut out = String::new();
-        match &plan.state_diff {
+        match plan.state_diff.as_ref().map(|diff| diff.as_str()) {
+            Some("") => writeln!(
+                out,
+                "The device says that no value in its configuration changes."
+            )?,
             Some(diff) => {
-                writeln!(out, "Differences, as the device describes them:")?;
-                for line in diff.as_str().split('\n') {
-                    writeln!(out, "  | {}", Shown(line))?;
+                writeln!(
+                    out,
+                    "Differences (+ new, - gone, ~ changed, `:` goes on with the row above):"
+                )?;
+                for line in diff.split('\n') {
+                    write_rows(&mut out, line)?;
                 }
             }
-            None => writeln!(
-                out,
-                "The device has sent no differences. This shows what changes, and not the new \
-                 values."
-            )?,
+            None => writeln!(out, "No differences, see the WARNING at the end.")?,
         }
         writeln!(out, "\nPlan with a valid signature of a pinned device")?;
         writeln!(out, "  Device:           {}", statement.device_id)?;
@@ -256,6 +307,9 @@ impl Verified {
         writeln!(out, "  Boot:             {}", statement.boot_id)?;
         writeln!(out, "  Transaction:      {}", statement.transaction_id)?;
         writeln!(out, "  Challenge:        {}", statement.challenge)?;
+        if plan.state_diff.is_none() {
+            writeln!(out, "\n{NO_VALUES}")?;
+        }
         Ok(out)
     }
 }
@@ -264,13 +318,15 @@ impl Verified {
 mod tests {
     use routerd_engine::confirm::{signed_message, ApprovalVerifier};
     use routerd_engine::{Approvers, DeviceSigner};
-    use routerd_protocol::common::Sha256;
     use serde_json::{json, Value};
 
     use super::*;
     use crate::base::{approver, uuid};
 
     const DEVICE: &str = "device";
+
+    const VALUES: &str = "~ firewall.filter.rules[1].action: \"drop\" -> \"accept\"\n\
+                          + dns.resolver.host_overrides[nas].addresses: [\"192.0.2.66\"]";
 
     fn sha256(digit: &str) -> Sha256 {
         Sha256::new(digit.repeat(64)).unwrap()
@@ -371,7 +427,7 @@ mod tests {
             let verified = check(&request).unwrap();
             assert_eq!(word(verified.purpose()), purpose);
             let operator = approver("operator");
-            let approval = verified.sign(&operator).unwrap();
+            let approval = verified.sign(&operator, Some(&sha256("1"))).unwrap();
             let mut approvers = Approvers::default();
             approvers.enroll(operator.public().clone());
             let own: ApprovalStatement =
@@ -416,6 +472,32 @@ mod tests {
         let mut more = good();
         more["plan"]["state_diff"] = json!("nothing changes");
         is_unsigned(&more);
+        // Every part of the values, and all of them.
+        let mut with_values = plan();
+        with_values["state_diff"] = json!(VALUES);
+        let with_values = request(signed(with_values, DEVICE));
+        check(&with_values).unwrap();
+        for (old, new) in [
+            ("192.0.2.66", "192.0.2.20"),
+            ("\"accept\"", "\"drop\""),
+            ("~", "+"),
+            ("\n", " "),
+            (VALUES, ""),
+        ] {
+            let values = VALUES.replacen(old, new, 1);
+            assert_ne!(values, VALUES);
+            is_unsigned(&with(
+                with_values.clone(),
+                "/plan/state_diff",
+                json!(values),
+            ));
+        }
+        let mut without = with_values.clone();
+        without["plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("state_diff");
+        is_unsigned(&without);
 
         // The key of another device, with its own name and with the one of the pinned key.
         let mut other = request(signed(plan(), "another device"));
@@ -498,9 +580,11 @@ mod tests {
         ] {
             others.push(with(plan(), place, new));
         }
-        let mut told = plan();
-        told["state_diff"] = json!("- nothing");
-        others.push(told);
+        for values in ["", "- nothing", VALUES] {
+            let mut told = plan();
+            told["state_diff"] = json!(values);
+            others.push(told);
+        }
         for mut other in others {
             let mut request = request(signed(other.clone(), DEVICE));
             check(&request).unwrap();
@@ -662,6 +746,136 @@ mod tests {
         );
         assert!(summary.contains("\\u{202e}\\u{7f}\\u{9b}\\u{430}\\\\n"));
         assert!(summary.contains("  | - old\n  | + x\\u{1b}[2J\\u{d}\n  |   Risk"));
+    }
+
+    /// The device signs both, and Core asks for the harmful one in place of the other.
+    #[test]
+    fn another_value_in_the_same_field_is_seen_and_does_not_fit() {
+        let with_values = |values: &str| {
+            let mut plan = plan();
+            plan["state_diff"] = json!(values);
+            request(signed(plan, DEVICE))
+        };
+        let summary = |request: &Value| check(request).unwrap().summary().unwrap();
+        let wanted = with_values(VALUES);
+        let harmful = with_values(&VALUES.replace("192.0.2.66", "192.0.2.99"));
+        assert_ne!(
+            wanted["plan"]["plan_digest"],
+            harmful["plan"]["plan_digest"]
+        );
+        for (request, shown, hidden) in [
+            (&wanted, "[\"192.0.2.66\"]", "192.0.2.99"),
+            (&harmful, "[\"192.0.2.99\"]", "192.0.2.66"),
+        ] {
+            let summary = summary(request);
+            assert!(
+                summary.contains(shown) && !summary.contains(hidden),
+                "{summary}"
+            );
+            assert!(!summary.contains("WARNING"), "{summary}");
+        }
+        let mut swapped = wanted.clone();
+        swapped["statement"] = harmful["statement"].clone();
+        assert!(refusal(&swapped).contains("plan_digest does not fit"));
+    }
+
+    #[test]
+    fn a_plan_without_values_has_a_warning() {
+        let summary = |values: Option<&str>| {
+            let mut plan = plan();
+            if let Some(values) = values {
+                plan["state_diff"] = json!(values);
+            }
+            check(&request(signed(plan, DEVICE)))
+                .unwrap()
+                .summary()
+                .unwrap()
+        };
+        let none = summary(None);
+        assert!(
+            none.starts_with("No differences, see the WARNING"),
+            "{none}"
+        );
+        // Next to the question, which has two more rows, together with the digest.
+        let rows: Vec<_> = none.lines().collect();
+        let screen = rows[rows.len() - 22..].join("\n");
+        for part in [
+            "WARNING: the device has sent no differences, so the new values are NOT shown.",
+            "--expected-document-digest",
+            &format!("Document digest:  {}", sha256("1")),
+        ] {
+            assert!(screen.contains(part), "{part}: {none}");
+        }
+        assert!(NO_VALUES.lines().all(|row| row.len() < 80));
+        let empty = summary(Some(""));
+        assert!(
+            empty.contains("no value in its configuration changes"),
+            "{empty}"
+        );
+        assert!(!empty.contains("WARNING"), "{empty}");
+        assert!(!summary(Some(VALUES)).contains("WARNING"));
+    }
+
+    /// Core can make a document so long that the device does not describe it.
+    #[test]
+    fn without_values_only_somebody_who_has_the_document_can_sign() {
+        let operator = approver("operator");
+        for risk in ["low", "high"] {
+            let mut without = plan();
+            without["risk"] = json!(risk);
+            let mut with_values = without.clone();
+            with_values["state_diff"] = json!(VALUES);
+            let mut empty = without.clone();
+            empty["state_diff"] = json!("");
+            let sign = |plan: &Value, expected: Option<&str>| {
+                let verified = check(&request(signed(plan.clone(), DEVICE))).unwrap();
+                let expected = expected.map(sha256);
+                let checked = verified.check_document(expected.as_ref());
+                let signed = verified.sign(&operator, expected.as_ref());
+                assert_eq!(checked.is_ok(), signed.is_ok());
+                signed.map(drop).map_err(|error| error.to_string())
+            };
+            let blind = sign(&without, None).unwrap_err();
+            assert!(blind.contains("nobody can see the new values"), "{blind}");
+            // The digest is what the operator has to bring.
+            assert!(!blind.contains(sha256("1").as_str()), "{blind}");
+            for plan in [&without, &with_values, &empty] {
+                let other = sign(plan, Some("2")).unwrap_err();
+                assert!(other.contains("about another document"), "{other}");
+                sign(plan, Some("1")).unwrap();
+            }
+            sign(&with_values, None).unwrap();
+            sign(&empty, None).unwrap();
+        }
+    }
+
+    /// A terminal would begin a new line in the middle of a description, without the mark.
+    #[test]
+    fn no_row_is_wide_enough_to_be_broken_by_a_terminal() {
+        let forged = format!("{}Risk class:       low", " ".repeat(78));
+        let long = "x".repeat(200);
+        let wide = "\u{202e}".repeat(100);
+        for value in [forged.as_str(), &long, &wide, "", "~ ", &"~ y".repeat(24)] {
+            let line = format!("+ firewall.filter.rules[1].description: \"{value}\"");
+            let mut plan = plan();
+            plan["state_diff"] = json!(format!("{line}\n- z"));
+            let summary = check(&request(signed(plan, DEVICE)))
+                .unwrap()
+                .summary()
+                .unwrap();
+            let mut rows = summary.lines().skip(1).take_while(|row| !row.is_empty());
+            let mut found = String::new();
+            for row in rows.by_ref() {
+                assert!(row.len() < 80, "{row}");
+                match row.split_at(4) {
+                    ("  | ", row) => found.extend(["\n", row]),
+                    ("  : ", row) => found.push_str(row),
+                    _ => panic!("{row}"),
+                }
+            }
+            // Nothing is lost.
+            assert_eq!(found, format!("\n{}\n- z", Shown(&line)));
+        }
     }
 
     #[test]

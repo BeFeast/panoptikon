@@ -7,7 +7,8 @@
 //! panoptikon-signer --dir DIR device list
 //! panoptikon-signer --dir DIR device remove --device-id ID
 //! panoptikon-signer --dir DIR inspect --request FILE
-//! panoptikon-signer --dir DIR sign --request FILE [--output FILE] [--yes]
+//! panoptikon-signer --dir DIR sign --request FILE [--expected-document-digest SHA256]
+//!                                  [--output FILE] [--yes]
 //! ```
 //!
 //! Core serves the pages of an operator, so a Core that somebody else controls can show one
@@ -21,9 +22,11 @@
 //! It belongs on a machine that Core cannot write to. Next to Core, under the same user, it
 //! protects nothing, because that user can read the key.
 //!
-//! What it does not show: the new values. A plan names the changed resources and fields, and
-//! `state_diff` is empty so far. So Core can put other values into a field that the operator wants
-//! to change anyway. The digest of the document is there to compare.
+//! It shows the values of the change from the `state_diff` that the device has signed. So Core
+//! cannot put other values into a field that the operator wants to change anyway without being
+//! seen. A plan can be without a `state_diff`, from an older device or for a change that is too
+//! long, and Core decides how long a change is. `sign` refuses such a plan, unless the operator has
+//! the document from somewhere else and gives its digest.
 
 pub mod request;
 pub mod store;
@@ -36,7 +39,7 @@ use std::process::ExitCode;
 use anyhow::{anyhow, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use routerd_engine::PublicKey;
-use routerd_protocol::common::Uuid;
+use routerd_protocol::common::{Sha256, Uuid};
 use routerd_protocol::transaction::ApprovalPurpose;
 
 use crate::files::{open_named, Directory};
@@ -72,6 +75,11 @@ enum Action {
         /// else can write to [default: the standard output]
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
+        /// Digest of the document that the operator expects: SHA-256 of its canonical JSON (RFC
+        /// 8785). Compute it from a document that does not come from Core. Another document is
+        /// refused. Needed if the device has sent no differences, also with --yes
+        #[arg(long, value_name = "SHA256", value_parser = sha256)]
+        expected_document_digest: Option<Sha256>,
         /// Sign without a question. For tests: nobody has looked at the plan then
         #[arg(long)]
         yes: bool,
@@ -81,7 +89,8 @@ enum Action {
 #[derive(Debug, Subcommand)]
 enum DeviceAction {
     /// Trust plans that are signed with this key. Get both values on the console of the device
-    /// and not from Core: the key from `panoptikon-routerd ctl --offline device-key`
+    /// and not from Core: `panoptikon-routerd ctl --offline device-key` prints the ID of the
+    /// device, the ID of its key and the key
     Enroll {
         #[arg(long, value_name = "ID", value_parser = device_id)]
         device_id: Uuid,
@@ -100,6 +109,10 @@ enum DeviceAction {
 
 fn public_key(text: &str) -> Result<PublicKey, String> {
     PublicKey::try_from(text.to_owned()).map_err(|error| error.message)
+}
+
+fn sha256(text: &str) -> Result<Sha256, String> {
+    Sha256::new(text).map_err(|_| "expected 64 lowercase hexadecimal digits".to_owned())
 }
 
 fn device_id(text: &str) -> Result<Uuid, String> {
@@ -209,12 +222,20 @@ fn ask(verified: &Verified) -> Result<()> {
     Ok(())
 }
 
-fn sign(dir: &Path, request: &Path, output: Option<&Path>, yes: bool) -> Result<()> {
+fn sign(
+    dir: &Path,
+    request: &Path,
+    expected: Option<&Sha256>,
+    output: Option<&Path>,
+    yes: bool,
+) -> Result<()> {
     let signer = SignerDir::open(dir)?;
     // First, so that nobody reads a plan for nothing.
     let key = signer.operator_key()?;
     let output = output.map(|path| Output::new(path, &signer)).transpose()?;
     let verified = read_request(request)?.verify(&signer.devices()?)?;
+    // Before the question, because no answer to it is enough.
+    verified.check_document(expected)?;
     // A pipe cannot agree, and whoever does not see the plan cannot either.
     ensure!(
         yes || (io::stdin().is_terminal() && io::stderr().is_terminal()),
@@ -227,7 +248,7 @@ fn sign(dir: &Path, request: &Path, output: Option<&Path>, yes: bool) -> Result<
     } else {
         ask(&verified)?;
     }
-    let approval = verified.sign(&key)?;
+    let approval = verified.sign(&key, expected)?;
     let mut text = serde_json::to_string(&approval).context("cannot encode the approval")?;
     text.push('\n');
     match output {
@@ -299,9 +320,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Action::Sign {
             request,
+            expected_document_digest: expected,
             output,
             yes,
-        } => return sign(dir, &request, output.as_deref(), yes),
+        } => return sign(dir, &request, expected.as_ref(), output.as_deref(), yes),
     };
     write_out(&text)
 }

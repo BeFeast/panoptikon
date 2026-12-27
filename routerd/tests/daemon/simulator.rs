@@ -14,7 +14,7 @@ use routerd_protocol::ErrorCode;
 use serde_json::{json, Value};
 
 use crate::authenticator::{Authenticator, ORIGIN, RP_ID};
-use crate::base::{approver, document, generation, linux_json, variant};
+use crate::base::{approver, document, generation, linux_json, uuid, variant};
 use crate::core::{Core, RawCore};
 use crate::daemon::{is_ordinary_user, refused, Place};
 use crate::setup::own;
@@ -112,7 +112,10 @@ async fn the_keys_of_a_device_change_only_on_the_device() {
     let daemon = place.start(&mut place.simulator());
 
     let shown = printed(&["device-key"]);
-    let (id, key) = shown.trim().split_once(' ').unwrap();
+    let [device_id, id, key] = shown.trim().split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{shown}");
+    };
+    assert_eq!(device_id, uuid(0xd).as_str());
     let key = PublicKey::try_from(key.to_owned()).unwrap();
     assert_eq!(key.key_id().as_str(), id);
 
@@ -170,6 +173,7 @@ async fn the_keys_of_a_device_change_only_on_the_device() {
     std::fs::remove_file(&file).unwrap();
     let new = printed(&["new-device-key"]);
     assert_ne!(new, shown);
+    assert_eq!(new.split(' ').next(), Some(device_id));
     // It still has the ID that the command line names.
     place.start(&mut place.simulator()).stop();
     assert_eq!(printed(&["device-key"]), new);

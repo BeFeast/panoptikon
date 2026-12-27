@@ -29,6 +29,127 @@ fn an_unchanged_document_has_nothing_to_do() {
     assert!(report.valid && report.no_change, "{:?}", codes(&report));
     assert!(report.affected.is_empty());
     assert!(!report.management_touched);
+    // It has been compared, which `None` would not say.
+    assert_eq!(report.state_diff, Some(Text::new("").unwrap()));
+}
+
+/// The resource, the field, the risk and the effects are the same for both.
+#[test]
+fn another_value_in_the_same_field_is_another_plan() {
+    type Edit = fn(&mut Value, &str);
+    let cases: [(Edit, [&str; 2], &str); 4] = [
+        (
+            |r, value| r["firewall.filter"]["rules"][0]["action"] = json!(value),
+            ["drop", "reject"],
+            "~ firewall.filter.rules[00000000-0000-4000-8000-000000000001].action: \"accept\" -> ",
+        ),
+        (
+            |r, value| r["firewall.nat"]["port_forwards"][0]["target"] = json!(value),
+            ["192.0.2.30", "192.0.2.31"],
+            "~ firewall.nat.port_forwards[8d6a3f0c-1c1d-4c55-8a5b-7e0f1a2b3c4d].target: \
+             \"192.0.2.20\" -> ",
+        ),
+        (
+            |r, value| r["dns.resolver"]["upstreams"][1]["address"] = json!(value),
+            ["203.0.113.54", "203.0.113.55"],
+            "+ dns.resolver.upstreams[NEW]: added as 2 of 2",
+        ),
+        (
+            |r, value| r["wan.pppoe"]["service_name"] = json!(value),
+            ["isp_2", "isp_3"],
+            "~ wan.pppoe.service_name: \"isp_1\" -> ",
+        ),
+    ];
+    for (edit, values, line) in cases {
+        let [wanted, other] = values.map(|value| {
+            let report = plan(&mut linux(), &edited(|r| edit(r, value)));
+            assert!(report.valid, "{value}: {:?}", codes(&report));
+            let text = report.state_diff.clone().unwrap();
+            let expected = if line.contains("NEW") {
+                line.replace("NEW", value)
+            } else {
+                format!("{line}\"{value}\"")
+            };
+            assert!(text.as_str().lines().any(|l| l == expected), "{text:?}");
+            report
+        });
+        assert_eq!(wanted.affected, other.affected);
+        assert_eq!(wanted.risk, other.risk);
+        assert_eq!(wanted.external_effects, other.external_effects);
+        assert_ne!(wanted.state_diff, other.state_diff);
+        assert_ne!(wanted.plan_digest, other.plan_digest);
+    }
+}
+
+/// Every resource that a plan names has a line, and there is no line for another one.
+#[test]
+fn the_values_are_those_of_the_affected_resources() {
+    // Without the interfaces the rest is not valid.
+    for name in [
+        "routes",
+        "firewall.filter",
+        "firewall.nat",
+        "dhcp.v4",
+        "dns.resolver",
+    ] {
+        let report = plan(
+            &mut linux(),
+            &edited(|r| r[name] = json!({"managed": false})),
+        );
+        assert!(report.valid, "{name}: {:?}", codes(&report));
+        let text = report.state_diff.unwrap();
+        let first = format!("- {name}: handed back to the platform");
+        assert_eq!(text.as_str().lines().next(), Some(first.as_str()));
+        let own = format!("- {name}");
+        assert!(text.as_str().lines().all(|line| line.starts_with(&own)));
+        let affected: Vec<_> = report
+            .affected
+            .iter()
+            .map(|a| a.resource.as_str())
+            .collect();
+        assert_eq!(affected, [name]);
+    }
+}
+
+/// A plan compares with what the device runs and not with what it should run.
+#[test]
+fn a_drift_that_a_change_would_undo_is_shown() {
+    let mut engine = linux();
+    let drifted = edited(|r| r["dns.resolver"]["dnssec"] = json!(false));
+    let resources = document(&drifted).resources;
+    engine.adapter_mut().apply(&resources).unwrap();
+    let report = plan(&mut engine, &linux_json());
+    assert!(!report.no_change);
+    let expected = "~ dns.resolver.dnssec: false -> true";
+    assert_eq!(report.state_diff.unwrap().as_str(), expected);
+}
+
+/// The device does not leave out a part in silence.
+#[test]
+fn a_change_that_is_too_long_to_describe_has_no_values() {
+    let hosts = |count: usize| {
+        edited(|r| {
+            let hosts = (0..count).map(
+                |n| json!({"name": format!("host-{n}.example.test"), "addresses": ["192.0.2.30"]}),
+            );
+            r["dns.resolver"]["host_overrides"] = hosts.collect();
+        })
+    };
+    let report = plan(&mut linux(), &hosts(1000));
+    let encoded = serde_json::to_string(&report).unwrap().len();
+    assert!(
+        report.state_diff.is_some() && encoded < 270_000,
+        "{encoded}"
+    );
+    let report = plan(&mut linux(), &hosts(3000));
+    assert!(report.valid && report.state_diff.is_none());
+    // The transaction has the same digest, so it can be applied and signed with a warning.
+    let mut engine = linux();
+    let staged = stage(&mut engine, 100, &hosts(3000)).unwrap();
+    assert_eq!(
+        staged.transaction.unwrap().plan_digest,
+        Some(report.plan_digest)
+    );
 }
 
 /// Risk, management and effects follow from the changed fields.
@@ -186,7 +307,7 @@ fn the_digest_covers_everything_that_a_plan_says_about_the_change() {
     };
     assert_eq!(of(&report), report.plan_digest);
     type Edit = fn(&mut PlanReport);
-    let edits: [Edit; 8] = [
+    let edits: [Edit; 10] = [
         |r| r.affected.clear(),
         |r| r.affected[0].summary = None,
         |r| r.affected[0].disruption = Disruption::Link,
@@ -199,6 +320,8 @@ fn the_digest_covers_everything_that_a_plan_says_about_the_change() {
             })
         },
         |r| r.state_diff = Some(Text::new("x").unwrap()),
+        |r| r.state_diff = Some(Text::new("").unwrap()),
+        |r| r.state_diff = None,
         |r| r.base.head_generation = generation(9),
     ];
     let mut digests = std::collections::BTreeSet::from([report.plan_digest.clone()]);
@@ -207,7 +330,7 @@ fn the_digest_covers_everything_that_a_plan_says_about_the_change() {
         edit(&mut other);
         digests.insert(of(&other));
     }
-    assert_eq!(digests.len(), 9);
+    assert_eq!(digests.len(), 11);
 }
 
 #[test]
@@ -328,6 +451,7 @@ fn cross_resource_mistakes_are_found() {
         let report = plan(&mut engine, &edited(edit));
         let expected = (ErrorCode::SchemaInvalid, format!("/resources/{path}"));
         assert!(!report.valid, "{path}");
+        assert_eq!(report.state_diff, None, "{path}");
         assert_eq!(report.risk, RiskClass::High, "{path}");
         assert!(
             codes(&report).contains(&expected),

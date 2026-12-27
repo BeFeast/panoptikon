@@ -33,6 +33,7 @@ use crate::history::{Entry, History, Ledger};
 use crate::policy::LocalPolicy;
 use crate::results::{GenerationList, GenerationRecord, GenerationSummary, ObservedState};
 use crate::sections::{capability, copy, hand_back, is_managed, to_map};
+use crate::state_diff;
 use crate::store::Decision;
 use report::Reporting;
 
@@ -818,8 +819,12 @@ impl<A: Adapter> RouterdEngine<A> {
         if !contract.is_empty() || !findings.is_empty() {
             plan.risk = RiskClass::High;
         }
-        // No adapter describes the new values yet.
-        let state_diff: Option<Text<262_144>> = None;
+        // Nobody can approve an invalid document, and its findings need the space in the frame.
+        let state_diff = if contract.is_empty() && findings.is_empty() {
+            state_diff::between(&current, resources, capabilities.limits.max_frame_bytes)?
+        } else {
+            None
+        };
         let plan_digest = PlanContent {
             base,
             document_digest,

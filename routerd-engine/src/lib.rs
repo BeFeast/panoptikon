@@ -70,6 +70,7 @@ mod sections;
 pub mod settle;
 pub mod simulated_host;
 pub mod simulator;
+pub mod state_diff;
 pub mod store;
 pub mod taint;
 pub mod telemetry;

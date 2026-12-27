@@ -80,7 +80,8 @@ ADR keeps what the lab proved and changes the parts listed in
 | Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. | The same on a device that forwards packets, the confirm UI, `ctl confirm` on the console | CC-7, CC-8a, `admin.sock` |
 | Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | A page that asks for a passkey, the same rules on a device that forwards packets | CC-7, CC-8a |
 | Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans, the record of every confirm and its backups with it. `panoptikon-signer` checks the signature of a plan. | Nothing more | None |
-| Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. | Transport of request and approval by the UI, a package | CC-7. Protection of `high` changes against a compromised Core: a `state_diff` from the device, which is a gate for CC-13. For a device that forwards packets: CC-8a |
+| Standalone signer (CC-12) | `panoptikon-signer`, a command-line program for the machine of an operator: its own Ed25519 key, pinned device keys, and an approval only for a plan that a pinned device has signed. It shows the new values from the `state_diff` of the device. Tested against the simulated device over the Unix socket and mTLS. See [its section in 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 does not use it, and it is not packaged. | Transport of request and approval by the UI, a package | CC-7. For a device that forwards packets: CC-8a to CC-8d, checked in CC-13 |
+| Values in a signed plan (`state_diff`) | `routerd-engine` describes every value that a change adds, removes or replaces, without secrets. `plan_digest` and the device signature cover it. On the simulated device, and for plans of the read-only Linux mode. See [section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has an unsigned one. | The same text in the confirm UI | CC-7. For a device that forwards packets: CC-8a to CC-8d |
 | Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `admin.sock`, CC-8a for a device that forwards packets, Core |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
@@ -991,8 +992,8 @@ write to. It opens no connection. Its directory has mode `0700` and two files:
 | `devices.json` | `{"format": "panoptikon-signer/devices/v1", "devices": [{"device_id": "...", "public_key": "<32 bytes>"}]}`. An ID has one key and a key has one ID. `device enroll` refuses another key for a known ID until `device remove`. |
 
 The setup needs both consoles once. `public-key` prints the ID and the key for
-`ctl --offline approver enroll` on the device. `ctl --offline device-key` prints the key of the
-device for `device enroll`, and `identity.json` in the state directory has the device ID.
+`ctl --offline approver enroll` on the device. `ctl --offline device-key` prints the device ID, the
+ID of the key and the key for `device enroll`. It is the line that `device list` shows afterwards.
 
 Core gives the operator a file, and `sign` returns the `Approval` as JSON:
 
@@ -1033,34 +1034,73 @@ Two rules keep a compromised Core from showing the wrong one:
   Core could apply the harmful part of a document without an approval, and get a signed plan for
   all of it that shows the harmless rest only.
 
-Then it shows the device and its key, the purpose, both generations, the risk class, the
-management path, the affected resources, the external effects, the digests and the challenge.
-Everything but printable ASCII in a text of the plan is escaped. The operator types `confirm` or
-`apply`, at a terminal. `--yes` skips the question and is for tests. `boot_id`,
+Then it shows the new values, the device and its key, the purpose, both generations, the risk
+class, the management path, the affected resources, the external effects, the digests and the
+challenge. Everything but printable ASCII in a text of the plan is escaped. The operator types
+`confirm` or `apply`, at a terminal. `--yes` skips the question and is for tests. `boot_id`,
 `transaction_id` and `challenge` are not in a plan. Only the device can check them, and it
 compares the signature with its own.
 
-**What the signer does not show: the new values.** A plan names the changed resources and fields,
-and `state_diff` is empty so far. If the operator wants to change the firewall rules, a compromised
-Core can put another rule in their place. The resource, the field and the risk are the expected
-ones then. For the same reason a plan from another state of the device still fits if only the
-values of the same fields differ. The only defense today is to compare the document digest with a
-document from a source other than Core, which nobody does for every change.
+**The new values.** With the resources and the fields alone, a compromised Core could put another
+firewall rule in the place of the one that the operator wants: the resource, the field and the risk
+are the expected ones. So the device describes the values in `state_diff`, and the signer shows it:
 
-**Gate.** So a redacted `state_diff` that the device makes and signs is a **blocking gate**, and
-not an extension for later. Until the device sends one and the signer shows it, nobody may claim
-that an approval protects a `high` change against a compromised Core on a device that forwards
-packets (CC-8a to CC-8d, checked in CC-13). `plan_digest` covers the field already.
+```text
+~ firewall.filter.rules[00000000-0000-4000-8000-000000000002].action: "accept" -> "drop"
++ dns.resolver.host_overrides[nas.example.test]: added as 2 of 2
++ dns.resolver.host_overrides[nas.example.test].addresses: ["192.0.2.30"]
+~ wan.pppoe.password: <secret in slot pppoe-password> -> <secret in slot pppoe-new>
+```
+
+- It compares the document with what the device runs, like the rest of the plan. The same input gives
+  the same text.
+- Two documents with different resources never have the same text for one running configuration. A
+  new or moved item comes with its place, because the first firewall rule that fits decides.
+- It never has a secret. A document has only the name of a slot, and this name is what is shown. The
+  text has only fields that are in a list in the code. The value of any other field, such as one of
+  a later schema, is `<redacted>`.
+- It is complete or absent. It is absent if it is longer than 262144 bytes as a JSON string, or than
+  half a frame of the device. A text that is cut could end before the line that matters, and Core
+  decides how much comes before it. It is also absent if the document is not valid, because nobody
+  can approve that, and the findings need the space in the frame. An empty text means that no value differs. Three things are
+  not in it: the `requires` list of a document, which changes nothing on the device, whether a
+  section is absent or `managed: false`, which means the same, and what the platform had configured
+  in a section that routerd takes over.
+- `plan_digest` and the signature cover it. Another value in the same field is another plan, for
+  the signer and for `tx.apply`.
+
+The signer escapes the text and breaks its long lines itself. Every row has a mark, so a long
+description cannot look like a line of the signer.
+
+**Whoever shows this text has to escape it.** A description can have every character but ASCII
+control characters. The confirm UI (CC-7) and every other reader have to escape marks that change
+the direction (such as U+202E), C1 control characters (U+0080 to U+009F) and the line ends U+2028
+and U+2029. Otherwise a description can change how the values next to it look.
+
+**A plan without a `state_diff` is not signed.** Core decides how long a document is, so it can
+always make one that the device does not describe. `sign` therefore refuses a plan without a
+`state_diff`, in every risk class and also with `--yes`. The one way around it is
+`--expected-document-digest`, with the SHA-256 of the canonical JSON (RFC 8785) of the document. The
+operator computes it from a document that they have from a source other than Core. The digest that
+`inspect` shows is the one that Core asks for, so to copy it from there proves nothing. If the option
+is given, another document is refused in any case, also if there is a `state_diff`. `inspect` still
+shows a plan without a `state_diff`, with a warning at the end, next to the digest.
+
+**Gate.** Until the device signed a `state_diff` and the signer showed it, nobody could claim that an
+approval protects a `high` change against a compromised Core. Both are **current on the simulated
+device**. The claim for a device that forwards packets stays **blocked** on its write path (CC-8a to
+CC-8d) and on CC-13. For a plan without a `state_diff` it holds only as far as the operator got the
+expected digest from somewhere else.
 
 **Status of CC-5, CC-6 and CC-12 for approvals.**
 
 | | What |
 |---|---|
 | **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` and `webauthn` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
-| **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans. `ctl --offline device-key` shows the public half. |
+| **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans with their `state_diff`. `ctl --offline device-key` shows the device ID and the public half. |
 | **Current**, as a program for an operator | `panoptikon-signer`: `init`, `public-key`, `device enroll`, `device list`, `device remove`, `inspect` and `sign`. Its `apply` and `confirm` approvals are accepted by the simulator mode of `panoptikon-routerd`, over the Unix socket and over mTLS. It is not packaged. |
-| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. A UI that exports the request for the signer and takes the approval back: until then the files are made and carried by hand or by a test. New values in `state_diff`. `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
-| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. The claim that an approval protects a `high` change against a compromised Core, before the device signs a `state_diff`. A signer key in a hardware token is out of scope for now. |
+| **Planned** | The page that registers a passkey and asks for a signature (CC-7). Until then nobody has tried this with a real browser: the tests sign with a key in software. A UI that exports the request for the signer and takes the approval back: until then the files are made and carried by hand or by a test. The `state_diff` in the confirm UI (CC-7). `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
+| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. So the claim that an approval protects a `high` change against a compromised Core is one for the simulated device only. A signer key in a hardware token is out of scope for now. |
 
 A change of the approver keys needs a stopped routerd until `admin.sock` exists. The new
 list counts from the next start.
@@ -1098,7 +1138,7 @@ about this part. It has to be tested with the packages (CC-4), before anybody cl
 
 | Remaining risk | Limit |
 |---|---|
-| A passkey user trusts a page served by the compromised Core. It can show a harmless diff and request a signature for a harmful one. | One real user gesture per change, no unattended confirm. The standalone signer shows the plan that the device signed. It removes this risk for the changed resources, the risk class and the effects, and for the values only with a `state_diff`, which is a [gate](#93-compromised-core-resolution-of-884-113). Local policy can require it for `high`. |
+| A passkey user trusts a page served by the compromised Core. It can show a harmless diff and request a signature for a harmful one. | One real user gesture per change, no unattended confirm. The standalone signer shows the plan that the device signed. It removes this risk for the changed resources, the risk class, the effects and the values. It refuses a plan without a `state_diff`, unless the operator brings the digest of the document. Local policy can require it for `high`. |
 | Core applies a harmful policy without confirming it, again and again | **Exposure limit.** After three reverted transactions in a row without an approval, or 3600 s of pending time in total (proposed), routerd refuses `tx.apply` from Core with `unconfirmed_budget` unless the request carries a signed `apply` approval. A remote Edge therefore stays manageable without a visit. Only a change confirmed with `operator_signed` or `local`, or `ctl`, resets the counters. They survive a reboot. |
 | Harm inside one window | Up to the length of the window. Local policy can require the signed `apply` approval for every change. Off by default, since it doubles the prompts. |
 | A passkey enrolled through a Core that was already compromised | Enroll on the console, or compare the fingerprint on a second device |
@@ -1272,7 +1312,7 @@ with the same library.
 | `ctl factory-reset` | [Section 11.4](#114-factory-reset) |
 | `ctl resolve --keep lkg\|running` | Proposed. Decide about a tainted store, see below |
 | `ctl approver list`, `ctl approver enroll`, `ctl approver remove` | The keys whose signature can confirm a change ([section 9.3](#93-compromised-core-resolution-of-884-113)) |
-| `ctl device-key` | The public key of the device, for a standalone signer |
+| `ctl device-key` | The ID and the public key of the device, for a standalone signer |
 | `ctl new-device-key` | Give the device a new key after a loss, and keep its ID |
 
 **Status: planned.** The repository has eight of these commands, and only as
@@ -1786,7 +1826,7 @@ numbers refer to that table.
 | CC-4 | x86 packaging: settle, net, guard and check timer, recovery profile, `ctl` status, revert and offline mode | CC-2, B2 | P-04 to P-09, P-20 to P-26 in the lab, with a dummy resource |
 | CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit. Implemented for the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). | CC-2 | Test vectors, P-31 against the simulator |
 | CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification. Implemented for the simulator, see sections [9.2](#92-path-evidence) and [9.3](#93-compromised-core-resolution-of-884-113). | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
-| CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
+| CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect, and the `state_diff` with bidi, C1, U+2028 and U+2029 characters escaped | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
 | CC-8a | Linux write path: DNS and DHCP | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |
 | CC-8b | Linux write path: firewall and NAT, conntrack cleanup | CC-8a | P-12 to P-14, P-32, G-02, G-03 |
 | CC-8c | Linux write path: interfaces, routes, WAN | CC-8b | P-15 to P-17, G-04 |
@@ -1794,8 +1834,8 @@ numbers refer to that table.
 | CC-9 | OpenWrt settle, guard and UCI write path, one target | CC-3, CC-6, B3, #886 | H-01 to H-09 |
 | CC-10 | Backup, provenance, import and factory reset. Implemented for the simulator, see sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). | CC-4, CC-5 | P-34, altered and unsigned files refused |
 | CC-11 | Recovery runbooks per target and the lockout drill | CC-4, CC-8b, CC-9 | P-14 and H-10 run from the written steps only |
-| CC-12 | Standalone signer. Implemented as `panoptikon-signer` and tested against the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). It protects the values of a `high` change only with a `state_diff`, which is a gate for CC-13. | CC-5 | Shows and signs only a plan with a valid device signature that describes this very transaction |
-| CC-13 | Release gate: full matrix with repetition, report stored with the release | CC-8a to CC-8d, CC-10, CC-11, a signed `state_diff` that the signer shows | All P rows pass. The capability list is derived from the report. No claim of protection against a compromised Core for `high` changes without the `state_diff`. |
+| CC-12 | Standalone signer. Implemented as `panoptikon-signer` and tested against the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). It shows the values from the signed `state_diff`, which the engine makes for the simulator too, and refuses a plan without one unless the operator brings the document digest. | CC-5 | Shows and signs only a plan with a valid device signature that describes this very transaction |
+| CC-13 | Release gate: full matrix with repetition, report stored with the release | CC-8a to CC-8d, CC-10, CC-11. The signed `state_diff` that the signer shows is there. | All P rows pass. The capability list is derived from the report. No claim of protection against a compromised Core for `high` changes whose plan has no `state_diff`, except by an expected document digest from another source. |
 
 **Acceptance criteria for every child:**
 
