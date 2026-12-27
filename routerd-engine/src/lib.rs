@@ -27,6 +27,7 @@
 //!
 //! [`keys`] has the Ed25519 keys: those of the operators who may approve a change, and the
 //! one that the device signs its plans with. [`webauthn`] has the passkeys of operators.
+//! [`provenance`] is the signed record of every confirm.
 //!
 //! All of it runs on simulated devices so far: the [simulated host](simulated_host) of the
 //! tests, and the simulator mode of the daemon. Neither says anything about a real kernel.
@@ -64,6 +65,7 @@ pub mod keys;
 mod net;
 pub mod object;
 pub mod policy;
+pub mod provenance;
 mod sections;
 pub mod settle;
 pub mod simulated_host;
@@ -80,12 +82,13 @@ mod authenticator;
 
 pub use adapter::{Adapter, Context, Link, Probe, Shared, WriteAdapter};
 pub use confirm::{CommitConfirm, ConfirmRules, Session};
-pub use engine::{DeviceSigner, EngineConfig, ReplayLimits, RouterdEngine};
+pub use engine::{DevicePurpose, DeviceSigner, EngineConfig, ReplayLimits, RouterdEngine};
 pub use guard::Guard;
 pub use history::{History, StoredGeneration};
 pub use host::Host;
 pub use keys::{Approvers, PublicKey, SigningKey};
 pub use policy::{LocalPolicy, ManagementPath};
+pub use provenance::{Provenance, SignedProvenance};
 pub use routerd_protocol::results;
 pub use simulated_host::SimulatedHost;
 pub use simulator::{Profile, SimulatorAdapter, SimulatorSigner};

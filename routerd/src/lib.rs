@@ -28,7 +28,8 @@
 //! * [`store_io`] gives up on storage that hangs, and [`fence`] kills the right routerd.
 //! * [`shared_device`] is the simulated device in a file.
 //! * [`ctl`] shows such a device and decides about a tainted one while routerd is stopped. It
-//!   also has the keys of the approvers, with or without `--runtime-dir`.
+//!   also has the keys of the approvers, with or without `--runtime-dir`, and it makes and
+//!   imports a [`backup`] and resets the device to nothing.
 //!
 //! # What is not here
 //!
@@ -42,7 +43,9 @@
 //!   certificates, and `core_instance_conflict`.
 //! * A program that shows a plan and signs it, for an approver without a passkey. The page that
 //!   asks for a passkey is not here either.
-//! * A local policy that `ctl` keeps. [`co_located`] takes one from a file, for the simulator.
+//! * A command that stores the local policy or fills a secret slot. [`co_located`] takes a policy
+//!   from a file, for the simulator, and [`state`] says which files `ctl` looks at.
+//! * An apply of an imported document by `ctl`. Core stages it by its number.
 //! * A device key without `--state-dir`. The plans of `linux-readonly` then have the label of
 //!   the simulator in place of a signature.
 //! * The clock state in `hello` is always `synced`. A device without a valid clock
@@ -50,6 +53,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup;
 pub mod cli;
 pub mod clock;
 pub mod co_located;

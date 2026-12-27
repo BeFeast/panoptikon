@@ -79,7 +79,8 @@ ADR keeps what the lab proved and changes the parts listed in
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
 | Confirm (CC-6) | Gateway v0: an HTTP call over the Controller's mTLS session. It checks generation, boot, deadline and `applied`, with no operator proof beyond the Controller's word. On the simulated device of `panoptikon-routerd`: a new session, the challenge, path evidence for a co-located Core and an approval ([section 9](#9-confirmation-and-health)), over the Unix socket and mTLS. | The same on a device that forwards packets, the confirm UI, `ctl confirm` on the console | CC-7, CC-8a, `admin.sock` |
 | Signed approvals (CC-5, CC-6) | On the simulated device only: `ed25519` and `webauthn` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | A page that asks for a passkey, a standalone signer, the same rules on a device that forwards packets | CC-7, CC-12, CC-8a |
-| Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans with it | Signed provenance records, a signer that checks the plan | CC-10, CC-12 |
+| Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans, the record of every confirm and its backups with it | A signer that checks the plan | CC-12 |
+| Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `admin.sock`, CC-8a for a device that forwards packets, Core |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
@@ -229,11 +230,14 @@ directory ([section 5.5](#55-openwrt-edge)).
 |---|---|---|
 | `/var/lib/panoptikon-routerd/epoch`, `head` | `store_epoch`, highest allocated generation | Yes |
 | `…/gen/<n>/` | `document.json`, `artifact/`, `manifest.json` with SHA-256, mode and artifact format version | Yes |
-| `…/lkg.a`, `…/lkg.b` | `seq`, `store_epoch`, `generation`, manifest digest, SHA-256 of the record itself | Yes |
+| `…/lkg.a`, `…/lkg.b` | `seq`, `store_epoch`, `generation`, manifest digest, the signed provenance record, SHA-256 of the record itself | Yes |
 | `…/lkg-copy/` | Second copy of the LKG artifact | Yes |
 | `…/identity.json` | Version, device ID and fingerprint of the device key. Written after the key, so it says that the device is initialized. | Yes |
 | `…/device-key` | Private key of the device, mode 0600 | Yes |
 | `…/approvers.json` | Public keys of the approvers | Yes |
+| `…/local-policy.json` | Local policy, if an operator keeps it here ([section 11.5](#115-backup-restore-and-provenance)) | Yes |
+| `…/secrets/` | One file for each filled secret slot, mode 0600 | Yes |
+| `…/factory-reset.json` | A factory reset has begun and has not ended ([section 11.4](#114-factory-reset)) | Yes |
 | `…/tx.json` | Open transaction: IDs, base, candidate, boot ID, deadline, phase, touched resources, prior service states and sysctls | Yes, as evidence of an undecided change |
 | `…/journal/` | Append-only outcomes, each record with the hash of the previous one | Yes |
 | `…/reserve` | Preallocated file, proposed 8 MiB on x86 and 256 KiB on Edge | Yes |
@@ -282,7 +286,7 @@ result is the same for a killed process group with a reboot and for a power cut.
 | K6 | Any step of the apply | Boot takes the LKG. Without a reboot the guard restores it. |
 | K7 | `tx.json`, phase `applied` | Boot takes the LKG. If only routerd died, the window continues. |
 | K8 | **LKG slot replaced and synced (commit point)** | Candidate is the LKG, even if nobody received the answer |
-| K9 | Second LKG artifact copy, journal `confirmed`, `tx.json` removed | Confirmed. The next start finishes the cleanup. |
+| K9 | Second LKG artifact copy, provenance record next to the generation, journal `confirmed`, `tx.json` removed | Confirmed. The next start finishes the cleanup. |
 
 A power cut during K8 leaves the old slot or the new slot. Both are documented
 states. Core learns which one with `tx.get`.
@@ -1199,9 +1203,10 @@ with the same library.
 | `ctl device-key` | The public key of the device, for a standalone signer |
 | `ctl new-device-key` | Give the device a new key after a loss, and keep its ID |
 
-**Status: planned.** The repository has five of these commands, and only as
-`ctl --offline`: `status` and `resolve` on the simulated device, and `approver`,
-`device-key` and `new-device-key` on the state directory of any routerd. There is no
+**Status: planned.** The repository has eight of these commands, and only as
+`ctl --offline`: `status`, `resolve`, `backup`, `import` and `factory-reset` on the
+simulated device, and `approver`, `device-key` and `new-device-key` on the state
+directory of any routerd. There is no
 `admin.sock` and no write path to a real network configuration. All other
 commands are not implemented.
 
@@ -1214,8 +1219,8 @@ the record that tells whether routerd runs.
 A child process does the work of each command, because a thread in `D` state would
 keep the command itself from ending. The command waits for a limited time and then
 kills the child, and the child also ends with the command. A write that is stuck
-keeps its locks until it has ended. For `resolve` these are the engine lock and the lock of
-the state directory. A change of the approver keys or of the device key takes only the lock
+keeps its locks until it has ended. For `resolve`, `import` and `factory-reset` these are the
+engine lock and the lock of the state directory. `backup` takes no lock on the device. A change of the approver keys or of the device key takes only the lock
 of the state directory. While it is stuck, routerd and the settle step cannot start. A guard
 that runs does not need this lock and can still revert.
 
@@ -1348,14 +1353,51 @@ the reference appliance.
 ### 11.4 Factory reset
 
 1. Ask for confirmation at the console. Core cannot trigger a reset.
-2. Write a reset marker, so that an interrupted reset continues at the next boot.
-3. Delete generations, LKG slots, journal, local policy, approver keys and secret
+2. Start the recovery profile.
+3. Write a reset marker, so that an interrupted reset continues at the next boot.
+4. Delete generations, LKG slots, journal, local policy, approver keys and secret
    slots. Device identity is deleted unless `--keep-identity` is given.
-4. Create a new `store_epoch` and start the recovery profile.
-5. The operator sets the local policy, adopts generation 0 and enrolls again.
+5. Create a store with a new `store_epoch`, and remove the marker.
+6. The operator boots the device, sets the local policy, adopts generation 0 and enrolls
+   again.
 
 Core sees a new epoch and blocks writes (P§8.4, row 1). It MUST NOT push the old
 configuration to the device.
+
+The recovery profile comes before the marker, and not at the end. A guard that runs has the
+way back of an open change in memory, and it restores nothing once the recovery profile is
+selected. So nobody who finds a marker runs the configuration that is being deleted. A crash
+between steps 2 and 3 leaves a device in the recovery profile that has lost nothing, and the
+next boot brings its LKG back.
+
+**Status: current on the simulated device**, as `ctl --offline factory-reset --yes`
+(`--confirm` is the same). Without the option it is refused, and there is no request of the
+protocol for it. routerd has to be stopped.
+
+The marker is `factory-reset.json` in the state directory:
+
+```json
+{"version": 1, "keep_identity": false}
+```
+
+| Crash right after | Leads to |
+|---|---|
+| The recovery profile | Nothing is deleted. The next boot loads the LKG. |
+| The marker, or any deletion | Whoever next opens the state directory to change something finishes the reset first: the settle step, routerd, `ctl factory-reset`, `ctl import` and the changes of the keys. `ctl resolve` and the commands that only read refuse. |
+| The new store | It is deleted and made again, with another epoch |
+| The marker is removed | Done |
+
+- **Order of the deletion:** secret slots, approver keys, local policy, saved events, device key and
+  record of the identity, store. Every step can be repeated.
+- **A second reset** can delete an identity that the first one was going to keep. It cannot keep one
+  that the first one has begun to delete, and it says so. A damaged marker stops everything but a
+  reset without `--keep-identity`.
+- **Generation 0** of the simulated device is adopted with the new store. A real device needs a
+  command for that (**planned**).
+- **Not deleted:** the files of the remote transport (certificate, key and CA), because the command
+  line names them and they are not in the state directory. An enrollment ends in Core.
+- Deleting a file does not overwrite it. On flash the old content can stay readable for
+  somebody who takes the storage out.
 
 ### 11.5 Backup, restore and provenance
 
@@ -1365,10 +1407,59 @@ routerd and adapter versions, evidence type, the approval with its signature, an
 the journal hash. Anyone with the device's public key can check later what was
 confirmed, on which device and with whose key.
 
+```yaml
+SignedProvenance:
+  type: object
+  additionalProperties: false
+  required: [record, device_signature]
+  properties:
+    record: { $ref: '#/components/schemas/Provenance' }
+    device_signature:
+      description: Ed25519 over the domain string, a zero byte and the canonical JSON (RFC 8785) of `record`. The domain string is panoptikon-routerd/provenance/v1.
+      type: object
+      additionalProperties: false
+      required: [key_id, signature]
+Provenance:
+  type: object
+  additionalProperties: false
+  required: [device_id, store_epoch, boot_id, transaction_id, generation, base_generation, document_digest,
+             manifest_digest, plan_digest, challenge, schema, routerd_version, adapter_version,
+             evidence_type, approval, journal_hash]
+  properties:
+    evidence_type: { enum: [local, operator_signed, operator, health_policy] }
+    approval: { oneOf: [{ $ref: '#/components/schemas/Approval' }, { type: 'null' }], description: Only for operator_signed. }
+    journal_hash: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }], description: SHA-256 of the last journal entry before the confirm. null if no entry could be read. }
+```
+
+`boot_id`, `transaction_id`, `plan_digest` and `challenge` are more than the list above. With them the
+[statement](#93-compromised-core-resolution-of-884-113) can be made again, so the signature
+of the approver can be checked too, by somebody who has that public key. The challenge is used up by
+then. Keys and signatures are encoded as in section 9.3.
+
+The signed record is a part of the LKG slot, so K8 writes both in one step. There is no signed
+record of a change that was not confirmed, and a crash cannot take the record from a confirm. K9
+copies it to `gen/<n>/`, where it stays as long as the generation. The guard and the settle step
+do that without the key. A LKG has no record if `ctl resolve --keep running` made it, or a version
+from before CC-10.
+
 **Backup.** `ctl backup` writes the LKG document, its provenance record, the local
 policy and the list of secret slots. It contains no secret values, no private keys
 and no approver secrets. Core stores a copy after each confirm. The backup works
 without it.
+
+The file is one JSON object, and an unknown, missing or repeated field is an error at every
+depth:
+
+| Field | Content |
+|---|---|
+| `format` | `panoptikon-routerd/backup/v1` |
+| `document` | The LKG document |
+| `provenance` | Its `SignedProvenance`, or `null` |
+| `local_policy` | The object from `local-policy.json`, or `null` |
+| `secret_slots` | Names of the filled slots |
+| `device_signature` | Over the domain string `panoptikon-routerd/backup/v1`, a zero byte and the canonical JSON of the other fields. `null` if the device has no key yet. |
+
+The second signature is there because the first one covers neither the policy nor the slots.
 
 **Restore.** `ctl import` checks the signature against this device's key or a key the
 operator names on the command line. A file without a valid signature is refused
@@ -1376,6 +1467,34 @@ unless `--unsigned` is given, and the journal records that. The document then go
 through validation, apply and confirm as a new generation. It gets no shortcut,
 because a signature proves origin and not fitness for this hardware. Missing
 secrets fail with `secret_missing`.
+
+A signature is valid if both signatures of the file fit the same key, and the document has the
+digest of the record. After `ctl new-device-key` a backup has two different ones until the next
+confirm. `ctl backup` warns about that.
+
+**Status of CC-10.**
+
+| | What |
+|---|---|
+| **Current**, on the simulated device | The provenance record with every confirm. `ctl --offline backup --output FILE`, also next to a running routerd. It makes a new file in one step and never replaces one. `ctl --offline import --input FILE`, with `--device-public-key KEY` or `--unsigned`. |
+| **Planned** | An import that goes on to apply and confirm at the console. It needs `admin.sock`, like `ctl restore`. A command that stores the local policy: until then an operator keeps it as `local-policy.json` in the state directory, in the form of `--co-located-policy`, and routerd does not take it from there by itself. A command that fills a secret slot: until then that is a file in `secrets/`. A copy of the backup in Core. |
+| **Blocked** | Any claim for a device that forwards packets, before CC-8a. P-34 in the lab. |
+
+`import` does the first part of the way, and Core does the rest:
+
+1. It checks the document like `config.plan`, with the adapter, the local policy and the slots of
+   the device. If anything is wrong it lists all findings and stores nothing.
+2. It writes `backup_imported` to the journal, with the digest of the document and the key that has
+   signed the backup, or `null` if `--unsigned` let a file without a valid signature pass. This comes first, so no crash leaves a document
+   without its origin.
+3. It stages the document as `local:admin` and gives the transaction up. The document now has a
+   generation number, and it was never active.
+4. Somebody stages that number (`tx.stage` with `restore_generation`), applies it and confirms it,
+   with every check and with an approval, like any other change.
+
+It never writes the LKG and never changes the packet path. The policy and the slots in the file are
+for the operator. An import does not store them, because a document from elsewhere must not decide
+who can reach the device.
 
 **At boot** the settle step checks digests, not signatures. The digest finds
 corruption. Someone who can rewrite the store as root can also replace the program
@@ -1436,7 +1555,8 @@ before a device may advertise writes.
 ## 13. Test matrix
 
 All rows are **planned**. P-02, P-03, P-10, P-13 and P-31 also run in CI against the simulated
-device, over the Unix socket and mTLS. That shows the protocol and does not pass a row. The release gates of [`test-plan.md`](./test-plan.md)
+device, over the Unix socket and mTLS, and P-34 over the Unix socket. That shows the protocol and
+does not pass a row. The release gates of [`test-plan.md`](./test-plan.md)
 stay blocked until their rows pass. No row runs against a production router, the
 Controller-mode host or any network with real clients.
 
@@ -1592,7 +1712,7 @@ numbers refer to that table.
 | CC-8c | Linux write path: interfaces, routes, WAN | CC-8b | P-15 to P-17, G-04 |
 | CC-8d | Linux write path: WireGuard | CC-8c | Routes and management path rules, P-32 |
 | CC-9 | OpenWrt settle, guard and UCI write path, one target | CC-3, CC-6, B3, #886 | H-01 to H-09 |
-| CC-10 | Backup, provenance, import and factory reset | CC-4, CC-5 | P-34, altered and unsigned files refused |
+| CC-10 | Backup, provenance, import and factory reset. Implemented for the simulator, see sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). | CC-4, CC-5 | P-34, altered and unsigned files refused |
 | CC-11 | Recovery runbooks per target and the lockout drill | CC-4, CC-8b, CC-9 | P-14 and H-10 run from the written steps only |
 | CC-12 | Standalone signer | CC-5 | Shows and signs only a plan with a valid device signature |
 | CC-13 | Release gate: full matrix with repetition, report stored with the release | CC-8a to CC-8d, CC-10, CC-11 | All P rows pass. The capability list is derived from the report. |

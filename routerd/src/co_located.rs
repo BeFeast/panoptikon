@@ -12,8 +12,10 @@
 //!   "address": "192.0.2.1/24", "ports": [443], "peers": ["192.0.2.0/24"]}]}
 //! ```
 //!
-//! **Planned:** a policy that `ctl` keeps on the device. A file on the command line is enough
-//! for the simulator, the only device that can be co-located so far.
+//! A file on the command line is enough for the simulator, the only device that can be co-located
+//! so far. If an operator keeps it as `local-policy.json` in the state directory, a backup has it
+//! too, an import checks its document with it, and a factory reset deletes it. **Planned:** a
+//! command of `ctl` that writes it there, and a routerd that takes it from there by itself.
 
 use std::fs;
 use std::path::PathBuf;
@@ -25,17 +27,26 @@ use routerd_engine::{LocalPolicy, ManagementPath};
 use routerd_linux::HostSockets;
 use routerd_protocol::common::{IfName, MacAddr, NonEmpty, Port, Prefix};
 use routerd_protocol::transaction::PathEvidence;
-use serde::Deserialize;
+use serde::de::Deserializer;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+/// The content of a policy file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PolicyFile {
-    management: NonEmpty<Object<PathEntry>>,
+pub struct PolicyFile {
+    #[serde(deserialize_with = "paths")]
+    management: NonEmpty<PathEntry>,
+}
+
+fn paths<'de, D: Deserializer<'de>>(from: D) -> Result<NonEmpty<PathEntry>, D::Error> {
+    let listed = NonEmpty::<Object<PathEntry>>::deserialize(from)?;
+    let paths = listed.iter().map(|Object(path)| path.clone()).collect();
+    NonEmpty::new(paths).map_err(serde::de::Error::custom)
 }
 
 /// In contrast to a [`ManagementPath`] it has to have an address and ports. Without them no
 /// connection can show that it used the path.
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathEntry {
     interface: IfName,
@@ -45,21 +56,31 @@ struct PathEntry {
     peers: NonEmpty<Prefix>,
 }
 
+impl PolicyFile {
+    pub fn parse(text: &[u8]) -> Result<Self> {
+        let Object(file) = serde_json::from_slice::<Object<Self>>(text)
+            .ok()
+            // The reason could quote the file.
+            .context("the management policy is not a JSON object with `management` paths")?;
+        Ok(file)
+    }
+
+    pub fn policy(&self) -> LocalPolicy {
+        let management = self.management.iter().map(|path| ManagementPath {
+            interface: path.interface.clone(),
+            hardware: path.hardware.clone(),
+            address: Some(path.address.clone()),
+            ports: path.ports.to_vec(),
+            peers: path.peers.clone(),
+        });
+        LocalPolicy {
+            management: management.collect(),
+        }
+    }
+}
+
 fn parse(text: &[u8]) -> Result<LocalPolicy> {
-    let Object(file) = serde_json::from_slice::<Object<PolicyFile>>(text)
-        .ok()
-        // The reason could quote the file.
-        .context("the management policy is not a JSON object with `management` paths")?;
-    let management = file.management.iter().map(|Object(path)| ManagementPath {
-        interface: path.interface.clone(),
-        hardware: path.hardware.clone(),
-        address: Some(path.address.clone()),
-        ports: path.ports.to_vec(),
-        peers: path.peers.clone(),
-    });
-    Ok(LocalPolicy {
-        management: management.collect(),
-    })
+    PolicyFile::parse(text).map(|file| file.policy())
 }
 
 /// Connections that a test has written down: a JSON list of [`PathEvidence`], which is read

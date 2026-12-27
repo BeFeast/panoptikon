@@ -8,6 +8,7 @@ use routerd_engine::Host;
 use routerd_protocol::common::ResourceKind;
 use routerd_protocol::transaction::{EndReason, Phase, TransactionState};
 
+use crate::provenance::assert_provenance;
 use crate::support::*;
 
 fn points() -> Vec<CrashPoint> {
@@ -134,6 +135,7 @@ fn cut_everywhere(target: Target, landed: Landed) {
         };
         assert!(world.runs(&doc), "{what}");
         assert_eq!(world.host.peek(File::Tx), None, "{what}");
+        assert_provenance(&world, true, &what);
         world.converge();
         world.assert_at_rest();
         assert_eq!(world.lkg(), lkg, "{what}");
