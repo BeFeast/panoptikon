@@ -6,6 +6,7 @@ use routerd_engine::host::Target;
 use routerd_engine::Passkey;
 use routerd_protocol::common::{RequestId, Text};
 use routerd_protocol::frame::NoParams;
+use routerd_protocol::handshake::Grant;
 use routerd_protocol::telemetry::{Status, WriteBlock};
 use routerd_protocol::transaction::{
     Approval, ApprovalPurpose, ApprovalScheme, ConfirmEvidence, EvidenceType, PlanReport,
@@ -423,6 +424,23 @@ fn the_total_time_of_unconfirmed_changes_is_limited_too() {
     // Not while a change is open.
     let answer = world.engine().handle(&local(), &reset, now);
     assert_eq!(answer.error.unwrap().code, ErrorCode::TransactionOpen);
+}
+
+/// Being the administrator is one thing and the grant another, also for a caller in this process.
+#[test]
+fn a_local_decision_needs_the_grant_too() {
+    let mut world = World::new(TARGET);
+    let now = world.now();
+    let mut auth = local();
+    auth.grants.remove(&Grant::Decide);
+    let engine = world.engine();
+    for refused in [
+        engine.reset_exposure(&auth, now),
+        engine.clear_taint(&auth, now),
+    ] {
+        assert_eq!(refused.unwrap_err().code, ErrorCode::GrantMissing);
+    }
+    engine.reset_exposure(&local(), now).unwrap();
 }
 
 /// Nobody can tell what is missing from a damaged journal, so it counts as used up.

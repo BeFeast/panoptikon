@@ -33,15 +33,18 @@ use crate::ctl::name;
 use crate::exact::Shown;
 use crate::random::new_uuid;
 
-/// Longest wait for one frame. routerd itself waits up to 8 s for a host that is slow.
+/// Longest wait for one frame. routerd never waits for the host before it answers here, but the
+/// disk of the store can need its time. A step of the handshake has 10 s of its own.
 const ANSWER: Duration = Duration::from_secs(15);
 /// The guard has the engine lock for a moment each time that it looks.
 const BUSY_PATIENCE: Duration = Duration::from_secs(3);
 /// How long to watch the guard go back.
 const REVERT_PATIENCE: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_millis(50);
-/// Sessions to try. An apply that finishes ends the one that is open.
-const ATTEMPTS: usize = 3;
+/// Time for another `ctl` that has taken over the one session there is, before this one comes back.
+const TURN: Duration = Duration::from_millis(500);
+/// How often the end of an apply can end the session here.
+const APPLIES: usize = 3;
 
 /// The word that confirms.
 const WORD: &str = "confirm";
@@ -60,6 +63,8 @@ pub enum Request {
 pub(crate) enum Failure {
     /// An apply has finished, which ends every session. The request was not looked at.
     PostApply,
+    /// Another `ctl` has connected. The request was not looked at.
+    Superseded,
     /// routerd has said no.
     Refused(ProtocolError),
     Other(anyhow::Error),
@@ -81,6 +86,7 @@ impl From<Failure> for anyhow::Error {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::PostApply => anyhow!("a change was applied at this moment, try it again"),
+            Failure::Superseded => anyhow!("another `ctl` has connected, try it again"),
             Failure::Refused(error) => anyhow!(
                 "refused, {}: {}",
                 Shown(error.code.as_str()),
@@ -95,6 +101,7 @@ fn ended(end: LinkEnd) -> Failure {
     let error = match end {
         LinkEnd::Closed(CloseReason::Peer(close)) => match close.code {
             CloseCode::PostApply => return Failure::PostApply,
+            CloseCode::Superseded => return Failure::Superseded,
             CloseCode::PeerNotAuthorized => {
                 anyhow!("peer_not_authorized: only root (UID 0) can use the admin socket")
             }
@@ -214,7 +221,7 @@ impl Client {
         self.ask(Operation::TxConfirm(params)).await
     }
 
-    /// Give a change up and watch until it is decided, or for a limited time.
+    /// Give a change up. If it is applied, the guard goes back after this.
     pub(crate) async fn revert(
         &mut self,
         shown: &TransactionStatus,
@@ -225,15 +232,24 @@ impl Client {
             comment: None,
             actor: actor()?,
         };
-        let mut transaction: TransactionStatus = self.ask(Operation::TxRevert(params)).await?;
-        let start = Instant::now();
-        while !transaction.state.is_decided() && start.elapsed() < REVERT_PATIENCE {
-            sleep(PAUSE).await;
+        self.ask(Operation::TxRevert(params)).await
+    }
+
+    /// Look at a change until it is decided, or until this time.
+    pub(crate) async fn watch(
+        &mut self,
+        shown: &TransactionStatus,
+        until: Instant,
+    ) -> Result<TransactionStatus, Failure> {
+        loop {
             let transaction_id = shown.transaction_id.clone();
             let look = Operation::TxGet(TransactionRef { transaction_id });
-            transaction = self.ask(look).await?;
+            let transaction: TransactionStatus = self.ask(look).await?;
+            if transaction.state.is_decided() || Instant::now() >= until {
+                return Ok(transaction);
+            }
+            sleep(PAUSE).await;
         }
-        Ok(transaction)
     }
 
     pub(crate) async fn reset_exposure(&mut self) -> Result<Status, Failure> {
@@ -245,23 +261,27 @@ fn actor() -> Result<Actor, ProtocolError> {
     Actor::new("ctl")
 }
 
-/// Do something in a new session, and in another one if an apply has just ended the first.
-/// Frames are answered in their order, so a request before that end was not carried out.
+/// Do something in a new session, and in another one if an apply or another `ctl` has ended the
+/// first. Frames are answered in their order, so a request without an answer before that end was
+/// not carried out.
 async fn visit<T>(
     socket: &Path,
     ask: impl AsyncFn(&mut Client) -> Result<T, Failure>,
 ) -> Result<T> {
-    for _ in 1..ATTEMPTS {
+    let start = Instant::now();
+    let mut applies = 0;
+    loop {
         let answer = match Client::connect(socket).await {
             Ok(mut client) => ask(&mut client).await,
             Err(failure) => Err(failure),
         };
         match answer {
-            Err(Failure::PostApply) => {}
+            Err(Failure::PostApply) if applies < APPLIES => applies += 1,
+            // Not at once, or two of them would end each other's sessions all the time.
+            Err(Failure::Superseded) if start.elapsed() < REVERT_PATIENCE => sleep(TURN).await,
             answer => return Ok(answer?),
         }
     }
-    Ok(ask(&mut Client::connect(socket).await?).await?)
 }
 
 /// The change that can be confirmed now, and its challenge.
@@ -375,7 +395,7 @@ fn text(status: &Status) -> Result<String> {
             listed(status.drift.items.iter().map(|item| item.resource.as_str()))
         }
     };
-    writeln!(out, "Changed by hand:  {drift}")?;
+    writeln!(out, "Changed by hand:  {drift}, when routerd last looked")?;
     match &status.open_transaction {
         None => writeln!(out, "Open change:      none")?,
         Some(open) => write!(out, "\nOpen change\n{}", describe(open)?)?,
@@ -410,7 +430,7 @@ async fn confirm(socket: &Path, yes: bool) -> Result<String> {
     let (open, challenge) = confirmable(status)?;
     note(&describe(&open)?)?;
     if yes {
-        note("\nConfirmed without a question, because of --yes\n")?;
+        note("\nConfirming without a question, because of --yes\n")?;
     } else {
         note(&format!(
             "\nThis makes it the last-known-good configuration, without a way back by itself.\n\
@@ -440,8 +460,14 @@ async fn revert(socket: &Path) -> Result<String> {
     let open = status
         .open_transaction
         .context("no change is open, so there is nothing to revert")?;
-    let ended = visit(socket, async |client| client.revert(&open).await).await;
-    let ended = ended.context("no end of the change is known, look at `status`")?;
+    let given_up = visit(socket, async |client| client.revert(&open).await).await;
+    given_up.context("nothing is known of the revert, look at `status`")?;
+    // From here on the guard does it, whatever happens to this process.
+    let until = Instant::now() + REVERT_PATIENCE;
+    let ended = visit(socket, async |client| client.watch(&open, until).await).await;
+    let ended = ended.context(
+        "the revert is requested and the guard goes on. Its end is not known, look at `status`",
+    )?;
     let generation = open.generation;
     match ended.state {
         TransactionState::Reverted => Ok(format!(
@@ -461,7 +487,10 @@ async fn revert(socket: &Path) -> Result<String> {
 }
 
 async fn reset_exposure(socket: &Path) -> Result<String> {
-    let status = visit(socket, async |client| client.reset_exposure().await).await?;
+    after_reset(&visit(socket, async |client| client.reset_exposure().await).await?)
+}
+
+fn after_reset(status: &Status) -> Result<String> {
     ensure!(
         status.write_block != Some(WriteBlock::UnconfirmedBudget),
         "the reset is recorded, and an apply still needs a signed approval: a part of the journal \
@@ -592,6 +621,18 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_says_if_it_did_not_help() {
+        let done = after_reset(&status(|_| {})).unwrap();
+        assert!(done.contains("counts from zero"), "{done}");
+        // What the engine says if a part of the journal is damaged.
+        let still = after_reset(&status(|s| s["write_block"] = json!("unconfirmed_budget")));
+        let still = still.unwrap_err().to_string();
+        assert!(still.contains("journal is damaged"), "{still}");
+        let other = after_reset(&status(|s| s["write_block"] = json!("restore_failed")));
+        assert!(other.unwrap().contains("restore_failed"));
+    }
+
+    #[test]
     fn only_the_word_is_a_yes() {
         for yes in ["confirm\n", " confirm\r\n"] {
             assert!(agrees(yes.as_bytes()).unwrap(), "{yes:?}");
@@ -610,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_end_of_an_apply_is_tried_again() {
+    fn only_the_end_of_an_apply_and_another_ctl_are_tried_again() {
         let end = |code| {
             ended(LinkEnd::Closed(CloseReason::Peer(Close {
                 code,
@@ -619,9 +660,9 @@ mod tests {
             })))
         };
         assert!(matches!(end(CloseCode::PostApply), Failure::PostApply));
+        assert!(matches!(end(CloseCode::Superseded), Failure::Superseded));
         for (code, part) in [
             (CloseCode::PeerNotAuthorized, "UID 0"),
-            (CloseCode::Superseded, "superseded"),
             (CloseCode::Shutdown, "shutdown"),
         ] {
             let Failure::Other(error) = end(code) else {

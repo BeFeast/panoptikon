@@ -177,7 +177,8 @@ enum Action {
     /// configuration. Only with --admin-socket
     Revert,
     /// Count the unconfirmed changes from zero again, so that Core can apply without a signed
-    /// approval. The journal records it. Not while a change is open. Only with --admin-socket
+    /// approval. The journal records it. It works while a change is staged, and not from its apply
+    /// to its end. Only with --admin-socket
     ResetExposure,
     /// Decide which configuration is right after a store that hung, so that changes are
     /// accepted again. routerd has to be stopped. The guard can go on
@@ -293,13 +294,14 @@ fn key_id(text: &str) -> Result<Sha256, String> {
 }
 
 /// Look at a device and decide about it: through a running routerd with --admin-socket, or on its
-/// files with --offline. It knows the simulated device only and does not change the network of
-/// this host.
+/// files with --offline. Changes exist on the simulated device only. With a read-only host only
+/// `status` has something to show. Nothing here changes the network of this host.
 #[derive(Debug, Parser)]
 #[command(name = "panoptikon-routerd ctl", version)]
 struct Cli {
     /// Ask the running routerd that listens on this socket. Only for UID 0, and only for `status`,
-    /// `confirm`, `revert` and `reset-exposure`
+    /// `confirm`, `revert` and `reset-exposure`. Absolute path without links. Nobody but root may
+    /// be able to write a directory above the one of the socket
     #[arg(long, value_name = "PATH", conflicts_with_all = ["offline", "state_dir", "runtime_dir"])]
     admin_socket: Option<PathBuf>,
 

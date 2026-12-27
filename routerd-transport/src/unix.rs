@@ -3,7 +3,7 @@
 use std::fs::{self, DirBuilder, Metadata, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use routerd_protocol::handshake::AuthContext;
 use tokio::net::{UnixListener, UnixSocket, UnixStream};
@@ -104,6 +104,12 @@ fn is_trusted(directory: &Metadata, user: u32) -> bool {
     directory.is_dir() && (owner == 0 || owner == user) && directory.mode() & 0o022 == 0
 }
 
+/// The user of this process. The kernel tells, without a dependency for `geteuid`.
+fn own_uid() -> io::Result<u32> {
+    let (stream, _peer) = UnixStream::pair()?;
+    Ok(credentials(&stream)?.uid)
+}
+
 fn prepare_directory(directory: &Path, mode: u32) -> Result<(), BindError> {
     match DirBuilder::new().mode(0o700).create(directory) {
         Ok(()) => fs::set_permissions(directory, Permissions::from_mode(mode))
@@ -112,11 +118,8 @@ fn prepare_directory(directory: &Path, mode: u32) -> Result<(), BindError> {
         Err(error) => return Err(cannot("create the socket directory")(error)),
     }
     let found = fs::symlink_metadata(directory).map_err(cannot("read the socket directory"))?;
-    // The kernel tells who this process is, without a dependency for `geteuid`.
-    let own = UnixStream::pair()
-        .and_then(|(stream, _peer)| credentials(&stream))
-        .map_err(cannot("read the own credentials"))?;
-    if !is_trusted(&found, own.uid) {
+    let own = own_uid().map_err(cannot("read the own credentials"))?;
+    if !is_trusted(&found, own) {
         return Err(BindError::UnsafeDirectory(directory.to_owned()));
     }
     Ok(())
@@ -246,8 +249,15 @@ pub enum ConnectError {
     /// Someone else listens there. Nothing was sent or read.
     #[error("UID {found} listens on the socket of routerd")]
     WrongUid { found: u32 },
+    #[error("the socket path has to be absolute, without `..`, and name a file")]
+    InvalidPath,
+    #[error("{0} is not a socket")]
+    NotASocket(PathBuf),
     /// Nothing was sent or read.
-    #[error("{0} has to be a directory that only root and routerd can write")]
+    #[error(
+        "{0} is not safe: it has to be a directory and no link, and nobody but root, this user \
+         and routerd may be able to replace what is in it"
+    )]
     UnsafeDirectory(PathBuf),
 }
 
@@ -261,17 +271,57 @@ pub async fn connect(path: &Path, routerd_uid: u32) -> Result<Connection, Connec
     Ok(Connection::new(stream, PeerIdentity::UnixSocket(peer)))
 }
 
+/// Check that nobody but root, this user and the owner of the last directory can put something
+/// at this path. Returns what is known about the last directory.
+///
+/// Every directory above it has to belong to root or this user. Others may write one of them only
+/// if it is sticky, like `/tmp`, and what is next in it belongs to root or this user, because then
+/// they cannot replace that. The last one can belong to routerd, if it is where only root or this
+/// user can put it: `/run/panoptikon-routerd` and not `/tmp/panoptikon-routerd`.
+fn check_above(path: &Path, own: u32) -> Result<Metadata, ConnectError> {
+    let directory = path
+        .parent()
+        .filter(|_| path.is_absolute() && path.file_name().is_some())
+        .ok_or(ConnectError::InvalidPath)?;
+    let mut here = PathBuf::new();
+    let mut is_shared = false;
+    let mut last = None;
+    let mut parts = directory.components().peekable();
+    while let Some(part) = parts.next() {
+        if !matches!(part, Component::RootDir | Component::Normal(_)) {
+            return Err(ConnectError::InvalidPath);
+        }
+        here.push(part);
+        let is_last = parts.peek().is_none();
+        let found = fs::symlink_metadata(&here)?;
+        let is_own = found.uid() == 0 || found.uid() == own;
+        let others_write = found.mode() & 0o022 != 0;
+        let is_sticky = found.mode() & 0o1000 != 0;
+        let has_safe_owner = is_own || (is_last && !is_shared);
+        let has_safe_mode = !others_write || (is_sticky && !is_last);
+        if !found.is_dir() || !has_safe_owner || !has_safe_mode {
+            return Err(ConnectError::UnsafeDirectory(here));
+        }
+        is_shared = others_write;
+        last = Some(found);
+    }
+    last.ok_or(ConnectError::InvalidPath)
+}
+
 /// Connect as the administrator of this device, who need not know as which user routerd runs.
-/// Only root and whoever listens may be able to put a socket there.
+///
+/// Everything about the path is checked before the connection, so that root never talks to a socket
+/// of somebody else. The checks hold until then, because only those who are trusted can change
+/// what they were about. Who listens is checked after it.
 pub async fn connect_admin(path: &Path) -> Result<Connection, ConnectError> {
+    let directory = check_above(path, own_uid()?)?;
+    if !fs::symlink_metadata(path)?.file_type().is_socket() {
+        return Err(ConnectError::NotASocket(path.to_owned()));
+    }
     let stream = UnixStream::connect(path).await?;
     let peer = credentials(&stream)?;
-    let directory = match path.parent() {
-        Some(above) if !above.as_os_str().is_empty() => above,
-        _ => Path::new("."),
-    };
-    if !is_trusted(&fs::symlink_metadata(directory)?, peer.uid) {
-        return Err(ConnectError::UnsafeDirectory(directory.to_owned()));
+    if !is_trusted(&directory, peer.uid) {
+        return Err(ConnectError::WrongUid { found: peer.uid });
     }
     Ok(Connection::new(stream, PeerIdentity::UnixSocket(peer)))
 }

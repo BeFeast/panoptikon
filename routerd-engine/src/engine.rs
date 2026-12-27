@@ -13,7 +13,7 @@ use routerd_protocol::capabilities::{Access, CapabilityReport, RevertSurvives};
 use routerd_protocol::common::{Generation, ResourceKind, Revision, Sha256, Text, Uuid};
 use routerd_protocol::desired_state::{DesiredState, Resources};
 use routerd_protocol::frame::{GenerationListParams, ObserveParams, Response};
-use routerd_protocol::handshake::{AuthContext, Grant};
+use routerd_protocol::handshake::{AuthContext, Grant, Principal};
 use routerd_protocol::telemetry::{Drift, DriftItem, DriftState, Status};
 use routerd_protocol::transaction::{
     AffectedResource, ConfigPlan, ConfigRevert, ConfigStage, DesiredSource, DeviceSignature,
@@ -182,6 +182,17 @@ fn refuse<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolE
     Err(ProtocolError::new(code, message))
 }
 
+/// Whether this is a person at the device itself.
+fn check_local(auth: &AuthContext) -> Result<(), ProtocolError> {
+    if auth.principal == Principal::LocalAdmin {
+        return Ok(());
+    }
+    refuse(
+        ErrorCode::GrantMissing,
+        "only possible on the device itself",
+    )
+}
+
 /// Prefix the paths of a finding inside the document of a request.
 fn in_request(mut error: ProtocolError) -> ProtocolError {
     for path in error.details.iter_mut().filter_map(|d| d.path.as_mut()) {
@@ -336,6 +347,9 @@ impl<A: Adapter> RouterdEngine<A> {
     ) -> Result<Map<String, Value>, ProtocolError> {
         let auth = session.auth;
         auth.authorize(operation.required_grant())?;
+        if operation.is_local_only() {
+            check_local(auth)?;
+        }
         self.advance(now);
         self.check_running()?;
         match operation {

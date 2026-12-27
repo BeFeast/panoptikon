@@ -79,13 +79,6 @@ impl Who {
     }
 }
 
-/// A frame whose answer needs a reading of the host.
-struct Waiting {
-    frame: CoreFrame,
-    /// The next reading is new enough for it. Otherwise it needs the one after that.
-    is_next: bool,
-}
-
 /// A session.
 struct Active {
     link: RouterdLink,
@@ -94,14 +87,12 @@ struct Active {
     ready: Option<Duration>,
     /// Tells the dialer. `None` on a local socket.
     ended: Option<oneshot::Sender<End>>,
-    /// The next frame is not read before this one is answered.
-    waiting: Option<Waiting>,
 }
 
 async fn next_frame(active: &mut Option<Active>) -> Result<CoreFrame, LinkEnd> {
     match active {
-        Some(active) if active.waiting.is_none() => active.link.next().await,
-        _ => pending().await,
+        Some(active) => active.link.next().await,
+        None => pending().await,
     }
 }
 
@@ -168,18 +159,16 @@ struct Lane {
     closing: Closing,
 }
 
-impl Lane {
-    fn waiting(&mut self) -> Option<&mut Waiting> {
-        self.active.as_mut()?.waiting.as_mut()
-    }
-}
-
 struct Server<A> {
     device: Device<A>,
     core: Lane,
     admin: Lane,
     /// `None` if the device has no host.
     worker: Option<Worker>,
+    /// A frame of Core whose answer needs a reading. The next frame of Core is not read before
+    /// it is answered. The administrator never waits for the host, see
+    /// [`receive`](Self::receive).
+    waiting: Option<CoreFrame>,
     /// The check of the platform needs a reading.
     check: bool,
     /// When the last apply was over.
@@ -213,39 +202,18 @@ impl<A: Platform> Server<A> {
 
     /// The session is not in its lane any more.
     fn forget_session(&mut self, who: Who, ended: Option<oneshot::Sender<End>>, end: End) {
-        // Only Core has streams.
-        if let Some(streams) = self.device.streams().filter(|_| who == Who::Core) {
-            streams.end_session();
-        }
-        self.plan_reading();
-        if let Some(ended) = ended {
-            let _ = ended.send(end);
-        }
-    }
-
-    /// Ask for a reading if a frame waits for one, and for none if nobody does.
-    ///
-    /// Each request for a reading drops the one that runs. So a frame of one peer never does that
-    /// while the other one waits, or a Core that connects again and again could keep `ctl`
-    /// waiting for ever. It gets the reading after that.
-    fn plan_reading(&mut self) {
-        let Some(worker) = &mut self.worker else {
-            return;
-        };
-        let waiting = [self.core.waiting(), self.admin.waiting()];
-        let waiting: Vec<_> = waiting.into_iter().flatten().collect();
-        if waiting.is_empty() {
-            if !self.check {
+        // Only Core has streams and waits for the host.
+        if who == Who::Core {
+            if let Some(streams) = self.device.streams() {
+                streams.end_session();
+            }
+            self.waiting = None;
+            if let Some(worker) = self.worker.as_mut().filter(|_| !self.check) {
                 worker.forget();
             }
-            return;
         }
-        if waiting.iter().any(|waiting| waiting.is_next) {
-            return;
-        }
-        worker.want();
-        for waiting in waiting {
-            waiting.is_next = true;
+        if let Some(ended) = ended {
+            let _ = ended.send(end);
         }
     }
 
@@ -325,7 +293,6 @@ impl<A: Platform> Server<A> {
             auth,
             ready: None,
             ended,
-            waiting: None,
         };
         self.lane(who).active = Some(active);
         Ok(())
@@ -359,17 +326,22 @@ impl<A: Platform> Server<A> {
     }
 
     /// Answer a frame, or first ask for the reading that the answer needs.
+    ///
+    /// The administrator gets an answer from the last reading. The console is for a device that
+    /// is in trouble, and a host that hangs must not keep anybody from a confirm or a revert.
+    /// These look for the open change first, which is in the store and not in a reading. Only
+    /// drift and capabilities can be from before: by [`PLATFORM_CHECK`] at most, while the host
+    /// answers and no change is open.
+    ///
+    /// [`PLATFORM_CHECK`]: crate::device::PLATFORM_CHECK
     fn receive(&mut self, who: Who, frame: CoreFrame) {
-        if self.worker.is_none() || !reads_host(&frame) {
-            return self.process(who, frame);
+        match &mut self.worker {
+            Some(worker) if who == Who::Core && reads_host(&frame) => {
+                worker.want();
+                self.waiting = Some(frame);
+            }
+            _ => self.process(who, frame),
         }
-        if let Some(active) = &mut self.lane(who).active {
-            active.waiting = Some(Waiting {
-                frame,
-                is_next: false,
-            });
-        }
-        self.plan_reading();
     }
 
     /// There is a new reading, or the host did not answer.
@@ -381,19 +353,9 @@ impl<A: Platform> Server<A> {
         if std::mem::take(&mut self.check) {
             self.device.check_platform();
         }
-        // All of them before the first answer. If that ends a session, the other peer gets the
-        // reading after this one, which is not here yet.
-        let answered = [Who::Admin, Who::Core].map(|who| {
-            let active = self.lane(who).active.as_mut();
-            let waiting = active.and_then(|active| active.waiting.take_if(|w| w.is_next));
-            (who, waiting)
-        });
-        for (who, waiting) in answered {
-            if let Some(waiting) = waiting {
-                self.process(who, waiting.frame);
-            }
+        if let Some(frame) = self.waiting.take() {
+            self.process(Who::Core, frame);
         }
-        self.plan_reading();
     }
 
     fn check_platform(&mut self) {
@@ -401,7 +363,7 @@ impl<A: Platform> Server<A> {
             Some(worker) => {
                 self.check = true;
                 // Otherwise there is one on the way, which will do.
-                if self.core.waiting().is_none() && self.admin.waiting().is_none() {
+                if self.waiting.is_none() {
                     worker.want();
                 }
             }
@@ -474,9 +436,11 @@ impl<A: Platform> Server<A> {
     /// Send a telemetry frame if there is room. Returns whether to look again soon.
     fn send_telemetry(&mut self) -> bool {
         let now = self.device.now();
-        // While a frame waits, the link does not work until there is an answer.
-        let is_ready = |a: &&mut Active| a.ready.is_some() && a.waiting.is_none();
-        let Some(active) = self.core.active.as_mut().filter(is_ready) else {
+        if self.waiting.is_some() {
+            // The link does not work until there is an answer.
+            return false;
+        }
+        let Some(active) = self.core.active.as_mut().filter(|a| a.ready.is_some()) else {
             return false;
         };
         if !active.link.is_flushed() {
@@ -527,7 +491,7 @@ impl<A: Platform> Server<A> {
                     self.arrive(Who::Core, admission, dialled, Some(ended));
                     continue;
                 }
-                frame = next_frame(&mut self.core.active) => match frame {
+                frame = next_frame(&mut self.core.active), if self.waiting.is_none() => match frame {
                     Ok(frame) => self.receive(Who::Core, frame),
                     Err(end) => self.lost(Who::Core, &end),
                 },
@@ -648,6 +612,7 @@ async fn serve<A: Platform>(
         core: Lane::default(),
         admin: Lane::default(),
         worker,
+        waiting: None,
         check: false,
         applied: None,
     };
@@ -787,9 +752,9 @@ mod tests {
     use routerd_engine::{Approvers, Shared, SimulatorAdapter};
     use routerd_linux::Reading;
     use routerd_protocol::common::{Challenge, RequestId};
-    use routerd_protocol::frame::{NoParams, Request, RequestEnvelope};
+    use routerd_protocol::frame::{NoParams, Request};
     use routerd_protocol::handshake::ClockState;
-    use routerd_protocol::telemetry::{Ack, Credit, SubscribeParams};
+    use routerd_protocol::telemetry::{Ack, Credit, Status, SubscribeParams};
     use routerd_protocol::transaction::{
         ConfigApply, ConfirmWindowSeconds, StageResult, TransactionState, TransactionStatus,
     };
@@ -799,7 +764,7 @@ mod tests {
     use tokio::sync::oneshot::error::TryRecvError;
 
     use super::*;
-    use crate::base::{core, linux_json, stage_request, uuid};
+    use crate::base::{core, stage_request, uuid, variant};
     use crate::online::{Client, Failure};
     use crate::setup::{accepted, Remote};
 
@@ -816,6 +781,7 @@ mod tests {
             core: Lane::default(),
             admin: Lane::default(),
             worker: None,
+            waiting: None,
             check: false,
             applied: None,
         }
@@ -941,16 +907,11 @@ mod tests {
         result
     }
 
-    /// Whoever is let in at the socket can do this without any key. It does not need to be root,
-    /// so that everybody can run it.
-    #[tokio::test]
-    async fn the_console_confirms_right_after_the_apply_without_an_approver() {
-        let place = tempfile::tempdir().unwrap();
-        let mut server = server(&place);
-        let remote = Remote::new().await;
+    /// Stage and apply a change as Core, up to the point where the device begins with it.
+    fn begin_change(server: &mut Simulated, id: u64) -> TransactionStatus {
         // The guard has to see the device first.
         server.device.tick().unwrap();
-        let ask = |server: &mut Simulated, operation| {
+        let mut ask = |operation| {
             let id = RequestId::MIN;
             let request = Request { id, operation };
             let session = Session {
@@ -960,20 +921,43 @@ mod tests {
             let request = request.to_envelope().unwrap();
             server.device.answer(session, request)
         };
-        let revision = server.device.status().unwrap().revision;
-        let stage = Operation::TxStage(stage_request(100, revision, &linux_json()));
-        let staged: StageResult = ask(&mut server, stage).into_result().unwrap();
+        let status = ask(Operation::StatusGet(NoParams {}));
+        let status: Status = status.into_result().unwrap();
+        let stage = stage_request(id, status.revision, &variant(id));
+        let staged = ask(Operation::TxStage(stage));
+        let staged: StageResult = staged.into_result().unwrap();
         let staged = staged.transaction.unwrap();
-        let apply = Operation::TxApply(ConfigApply {
+        let apply = ConfigApply {
             transaction_id: staged.transaction_id,
             generation: staged.generation,
             plan_digest: staged.plan_digest.unwrap(),
             confirm_window_seconds: ConfirmWindowSeconds::new(300).unwrap(),
             actor: staged.actor,
             approval: None,
-        });
-        let begun: TransactionStatus = ask(&mut server, apply).into_result().unwrap();
+        };
+        let begun = ask(Operation::TxApply(apply)).into_result();
+        let begun: TransactionStatus = begun.unwrap();
         assert_eq!(begun.state, TransactionState::AppliedPending);
+        begun
+    }
+
+    /// Without the loop, which would end the sessions then.
+    async fn finish_apply(server: &mut Simulated) {
+        while server.device.tick().unwrap().progress != Progress::CloseSessions {
+            sleep(Duration::from_millis(1)).await;
+        }
+        // As the loop does.
+        sleep(Duration::from_millis(2)).await;
+    }
+
+    /// Whoever is let in at the socket can do this without any key. It does not need to be root,
+    /// so that everybody can run it.
+    #[tokio::test]
+    async fn the_console_confirms_right_after_the_apply_without_an_approver() {
+        let place = tempfile::tempdir().unwrap();
+        let mut server = server(&place);
+        let remote = Remote::new().await;
+        let begun = begin_change(&mut server, 100);
 
         // A session from before the end of the apply never sees the challenge.
         let start = Instant::now();
@@ -1054,49 +1038,62 @@ mod tests {
         ));
     }
 
-    /// Otherwise a Core that connects without pause would drop each reading that `ctl` waits for.
+    /// The device stops to answer in the middle of a request of Core, which is when somebody
+    /// needs the console. Everything there is far from the time that a handshake has.
     #[tokio::test]
-    async fn core_cannot_keep_the_administrator_from_a_reading() {
+    async fn a_host_that_hangs_does_not_hold_up_the_console() {
+        const PROMPT: Duration = Duration::from_secs(2);
         let place = tempfile::tempdir().unwrap();
         let mut server = server(&place);
-        server.worker = Some(Worker::new(Arc::new(|_| Reading::host(Duration::ZERO))));
         let remote = Remote::new().await;
-        let request = || {
-            CoreFrame::Request(RequestEnvelope {
-                id: RequestId::MIN,
-                op: "status.get".to_owned(),
-                params: serde_json::Map::new(),
-            })
-        };
-        let is_next = |lane: &mut Lane| lane.waiting().map(|waiting| waiting.is_next);
-        let mut others = Vec::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let (begin, mut begun) = mpsc::unbounded_channel();
+        server.worker = Some(Worker::new(Arc::new(move |budget| {
+            let _ = begin.send(());
+            let _ = held.lock().unwrap().recv();
+            Reading::host(budget)
+        })));
+        begin_change(&mut server, 100);
+        finish_apply(&mut server).await;
 
-        let (arrival, core) = dial(&remote).await;
-        others.push(core);
+        let (arrival, _core) = dial(&remote).await;
         server.arrive(Who::Core, arrival, Instant::now(), None);
-        server.receive(Who::Core, request());
-        let (arrival, _admin) = admin(&remote).await;
-        server.arrive(Who::Admin, arrival, Instant::now(), None);
-        server.receive(Who::Admin, request());
-        // Core was first, and what runs for it may be too old for the other one.
-        assert_eq!(is_next(&mut server.core), Some(true));
-        assert_eq!(is_next(&mut server.admin), Some(false));
+        let id = RequestId::MIN;
+        let request = Request {
+            id,
+            operation: Operation::StatusGet(NoParams {}),
+        };
+        server.receive(
+            Who::Core,
+            CoreFrame::Request(request.to_envelope().unwrap()),
+        );
+        assert!(server.waiting.is_some());
 
-        for _ in 0..3 {
-            let (arrival, core) = dial(&remote).await;
-            others.push(core);
-            server.arrive(Who::Core, arrival, Instant::now(), None);
-            assert_eq!(is_next(&mut server.admin), Some(true));
-            server.receive(Who::Core, request());
-            assert_eq!(is_next(&mut server.core), Some(false));
-        }
-        assert!(server.worker.as_mut().unwrap().next().await.is_some());
-        server.refreshed(None);
-        assert_eq!(is_next(&mut server.admin), None);
-        assert_eq!(is_next(&mut server.core), Some(true));
-        assert!(server.worker.as_mut().unwrap().next().await.is_some());
-        server.refreshed(None);
-        assert_eq!(is_next(&mut server.core), None);
+        let start = Instant::now();
+        let confirmed = visit(&mut server, &remote, async |mut client| {
+            let open = client.status().await.unwrap().open_transaction.unwrap();
+            let challenge = open.confirm_challenge.clone().unwrap();
+            client.confirm(&open, &challenge).await.unwrap()
+        });
+        assert_eq!(confirmed.await.unwrap().state, TransactionState::Confirmed);
+        // Otherwise nothing hangs here, and this shows nothing.
+        begun.try_recv().unwrap();
+
+        begin_change(&mut server, 101);
+        finish_apply(&mut server).await;
+        let reverted = visit(&mut server, &remote, async |mut client| {
+            let open = client.status().await.unwrap().open_transaction.unwrap();
+            client.revert(&open).await.unwrap();
+            let ended = client.watch(&open, Instant::now() + PROMPT).await.unwrap();
+            client.reset_exposure().await.unwrap();
+            ended
+        });
+        assert_eq!(reverted.await.unwrap().state, TransactionState::Reverted);
+        assert!(start.elapsed() < PROMPT, "{:?}", start.elapsed());
+        // Core still waits for its reading, in the same session.
+        assert!(server.waiting.is_some() && server.core.active.is_some());
+        drop(release);
     }
 
     /// The time at which a task could have gone on.

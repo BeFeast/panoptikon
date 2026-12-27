@@ -476,7 +476,7 @@ costs a label in the UI.
 | `tx.apply` | `change` | Arm the revert, then apply | By transaction state |
 | `tx.get` | `observe` | Read a transaction | Yes |
 | `tx.confirm`, `tx.revert` | `decide` | Decide | By transaction state |
-| `exposure.reset` | `decide`, and only `local:admin` | Count the unconfirmed changes from zero again. The result is the status. Core always gets `grant_missing`, and no capability report lists it. | Yes |
+| `exposure.reset` | `decide`, and only `local:admin` | Count the unconfirmed changes from zero again. The result is the status. The list of operations marks it as local only, and Core always gets `grant_missing`, whatever its grants are. No capability report lists it. | Yes |
 | `action.run` | `action` | One of `service_restart`, `ddns_update`, `probe` | By `action_id` |
 | `telemetry.subscribe` | `observe` | Start streams | Yes |
 | `identity.core_pin` | `identity` | Announce Core's next pin, section 6.5 | By key |

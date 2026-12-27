@@ -7,12 +7,12 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use routerd_protocol::common::Generation;
 use routerd_protocol::telemetry::Status;
 use routerd_protocol::transaction::{
-    ConfigApply, ConfirmWindowSeconds, EndReason, TransactionState,
+    ConfigApply, ConfirmWindowSeconds, EndReason, Phase, TransactionState,
 };
 use routerd_protocol::ErrorCode;
 use routerd_transport::{connect, CoreLink};
@@ -177,8 +177,50 @@ async fn root_reverts_and_gives_core_its_budget_back() {
     assert_eq!(last["event"], json!({"type": "exposure_reset"}), "{disk}");
     // In the session from before, and without an approval.
     assert_eq!(apply(&mut core, 103).await, None);
-    told(place, &["revert"]);
     drop(core);
+    site.applied(103).await;
+    let output = place.console(&["confirm", "--yes"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8(output.stderr).unwrap();
+    assert!(shown.contains("Confirming without a question"), "{shown}");
+    let confirmed = status(place).revision.confirmed_generation;
+    assert_eq!(confirmed, generation(4));
+    daemon.stop();
+}
+
+/// There is one session on this socket, so that a `ctl` that hangs keeps nobody out. One that
+/// watches the guard comes back.
+#[tokio::test]
+async fn a_revert_survives_a_look_at_the_status() {
+    if !is_root() {
+        return;
+    }
+    let site = Site::remote().await.guarded().await;
+    let place = &site.place;
+    let daemon = start(&site, &mut site.command());
+    let mut core = site.core();
+    core.change(100, &linux_json(), 300).await;
+    drop(core);
+
+    site.guard().signal("STOP");
+    let mut revert = place.console(&["revert"]);
+    let revert = revert.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut revert = revert.spawn().unwrap();
+    site.wait_on_disk("request for the guard", |disk| {
+        let phase = &disk["open_transaction"]["phase"];
+        (phase == "reverting").then_some(())
+    })
+    .await;
+    for _ in 0..3 {
+        let open = status(place).open_transaction.unwrap();
+        assert_eq!(open.phase, Some(Phase::Reverting));
+        assert!(revert.try_wait().unwrap().is_none(), "it has given up");
+    }
+    site.guard().signal("CONT");
+    let output = revert.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Generation 1 is reverted"), "{text}");
     daemon.stop();
 }
 
@@ -210,11 +252,14 @@ async fn each_socket_has_its_own_user() {
     told(place, &["status"]);
 
     // Core, if somebody opens the files for it.
-    let program = place.path("ctl");
+    // Not in the place, because a container does not run programs from shared memory.
+    let programs = tempfile::tempdir().unwrap();
+    let program = programs.path().join("ctl");
     let copied = Command::new("cp").arg(binary()).arg(&program).status();
     assert!(copied.unwrap().success());
     let open = |path, mode| fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
     open(place.directory.path().to_owned(), 0o755);
+    open(programs.path().to_owned(), 0o755);
     open(program.clone(), 0o755);
     let as_core = |action: &str| {
         let mut command = Command::new(&program);

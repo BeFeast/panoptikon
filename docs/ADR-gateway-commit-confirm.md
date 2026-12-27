@@ -1336,12 +1336,22 @@ to Core. `ctl --admin-socket PATH` uses it.
   routerd, who owns the file. No option and no file names another user. The socket of Core refuses
   UID 0 as before.
 - A directory that is made for it has mode `0700`. An existing one has to belong to root or to
-  routerd, and nobody else may be able to write it. `ctl` checks this too before it says anything.
+  routerd, and nobody else may be able to write it.
+- `ctl` checks the path before it connects: absolute, without a link in a directory or at the end, and
+  a socket. Every directory above the one of the socket has to belong to root, and others may write
+  one only if it is sticky and the next one belongs to root. So `/run/panoptikon-routerd/admin.sock` is
+  fine, and a path below `/tmp/NAME` or a home is not, if somebody else owns that. After it has
+  connected, whoever listens has to be the owner of the directory, unless that is root.
 - The grants are `observe` and `decide`. There is no `change`, because an apply of `local:admin` needs
   no approval and does not count for the exposure limit. `ctl restore` will need it.
 - Core and the administrator have one session each. A new session replaces the old one of the same
-  peer and never the one of the other peer. A Core that connects without pause cannot keep `ctl` from
-  an answer. The telemetry streams belong to Core, so `telemetry.subscribe` is refused here.
+  peer and never the one of the other peer. So a `ctl` that hangs keeps no other one out. One that
+  loses its session to another `ctl` waits 0.5 s and connects again. The telemetry streams belong to Core, so `telemetry.subscribe` is refused here.
+- Nothing here waits for a reading of the host. Core gets a new reading for its handshake and its
+  status, which can take 8 s if the host hangs. The administrator gets the answer from the last one,
+  so that a host that hangs cannot keep anybody from `confirm` or `revert`. The open change is in the
+  store and is always the current one. Drift and capabilities can be 5 minutes old, or as old as the
+  open change.
 - When an apply finishes, `post_apply` ends this session too. The next one shows the challenge and can
   confirm at once. The path evidence of [section 9.2](#92-path-evidence) is not
   asked for, because it stands for an operator who is somewhere else.
@@ -1354,7 +1364,8 @@ not show the new values, because there is no plan while a change is applied. An 
 them compares the document digest with `panoptikon-signer digest`.
 
 `ctl revert` needs no question and waits until the guard has finished, 30 s at most. `ctl
-reset-exposure` is refused while a change is open. If a part of the journal is damaged, the limit
+reset-exposure` works while a change is staged, so that Core can apply it then. It is refused from the
+apply of a change to its end. If a part of the journal is damaged, the limit
 counts as used up after it too, and the command says so.
 
 `ctl --offline status` only reads. It takes no lock, so it also works next to
