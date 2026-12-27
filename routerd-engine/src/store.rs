@@ -375,7 +375,13 @@ pub struct BootOk {
     pub taken: Vec<ResourceKind>,
     /// A same-boot restart can leave transaction-specific effects in the kernel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reverted: Option<Uuid>,
+    pub transition: Option<BootTransition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BootTransition {
+    Revert(Option<Uuid>),
+    Confirm(Uuid),
 }
 
 /// `guard.ack` on tmpfs.

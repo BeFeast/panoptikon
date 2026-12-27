@@ -692,27 +692,29 @@ marked as a regression ([section 9.4](#94-health-policy)).
 The adapter's nftables mode takes the same operator-owned management policy and interface-to-zone
 bindings in routerd and in its guard. Bindings refer to existing interfaces. Documents may
 refer to zones for filters and NAT without taking ownership of links. IPv4 masquerade
-uses the named egress zones. IPv4 and IPv6 port forwards match traffic destined for a local
-address of the ingress interface and admit the matching translated flow after document
+uses the named egress zones. IPv4 and IPv6 port forwards check the kernel's local-destination
+lookup for the ingress and admit the matching translated flow after document
 forwarding rules. The document opens any DHCP service traffic it needs.
 
 - **Firewall artifact.** One deterministic JSON listing supplies both the policy check and
   a single atomic nftables batch. The stored listing, batch and firewall sections have a
   SHA-256 manifest. The batch owns `inet panoptikon` and preserves other tables. First
   takeover requires a compatible platform ruleset. A table with that name needs the local
-  ownership marker. A managed filter stays under adapter control during ordinary transactions.
-  The guard can remove the owned table to restore the platform baseline after a first takeover.
+  ownership marker. New artifacts retain the artifact in use for rollback. A managed filter
+  stays under adapter control during ordinary transactions. The guard can remove the owned table
+  to restore the platform baseline after a first takeover.
 - **Firewall check and readback.** `nft -j -c -f` checks the batch and local policy checks the
   prospective full ruleset before arming. The adapter reads `nft -j list ruleset` before service
-  changes, after the last apply step and at confirm. It checks policy over the whole listing and compares the owned table
-  against the artifact, ignoring kernel handles and comparing sets by their contents. A resolver listener
-  change also schedules step 1, before step 5.
+  changes, after the last apply step and at confirm. It checks policy over the whole listing
+  and compares the owned table against the artifact, ignoring kernel handles and comparing
+  sets by their contents. A resolver listener change also schedules step 1, before step 5.
 - **Conntrack.** A same-boot receipt ties the kernel timestamp cutoff to the armed
   transaction before the firewall batch starts. On revert the guard restores the firewall,
-  DNS and DHCP in that order, then deletes entries created in the reverted interval. A
-  retry retains the upper cutoff. Missing or disabled timestamps and a detected clock
-  discontinuity require a full flush. Realtime is only interpreted as a conntrack timestamp.
-  Failed cleanup keeps the revert unverified so the guard retries.
+  DNS and DHCP in that order, then deletes IPv4 and IPv6 entries created in the reverted
+  interval. A retry retains the upper cutoff. Missing or disabled timestamps and a detected
+  clock discontinuity require a full flush. Realtime is only interpreted as a conntrack
+  timestamp. Cleanup failure keeps the revert unverified so the guard retries. Confirm
+  discards the receipt once the LKG slot names the candidate.
 
 DNS and DHCP artifacts and units:
 
@@ -741,12 +743,16 @@ DNS and DHCP artifacts and units:
   requires IP forwarding to be disabled already. A recovery profile that takes WAN down
   and disables forwarding belongs to the runtime integration and CC-8c.
 
-**Resolver ingress.** The managed firewall admits TCP and UDP port 53 only on the
-interfaces in `dns.listen`. It drops port 53 on every other input interface ahead of the
-established, loopback and document rules. This protects the resolver from Linux's weak
-host model. An interface explicitly bound to the local WAN zone cannot be a listener.
-The DNS/DHCP-only configuration relies on the platform firewall. Complete validation of
-link and WAN identity and forwarding on a real device remain in CC-8c and CC-13.
+**Resolver ingress.** When the document manages the resolver and firewall together, the
+firewall admits TCP and UDP port 53 only on the interfaces in `dns.listen`. It drops port
+53 on every other input interface ahead of the established, loopback and document rules.
+This protects Unbound from Linux's weak host model. An interface explicitly bound to the
+local WAN zone cannot be a listener even if the filter is platform-owned. With a
+platform DNS resolver the document's ordinary filter rules control port 53. The adapter
+refuses to hand off a managed resolver in a forward transaction that would remove its
+ingress protection. The DNS/DHCP-only configuration relies on the platform firewall.
+Complete validation of link and WAN identity and forwarding on a real device remain in
+CC-8c and CC-13.
 
 **Boot order.** The network step makes the drop-ins, and not the settle step. Until the units of
 Unbound and dnsmasq start after `panoptikon-net.service`, they start with the configuration of

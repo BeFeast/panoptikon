@@ -96,6 +96,22 @@ impl ConfigPath {
     }
 }
 
+/// Address family of a conntrack entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConntrackFamily {
+    V4,
+    V6,
+}
+
+impl ConntrackFamily {
+    fn as_arg(self) -> &'static str {
+        match self {
+            Self::V4 => "ipv4",
+            Self::V6 => "ipv6",
+        }
+    }
+}
+
 /// The only commands the write adapter runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteCommand<'a> {
@@ -106,7 +122,7 @@ pub enum WriteCommand<'a> {
     /// One atomic nftables transaction.
     ApplyFirewall(&'a ConfigPath),
     /// Conntrack ID from a kernel dump, never from a document.
-    DeleteConntrack(u32),
+    DeleteConntrack(ConntrackFamily, u32),
     FlushConntrack,
     /// Make systemd read the units again.
     ReloadUnits,
@@ -123,7 +139,7 @@ impl WriteCommand<'_> {
         match self {
             Self::Check(daemon, _) => daemon.checker(),
             Self::CheckFirewall(_) | Self::ApplyFirewall(_) => Tool::Nft,
-            Self::DeleteConntrack(_) | Self::FlushConntrack => Tool::Conntrack,
+            Self::DeleteConntrack(..) | Self::FlushConntrack => Tool::Conntrack,
             Self::ReloadUnits | Self::ForgetFailures(_) | Self::Restart(_) | Self::Stop(_) => {
                 Tool::Systemctl
             }
@@ -150,7 +166,12 @@ impl WriteCommand<'_> {
                 config.0.clone().into(),
             ],
             Self::ApplyFirewall(config) => vec!["-j".into(), "-f".into(), config.0.clone().into()],
-            Self::DeleteConntrack(id) => vec!["-D".into(), "--id".into(), id.to_string().into()],
+            Self::DeleteConntrack(family, id) => vec![
+                "-D".into(),
+                "-f".into(),
+                family.as_arg().into(),
+                format!("--id={id}").into(),
+            ],
             Self::FlushConntrack => vec!["-F".into()],
             Self::ReloadUnits => vec!["--no-ask-password".into(), "daemon-reload".into()],
             Self::ForgetFailures(daemon) => unit("reset-failed", daemon),
@@ -284,12 +305,27 @@ fn run_on_host(command: WriteCommand<'_>, limit: Duration) -> Result<(), Command
     )?;
     match code {
         Some(0) => Ok(()),
+        Some(1)
+            if matches!(command, WriteCommand::DeleteConntrack(..))
+                && already_gone(&diagnostics) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(CommandError::Refused {
             tool: tool.name(),
             diagnostics,
         }),
         None => Err(ProbeError::Failed(tool.name(), None).into()),
     }
+}
+
+/// conntrack-tools exits 1 when a dump succeeds but has no matching flow to delete.
+/// Real failures may also exit 1, so accept only the exact zero-deletion receipt.
+fn already_gone(diagnostics: &str) -> bool {
+    let line = diagnostics.trim();
+    line.starts_with("conntrack v")
+        && line.lines().count() == 1
+        && line.ends_with(" (conntrack-tools): 0 flow entries have been deleted.")
 }
 
 #[cfg(test)]
@@ -343,9 +379,14 @@ mod tests {
                 vec!["-j", "-f", "/x/file.conf"],
             ),
             (
-                WriteCommand::DeleteConntrack(128),
+                WriteCommand::DeleteConntrack(ConntrackFamily::V4, 128),
                 Tool::Conntrack,
-                vec!["-D", "--id", "128"],
+                vec!["-D", "-f", "ipv4", "--id=128"],
+            ),
+            (
+                WriteCommand::DeleteConntrack(ConntrackFamily::V6, 129),
+                Tool::Conntrack,
+                vec!["-D", "-f", "ipv6", "--id=129"],
             ),
             (WriteCommand::FlushConntrack, Tool::Conntrack, vec!["-F"]),
         ] {
@@ -355,6 +396,17 @@ mod tests {
                 args.into_iter().map(OsString::from).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn only_a_confirmed_zero_deletion_is_benign() {
+        let no_match = "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.\n";
+        assert!(already_gone(no_match));
+        assert!(!already_gone(
+            "conntrack v1.4.8 (conntrack-tools): Operation failed\n"
+        ));
+        assert!(!already_gone(&format!("Permission denied\n{no_match}")));
+        assert!(!already_gone(&no_match.replace("0 flow", "1 flow")));
     }
 
     #[test]

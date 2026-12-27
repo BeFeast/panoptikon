@@ -489,7 +489,11 @@ impl TargetRoot {
     ///
     /// Only in a step, which has the engine lock. It would remove what another one is writing.
     pub(super) fn clean(&self, daemon: Daemon, keep: &[&Sha256]) {
-        let entries = fs::read_dir(self.at(Self::artifacts(daemon)));
+        Self::prune(&self.at(Self::artifacts(daemon)), keep);
+    }
+
+    pub(super) fn prune(parent: &Path, keep: &[&Sha256]) {
+        let entries = fs::read_dir(parent);
         for entry in entries.into_iter().flatten().flatten() {
             let name = entry.file_name();
             let ours = name.to_str().is_some_and(|name| {

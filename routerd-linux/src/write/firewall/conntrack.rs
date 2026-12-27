@@ -10,7 +10,7 @@ use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 
 use crate::system::{ProbeError, ReadCommand, SystemFile, SystemProbe};
-use crate::write::command::{CommandRunner, WriteCommand};
+use crate::write::command::{CommandRunner, ConntrackFamily, WriteCommand};
 use crate::write::target::{self, TargetRoot};
 use crate::write::STEP_LIMIT;
 
@@ -100,6 +100,23 @@ fn save(target: &TargetRoot, receipt: &Receipt) -> Result<(), ProtocolError> {
     })
 }
 
+fn clear(target: &TargetRoot) -> Result<(), ProtocolError> {
+    target::remove(&target.at(RECEIPT)).map_err(|_| {
+        error(
+            ErrorCode::ApplyFailed,
+            "the conntrack receipt cannot be cleared",
+        )
+    })
+}
+
+pub(super) fn confirmed(target: &TargetRoot, transaction: &Uuid) {
+    if read(target)
+        .is_ok_and(|receipt| receipt.is_some_and(|receipt| receipt.transaction == *transaction))
+    {
+        let _ = clear(target);
+    }
+}
+
 fn timestamps(system: &impl SystemProbe) -> Result<bool, ProtocolError> {
     match system.read(SystemFile::ConntrackTimestamp) {
         Ok(text) if text.trim() == "1" => Ok(true),
@@ -184,7 +201,13 @@ pub(super) fn cleanup(
     let Some(mut receipt) = read(target)? else {
         return Ok(());
     };
-    if transaction.is_some_and(|transaction| receipt.transaction != *transaction) {
+    let Some(transaction) = transaction else {
+        return Err(error(
+            ErrorCode::ApplyFailed,
+            "cannot attribute the conntrack receipt to the reverting transaction",
+        ));
+    };
+    if receipt.transaction != *transaction {
         return Ok(());
     }
     let deadline = Instant::now() + STEP_LIMIT;
@@ -214,14 +237,11 @@ pub(super) fn cleanup(
     };
     let ids = match operation {
         Cleanup::Flush => None,
-        Cleanup::Range { from, through } => {
-            let entries = system.run_until(ReadCommand::Conntrack, deadline)?;
-            select(&entries, from, through)?
-        }
+        Cleanup::Range { from, through } => select_families(system, deadline, from, through)?,
     };
     if let Some(ids) = ids {
-        for id in ids {
-            run(WriteCommand::DeleteConntrack(id))?;
+        for (family, id) in ids {
+            run(WriteCommand::DeleteConntrack(family, id))?;
         }
     } else {
         if !matches!(operation, Cleanup::Flush) {
@@ -230,12 +250,34 @@ pub(super) fn cleanup(
         }
         run(WriteCommand::FlushConntrack)?;
     }
-    target::remove(&target.at(RECEIPT)).map_err(|_| {
-        error(
-            ErrorCode::ApplyFailed,
-            "the conntrack receipt cannot be cleared",
-        )
-    })
+    clear(target)
+}
+
+type FlowIds = Vec<(ConntrackFamily, u32)>;
+
+fn select_families(
+    system: &impl SystemProbe,
+    deadline: Instant,
+    from: u64,
+    through: u64,
+) -> Result<Option<FlowIds>, ProtocolError> {
+    let ipv6 = match system.read(SystemFile::Ipv6Addresses) {
+        Ok(_) => true,
+        Err(ProbeError::Missing(_)) => false,
+        Err(fault) => return Err(fault.into()),
+    };
+    let families = [(ConntrackFamily::V4, ReadCommand::ConntrackV4)]
+        .into_iter()
+        .chain(ipv6.then_some((ConntrackFamily::V6, ReadCommand::ConntrackV6)));
+    let mut ids = Vec::new();
+    for (family, command) in families {
+        let listing = system.run_until(command, deadline)?;
+        let Some(selected) = select(&listing, from, through)? else {
+            return Ok(None);
+        };
+        ids.extend(selected.into_iter().map(|id| (family, id)));
+    }
+    Ok(Some(ids))
 }
 
 #[cfg(test)]

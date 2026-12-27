@@ -6,8 +6,9 @@ use std::process::Command;
 
 use routerd_engine::adapter::{Adapter, WriteAdapter};
 use routerd_engine::engine::commit::Progress;
-use routerd_engine::host::{File, Host};
-use routerd_engine::store::{BootOk, Image};
+use routerd_engine::host::{File, Host, StoreFault};
+use routerd_engine::store::{BootOk, BootTransition, Image};
+use routerd_linux::write::ConntrackFamily::{self, V4, V6};
 use routerd_linux::write::{Daemon, NftArtifact, WritePoint};
 use routerd_linux::{HostProbe, SystemProbe, Tool};
 use routerd_protocol::common::IfName;
@@ -56,6 +57,26 @@ fn firewall(doc: &mut Value) {
             {
                 "id": uuid(3), "match": {"from_zone": "guest", "to_zone": "lan"},
                 "action": "drop", "log": true,
+            },
+            {
+                "id": uuid(6), "match": {
+                    "from_zone": "guest", "to_zone": "wan", "protocol": "icmp",
+                    "source": ["198.51.100.0/25"],
+                },
+                "action": "reject",
+            },
+            {
+                "id": uuid(7), "match": {
+                    "from_zone": "guest", "to_zone": "wan", "protocol": "icmpv6",
+                },
+                "action": "reject",
+            },
+            {
+                "id": uuid(8), "match": {
+                    "from_zone": "guest", "to_zone": "wan", "protocol": "tcp",
+                    "destination_ports": [10001],
+                },
+                "action": "reject",
             },
         ],
     });
@@ -332,6 +353,50 @@ fn failed_firewall_readback_stops_the_apply_before_the_resolver() {
 }
 
 #[test]
+fn platform_dns_and_nat_keep_their_ownership_under_a_managed_filter() {
+    let mut world = World::firewall_adopted();
+    let mut doc = base();
+    for section in ["dns.resolver", "dhcp.v4", "firewall.nat"] {
+        doc["resources"][section] = json!({"managed": false});
+    }
+    doc["resources"]["firewall.filter"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(own_rule(9, 53, "accept"));
+    assert_eq!(world.apply(100, &doc), Progress::CloseSessions);
+    world.confirm(100).unwrap();
+    let observed = world.live.lock().observe().unwrap();
+    assert_eq!(
+        observed.firewall_nat,
+        Some(routerd_protocol::desired_state::Section::Unmanaged)
+    );
+    let listing = live(&world.machine);
+    assert_eq!(listing.matches(r#""right":53"#).count(), 1, "{listing}");
+}
+
+#[test]
+fn explicit_wan_is_refused_even_with_a_platform_filter() {
+    let mut world = World::firewall_adopted();
+    let mut doc = base_doc();
+    doc["resources"]["dns.resolver"]["listen"] = json!(["eth1", "eth0"]);
+    let status = world.stage(100, &doc);
+    assert!(status
+        .error
+        .as_ref()
+        .is_some_and(|error| error.message.contains("cannot listen on a WAN")));
+    refused_before_arm(&world, status, ErrorCode::AdapterCheckFailed);
+}
+
+#[test]
+fn a_managed_resolver_cannot_outlive_its_ingress_rules() {
+    let mut world = World::firewall(&base());
+    let mut doc = base();
+    doc["resources"]["dns.resolver"] = json!({"managed": false});
+    let status = world.stage(100, &doc);
+    refused_before_arm(&world, status, ErrorCode::OperationUnsupported);
+}
+
+#[test]
 fn readback_detects_drift_in_the_owned_rules_and_foreign_input_chains() {
     let alterations: [fn(&mut Value); 2] = [
         |live| {
@@ -385,15 +450,24 @@ fn firewall_readback_cannot_confirm_with_a_corrupted_artifact() {
     running(&world, &base());
 }
 
+const PRE_APPLY_FLOWS: [(ConntrackFamily, u32); 2] = [(V4, 8), (V6, 9)];
+
 fn conntrack(machine: &Machine, timestamps: Option<bool>) {
     let mut device = machine.state();
     device.conntrack_timestamps = timestamps;
+    let before = Some(APPLY_REALTIME_NS - 10_000_000_000);
     device.conntrack = [
-        (8, Some(APPLY_REALTIME_NS - 10_000_000_000)),
-        (9, Some(APPLY_REALTIME_NS)),
-        (10, Some(APPLY_REALTIME_NS + 1)),
+        ((V4, 8), before),
+        ((V4, 9), Some(APPLY_REALTIME_NS)),
+        ((V6, 8), Some(APPLY_REALTIME_NS + 1)),
+        ((V6, 9), before),
+        ((V6, 10), Some(APPLY_REALTIME_NS + 2)),
     ]
     .into();
+}
+
+fn flows(machine: &Machine) -> Vec<(ConntrackFamily, u32)> {
+    machine.state().conntrack.keys().copied().collect()
 }
 
 fn advance_conntrack_clock(machine: &Machine) {
@@ -447,10 +521,15 @@ fn p32_a_fault_in_each_resource_restores_in_forward_order_and_cleans_conntrack()
                 .filter(|line| line.contains(" conntrack"))
                 .collect();
             if timestamps == Some(true) {
-                assert_eq!(ids, [8], "{fault:?}");
+                // The same ID identifies separate IPv4 and IPv6 flows.
+                assert_eq!(ids, PRE_APPLY_FLOWS, "{fault:?}");
                 assert_eq!(
                     cleanup,
-                    ["delete conntrack 9", "delete conntrack 10"],
+                    [
+                        "delete conntrack V4 9",
+                        "delete conntrack V6 8",
+                        "delete conntrack V6 10"
+                    ],
                     "{fault:?}"
                 );
             } else {
@@ -459,6 +538,21 @@ fn p32_a_fault_in_each_resource_restores_in_forward_order_and_cleans_conntrack()
             }
         }
     }
+}
+
+#[test]
+fn p32_a_flow_expiring_between_list_and_delete_does_not_stop_cleanup() {
+    let mut world = World::firewall(&base());
+    assert_eq!(world.apply(100, &changed()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    advance_conntrack_clock(&world.machine);
+    world.machine.state().conntrack_expire_on_delete = Some((V6, 8));
+    world.wait();
+
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
+    assert_eq!(world.machine.state().conntrack_expire_on_delete, None);
+    running(&world, &base());
 }
 
 #[test]
@@ -513,21 +607,12 @@ fn p32_restore_continues_after_failed_firewall_and_service_steps() {
         .machine
         .state()
         .conntrack
-        .insert(11, Some(after_restore));
+        .insert((V6, 11), Some(after_restore));
     world.machine.state().conntrack_cleanup_refuses = false;
     world.restart_guard();
     world.wait();
     assert!(!world.is_open());
-    assert_eq!(
-        world
-            .machine
-            .state()
-            .conntrack
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        [8, 11]
-    );
+    assert_eq!(flows(&world.machine), [(V4, 8), (V6, 9), (V6, 11)]);
 }
 
 #[test]
@@ -540,19 +625,15 @@ fn p32_first_takeover_reverts_to_the_platform_and_dns_only_revert_skips_conntrac
     world.wait();
     assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
     assert_eq!(world.machine.state().nft, platform);
-    assert_eq!(
-        world
-            .machine
-            .state()
-            .conntrack
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        [8]
-    );
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
 
     assert_eq!(world.apply(101, &base()), Progress::CloseSessions);
+    let receipt = world
+        .root()
+        .join("run/panoptikon-routerd/firewall/conntrack.json");
+    assert!(receipt.is_file());
     world.confirm(101).unwrap();
+    assert!(!receipt.exists());
     let mut dns_only = base();
     dns_only["resources"]["dns.resolver"]["host_overrides"][0]["addresses"] = json!(["192.0.2.72"]);
     conntrack(&world.machine, Some(true));
@@ -566,8 +647,45 @@ fn p32_first_takeover_reverts_to_the_platform_and_dns_only_revert_skips_conntrac
         .log
         .iter()
         .any(|line| line.contains(" conntrack")));
-    assert_eq!(world.machine.state().conntrack.len(), 3);
+    assert_eq!(world.machine.state().conntrack.len(), 5);
     running(&world, &base());
+}
+
+fn boot_state(world: &World) -> BootOk {
+    let sealed: Value = serde_json::from_str(&world.host.peek(File::BootOk).unwrap()).unwrap();
+    serde_json::from_value(sealed["record"].clone()).unwrap()
+}
+
+#[test]
+fn p32_same_boot_settle_cleans_up_when_it_cannot_close_the_transaction() {
+    let mut world = World::firewall_adopted();
+    let boot_id = world.host.boot_id();
+    let platform = world.machine.state().nft.clone();
+    assert_eq!(world.apply(100, &base()), Progress::CloseSessions);
+    conntrack(&world.machine, Some(true));
+    advance_conntrack_clock(&world.machine);
+
+    world
+        .host
+        .fail_writes(Some((File::Journal, 0, StoreFault::ReadOnly)));
+    world.reload_network();
+    assert_eq!(world.outcome(100), None);
+    assert!(world.is_open());
+    assert_eq!(
+        boot_state(&world).transition,
+        Some(BootTransition::Revert(Some(uuid(100))))
+    );
+    assert_eq!(world.machine.state().nft, platform);
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
+
+    world.host.fail_writes(None);
+    world.reload_network();
+    world.step();
+    assert_eq!(world.host.boot_id(), boot_id);
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    assert!(!world.is_open());
+    assert!(!boot_state(&world).verify);
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
 }
 
 #[test]
@@ -584,15 +702,14 @@ fn p32_same_boot_settle_preserves_cleanup_for_the_guard_retry() {
     assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
     assert!(!world.is_open());
     assert_eq!(world.machine.state().nft, platform);
-    let boot_state = |world: &World| -> BootOk {
-        let sealed: Value = serde_json::from_str(&world.host.peek(File::BootOk).unwrap()).unwrap();
-        serde_json::from_value(sealed["record"].clone()).unwrap()
-    };
     let first = boot_state(&world);
     assert!(first.verify);
-    assert_eq!(first.reverted, Some(uuid(100)));
+    assert_eq!(
+        first.transition,
+        Some(BootTransition::Revert(Some(uuid(100))))
+    );
     assert!(!first.taken.is_empty());
-    assert_eq!(world.machine.state().conntrack.len(), 3);
+    assert_eq!(world.machine.state().conntrack.len(), 5);
 
     // A new settle has no pending tx.json to recover its identity and takeover baseline from.
     world.reload_network();
@@ -604,17 +721,8 @@ fn p32_same_boot_settle_preserves_cleanup_for_the_guard_retry() {
     world.step();
     let verified = boot_state(&world);
     assert!(!verified.verify);
-    assert_eq!(verified.reverted, None);
-    assert_eq!(
-        world
-            .machine
-            .state()
-            .conntrack
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        [8]
-    );
+    assert_eq!(verified.transition, None);
+    assert_eq!(flows(&world.machine), PRE_APPLY_FLOWS);
 }
 
 #[test]

@@ -81,6 +81,7 @@ pub(super) struct Writes<A> {
     commit: CommitConfirm,
     apply_step: ApplyStep<A>,
     verify: fn(&A, &Image) -> bool,
+    transaction_committed: fn(&mut A, &Uuid),
     run: Option<Run>,
     apply_challenge: Option<Challenge>,
     /// The commit point is passed and `tx.json` is still there.
@@ -190,6 +191,7 @@ impl<A: WriteAdapter> RouterdEngine<A> {
             commit,
             apply_step: A::apply_transaction_step,
             verify: A::verify,
+            transaction_committed: A::transaction_committed,
             run: None,
             apply_challenge: None,
             untidy: false,
@@ -1175,6 +1177,9 @@ impl<A: Adapter> RouterdEngine<A> {
             exposure_ms: None,
         });
         survived?;
+        if let Some(writes) = &self.writes {
+            (writes.transaction_committed)(&mut self.adapter, &tx.transaction_id);
+        }
         // The change is confirmed. If the cleanup fails, it is repeated later.
         let writes = self.writes()?;
         let cleaned = writes.store(|store| {

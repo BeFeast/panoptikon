@@ -46,8 +46,8 @@ use routerd_protocol::transaction::{AffectedResource, EvidenceType, ExternalEffe
 use routerd_protocol::{ErrorCode, ProtocolError};
 
 pub use command::{
-    check_on_host, CommandError, CommandRunner, ConfigPath, Daemon, HostRunner, WriteCommand,
-    WritePoint,
+    check_on_host, CommandError, CommandRunner, ConfigPath, ConntrackFamily, Daemon, HostRunner,
+    WriteCommand, WritePoint,
 };
 pub use firewall::NftArtifact;
 pub use target::{Artifact, TargetRoot};
@@ -397,6 +397,21 @@ impl<P: SystemProbe, R: CommandRunner> LinuxServiceAdapter<P, R> {
             "DNS and DHCP are off, but IP forwarding remains enabled",
         ))
     }
+
+    fn check_resolver_handoff(&self, resources: &Resources) -> Result<(), ProtocolError> {
+        if firewall::managed(resources)
+            && !firewall::manages_dns(resources)
+            && (self.target.switch(Daemon::Dns)? != Switch::Off
+                || self.target.loaded(Daemon::Dns)? != Loaded::Never)
+        {
+            return Err(ProtocolError::at(
+                ErrorCode::OperationUnsupported,
+                path(ResourceKind::DnsResolver),
+                "the managed resolver needs its ingress protection until it is handed back to the platform",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn path(kind: ResourceKind) -> String {
@@ -534,6 +549,7 @@ impl<P: SystemProbe, R: CommandRunner> Adapter for LinuxServiceAdapter<P, R> {
         findings.extend(foreign.map(unsupported));
         if let Some(firewall) = firewall {
             findings.extend(firewall.validate(context.policy, resources).err());
+            findings.extend(self.check_resolver_handoff(resources).err());
         }
         let manages = |daemon: &Daemon| managed_section(resources, *daemon).is_some();
         let daemons: Vec<Daemon> = Daemon::ALL.into_iter().filter(manages).collect();
@@ -695,6 +711,12 @@ impl<P: SystemProbe, R: CommandRunner> WriteAdapter for LinuxServiceAdapter<P, R
 
     fn restore_transaction(&mut self, image: &Image, transaction: Option<&Uuid>) -> bool {
         self.restore_image(image, Restore::Revert(transaction))
+    }
+
+    fn transaction_committed(&mut self, transaction: &Uuid) {
+        if let Some(firewall) = self.firewall() {
+            firewall.confirmed(transaction);
+        }
     }
 }
 

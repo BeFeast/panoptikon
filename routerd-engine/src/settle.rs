@@ -19,13 +19,12 @@
 //!    without that. So `Running` stays when the change has ended, also if step 2 was cut short.
 //!    It also writes it when it has verified the boot.
 
-use routerd_protocol::common::Uuid;
-use routerd_protocol::transaction::{EndReason, TransactionState};
+use routerd_protocol::transaction::EndReason;
 use routerd_protocol::ProtocolError;
 
 use crate::adapter::WriteAdapter;
 use crate::host::{File, Host, StoreFault, Target};
-use crate::store::{Active, BootOk, Decision, Image, Store};
+use crate::store::{Active, BootOk, BootTransition, Decision, Image, Store};
 
 /// Why the device starts with the recovery profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +78,7 @@ pub struct Settled {
     pub decided: Option<Decision>,
     /// A slot is damaged. If it was the newer one, the device boots the LKG before.
     pub slot_damaged: bool,
+    transition: Option<BootTransition>,
 }
 
 /// Run the settle step. It can be interrupted and repeated at any point.
@@ -87,12 +87,13 @@ pub struct Settled {
 /// hardware identity.
 pub fn settle(host: Box<dyn Host + Send>, management_present: bool) -> Settled {
     let mut store = Store::for_recovery(host);
-    let mut settled = match select(&mut store) {
+    let mut settled = match select(&mut store, management_present) {
         Ok(settled) => settled,
         Err(reason) => Settled {
             state: SafeState::Recovery(reason),
             decided: None,
             slot_damaged: false,
+            transition: None,
         },
     };
     if !management_present && matches!(settled.state, SafeState::Lkg(_)) {
@@ -106,7 +107,7 @@ pub fn settle(host: Box<dyn Host + Send>, management_present: bool) -> Settled {
     settled
 }
 
-fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
+fn select(store: &mut Store, management_present: bool) -> Result<Settled, RecoveryReason> {
     let failed = RecoveryReason::Store;
     let previous = store
         .read::<BootOk>(File::BootOk)
@@ -118,13 +119,17 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
     for file in [
         File::Running,
         File::GuardAck,
-        File::BootOk,
-        File::Active,
         File::RevertRequest,
         File::Taint,
         File::ResetRequest,
     ] {
         store.remove(file).map_err(failed)?;
+    }
+    // A previous same-boot selection may be the only record left of a first takeover.
+    // Keep it through a retry until its replacement is ready.
+    if previous.is_none() {
+        store.remove(File::BootOk).map_err(failed)?;
+        store.remove(File::Active).map_err(failed)?;
     }
     let lkg = store.lkg().map_err(failed)?.ok_or(RecoveryReason::NoLkg)?;
     let previous = previous.and_then(|(boot, active)| {
@@ -150,6 +155,43 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
         Ok(taken) => store.restore_image(&lkg, taken),
         Err(fault) => Err(*fault),
     };
+    let transition = match &tx {
+        Some(tx) => {
+            let known = match tx {
+                Some(tx) => Some((tx.transaction_id.clone(), tx.generation)),
+                None => store.journal().ok().and_then(|journal| {
+                    journal
+                        .undecided()
+                        .map(|entry| (entry.transaction_id.clone(), entry.generation))
+                }),
+            };
+            Some(match known {
+                Some((id, generation)) if generation == lkg.record.generation => {
+                    BootTransition::Confirm(id)
+                }
+                Some((id, _)) => BootTransition::Revert(Some(id)),
+                None => BootTransition::Revert(None),
+            })
+        }
+        None => previous.and_then(|boot| boot.transition),
+    };
+    let boot = BootOk {
+        verify: !edge || tx.is_some(),
+        taken: taken.unwrap_or_default(),
+        transition,
+    };
+    let publish = |store: &mut Store| {
+        store
+            .replace(File::Active, &Active::Generation(lkg.record.generation))
+            .and_then(|()| store.replace(File::BootOk, &boot))
+            .map_err(failed)
+    };
+    let publish_before_close = !edge && tx.is_some() && image.is_ok() && management_present;
+    if publish_before_close {
+        // The image and its platform sections have been checked. Keep the selection on
+        // tmpfs before close removes tx.json, also if close or settle is interrupted.
+        publish(store)?;
+    }
     let damaged = matches!(image, Err(StoreFault::Corrupt));
     let mut decided = None;
     if let Some(tx) = &tx {
@@ -163,6 +205,7 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
                     state: SafeState::Recovery(RecoveryReason::ArtifactDamaged),
                     decided,
                     slot_damaged: lkg.other_damaged,
+                    transition: None,
                 });
             }
             Err(fault) if edge => return Err(failed(fault)),
@@ -193,24 +236,18 @@ fn select(store: &mut Store) -> Result<Settled, RecoveryReason> {
                 state: SafeState::Recovery(reason),
                 decided,
                 slot_damaged: lkg.other_damaged,
+                transition: None,
             })
         }
     };
-    let boot = BootOk {
-        verify: !edge || tx.is_some(),
-        taken: taken.unwrap_or_default(),
-        reverted: reverted(decided.as_ref())
-            .cloned()
-            .or_else(|| previous.and_then(|boot| boot.reverted)),
-    };
-    store
-        .replace(File::Active, &Active::Generation(lkg.record.generation))
-        .and_then(|()| store.replace(File::BootOk, &boot))
-        .map_err(failed)?;
+    if !publish_before_close && management_present {
+        publish(store)?;
+    }
     Ok(Settled {
         state: SafeState::Lkg(Box::new(image)),
         decided,
         slot_damaged: lkg.other_damaged,
+        transition: boot.transition,
     })
 }
 
@@ -237,13 +274,13 @@ pub fn network_step<A: WriteAdapter>(host: Box<dyn Host + Send>, adapter: &mut A
     let mut store = Store::for_recovery(host);
     let state = selection(&store);
     if !state.is_refusal() {
-        let reverted = store
+        let transition = store
             .read::<BootOk>(File::BootOk)
             .ok()
             .flatten()
             .filter(|boot| boot.verify)
-            .and_then(|boot| boot.reverted);
-        put(&state, adapter, reverted.as_ref());
+            .and_then(|boot| boot.transition);
+        put(&state, adapter, transition.as_ref());
         // Last, see the module. If this fails, the host says so and the guard makes up for it.
         let _ = store.replace(File::Running, &true);
     }
@@ -331,20 +368,20 @@ pub fn enter_recovery<A: WriteAdapter>(
 /// Load what [`settle`] selected, in the same process. If this does not work, the guard sees
 /// the difference and repeats it.
 pub fn load<A: WriteAdapter>(settled: &Settled, adapter: &mut A) {
-    put(&settled.state, adapter, reverted(settled.decided.as_ref()));
+    put(&settled.state, adapter, settled.transition.as_ref());
 }
 
-fn reverted(decided: Option<&Decision>) -> Option<&Uuid> {
-    decided
-        .filter(|decision| decision.state == TransactionState::Reverted)
-        .map(|decision| &decision.transaction_id)
-}
-
-fn put<A: WriteAdapter>(state: &SafeState, adapter: &mut A, reverted: Option<&Uuid>) {
+fn put<A: WriteAdapter>(state: &SafeState, adapter: &mut A, transition: Option<&BootTransition>) {
     match state {
         SafeState::Lkg(image) => {
-            match reverted {
-                Some(transaction) => adapter.restore_transaction(image, Some(transaction)),
+            match transition {
+                Some(BootTransition::Revert(transaction)) => {
+                    adapter.restore_transaction(image, transaction.as_ref())
+                }
+                Some(BootTransition::Confirm(transaction)) => {
+                    adapter.transaction_committed(transaction);
+                    adapter.restore(image)
+                }
                 None => adapter.restore(image),
             };
         }

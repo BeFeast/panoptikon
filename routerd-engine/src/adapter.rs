@@ -146,6 +146,9 @@ pub trait WriteAdapter: Adapter {
     fn restore_transaction(&mut self, image: &Image, _transaction: Option<&Uuid>) -> bool {
         self.restore(image)
     }
+
+    /// Discard live revert bookkeeping after the LKG slot has committed the transaction.
+    fn transaction_committed(&mut self, _transaction: &Uuid) {}
 }
 
 /// Longest time for one step.
@@ -239,5 +242,9 @@ impl<A: WriteAdapter> WriteAdapter for Shared<A> {
 
     fn restore_transaction(&mut self, image: &Image, transaction: Option<&Uuid>) -> bool {
         self.lock().restore_transaction(image, transaction)
+    }
+
+    fn transaction_committed(&mut self, transaction: &Uuid) {
+        self.lock().transaction_committed(transaction);
     }
 }

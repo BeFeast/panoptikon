@@ -22,7 +22,8 @@ use routerd_engine::{
     StoredGeneration,
 };
 use routerd_linux::write::{
-    check_on_host, CommandError, CommandRunner, Daemon, TargetRoot, WriteCommand, WritePoint,
+    check_on_host, CommandError, CommandRunner, ConntrackFamily, Daemon, TargetRoot, WriteCommand,
+    WritePoint,
 };
 use routerd_linux::{LinuxServiceAdapter, ProbeError, ReadCommand, SystemFile, SystemProbe, Tool};
 use routerd_protocol::capabilities::RevertSurvives;
@@ -108,7 +109,8 @@ pub struct State {
     pub nft: Value,
     pub nft_check_refuses: bool,
     pub nft_apply_fault: Option<FirewallFault>,
-    pub conntrack: BTreeMap<u32, Option<u64>>,
+    pub conntrack: BTreeMap<(ConntrackFamily, u32), Option<u64>>,
+    pub conntrack_expire_on_delete: Option<(ConntrackFamily, u32)>,
     pub conntrack_timestamps: Option<bool>,
     pub conntrack_clock: (u64, u64),
     pub conntrack_cleanup_refuses: bool,
@@ -154,6 +156,7 @@ impl Machine {
             nft_check_refuses: false,
             nft_apply_fault: None,
             conntrack: BTreeMap::new(),
+            conntrack_expire_on_delete: None,
             conntrack_timestamps: Some(true),
             conntrack_clock: (APPLY_REALTIME_NS, APPLY_BOOTTIME_NS),
             conntrack_cleanup_refuses: false,
@@ -172,6 +175,49 @@ impl Machine {
 }
 
 impl State {
+    fn conntrack_xml(&self, family: ConntrackFamily) -> String {
+        let (name, protocol, src, dst) = match family {
+            ConntrackFamily::V4 => ("ipv4", 2, "192.0.2.50", "203.0.113.7"),
+            ConntrackFamily::V6 => ("ipv6", 10, "2001:db8::50", "2001:db8:1::7"),
+        };
+        let mut xml = "<conntrack>".to_owned();
+        let mut any = false;
+        for ((_, id), started) in self
+            .conntrack
+            .iter()
+            .filter(|((found, _), _)| *found == family)
+        {
+            any = true;
+            xml.push_str("<flow>");
+            for (direction, src, dst, sport, dport) in [
+                ("original", src, dst, 49152, 8443),
+                ("reply", dst, src, 8443, 49152),
+            ] {
+                write!(
+                    xml,
+                    concat!(
+                    "<meta direction=\"{}\"><layer3 protonum=\"{}\" protoname=\"{}\">",
+                    "<src>{}</src><dst>{}</dst></layer3><layer4 protonum=\"6\" protoname=\"tcp\">",
+                    "<sport>{}</sport><dport>{}</dport></layer4></meta>"
+                ),
+                    direction, protocol, name, src, dst, sport, dport
+                )
+                .unwrap();
+            }
+            write!(xml, "<meta direction=\"independent\"><id>{id}</id>").unwrap();
+            if let Some(started) = started {
+                write!(xml, "<timestamp><start>{started}</start></timestamp>").unwrap();
+            }
+            xml.push_str("</meta></flow>");
+        }
+        if any {
+            xml.push_str("</conntrack>");
+            xml
+        } else {
+            String::new()
+        }
+    }
+
     /// Evaluate the closed nft transaction forms on a copy, then replace the old ruleset.
     fn nft_batch(&self, path: &Path) -> Value {
         assert!(path.starts_with(&self.root), "{path:?}");
@@ -263,18 +309,8 @@ impl SystemProbe for Machine {
         match command {
             ReadCommand::Addresses => Ok(state.addresses.to_string()),
             ReadCommand::FullRuleset => Ok(state.nft.to_string()),
-            ReadCommand::Conntrack => {
-                let mut xml = "<conntrack>".to_owned();
-                for (id, started) in &state.conntrack {
-                    write!(xml, "<flow><meta direction=\"independent\"><id>{id}</id>").unwrap();
-                    if let Some(started) = started {
-                        write!(xml, "<timestamp><start>{started}</start></timestamp>").unwrap();
-                    }
-                    xml.push_str("</meta></flow>");
-                }
-                xml.push_str("</conntrack>");
-                Ok(xml)
-            }
+            ReadCommand::ConntrackV4 => Ok(state.conntrack_xml(ConntrackFamily::V4)),
+            ReadCommand::ConntrackV6 => Ok(state.conntrack_xml(ConntrackFamily::V6)),
             ReadCommand::Services => {
                 state.service_reads += 1;
                 let word = |daemon| match state.units[&daemon].health {
@@ -363,12 +399,21 @@ impl CommandRunner for Machine {
                     return Err(ProbeError::Timeout(tool.name()).into());
                 }
             }
-            WriteCommand::DeleteConntrack(id) => {
-                state.log.push(format!("delete conntrack {id}"));
+            WriteCommand::DeleteConntrack(family, id) => {
+                state.log.push(format!("delete conntrack {family:?} {id}"));
                 if state.conntrack_cleanup_refuses {
                     return Err(refused(tool, "injected conntrack cleanup failure"));
                 }
-                state.conntrack.remove(&id);
+                let key = (family, id);
+                if state.conntrack_expire_on_delete == Some(key) {
+                    state.conntrack_expire_on_delete = None;
+                    assert!(
+                        state.conntrack.remove(&key).is_some(),
+                        "entry was never listed"
+                    );
+                }
+                // An expired entry is already gone, so deletion succeeds either way.
+                state.conntrack.remove(&key);
             }
             WriteCommand::FlushConntrack => {
                 state.log.push("flush conntrack".to_owned());

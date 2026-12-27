@@ -104,18 +104,20 @@ pub enum ReadCommand {
     Ruleset,
     /// Complete JSON, including set elements, for the write adapter.
     FullRuleset,
-    Conntrack,
+    ConntrackV4,
+    ConntrackV6,
     Services,
 }
 
 impl ReadCommand {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Addresses,
         Self::RoutesV4,
         Self::RoutesV6,
         Self::Ruleset,
         Self::FullRuleset,
-        Self::Conntrack,
+        Self::ConntrackV4,
+        Self::ConntrackV6,
         Self::Services,
     ];
 
@@ -123,7 +125,7 @@ impl ReadCommand {
         match self {
             Self::Addresses | Self::RoutesV4 | Self::RoutesV6 => Tool::Ip,
             Self::Ruleset | Self::FullRuleset => Tool::Nft,
-            Self::Conntrack => Tool::Conntrack,
+            Self::ConntrackV4 | Self::ConntrackV6 => Tool::Conntrack,
             Self::Services => Tool::Systemctl,
         }
     }
@@ -136,7 +138,8 @@ impl ReadCommand {
             Self::RoutesV6 => &["-j", "-6", "route"],
             Self::Ruleset => &["-j", "-t", "list", "ruleset"],
             Self::FullRuleset => &["-j", "list", "ruleset"],
-            Self::Conntrack => &["-L", "-o", "xml,ktimestamp,id"],
+            Self::ConntrackV4 => &["-L", "-f", "ipv4", "-o", "xml,ktimestamp,id"],
+            Self::ConntrackV6 => &["-L", "-f", "ipv6", "-o", "xml,ktimestamp,id"],
             Self::Services => &[
                 "is-active",
                 "nftables.service",
@@ -273,7 +276,8 @@ mod tests {
                 "ip -j -6 route",
                 "nft -j -t list ruleset",
                 "nft -j list ruleset",
-                "conntrack -L -o xml,ktimestamp,id",
+                "conntrack -L -f ipv4 -o xml,ktimestamp,id",
+                "conntrack -L -f ipv6 -o xml,ktimestamp,id",
                 "systemctl is-active nftables.service unbound.service dnsmasq.service \
                  chrony.service ppp@wan.service",
             ]

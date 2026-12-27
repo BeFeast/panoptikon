@@ -542,8 +542,14 @@ impl<A: WriteAdapter> Guard<A> {
         // Compare first. After a normal boot there is nothing to do.
         let done = match &found {
             Ok((lkg, image)) => {
-                let restored = match &boot.reverted {
-                    Some(transaction) => self.adapter.restore_transaction(image, Some(transaction)),
+                let restored = match &boot.transition {
+                    Some(crate::store::BootTransition::Revert(transaction)) => self
+                        .adapter
+                        .restore_transaction(image, transaction.as_ref()),
+                    Some(crate::store::BootTransition::Confirm(transaction)) => {
+                        self.adapter.transaction_committed(transaction);
+                        self.adapter.verify(image) || self.adapter.restore(image)
+                    }
                     None => self.adapter.verify(image) || self.adapter.restore(image),
                 };
                 restored && self.clear_taint(lkg).is_ok()
@@ -553,7 +559,7 @@ impl<A: WriteAdapter> Guard<A> {
         };
         let verified = BootOk {
             verify: false,
-            reverted: None,
+            transition: None,
             ..boot
         };
         if done {
@@ -812,7 +818,7 @@ impl<A: WriteAdapter> Guard<A> {
             .as_ref()
             .filter(|lkg| candidate == Some(lkg.record.generation))
         {
-            return self.finish_confirmed(tx.as_ref(), lkg, reason);
+            return self.finish_confirmed(tx.as_ref(), lkg, reason, transaction_id.as_ref());
         }
         let image = match image {
             Ok(image) => Some(image),
@@ -886,7 +892,11 @@ impl<A: WriteAdapter> Guard<A> {
         tx: Option<&TxRecord>,
         lkg: &Lkg,
         reason: EndReason,
+        transaction: Option<&Uuid>,
     ) -> Result<Report, StoreFault> {
+        if let Some(transaction) = transaction {
+            self.adapter.transaction_committed(transaction);
+        }
         let decided = self.store.close(tx, lkg, reason)?;
         self.forget();
         Ok(Report {

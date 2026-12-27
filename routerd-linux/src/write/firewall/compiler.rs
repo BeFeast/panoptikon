@@ -404,16 +404,16 @@ impl Ruleset {
                     variant.push(header(family.header(), field, addresses));
                 }
                 if compatible {
-                    variants.push(variant);
+                    variants.push((Some(family), variant));
                 }
             }
         } else {
-            match matches.protocol {
-                Some(IpProtocol::Icmp) => common.push(Family::V4.number()),
-                Some(IpProtocol::Icmpv6) => common.push(Family::V6.number()),
-                _ => {}
-            }
-            variants.push(common);
+            let family = match matches.protocol {
+                Some(IpProtocol::Icmp) => Some(Family::V4),
+                Some(IpProtocol::Icmpv6) => Some(Family::V6),
+                _ => None,
+            };
+            variants.push((family, common));
         }
         if variants.is_empty() {
             return Err(invalid(
@@ -426,7 +426,7 @@ impl Ruleset {
             one_or_set(ports.into_iter().map(Value::from))
         });
 
-        for mut rule in variants {
+        for (family, mut rule) in variants {
             match (protocol, &ports) {
                 (Some(protocol @ ("tcp" | "udp")), Some(ports)) => {
                     rule.push(header(protocol, "dport", ports.clone()));
@@ -435,6 +435,12 @@ impl Ruleset {
                 (None, None) => {}
                 _ => return Err(invalid(at("destination_ports"), "ports need TCP or UDP")),
             }
+            // A family-specific reject already supplies the protocol dependency.
+            // For ICMP-only accept/drop, nft retains a family match after l4proto
+            // in the listing, so verify can also detect its removal.
+            if !prefixes && effect != RuleAction::Reject {
+                rule.extend(family.map(Family::number));
+            }
             if log {
                 rule.push(json!({"log": {"prefix": "panoptikon "}}));
             }
@@ -442,7 +448,12 @@ impl Ruleset {
                 RuleAction::Accept => json!({"accept": null}),
                 RuleAction::Drop => json!({"drop": null}),
                 RuleAction::Reject => {
-                    json!({"reject": {"type": "icmpx", "expr": "port-unreachable"}})
+                    let kind = match family {
+                        Some(Family::V4) => "icmp",
+                        Some(Family::V6) => "icmpv6",
+                        None => "icmpx",
+                    };
+                    json!({"reject": {"type": kind, "expr": "port-unreachable"}})
                 }
             });
             for chain in chains {
@@ -459,19 +470,13 @@ pub(super) fn compile(
     host_links: &[IfName],
     platform_zones: &BTreeMap<ZoneName, Vec<IfName>>,
 ) -> Result<Value, ProtocolError> {
-    let Some(filter) = managed(&resources.firewall_filter) else {
-        if managed(&resources.firewall_nat).is_some() {
-            return Err(invalid(NAT, "NAT needs a managed firewall filter"));
-        }
-        return Ok(json!({"nftables": []}));
-    };
     let links = Links {
         host: host_links,
         sections: resources,
         platform: platform_zones,
     };
-    let mut listeners = BTreeSet::new();
-    if let Some(dns) = managed(&resources.dns_resolver) {
+    let listeners = if let Some(dns) = managed(&resources.dns_resolver) {
+        let mut listeners = BTreeSet::new();
         for (i, name) in dns.listen.iter().enumerate() {
             if !links.usable(name) {
                 return Err(invalid(
@@ -487,7 +492,16 @@ pub(super) fn compile(
             }
             listeners.insert(name);
         }
-    }
+        Some(listeners)
+    } else {
+        None
+    };
+    let Some(filter) = managed(&resources.firewall_filter) else {
+        if managed(&resources.firewall_nat).is_some() {
+            return Err(invalid(NAT, "NAT needs a managed firewall filter"));
+        }
+        return Ok(json!({"nftables": []}));
+    };
     let mut ruleset = Ruleset::new();
     ruleset.chain(INPUT, "filter", 0, default_policy(filter.default_input));
     ruleset.chain(OUTPUT, "filter", 0, "accept");
@@ -500,9 +514,10 @@ pub(super) fn compile(
                 path.interface
             )));
         }
-        if path.ports.iter().any(|port| port.get() == DNS_PORT)
-            && !listeners.contains(&path.interface)
-        {
+        if listeners.as_ref().is_some_and(|listeners| {
+            path.ports.iter().any(|port| port.get() == DNS_PORT)
+                && !listeners.contains(&path.interface)
+        }) {
             return Err(unsafe_path(format!(
                 "management port 53 on {} would bypass resolver isolation",
                 path.interface
@@ -511,7 +526,9 @@ pub(super) fn compile(
         ruleset.management(path)?;
     }
     ruleset.drop_invalid();
-    ruleset.resolver(&listeners);
+    if let Some(listeners) = listeners {
+        ruleset.resolver(&listeners);
+    }
     ruleset.accept_established();
     for (index, rule) in filter.rules.iter().enumerate() {
         ruleset.filter(
@@ -762,6 +779,26 @@ mod tests {
         }
         let error = compile(&resources, &policy, &host, &zones).unwrap_err();
         assert_eq!(error.path(), Some("/resources/dns.resolver/listen/1"));
+        resources.firewall_filter = Some(Section::Unmanaged);
+        resources.firewall_nat = Some(Section::Unmanaged);
+        let error = compile(&resources, &policy, &host, &zones).unwrap_err();
+        assert_eq!(error.path(), Some("/resources/dns.resolver/listen/1"));
+    }
+
+    #[test]
+    fn platform_dns_uses_document_rules_without_automatic_port_53_rules() {
+        let (mut resources, mut policy, host, zones) = example();
+        policy.management[2].ports.push(Port::new(53).unwrap());
+        for dns in [None, Some(Section::Unmanaged)] {
+            resources.dns_resolver = dns;
+            let ruleset = compile(&resources, &policy, &host, &zones).unwrap();
+            assert!(policy.check_ruleset(&ruleset.to_string()).is_empty());
+            let input = expressions(&ruleset, INPUT);
+            assert_eq!(input.len(), 8);
+            assert_eq!(input[3][2], header("tcp", "dport", DNS_PORT));
+            assert_eq!(input[4][0], ct("state", json!("invalid")));
+            assert_eq!(input[5][0], ct("state", json!(["established", "related"])));
+        }
     }
 
     #[test]
@@ -835,13 +872,72 @@ mod tests {
         assert_eq!(
             input.last().unwrap(),
             &[
-                Family::V4.number(),
                 meta("l4proto", "icmp"),
                 json!({"log": {"prefix": "panoptikon "}}),
-                json!({"reject": {"type": "icmpx", "expr": "port-unreachable"}}),
+                json!({"reject": {"type": "icmp", "expr": "port-unreachable"}}),
             ]
         );
         assert!(!ruleset.to_string().contains("description"));
+    }
+
+    #[test]
+    fn reject_uses_the_family_selected_by_the_protocol_or_prefix() {
+        let resources = serde_json::from_value(json!({
+            "firewall.filter": {
+                "managed": true, "default_forward": "drop", "default_input": "drop",
+                "rules": [
+                    {
+                        "id": "00000000-0000-0000-0000-000000000001",
+                        "match": {"source": ["192.0.2.0/24", "2001:db8::/64"]},
+                        "action": "reject",
+                    },
+                    {
+                        "id": "00000000-0000-0000-0000-000000000002",
+                        "match": {"protocol": "icmpv6"},
+                        "action": "reject",
+                    },
+                    {
+                        "id": "00000000-0000-0000-0000-000000000003",
+                        "match": {"protocol": "udp"},
+                        "action": "reject",
+                    },
+                    {
+                        "id": "00000000-0000-0000-0000-000000000004",
+                        "match": {"protocol": "icmpv6"},
+                        "action": "drop",
+                    },
+                    {
+                        "id": "00000000-0000-0000-0000-000000000005",
+                        "match": {"protocol": "icmp"},
+                        "action": "accept",
+                    },
+                ],
+            },
+        }))
+        .unwrap();
+        let ruleset = compile(&resources, &LocalPolicy::default(), &[], &BTreeMap::new()).unwrap();
+        let forward = expressions(&ruleset, FORWARD);
+        let types: Vec<_> = forward
+            .iter()
+            .filter_map(|rule| rule.last()?["reject"]["type"].as_str())
+            .collect();
+        assert_eq!(types, ["icmp", "icmpv6", "icmpv6", "icmpx"]);
+        assert_eq!(
+            forward[6],
+            [
+                meta("l4proto", "ipv6-icmp"),
+                Family::V6.number(),
+                json!({"drop": null})
+            ]
+        );
+        assert_eq!(
+            forward[7],
+            [
+                meta("l4proto", "icmp"),
+                Family::V4.number(),
+                json!({"accept": null})
+            ]
+        );
     }
 
     #[test]

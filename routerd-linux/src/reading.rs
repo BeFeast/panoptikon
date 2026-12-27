@@ -22,7 +22,10 @@ impl Reading {
         let tools = Tool::ALL.into_iter();
         let files = SystemFile::ALL.into_iter();
         let commands = ReadCommand::ALL.into_iter().filter(|command| {
-            !matches!(command, ReadCommand::FullRuleset | ReadCommand::Conntrack)
+            !matches!(
+                command,
+                ReadCommand::FullRuleset | ReadCommand::ConntrackV4 | ReadCommand::ConntrackV6
+            )
         });
         Self {
             tools: tools

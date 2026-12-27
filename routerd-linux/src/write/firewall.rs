@@ -328,6 +328,10 @@ pub(super) fn manages_nat(resources: &Resources) -> bool {
     matches!(resources.firewall_nat, Some(Section::Managed(_)))
 }
 
+pub(super) fn manages_dns(resources: &Resources) -> bool {
+    matches!(resources.dns_resolver, Some(Section::Managed(_)))
+}
+
 pub(super) fn listeners(resources: &Resources) -> BTreeSet<&IfName> {
     match &resources.dns_resolver {
         Some(Section::Managed(dns)) => dns.listen.iter().collect(),
@@ -364,7 +368,7 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
         resources: &Resources,
         deadline: Instant,
     ) -> Result<Option<NftArtifact>, ProtocolError> {
-        if !managed(resources) && !manages_nat(resources) {
+        if !managed(resources) && !manages_nat(resources) && !manages_dns(resources) {
             return Ok(None);
         }
         let addresses = self.system.run_until(ReadCommand::Addresses, deadline)?;
@@ -399,9 +403,12 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
             .map_err(Into::into)
     }
 
+    fn active_digest(&self) -> Option<Sha256> {
+        Sha256::new(target::read(&self.target.at(ACTIVE)).ok()??).ok()
+    }
+
     fn active(&self) -> Option<NftArtifact> {
-        let digest = Sha256::new(target::read(&self.target.at(ACTIVE)).ok()??).ok()?;
-        NftArtifact::read(self.target, &digest)
+        NftArtifact::read(self.target, &self.active_digest()?)
     }
 
     fn set_active(&self, artifact: Option<&NftArtifact>) -> Result<(), ProtocolError> {
@@ -432,7 +439,9 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
                 )
             })?;
             resources.firewall_filter = section.firewall_filter;
-            resources.firewall_nat = section.firewall_nat;
+            if section.firewall_nat.is_some() {
+                resources.firewall_nat = section.firewall_nat;
+            }
         }
         Ok(())
     }
@@ -486,6 +495,14 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
             } else {
                 // A foreign rule can prevent verification but must not stop us restoring our table.
                 require_policy(&self.firewall.policy, artifact.ruleset())?;
+            }
+            if checks {
+                if let Some(previous) = self
+                    .active_digest()
+                    .filter(|digest| digest != artifact.digest())
+                {
+                    TargetRoot::prune(&self.target.at(ARTIFACTS), &[&previous, artifact.digest()]);
+                }
             }
             let config = artifact.store(self.target)?;
             if !artifact.matches_owned(&live) {
@@ -557,6 +574,10 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
 
     pub fn cleanup(&self, transaction: Option<&Uuid>) -> Result<(), ProtocolError> {
         conntrack::cleanup(self.target, self.system, self.runner, transaction)
+    }
+
+    pub fn confirmed(&self, transaction: &Uuid) {
+        conntrack::confirmed(self.target, transaction);
     }
 }
 

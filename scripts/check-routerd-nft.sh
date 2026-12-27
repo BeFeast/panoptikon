@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Check and read back a routerd golden ruleset in a disposable kernel network namespace.
 set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
 
 if [[ $# != 1 || ! -f $1 ]]; then
     echo "usage: check-routerd-nft.sh RULESET.json" >&2
@@ -46,7 +47,8 @@ cp -- "/lib/modules/$release"/modules.{builtin,builtin.modinfo,order} "$module_r
 # Include the expression modules the compiler uses and their dependencies. Keeping
 # only this closure bounds the memory needed to unpack the initramfs at boot.
 modules=$(modprobe --show-depends -a -S "$release" \
-    nf_tables nft_chain_nat nft_ct nft_fib_inet nft_log nft_masq nft_reject_inet nf_log_syslog)
+    nf_tables nft_chain_nat nft_ct nft_fib_inet nft_log nft_masq nft_nat \
+    nft_reject_inet nf_log_syslog)
 while read -r instruction module _; do
     [[ $instruction == insmod ]] || continue
     target="$module_root/${module#*/"$release"/}"

@@ -190,7 +190,7 @@ fn decide<A: WriteAdapter>(
         &BootOk {
             verify: true,
             taken: Vec::new(),
-            reverted: None,
+            transition: None,
         },
     )?;
     Ok(generation)
