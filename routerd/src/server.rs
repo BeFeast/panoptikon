@@ -53,6 +53,10 @@ fn close(code: CloseCode, message: &str) -> Close {
     }
 }
 
+fn post_apply() -> Close {
+    close(CloseCode::PostApply, "the change waits for a confirm")
+}
+
 /// The session with Core.
 struct Active {
     link: RouterdLink,
@@ -144,10 +148,14 @@ impl<A: Platform> Server<A> {
             return;
         };
         self.forget_session(active.ended.take(), end);
+        self.say_goodbye(active.link, reason);
+    }
+
+    fn say_goodbye(&mut self, mut link: RouterdLink, reason: Close) {
         // An error means that the link is closed already, and then `next` says so.
-        let _ = active.link.close(reason);
+        let _ = link.close(reason);
         self.closing
-            .add(async move { while active.link.next().await.is_ok() {} });
+            .add(async move { while link.next().await.is_ok() {} });
     }
 
     fn forget_session(&mut self, ended: Option<oneshot::Sender<End>>, end: End) {
@@ -171,6 +179,14 @@ impl<A: Platform> Server<A> {
         let Admission::Accepted(accepted) = admission else {
             return;
         };
+        // The new rules can let a connection live that they would not let begin. So this one
+        // does not show that Core can still be reached, and a challenge in it would. It also
+        // replaces nothing, because the session that is there can be from after the apply.
+        if self.applied.is_some_and(|applied| made <= applied) {
+            tracing::info!("the connection is from before the end of the apply");
+            self.turn_away(accepted, ended);
+            return;
+        }
         self.end_session(
             close(CloseCode::Superseded, "Core has opened another session"),
             End::Superseded,
@@ -178,19 +194,32 @@ impl<A: Platform> Server<A> {
         if let Err(error) = self.start(accepted, ended) {
             tracing::error!(code = error.code.as_str(), "cannot start a session");
         }
-        // The new rules can let a connection live that they would not let begin. So this one
-        // does not show that Core can still be reached, and a challenge in it would.
-        if self.applied.is_some_and(|applied| made <= applied) {
-            tracing::info!("the connection is from before the end of the apply");
-            self.end_after_apply();
+    }
+
+    /// Tell a connection from before the end of the apply to come back. The session stays as
+    /// it is.
+    fn turn_away(&mut self, accepted: Accepted, ended: Option<oneshot::Sender<End>>) {
+        if let Some(ended) = ended {
+            let _ = ended.send(End::PostApply);
+        }
+        match self.link(accepted) {
+            Ok(link) => self.say_goodbye(link, post_apply()),
+            Err(error) => {
+                tracing::error!(code = error.code.as_str(), "cannot say why a session ends");
+            }
         }
     }
 
+    /// The apply is over, and every session from before it ends.
     fn end_after_apply(&mut self) {
-        self.end_session(
-            close(CloseCode::PostApply, "the change waits for a confirm"),
-            End::PostApply,
-        );
+        // First the time and then the word to the dialer, which can dial at once in another
+        // thread. That connection is from after the apply.
+        self.applied = Some(Instant::now());
+        self.end_session(post_apply(), End::PostApply);
+    }
+
+    fn link(&self, accepted: Accepted) -> Result<RouterdLink, ProtocolError> {
+        RouterdLink::new(accepted, self.device.hello()?, MINIMUM)
     }
 
     fn start(
@@ -200,7 +229,7 @@ impl<A: Platform> Server<A> {
     ) -> Result<(), ProtocolError> {
         let auth = accepted.auth.clone();
         self.active = Some(Active {
-            link: RouterdLink::new(accepted, self.device.hello()?, MINIMUM)?,
+            link: self.link(accepted)?,
             auth,
             ready: None,
             ended,
@@ -385,7 +414,6 @@ impl<A: Platform> Server<A> {
             }
             if tick.progress == Progress::CloseSessions {
                 self.end_after_apply();
-                self.applied = Some(Instant::now());
                 // Times count in milliseconds, and only a session that is opened later
                 // than the apply can confirm.
                 sleep(Duration::from_millis(2)).await;
@@ -599,7 +627,101 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+    use std::task::{Context as TaskContext, Poll, Wake};
+
+    use routerd_engine::{Approvers, Shared, SimulatorAdapter};
+    use routerd_protocol::handshake::ClockState;
+    use tokio::sync::oneshot::error::TryRecvError;
+
     use super::*;
+    use crate::base::uuid;
+    use crate::setup::Remote;
+
+    type Simulated = Server<Shared<SimulatorAdapter>>;
+
+    fn server(place: &tempfile::TempDir) -> Simulated {
+        let state = StateDir::open(&place.path().join("state")).unwrap();
+        let keys = Keys {
+            approvers: Approvers::default(),
+            device: state.identity(None).unwrap().key,
+        };
+        Server {
+            device: Device::simulator(&state, uuid(0xd), keys, None).unwrap(),
+            active: None,
+            closing: Closing::default(),
+            worker: None,
+            waiting: None,
+            check: false,
+            applied: None,
+        }
+    }
+
+    /// A connection that this device has dialled, and the end of Core, which has to live.
+    async fn dial(remote: &Remote) -> (Admission, impl Sized) {
+        let dialling = remote.dialer.dial(ClockState::Synced, &remote.core_policy);
+        let (dialled, core) = tokio::join!(dialling, remote.admit());
+        (dialled.unwrap(), core)
+    }
+
+    #[tokio::test]
+    async fn an_arrival_from_before_the_apply_leaves_the_session_alone() {
+        let place = tempfile::tempdir().unwrap();
+        let mut server = server(&place);
+        let remote = Remote::new().await;
+        let early = Instant::now();
+        let (stale, _stale_core) = dial(&remote).await;
+        server.end_after_apply();
+
+        let (new, _core) = dial(&remote).await;
+        let (sender, mut ended) = oneshot::channel();
+        server.arrive(new, Instant::now(), Some(sender));
+        assert!(server.active.is_some());
+
+        let (sender, mut turned_away) = oneshot::channel();
+        server.arrive(stale, early, Some(sender));
+        assert_eq!(turned_away.try_recv(), Ok(End::PostApply));
+        assert!(server.active.is_some(), "the new session is gone");
+        assert_eq!(ended.try_recv(), Err(TryRecvError::Empty));
+        // It still gets to know why.
+        assert_eq!(server.closing.0.len(), 1);
+
+        // One from after the apply does replace the session.
+        let (newer, _newer_core) = dial(&remote).await;
+        server.arrive(newer, Instant::now(), None);
+        assert!(server.active.is_some());
+        assert_eq!(ended.try_recv(), Ok(End::Superseded));
+    }
+
+    /// The time at which a task could have gone on.
+    #[derive(Default)]
+    struct Woken(OnceLock<Instant>);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.set(Instant::now());
+        }
+    }
+
+    /// In another thread the dialer dials as soon as it is told.
+    #[tokio::test]
+    async fn the_apply_is_over_before_the_dialer_hears_of_it() {
+        let place = tempfile::tempdir().unwrap();
+        let mut server = server(&place);
+        let remote = Remote::new().await;
+        let (arrival, _core) = dial(&remote).await;
+        let (sender, mut ended) = oneshot::channel();
+        server.arrive(arrival, Instant::now(), Some(sender));
+
+        let woken = Arc::new(Woken::default());
+        let waker = Arc::clone(&woken).into();
+        let mut context = TaskContext::from_waker(&waker);
+        assert!(Pin::new(&mut ended).poll(&mut context).is_pending());
+        server.end_after_apply();
+        let told = Pin::new(&mut ended).poll(&mut context);
+        assert_eq!(told, Poll::Ready(Ok(End::PostApply)));
+        assert!(server.applied.unwrap() <= *woken.0.get().unwrap());
+    }
 
     #[tokio::test]
     async fn closing_sessions_are_bounded_and_make_room_when_they_are_done() {

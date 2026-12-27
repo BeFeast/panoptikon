@@ -77,6 +77,18 @@ mod fast_directory;
 #[allow(dead_code, unused_imports)]
 mod base;
 
+/// Certificates and connections of the transport tests.
+#[cfg(test)]
+#[path = "../../routerd-transport/tests/transport/setup.rs"]
+#[allow(dead_code, unused_imports)]
+mod setup;
+
+/// Where [`setup`] looks for the IDs.
+#[cfg(test)]
+mod support {
+    pub use crate::base::uuid;
+}
+
 /// A passkey of the engine tests.
 #[cfg(test)]
 #[path = "../../routerd-engine/tests/common/authenticator.rs"]

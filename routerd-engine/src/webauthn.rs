@@ -23,7 +23,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::marker::PhantomData;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -33,12 +32,12 @@ use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use routerd_protocol::common::{DnsName, Sha256};
 use routerd_protocol::transaction::Approval;
 use routerd_protocol::{ErrorCode, ProtocolError};
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Digest;
 
 use crate::canonical::sha256;
+use crate::object::Object;
 
 /// A point of P-256 as `0x04`, x and y.
 const POINT: usize = 65;
@@ -48,6 +47,13 @@ const SHORTEST_DATA: usize = 37;
 const USER_PRESENT: u8 = 0x01;
 /// It was the owner of the key, by a PIN or a fingerprint for example.
 const USER_VERIFIED: u8 = 0x04;
+/// The passkey may be copied to other devices, and it has been.
+const BACKUP_ELIGIBLE: u8 = 0x08;
+const BACKED_UP: u8 = 0x10;
+/// A new public key follows, which is only so at a registration.
+const ATTESTED: u8 = 0x40;
+/// Extensions follow.
+const EXTENSIONS: u8 = 0x80;
 
 fn invalid(message: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::ApprovalInvalid, message)
@@ -206,10 +212,23 @@ impl Passkey {
         if rp_id_hash != &sha2::Sha256::digest(&self.rp_id)[..] {
             return Err(invalid("the passkey has signed for another relying party"));
         }
-        let needed = USER_PRESENT | USER_VERIFIED;
-        if rest[0] & needed != needed {
+        let has = |flags: u8| rest[0] & flags == flags;
+        if !has(USER_PRESENT | USER_VERIFIED) {
             return Err(invalid(
                 "the passkey has not verified that its owner was there",
+            ));
+        }
+        if has(ATTESTED) {
+            return Err(invalid("authenticator_data is from a registration"));
+        }
+        if has(BACKED_UP) && !has(BACKUP_ELIGIBLE) {
+            return Err(invalid(
+                "the passkey says that it was copied and that it cannot be",
+            ));
+        }
+        if has(EXTENSIONS) != (data.len() > SHORTEST_DATA) {
+            return Err(invalid(
+                "the length of authenticator_data does not fit its flags",
             ));
         }
         Ok(())
@@ -268,29 +287,6 @@ struct ClientData {
 
 fn is_there<'de, D: Deserializer<'de>>(from: D) -> Result<bool, D::Error> {
     IgnoredAny::deserialize(from).map(|_| true)
-}
-
-/// Something that has to be a JSON object. For serde alone an array is a struct too.
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        struct Fields<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
-            type Value = T;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-                T::deserialize(MapAccessDeserializer::new(map))
-            }
-        }
-
-        from.deserialize_map(Fields(PhantomData)).map(Self)
-    }
 }
 
 #[cfg(test)]
@@ -460,7 +456,7 @@ mod tests {
                 a.client = json!(fields);
             }),
         ];
-        let data: [(&str, Edit); 6] = [
+        let data: [(&str, Edit); 12] = [
             ("another relying party", |a| a.set_rp_id("example.test")),
             ("another relying party", |a| a.set_rp_id("192.0.2.1")),
             ("owner was there", |a| a.set_flags(0)),
@@ -468,6 +464,18 @@ mod tests {
             // Without a PIN or a fingerprint, also with every other flag.
             ("owner was there", |a| a.set_flags(!USER_VERIFIED)),
             ("too short", |a| a.data.truncate(36)),
+            ("from a registration", |a| a.set_flags(0x45)),
+            ("from a registration", |a| {
+                a.set_flags(0xc5);
+                a.data.push(0xa0);
+            }),
+            ("that it cannot be", |a| a.set_flags(0x15)),
+            ("does not fit its flags", |a| a.set_flags(0x85)),
+            ("does not fit its flags", |a| a.data.push(0xa0)),
+            ("does not fit its flags", |a| {
+                a.set_flags(0x1d);
+                a.data.push(0xa0);
+            }),
         ];
         for (reason, edit) in client.into_iter().chain(data) {
             let mut bad = good.clone();
@@ -484,13 +492,14 @@ mod tests {
         }
 
         // What a browser may do differently.
-        let fine: [Edit; 4] = [
+        let fine: [Edit; 5] = [
             |a| a.client["other_keys_can_be_added_here"] = json!("do not compare"),
             |a| {
                 a.client.as_object_mut().unwrap().remove("crossOrigin");
             },
-            // A synced passkey.
+            // A synced passkey, and one that could be.
             |a| a.set_flags(0x1d),
+            |a| a.set_flags(0x0d),
             // Extensions.
             |a| {
                 a.set_flags(0x85);

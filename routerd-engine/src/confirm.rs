@@ -115,14 +115,28 @@ fn address(ip: &Ip) -> Option<IpAddr> {
 /// Whether both ends of a connection are on this device. It is not only loopback: a reverse
 /// proxy here can also connect to an address of the LAN, and the kernel then takes one of its
 /// own addresses for the other end.
-fn is_from_here(peer: IpAddr, local: IpAddr, resources: [&Resources; 2]) -> bool {
+///
+/// The own addresses are those of the interfaces in the documents and those of the management
+/// paths, which are known too if no document has the interfaces. Any other address that the
+/// platform has assigned is not known here.
+fn is_from_here(
+    peer: IpAddr,
+    local: IpAddr,
+    policy: &LocalPolicy,
+    resources: [&Resources; 2],
+) -> bool {
     let is_local_only = |ip: IpAddr| ip.is_loopback() || ip.is_unspecified();
     let peer_net = Net::new(peer, None);
+    let declared = policy
+        .management
+        .iter()
+        .filter_map(|path| path.address.as_ref());
     let mut own = resources
         .into_iter()
         .filter_map(|resources| managed(&resources.interfaces))
         .flat_map(|section| &section.items)
         .flat_map(|item| &item.addresses)
+        .chain(declared)
         .filter_map(Net::parse);
     is_local_only(peer)
         || is_local_only(local)
@@ -172,7 +186,7 @@ pub(crate) fn check_path(
     let Some((peer, local)) = ends else {
         return refuse("the connection has no addresses");
     };
-    if is_from_here(peer, local, [base, candidate]) {
+    if is_from_here(peer, local, policy, [base, candidate]) {
         return refuse(
             "the connection comes from this device, as through a reverse proxy, and shows no path",
         );
@@ -239,5 +253,64 @@ impl ChallengeSource for SimulatedChallenges {
         self.count += 1;
         let digest = digest(&(self.seed, self.count))?;
         Challenge::new(&digest.as_str()[..32])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use routerd_protocol::common::{IfName, MacAddr, NonEmpty, Port, Prefix};
+    use routerd_protocol::desired_state::Section;
+
+    use super::*;
+
+    fn path(interface: &str, address: &str, peers: &[&str]) -> ManagementPath {
+        let peers = peers.iter().map(|peer| Prefix::new(*peer).unwrap());
+        ManagementPath {
+            interface: IfName::new(interface).unwrap(),
+            hardware: MacAddr::new("02:00:00:00:00:02").unwrap(),
+            address: Some(Prefix::new(address).unwrap()),
+            ports: vec![Port::new(443).unwrap()],
+            peers: NonEmpty::new(peers.collect()).unwrap(),
+        }
+    }
+
+    /// No document has the interfaces, so only local policy can tell an own address.
+    #[test]
+    fn a_declared_management_address_is_an_own_address_without_managed_interfaces() {
+        let policy = LocalPolicy {
+            management: vec![
+                path("eth1", "192.0.2.1/24", &["192.0.2.0/24", "198.51.100.0/24"]),
+                path("eth2", "198.51.100.1/24", &["198.51.100.0/24"]),
+            ],
+        };
+        let resources = Resources {
+            interfaces: Some(Section::Unmanaged),
+            ..Resources::default()
+        };
+        let check = |peer: &str| {
+            let evidence = PathEvidence {
+                local_address: Ip::new("192.0.2.1").unwrap(),
+                local_port: Port::new(443).unwrap(),
+                peer_address: Ip::new(peer).unwrap(),
+                accepted_boot_ms: 2,
+            };
+            let sockets = SimulatedSockets(vec![evidence.clone()]);
+            check_path(
+                Some(&evidence),
+                &sockets,
+                &policy,
+                1,
+                3,
+                &resources,
+                &resources,
+            )
+        };
+        // The operator in the same network as the other path.
+        check("198.51.100.50").unwrap();
+        for own in ["198.51.100.1", "::ffff:198.51.100.1", "192.0.2.1"] {
+            let error = check(own).expect_err(own);
+            assert_eq!(error.code, ErrorCode::PathEvidenceInsufficient);
+            assert!(error.message.contains("from this device"), "{error}");
+        }
     }
 }
