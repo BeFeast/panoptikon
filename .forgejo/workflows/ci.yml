@@ -541,6 +541,7 @@ jobs:
           $SUDO chmod 0755 /usr/sbin/policy-rc.d
           $SUDO apt-get update -qq
           $SUDO apt-get install -y -qq --no-install-recommends unbound dnsmasq-base
+          $SUDO rm -f /usr/sbin/policy-rc.d
 
       # The unit tests, the wire fixtures in routerd-protocol/tests, and
       # the engine, Core session and transport tests (Unix socket, and mutual TLS on the
@@ -555,7 +556,8 @@ jobs:
           CARGO_BUILD_JOBS: ${{ steps.setup.outputs.test-jobs }}
           # The tests with the real checkers fail without them, in place of being skipped.
           PANOPTIKON_REQUIRE_CHECKERS: "1"
-        run: cargo test -p 'routerd*'
+        # All of them, so that a failure in one crate does not hide the others.
+        run: cargo test -p 'routerd*' --no-fail-fast
 
       - name: Package Gateway fixture for Gateway Playwright tests
         env:

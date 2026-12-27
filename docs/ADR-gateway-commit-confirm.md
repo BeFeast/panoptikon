@@ -85,7 +85,7 @@ ADR keeps what the lab proved and changes the parts listed in
 | Backup, import and factory reset (CC-10) | On the simulated device only: a signed provenance record with every confirm, and `ctl --offline backup`, `import` and `factory-reset`. See the status in sections [11.4](#114-factory-reset) and [11.5](#115-backup-restore-and-provenance). Gateway v0 has none of it. | `ctl` that applies an imported document by itself, commands for the local policy and the secret slots, a copy of each backup in Core | `tx.stage` and `tx.apply` over `admin.sock`, CC-8b to CC-8d for a device that forwards packets, Core |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | Confirm UI (CC-7) | In the web UI, for Gateway changes: a countdown that does not read the wall clock, affected resources, management impact, external effects, health regressions, missing evidence, lost contact, the escaped `state_diff`, the request and the approval of the standalone signer, and the confirm with a passkey. The API of Gateway v0 sends only the deadline and a `state_diff`, so there the rest reads "not reported" and Confirm works as before. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). | The same with a live routerd behind Core | Core that talks to routerd. For a device that forwards packets: CC-8b to CC-8d |
-| Linux write path for DNS and DHCP (CC-8a) | A library, `LinuxServiceAdapter` in [`routerd-linux`](../routerd-linux/src/write/mod.rs): configuration of Unbound and dnsmasq from a document, the checkers of both, switch, restart, restore, `verify` and recovery. Tested with the engine and the guard on a host in a temporary directory. No program uses it, and `--mode linux-readonly` still refuses every change. See the [status in section 7.5](#75-status-of-the-linux-write-path). | A mode of `panoptikon-routerd` that uses it, units that wait for the settle step | Packaging, the lab runs of P-18, P-19 and P-32. Firewall, NAT, interfaces, routes, WAN and VPN: CC-8b to CC-8d |
+| Linux write path for DNS and DHCP (CC-8a) | A library, `LinuxServiceAdapter` in [`routerd-linux`](../routerd-linux/src/write/mod.rs): configuration of Unbound and dnsmasq from a document, the checkers of both, switch, restart, restore, `verify` and recovery. Tested with the engine and the guard on a host in a temporary directory. No program uses it, and `--mode linux-readonly` still refuses every change. See the [status in section 7.5](#75-status-of-the-linux-write-path). | A mode of `panoptikon-routerd` that uses it, units that wait for the network step | Packaging, the lab runs of P-18, P-19 and P-32. Firewall, NAT, interfaces, routes, WAN and VPN: CC-8b to CC-8d |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
 | Core and routerd split | Not in the repository | `panoptikon-core` and `panoptikon-routerd` on x86-64 | #884, this ADR, then implementation |
 | OpenWrt Edge | Not in the repository | Same state machine with an OpenWrt adapter and boot guard | [#886](https://git.oklabs.uk/BeFeast/panoptikon/issues/886), CC-9, HIL |
@@ -686,7 +686,7 @@ marked as a regression ([section 9.4](#94-health-policy)).
 | | What |
 |---|---|
 | **Current**, as a library (CC-8a) | Steps 5, 6 and 9 of [section 7.1](#71-forward-order) for DNS and DHCP, and their restore. Nothing in this repository uses it at run time. |
-| **Planned** | A mode of `panoptikon-routerd` and `panoptikon-guard` with this adapter, and units of Unbound and dnsmasq that wait for the settle step ([section 5.4](#54-boot-sequence)). The health checks of [section 9.4](#94-health-policy). |
+| **Planned** | A mode of `panoptikon-routerd` and `panoptikon-guard` with this adapter, and units of Unbound and dnsmasq that wait for the network step ([section 5.4](#54-boot-sequence)). The health checks of [section 9.4](#94-health-policy). |
 | **Blocked** | Firewall, NAT and conntrack (CC-8b), interfaces, routes and WAN (CC-8c), WireGuard (CC-8d). The adapter answers them with `operation_unsupported`. Every claim about a real device, until the lab runs (CC-13). |
 
 How it works:
@@ -700,7 +700,10 @@ How it works:
   nobody has confirmed. It takes the place of the `active` link of
   [section 4.1](#41-layout) for these two daemons, because the AppArmor profile of Debian
   lets Unbound read only below `/etc/unbound` and `/var/lib/unbound`. The configuration of
-  the platform is never touched, and a revert of the first change gives it back.
+  the platform is never touched, and a revert of the first change gives it back. The drop-in
+  also clears the commands that the packages run around the start. Those of Unbound copy and
+  mount files for the chroot of the platform's configuration, and they would run at every
+  revert.
 - **Restart, not reload.** A reload is a signal, and nobody learns whether the daemon took
   the new file. dnsmasq does not read its configuration again at all. A restart fails if the
   daemon does. The cache of Unbound is lost, as with its reload. Leases stay.
@@ -712,12 +715,31 @@ How it works:
 - **Recovery.** Both daemons stop. The adapter cannot turn off forwarding, so it reports a
   success only on a host that forwards nothing.
 
-Until the units wait for the settle step, they start with the configuration of the platform
-after a reboot, and the network step replaces it a moment later.
+**The resolver needs a firewall.** Unbound answers every client whose query arrives at an address
+of a `listen` interface (`interface-action: allow`). Linux takes such a packet from any interface,
+so a guest network, or the WAN, can reach the resolver of the LAN too, and nothing here stops a
+document from naming the WAN interface itself. Therefore no program may use this adapter on a
+host that forwards packets before the firewall is a part of the same document (CC-8b) and
+`listen` is checked against the zones (CC-8c).
 
-A document can say two things that this adapter refuses: encrypted and unencrypted upstream
-servers in one list, because Unbound encrypts a zone or does not, and a resolver without an
-interface.
+**Boot order.** The network step makes the drop-ins, and not the settle step. Until the units of
+Unbound and dnsmasq start after `panoptikon-net.service`, they start with the configuration of
+the platform after a reboot, and the network step replaces it a moment later. The packaging has
+to avoid a deadlock there: the network step waits for its `systemctl restart`, and a unit that is
+ordered after that service would wait for the network step.
+
+**What a document means here:**
+
+- **`dnssec`** is offered only if `/var/lib/unbound/root.key` exists. The package of Unbound puts
+  it there when it starts with its own configuration. This adapter never does.
+- **`domain_overrides`** are not validated with DNSSEC on (`domain-insecure`). A private zone has
+  no signature that its public parent knows.
+- **`host_overrides`** replace the types of address that they have. For a name with an IPv4
+  override alone, a query for IPv6 gets an empty answer and is not sent on. Names below it are.
+- **Refused:** encrypted and unencrypted upstream servers in one list, because Unbound encrypts
+  a zone or does not. A resolver without an interface. A DHCP range with the gateway or an
+  address of the device, because dnsmasq does not look whether somebody has an address. An IPv4
+  address in the form `::ffff:192.0.2.1`.
 
 ## 8. Management reachability
 
@@ -875,7 +897,8 @@ word of Core. A table that cannot be read has no connections.
 `/proc/net/fib_trie` and from `/proc/net/if_inet6`. So the addresses of DHCP, PPPoE and
 WireGuard count, which are in no document. They are those of one network namespace. A proxy in a
 container has another address, so the network of a container runtime must not be a peer of a
-management path.
+management path. A whole IPv6 prefix that is routed to the device is not in the list. For IPv4
+it is.
 
 **Status of CC-6 for sessions and path evidence:**
 
