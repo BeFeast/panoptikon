@@ -369,6 +369,17 @@ impl Flow<'_> {
         }
     }
 
+    fn protocol_match(&self, value: &Value) -> Cover {
+        if let Some(number) = value.as_u64().and_then(|number| u8::try_from(number).ok()) {
+            let expected = match self.payload {
+                Payload::Tcp(_) => 6,
+                Payload::Neighbour(_) => 58,
+            };
+            return Cover::exact(number == expected);
+        }
+        word(value, |name| self.is_protocol(name))
+    }
+
     /// How much of this traffic a `match` lets through.
     fn cover(&self, matches: &Value) -> Cover {
         let (Some(left), Some(op)) = (
@@ -398,7 +409,7 @@ impl Flow<'_> {
                 Some("oifname" | "oif") if !self.inbound => any_of(right, |v| {
                     word(v, |name| name == self.path.interface.as_str())
                 }),
-                Some("l4proto") => any_of(right, |v| word(v, |name| self.is_protocol(name))),
+                Some("l4proto") => any_of(right, |value| self.protocol_match(value)),
                 Some("nfproto") => {
                     let own = if self.peer.is_v4() { "ipv4" } else { "ipv6" };
                     any_of(right, |v| word(v, |name| name == own))
@@ -435,7 +446,7 @@ impl Flow<'_> {
                     None => Cover::Unknown,
                 }
             }
-            ("ip", "protocol") => any_of(right, |v| word(v, |name| self.is_protocol(name))),
+            ("ip", "protocol") => any_of(right, |value| self.protocol_match(value)),
             ("tcp" | "th", "sport" | "dport") if is_tcp => {
                 let of_device = (field == "dport") == self.inbound;
                 match self.payload {

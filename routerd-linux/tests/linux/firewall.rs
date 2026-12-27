@@ -370,7 +370,7 @@ fn platform_dns_and_nat_keep_their_ownership_under_a_managed_filter() {
         observed.firewall_nat,
         Some(routerd_protocol::desired_state::Section::Unmanaged)
     );
-    let listing = live(&world.machine);
+    let listing = world.machine.state().nft.to_string();
     assert_eq!(listing.matches(r#""right":53"#).count(), 1, "{listing}");
 }
 

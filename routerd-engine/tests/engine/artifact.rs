@@ -36,6 +36,19 @@ fn golden() -> Value {
     serde_json::from_str(include_str!("../fixtures/ruleset.json")).unwrap()
 }
 
+#[test]
+fn management_accepts_numeric_transport_protocols_from_nft_readback() {
+    let mut readback = golden();
+    for chain in ["input", "output"] {
+        let expr = rule(&mut readback, chain, MANAGEMENT_RULES - 1);
+        assert_eq!(expr[2]["match"]["left"]["meta"]["key"], "l4proto");
+        expr[2]["match"]["right"] = json!(6);
+    }
+    assert!(findings(&policy(), &readback).is_empty());
+    rule(&mut readback, "input", MANAGEMENT_RULES - 1)[2]["match"]["right"] = json!(17);
+    assert!(!findings(&policy(), &readback).is_empty());
+}
+
 fn objects(ruleset: &mut Value) -> &mut Vec<Value> {
     ruleset["nftables"].as_array_mut().unwrap()
 }

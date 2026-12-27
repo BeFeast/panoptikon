@@ -156,10 +156,34 @@ fn address_intervals(value: &Value, ipv4: bool) -> Option<Value> {
 /// Ignore assigned handles and set element order. Preserve expression and rule order within
 /// each chain. nft can group rules by chain in a different order than the compiler.
 fn canonical_owned(ruleset: &Value) -> Option<OwnedRules> {
-    fn normalize_address_match(fields: &mut serde_json::Map<String, Value>) {
+    fn normalize_protocol(value: &mut Value) {
+        if let Some(set) = value.get_mut("set").and_then(Value::as_array_mut) {
+            set.iter_mut().for_each(normalize_protocol);
+            return;
+        }
+        let number = match value.as_str() {
+            Some("icmp") => 1,
+            Some("tcp") => 6,
+            Some("udp") => 17,
+            Some("ipv6-icmp" | "icmpv6") => 58,
+            _ => return,
+        };
+        *value = json!(number);
+    }
+
+    fn normalize_match(fields: &mut serde_json::Map<String, Value>) {
         let Some(expression) = fields.get_mut("match").and_then(Value::as_object_mut) else {
             return;
         };
+        if expression
+            .get("left")
+            .is_some_and(|left| left["meta"]["key"] == "l4proto")
+        {
+            if let Some(right) = expression.get_mut("right") {
+                normalize_protocol(right);
+            }
+            return;
+        }
         let Some(payload) = expression.get("left").and_then(|left| left.get("payload")) else {
             return;
         };
@@ -178,7 +202,7 @@ fn canonical_owned(ruleset: &Value) -> Option<OwnedRules> {
     fn normalize(value: &mut Value) {
         match value {
             Value::Object(fields) => {
-                normalize_address_match(fields);
+                normalize_match(fields);
                 for (key, value) in fields {
                     normalize(value);
                     if key == "set" {

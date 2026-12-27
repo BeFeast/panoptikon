@@ -549,6 +549,13 @@ pub fn firewall_policy() -> LocalPolicy {
         management: vec![
             path("192.0.2.1/24", "192.0.2.0/24"),
             path("2001:db8::1/64", "2001:db8::/64"),
+            ManagementPath {
+                interface: IfName::new("eth0").unwrap(),
+                hardware: MacAddr::new("02:00:00:00:00:01").unwrap(),
+                address: Some(Prefix::new("203.0.113.7/24").unwrap()),
+                peers: NonEmpty::new(vec![Prefix::new("203.0.113.9/32").unwrap()]).unwrap(),
+                ports: Vec::new(),
+            },
         ],
     }
 }
