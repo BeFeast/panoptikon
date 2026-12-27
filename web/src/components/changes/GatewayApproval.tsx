@@ -6,9 +6,8 @@
  * (docs/ADR-gateway-commit-confirm.md §9.3). The checks are in
  * `@/lib/gateway/approval`.
  */
-import { useState } from "react";
-import { ClipboardCopy, Download, KeyRound, Upload, X } from "lucide-react";
-import { toast } from "sonner";
+import { useEffect, useState } from "react";
+import { Check, ClipboardCopy, Download, KeyRound, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -34,10 +33,14 @@ const PASSKEY_TIMEOUT_MS = 120_000;
 const CONSOLE = "run ctl confirm on the device console";
 
 function RequestButtons({ request }: { request: SignerRequest }) {
-  const copy = async () => {
-    if (await copyToClipboard(signerRequestText(request))) toast.success("Signing request copied");
-    else toast.error("The browser did not allow the copy. Download the request instead.");
-  };
+  // No toast: it would cover Roll back and Confirm below.
+  const [copied, setCopied] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!copied) return;
+    const id = setTimeout(() => setCopied(null), 3_000);
+    return () => clearTimeout(id);
+  }, [copied]);
+  const copy = async () => setCopied(await copyToClipboard(signerRequestText(request)));
   const download = () => {
     const url = URL.createObjectURL(new Blob([signerRequestText(request)], { type: "application/json" }));
     const a = document.createElement("a");
@@ -49,13 +52,18 @@ function RequestButtons({ request }: { request: SignerRequest }) {
   return (
     <div className="flex flex-wrap gap-2">
       <Button size="sm" variant="outline" onClick={copy}>
-        <ClipboardCopy aria-hidden className="h-3.5 w-3.5" />
-        Copy JSON
+        {copied ? <Check aria-hidden className="h-3.5 w-3.5" /> : <ClipboardCopy aria-hidden className="h-3.5 w-3.5" />}
+        <span aria-live="polite">{copied ? "Copied" : "Copy JSON"}</span>
       </Button>
       <Button size="sm" variant="outline" onClick={download}>
         <Download aria-hidden className="h-3.5 w-3.5" />
         Download JSON
       </Button>
+      {copied === false && (
+        <p role="alert" className="w-full text-xs text-status-offline">
+          The browser did not allow the copy. Download the request instead.
+        </p>
+      )}
     </div>
   );
 }
@@ -206,7 +214,7 @@ export function SignedApproval({ change }: { change: Change }) {
           <h4 className="font-semibold text-mesh-text">Standalone signer</h4>
           <p className="text-xs">
             Take this request to the machine with your key, run{" "}
-            <code className="font-mono text-mesh-text">panoptikon-signer --dir DIR sign --request FILE</code> and bring the
+            <code className="whitespace-nowrap font-mono text-mesh-text">panoptikon-signer --dir DIR sign --request FILE</code> and bring the
             result back.
           </p>
           <RequestButtons request={signing.request} />

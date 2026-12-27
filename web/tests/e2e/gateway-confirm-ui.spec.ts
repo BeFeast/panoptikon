@@ -410,6 +410,7 @@ test.describe("Gateway confirm UI", () => {
     // Both ways give the request of `panoptikon-signer`: three fields, the plan and the statement untouched.
     const request = { format: "panoptikon-signer/request/v1", plan: fields.plan, statement: fields.approval_statement };
     await details.getByRole("button", { name: "Copy JSON" }).click();
+    await expect(details.getByRole("button", { name: "Copied" })).toBeVisible();
     await expect.poll(async () => {
       const text = await page.evaluate(() => navigator.clipboard.readText());
       return text ? JSON.parse(text) : null;
