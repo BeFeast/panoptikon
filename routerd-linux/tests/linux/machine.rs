@@ -75,11 +75,12 @@ pub struct Unit {
     drop_in: Option<String>,
 }
 
-/// An error just before or after nft has committed the batch.
+/// An interruption or an unexpected readback of the nft batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirewallFault {
     Before,
     After,
+    Ignored,
 }
 
 #[derive(Debug)]
@@ -353,6 +354,9 @@ impl CommandRunner for Machine {
                 let fault = state.nft_apply_fault.take();
                 if fault == Some(FirewallFault::Before) {
                     return Err(refused(tool, "injected failure before nft commit"));
+                }
+                if fault == Some(FirewallFault::Ignored) {
+                    return Ok(());
                 }
                 state.nft = state.nft_batch(config.as_path());
                 if fault == Some(FirewallFault::After) {

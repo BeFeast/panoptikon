@@ -506,6 +506,16 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
                     deadline,
                     ErrorCode::ApplyFailed,
                 )?;
+                let after = self.read_live(deadline)?;
+                if !artifact.matches_owned(&after) {
+                    return Err(error(
+                        ErrorCode::ApplyFailed,
+                        "the kernel did not load the firewall artifact",
+                    ));
+                }
+                if checks {
+                    require_policy(&self.firewall.policy, &after)?;
+                }
             }
             self.set_active(Some(&artifact))
         } else {
@@ -518,6 +528,12 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
                     deadline,
                     ErrorCode::ApplyFailed,
                 )?;
+                if table_present(&parse_ruleset(&self.read_live(deadline)?)?)? {
+                    return Err(error(
+                        ErrorCode::ApplyFailed,
+                        "the owned firewall table is still present",
+                    ));
+                }
             }
             self.set_active(None)
         }
@@ -541,5 +557,35 @@ impl<P: SystemProbe, R: CommandRunner> Device<'_, P, R> {
 
     pub fn cleanup(&self, transaction: Option<&Uuid>) -> Result<(), ProtocolError> {
         conntrack::cleanup(self.target, self.system, self.runner, transaction)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_accepts_merged_address_intervals_and_detects_a_changed_boundary() {
+        let rules = |right| {
+            json!({"nftables": [{"rule": {
+                "family": FAMILY, "table": TABLE, "chain": "forward", "expr": [
+                    {"match": {"left": {"payload": {"protocol": "ip", "field": "saddr"}}, "op": "==", "right": right}},
+                    {"accept": null}
+                ]
+            }}]})
+        };
+        let original = rules(json!({"set": [
+            {"prefix": {"addr": "192.0.2.0", "len": 25}},
+            {"prefix": {"addr": "192.0.2.128", "len": 26}}
+        ]}));
+        let merged = |end| rules(json!({"set": [{"range": ["192.0.2.0", end]}]}));
+        assert_eq!(
+            canonical_owned(&original),
+            canonical_owned(&merged("192.0.2.191"))
+        );
+        assert_ne!(
+            canonical_owned(&original),
+            canonical_owned(&merged("192.0.2.192"))
+        );
     }
 }

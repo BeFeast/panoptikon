@@ -320,6 +320,18 @@ fn changing_only_dns_listeners_applies_the_firewall_first() {
 }
 
 #[test]
+fn failed_firewall_readback_stops_the_apply_before_the_resolver() {
+    let mut world = World::firewall(&base());
+    world.machine.state().nft_apply_fault = Some(FirewallFault::Ignored);
+    clear_log(&world.machine);
+    assert_eq!(world.apply(100, &changed()), Progress::Pending);
+    assert_eq!(step_log(&world.machine), ["apply firewall"]);
+    world.wait();
+    assert_eq!(world.outcome(100), Some(TransactionState::Reverted));
+    running(&world, &base());
+}
+
+#[test]
 fn readback_detects_drift_in_the_owned_rules_and_foreign_input_chains() {
     let alterations: [fn(&mut Value); 2] = [
         |live| {

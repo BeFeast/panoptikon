@@ -703,9 +703,9 @@ forwarding rules. The document opens any DHCP service traffic it needs.
   ownership marker. A managed filter stays under adapter control during ordinary transactions.
   The guard can remove the owned table to restore the platform baseline after a first takeover.
 - **Firewall check and readback.** `nft -j -c -f` checks the batch and local policy checks the
-  prospective full ruleset before arming. The adapter reads `nft -j list ruleset` after apply
-  and again at confirm. It checks policy over the whole listing and compares the owned table
-  against the artifact, ignoring kernel handles and set element order. A resolver listener
+  prospective full ruleset before arming. The adapter reads `nft -j list ruleset` before service
+  changes, after the last apply step and at confirm. It checks policy over the whole listing and compares the owned table
+  against the artifact, ignoring kernel handles and comparing sets by their contents. A resolver listener
   change also schedules step 1, before step 5.
 - **Conntrack.** A same-boot receipt ties the kernel timestamp cutoff to the armed
   transaction before the firewall batch starts. On revert the guard restores the firewall,
