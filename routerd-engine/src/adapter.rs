@@ -197,4 +197,13 @@ impl<A: WriteAdapter> WriteAdapter for Shared<A> {
     fn enter_recovery(&mut self) -> Result<(), ProtocolError> {
         self.lock().enter_recovery()
     }
+
+    // The two below have a default, and an adapter with its own must not lose it here.
+    fn verify(&self, image: &Image) -> bool {
+        self.lock().verify(image)
+    }
+
+    fn restore(&mut self, image: &Image) -> bool {
+        self.lock().restore(image)
+    }
 }

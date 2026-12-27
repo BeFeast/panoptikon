@@ -3,13 +3,14 @@ name = "routerd-linux"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Read-only Linux adapter for the planned panoptikon-routerd"
+description = "Linux adapters for the planned panoptikon-routerd"
 
 [lib]
 name = "routerd_linux"
 path = "src/lib.rs"
 
-# Child processes and files are std only. The set of both is closed, see src/system.rs.
+# Child processes and files are std only. The set of both is closed, see src/system.rs and
+# src/write.
 [dependencies]
 routerd-engine = { path = "../routerd-engine" }
 routerd-protocol = { path = "../routerd-protocol" }
@@ -20,3 +21,4 @@ thiserror = "2"
 # One test connects Core to the engine on this adapter.
 [dev-dependencies]
 routerd-core-client = { path = "../routerd-core-client" }
+tempfile = "3"

@@ -184,7 +184,7 @@ impl<P: SystemProbe> LinuxReadOnlyAdapter<P> {
     }
 }
 
-fn id(name: &str) -> CapabilityId {
+pub(crate) fn id(name: &str) -> CapabilityId {
     CapabilityId::new(name).expect("resource and feature names are capability IDs")
 }
 
@@ -208,7 +208,7 @@ fn read_only(kind: ResourceKind) -> ProtocolError {
     )
 }
 
-fn managed_kinds(resources: &Resources) -> impl Iterator<Item = ResourceKind> {
+pub(crate) fn managed_kinds(resources: &Resources) -> impl Iterator<Item = ResourceKind> {
     fn managed<T>(section: &Option<Section<T>>) -> bool {
         matches!(section, Some(Section::Managed(_)))
     }
