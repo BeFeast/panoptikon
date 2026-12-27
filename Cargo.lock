@@ -2572,6 +2572,7 @@ dependencies = [
  "routerd-transport",
  "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -2596,6 +2597,8 @@ dependencies = [
 name = "routerd-engine"
 version = "0.6.224"
 dependencies = [
+ "base64 0.22.1",
+ "ring",
  "routerd-protocol",
  "serde",
  "serde_json",

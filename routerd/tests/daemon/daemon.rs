@@ -1,8 +1,8 @@
 //! A running `panoptikon-routerd`, and the place for its files.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, Permissions};
-use std::os::unix::fs::{chown, PermissionsExt};
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::os::unix::fs::{chown, DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use crate::base::uuid;
+use crate::base::{approver, uuid};
 use crate::fast_directory::fast_directory;
 use crate::setup::own;
 
@@ -154,6 +154,33 @@ impl Place {
         command
     }
 
+    /// `panoptikon-routerd ctl` on the state directory.
+    pub fn ctl(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(binary());
+        command
+            .args(["ctl", "--offline", "--state-dir"])
+            .arg(self.path("state"))
+            .args(arguments)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Enroll an [`approver`], also on a device that was never started.
+    pub fn enroll(&self, name: &str) {
+        let state = self.path("state");
+        if !state.exists() {
+            DirBuilder::new().mode(0o700).create(state).unwrap();
+        }
+        let key = approver(name).public().to_string();
+        let output = self
+            .ctl(&["approver", "enroll", "--public-key", &key])
+            .output()
+            .unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains(approver(name).public().key_id().as_str()));
+    }
+
     /// Start it and wait until Core can connect.
     pub fn start(&self, command: &mut Command) -> Daemon {
         let log = self.path("log");
@@ -177,7 +204,22 @@ impl Place {
 
 /// Run a command that has to fail, and return what it says.
 pub fn refused(command: &mut Command) -> String {
-    let output = command.output().unwrap();
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A daemon that starts after all would never end.
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > PATIENCE {
+            child.kill().unwrap();
+            let text = child.wait_with_output().unwrap().stderr;
+            panic!("not refused: {}", String::from_utf8_lossy(&text));
+        }
+        sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{text}");
     text

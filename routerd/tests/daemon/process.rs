@@ -16,7 +16,7 @@ use crate::core::{connect_when_accepted, RawCore};
 use crate::daemon::{is_ordinary_user, refused, Place};
 use crate::setup::{assert_refusal, core_config, own};
 
-async fn end(mut link: CoreLink) -> CloseReason {
+pub async fn end(mut link: CoreLink) -> CloseReason {
     loop {
         match link.next().await {
             Ok(_) => {}
@@ -26,7 +26,7 @@ async fn end(mut link: CoreLink) -> CloseReason {
     }
 }
 
-fn code(reason: CloseReason) -> CloseCode {
+pub fn code(reason: CloseReason) -> CloseCode {
     match reason {
         CloseReason::Peer(close) => close.code,
         other => panic!("{other:?}"),

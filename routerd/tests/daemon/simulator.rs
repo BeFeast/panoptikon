@@ -2,24 +2,31 @@
 
 use routerd_core_client::manager::Answer;
 use routerd_core_client::CoreEvent;
+use routerd_engine::PublicKey;
 use routerd_protocol::common::Generation;
 use routerd_protocol::results::ObservedState;
 use routerd_protocol::transaction::{EndReason, TransactionState};
 use routerd_protocol::ErrorCode;
 use serde_json::{json, Value};
 
-use crate::base::{document, generation, linux_json, variant};
+use crate::base::{approver, document, generation, linux_json, variant};
 use crate::core::{Core, RawCore};
-use crate::daemon::{is_ordinary_user, Place};
+use crate::daemon::{is_ordinary_user, refused, Place};
 
-const APPROVER: &str = "secret of the approver";
+pub const APPROVER: &str = "operator";
 
-fn with_approver(place: &Place) -> std::process::Command {
-    let mut command = place.simulator();
-    command
-        .arg("--simulator-approver-file")
-        .arg(place.secret("approver", APPROVER));
-    command
+/// The simulated device with an approver.
+fn place() -> Place {
+    let place = Place::new();
+    place.enroll(APPROVER);
+    place
+}
+
+pub fn refusal(answer: Answer) -> ErrorCode {
+    match answer {
+        Answer::Refused(error) => error.code,
+        other => panic!("{other:?}"),
+    }
 }
 
 /// What the device runs, over a session of its own.
@@ -41,8 +48,8 @@ async fn a_confirmed_change_survives_a_restart() {
     if !is_ordinary_user("simulator::a_confirmed_change_survives_a_restart") {
         return;
     }
-    let place = Place::new();
-    let daemon = place.start(&mut with_approver(&place));
+    let place = place();
+    let daemon = place.start(&mut place.simulator());
     let doc = linux_json();
     let mut core = Core::new(place.socket());
     let pending = core.change(100, &doc, 300).await;
@@ -52,11 +59,6 @@ async fn a_confirmed_change_survives_a_restart() {
     );
     assert_eq!(pending.active_generation, Some(generation(1)));
 
-    // A signature with another key is worth nothing.
-    match core.confirm(&pending, "another secret").await {
-        Answer::Refused(error) => assert_eq!(error.code, ErrorCode::ApprovalInvalid),
-        other => panic!("{other:?}"),
-    }
     match core.confirm(&pending, APPROVER).await {
         Answer::Transaction(t) => assert_eq!(t.state, TransactionState::Confirmed),
         other => panic!("{other:?}"),
@@ -73,10 +75,11 @@ async fn a_confirmed_change_survives_a_restart() {
     .await;
     drop(core);
     assert_runs(&place, Some(&doc), generation(1)).await;
-    assert!(!daemon.log().contains(APPROVER));
+    let secret = std::fs::read_to_string(place.path("state/device-key")).unwrap();
+    assert!(!daemon.log().contains(secret.trim()));
     daemon.stop();
 
-    let daemon = place.start(&mut with_approver(&place));
+    let daemon = place.start(&mut place.simulator());
     assert_runs(&place, Some(&doc), generation(1)).await;
     // The next change starts from there and goes back to it.
     let mut core = Core::new(place.socket());
@@ -89,12 +92,118 @@ async fn a_confirmed_change_survives_a_restart() {
 }
 
 #[tokio::test]
+async fn the_keys_of_a_device_change_only_on_the_device() {
+    if !is_ordinary_user("simulator::the_keys_of_a_device_change_only_on_the_device") {
+        return;
+    }
+    let place = place();
+    let printed = |arguments: &[&str]| {
+        let output = place.ctl(arguments).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(refused(&mut place.ctl(&["device-key"])).contains("first start"));
+    let daemon = place.start(&mut place.simulator());
+
+    let shown = printed(&["device-key"]);
+    let (id, key) = shown.trim().split_once(' ').unwrap();
+    let key = PublicKey::try_from(key.to_owned()).unwrap();
+    assert_eq!(key.key_id().as_str(), id);
+
+    // A running daemon has the list in memory.
+    let own = approver(APPROVER).public().clone();
+    let other = approver("somebody else").public().to_string();
+    let enroll = ["approver", "enroll", "--public-key", &other];
+    let remove = ["approver", "remove", "--key-id", own.key_id().as_str()];
+    for change in [&enroll, &remove] {
+        assert!(refused(&mut place.ctl(change)).contains("another process uses"));
+    }
+    let line = format!("{} {own}\n", own.key_id());
+    assert_eq!(printed(&["approver", "list"]), line);
+    daemon.stop();
+
+    assert!(printed(&remove).contains("No approver key is enrolled"));
+    assert!(refused(&mut place.ctl(&remove)).contains("no approver has the key"));
+    assert!(printed(&["approver", "list"]).contains("No approver key is enrolled"));
+    let daemon = place.start(&mut place.simulator());
+    assert_eq!(printed(&["device-key"]), shown);
+    let mut core = Core::new(place.socket());
+    let pending = core.change(100, &linux_json(), 300).await;
+    let answer = core.confirm(&pending, APPROVER).await;
+    assert_eq!(refusal(answer), ErrorCode::ApprovalInvalid);
+    drop(core);
+    daemon.stop();
+
+    // Nobody but an operator gives the device another key, whatever happens to the file.
+    let file = place.path("state/device-key");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    for _ in 0..2 {
+        for command in [&mut place.simulator(), &mut place.ctl(&["device-key"])] {
+            assert!(refused(command).contains("is missing"));
+        }
+        assert!(!file.exists());
+    }
+    // The first 32 bytes of the test vector in RFC 8032, which is a valid key.
+    let other = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=";
+    place.secret("state/device-key", other);
+    for command in [&mut place.simulator(), &mut place.ctl(&["device-key"])] {
+        assert!(refused(command).contains("is not the key of this device"));
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+    place.secret("state/device-key", &kept);
+    place.start(&mut place.simulator()).stop();
+    assert_eq!(printed(&["device-key"]), shown);
+    std::fs::remove_file(&file).unwrap();
+    let new = printed(&["new-device-key"]);
+    assert_ne!(new, shown);
+    // It still has the ID that the command line names.
+    place.start(&mut place.simulator()).stop();
+    assert_eq!(printed(&["device-key"]), new);
+
+    std::fs::remove_dir_all(place.path("state")).unwrap();
+    assert!(refused(&mut place.ctl(&enroll)).contains("cannot use the state directory"));
+    assert!(!place.path("state").exists());
+}
+
+/// Startup, a look and both changes.
+#[tokio::test]
+async fn a_damaged_list_of_approvers_stops_everything_and_is_kept() {
+    if !is_ordinary_user("simulator::a_damaged_list_of_approvers_stops_everything_and_is_kept") {
+        return;
+    }
+    let place = place();
+    let own = approver(APPROVER).public().clone();
+    let other = approver("somebody else").public().to_string();
+    let id = own.key_id().as_str();
+    for damaged in [
+        "[[]]".to_owned(),
+        format!("[[\"{own}\"]]"),
+        format!("{{\"ed25519\":[\"{own}\",\"{own}\"]}}"),
+        format!("{{\"ed25519\":[],\"ed25519\":[\"{own}\"]}}"),
+        format!("{{\"ed25519\":[\"{own}\"],\"more\":1}}"),
+    ] {
+        let file = place.secret("state/approvers.json", &damaged);
+        for command in [
+            &mut place.simulator(),
+            &mut place.ctl(&["approver", "list"]),
+            &mut place.ctl(&["approver", "enroll", "--public-key", &other]),
+            &mut place.ctl(&["approver", "remove", "--key-id", id]),
+        ] {
+            let text = refused(command);
+            assert!(text.contains("approvers.json is damaged"), "{text}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_requested_rollback_restores_the_device() {
     if !is_ordinary_user("simulator::a_requested_rollback_restores_the_device") {
         return;
     }
-    let place = Place::new();
-    let daemon = place.start(&mut with_approver(&place));
+    let place = place();
+    let daemon = place.start(&mut place.simulator());
     let mut core = Core::new(place.socket());
     core.change(100, &linux_json(), 300).await;
     core.revert(100);
@@ -112,8 +221,8 @@ async fn an_unconfirmed_change_goes_back_at_the_deadline() {
     if !is_ordinary_user("simulator::an_unconfirmed_change_goes_back_at_the_deadline") {
         return;
     }
-    let place = Place::new();
     // Without an approver there is nobody who could confirm.
+    let place = Place::new();
     let daemon = place.start(&mut place.simulator());
     let mut core = Core::new(place.socket());
     // The shortest window that the device accepts.
@@ -131,15 +240,15 @@ async fn a_crash_during_the_window_goes_back() {
     if !is_ordinary_user("simulator::a_crash_during_the_window_goes_back") {
         return;
     }
-    let place = Place::new();
-    let mut daemon = place.start(&mut with_approver(&place));
+    let place = place();
+    let mut daemon = place.start(&mut place.simulator());
     let mut core = Core::new(place.socket());
     core.change(100, &linux_json(), 300).await;
     daemon.signal("KILL");
     assert!(!daemon.wait().success());
     assert!(place.socket().exists(), "nobody was there to remove it");
 
-    let daemon = place.start(&mut with_approver(&place));
+    let daemon = place.start(&mut place.simulator());
     let ended = core.outcome(100).await;
     assert_eq!(ended.state, TransactionState::Reverted);
     assert_eq!(ended.reason, Some(EndReason::Reboot));

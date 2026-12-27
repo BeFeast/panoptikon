@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use routerd_engine::adapter::{Adapter, Context, Link, Probe, WriteAdapter};
 use routerd_engine::confirm::{
-    ApprovalVerifier, CommitConfirm, ConfirmRules, SimulatedApprovers, SimulatedChallenges,
-    SocketTable,
+    ApprovalVerifier, CommitConfirm, ConfirmRules, SimulatedChallenges, SocketTable,
 };
 use routerd_engine::diff::ResourcePlan;
 use routerd_engine::engine::commit::Progress;
@@ -16,7 +15,7 @@ use routerd_engine::host::{File, Target};
 use routerd_engine::settle::{network_step, settle, SafeState, Settled};
 use routerd_engine::store::{Image, Journal};
 use routerd_engine::{
-    EngineConfig, Guard, Host, Profile, ReplayLimits, RouterdEngine, Session, Shared,
+    Approvers, EngineConfig, Guard, Host, Profile, ReplayLimits, RouterdEngine, Session, Shared,
     SimulatedHost, SimulatorAdapter, SimulatorSigner, Store,
 };
 use routerd_protocol::common::{Actor, Ip, Port, ResourceKind};
@@ -29,7 +28,7 @@ use routerd_protocol::transaction::{
 use routerd_protocol::{ProtocolError, Wire};
 use serde_json::{json, Value};
 
-use crate::base::{confirmed, device, lan_policy, linux_json, openwrt_json};
+use crate::base::{approver, confirmed, device, lan_policy, linux_json, openwrt_json};
 pub use crate::base::{core, document, generation, revert_request, stage_request, uuid, Random};
 
 pub type Live = Shared<SimulatorAdapter>;
@@ -37,7 +36,7 @@ pub type Engine = RouterdEngine<SlowDevice>;
 
 pub const TARGETS: [Target; 2] = [Target::Linux, Target::OpenWrt];
 pub const WINDOW: u32 = 300;
-/// Secret of the approver that the device knows.
+/// The approver that the device knows, see [`approver`].
 pub const OPERATOR: &str = "operator key";
 
 pub const fn ms(n: u64) -> Duration {
@@ -137,7 +136,7 @@ impl Delay {
 }
 
 struct SlowApprovers {
-    keys: SimulatedApprovers,
+    keys: Approvers,
     delay: Delay,
 }
 
@@ -331,8 +330,8 @@ impl World {
         self.starts += 1;
         self.routerd = self.host.start_routerd();
         let store = Store::new(Box::new(self.routerd.clone()));
-        let mut approvals = SimulatedApprovers::default();
-        approvals.enroll(OPERATOR).unwrap();
+        let mut approvals = Approvers::default();
+        assert!(approvals.enroll(approver(OPERATOR).public().clone()));
         let config = EngineConfig {
             store_epoch: store.epoch()?,
             boot_id: self.host.boot_id(),
@@ -494,9 +493,9 @@ impl World {
         path
     }
 
-    pub fn sign(&mut self, secret: &str, purpose: ApprovalPurpose) -> Approval {
+    pub fn sign(&mut self, name: &str, purpose: ApprovalPurpose) -> Approval {
         let statement = self.engine().approval_statement(purpose).unwrap();
-        SimulatedApprovers::sign(secret, &statement).unwrap()
+        approver(name).approve(&statement).unwrap()
     }
 
     /// The transaction as a session opened now sees it.

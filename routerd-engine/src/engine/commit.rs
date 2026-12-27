@@ -1181,8 +1181,8 @@ impl<A: Adapter> RouterdEngine<A> {
         }))
     }
 
-    /// What an approver has to sign for the open transaction. For the simulated signer
-    /// and for tests. No request returns it, and routerd believes none that it is sent.
+    /// What an approver has to sign for the open transaction. For tests with
+    /// a signer in the same process. No request returns it, and routerd believes none that it is sent.
     pub fn approval_statement(
         &self,
         purpose: ApprovalPurpose,

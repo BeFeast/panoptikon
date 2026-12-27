@@ -1,11 +1,17 @@
 //! The state directory, and the commit-confirm store in it.
 //!
 //! ```text
-//! lock          held while a daemon uses the directory
-//! device-id
-//! events.json   events that Core does not have yet, from the last clean stop
-//! store/        the store of the simulated device
+//! lock            held while a daemon uses the directory
+//! identity.json   ID of the device and fingerprint of its key
+//! device-key      private key of the device, only for this user
+//! approvers.json  public keys of those who may approve a change, see `ctl`
+//! events.json     events that Core does not have yet, from the last clean stop
+//! store/          the store of the simulated device
 //! ```
+//!
+//! The state directory has a trusted path, and its files belong to the user of routerd. That
+//! keeps other users away from the keys. It does not keep Core away if Core runs as the same
+//! user, so on a real device the two need accounts of their own.
 //!
 //! [`FileHost`] is the [`Host`] of a simulated device that is all in one process. Its files
 //! are real and every write is durable. Its boot is the run of this process: the boot ID,
@@ -21,26 +27,137 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use routerd_engine::host::{File, Host, Slot, StoreFault, Target};
 use routerd_engine::telemetry::SavedEvents;
-use routerd_engine::{History, Store};
-use routerd_protocol::common::{Generation, Uuid};
+use routerd_engine::{Approvers, History, SigningKey, Store};
+use routerd_protocol::common::{Generation, Sha256, Uuid};
 use routerd_protocol::Wire;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::clock;
 use crate::files::{target_of, Directory};
-use crate::random::new_uuid;
+use crate::random::{new_seed, new_uuid};
 
-const DEVICE_ID: &str = "device-id";
+/// Written once by versions without a device key.
+const OLD_DEVICE_ID: &str = "device-id";
+const IDENTITY: &str = "identity.json";
+const IDENTITY_VERSION: u32 = 1;
+const DEVICE_KEY: &str = "device-key";
+const APPROVERS: &str = "approvers.json";
 const EVENTS: &str = "events.json";
 const STORE: &str = "store";
+/// The files that are replaced as a whole.
+const RECORDS: [&str; 4] = [IDENTITY, DEVICE_KEY, APPROVERS, EVENTS];
 
 /// The store in a state directory that another process may have open.
 pub(crate) fn open_store(state: &Path) -> io::Result<Directory> {
     Directory::open(state)?
         .subdirectory(STORE)?
         .ok_or_else(|| ErrorKind::NotFound.into())
+}
+
+/// Read a record that has to be one JSON object. For serde alone an array is a struct too,
+/// so `[[]]` would be a list without approvers.
+fn parse_object<T: DeserializeOwned>(name: &str, text: &str) -> Result<T> {
+    let is_object = text.trim_start().starts_with('{');
+    let parsed = is_object.then(|| serde_json::from_str(text).ok()).flatten();
+    // The reason could quote the file.
+    parsed
+        .with_context(|| format!("{name} is damaged or from another version, it was left as it is"))
+}
+
+/// The approvers in a state directory that another process may have open. A damaged list is
+/// an error: a start without it would quietly take the way to confirm from the operators.
+pub(crate) fn read_approvers(state: &Directory) -> Result<Approvers> {
+    let text = state
+        .read(APPROVERS)
+        .context("cannot read the approver keys")?;
+    text.map_or_else(
+        || Ok(Approvers::default()),
+        |text| parse_object(APPROVERS, &text),
+    )
+}
+
+/// Which device this is, for good. With this record the device is initialized, and from then
+/// on it never starts with another key than this one.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityRecord {
+    version: u32,
+    device_id: Uuid,
+    /// Fingerprint of the public half of the device key.
+    key_id: Sha256,
+}
+
+fn read_record(state: &Directory) -> Result<Option<IdentityRecord>> {
+    let text = state
+        .read(IDENTITY)
+        .context("cannot read the identity of the device")?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let record: IdentityRecord = parse_object(IDENTITY, &text)?;
+    ensure!(
+        record.version == IDENTITY_VERSION,
+        "{IDENTITY} is from another version, it was left as it is"
+    );
+    Ok(Some(record))
+}
+
+fn read_seed(state: &Directory) -> Result<Option<[u8; 32]>> {
+    let text = state
+        .read_secret(DEVICE_KEY)
+        .context("cannot read the device key")?;
+    text.map(|text| {
+        let seed = STANDARD.decode(text.trim()).ok();
+        // The error does not quote the file.
+        seed.and_then(|seed| seed.try_into().ok())
+            .with_context(|| format!("{DEVICE_KEY} is damaged, it was left as it is"))
+    })
+    .transpose()
+}
+
+/// The seed of an initialized device.
+fn recorded_seed(state: &Directory, record: &IdentityRecord) -> Result<[u8; 32]> {
+    const WAY_OUT: &str = "restore the right file, or give the device a new key with \
+                           `ctl --offline new-device-key`";
+    let seed = read_seed(state)?
+        .with_context(|| format!("{DEVICE_KEY} of this device is missing: {WAY_OUT}"))?;
+    let key = SigningKey::from_seed(&seed)?;
+    ensure!(
+        *key.public().key_id() == record.key_id,
+        "{DEVICE_KEY} is not the key of this device: {WAY_OUT}"
+    );
+    Ok(seed)
+}
+
+/// The device key in a state directory that another process may have open. `None` before the
+/// first start of routerd.
+pub(crate) fn read_device_key(state: &Directory) -> Result<Option<SigningKey>> {
+    read_record(state)?
+        .map(|record| Ok(SigningKey::from_seed(&recorded_seed(state, &record)?)?))
+        .transpose()
+}
+
+/// The ID and the key of a device.
+pub struct DeviceIdentity {
+    pub id: Uuid,
+    pub key: SigningKey,
+    seed: [u8; 32],
+    /// Whether the state directory has the record of it.
+    recorded: bool,
+}
+
+/// Make the entry of a directory durable in the one above it.
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
 }
 
 /// The state directory. Only one process can have it open.
@@ -53,11 +170,13 @@ pub struct StateDir {
 impl StateDir {
     /// Creates the directory, but not the ones above it.
     pub fn open(path: &Path) -> Result<Self> {
-        match DirBuilder::new().mode(0o700).create(path) {
-            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-                return Err(error).context("cannot create the state directory");
-            }
-            _ => {}
+        let created = DirBuilder::new().mode(0o700).create(path);
+        let synced = sync_parent(path);
+        match created {
+            Ok(()) => synced.context("cannot store the state directory")?,
+            // Whoever made it may not let this user read the directory above.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("cannot create the state directory"),
         }
         let directory = Directory::open(path).context("cannot use the state directory")?;
         let lock = directory
@@ -70,42 +189,124 @@ impl StateDir {
                 return Err(error).context("cannot lock the state directory");
             }
         }
+        // Nobody else writes here now, so these are from a process that has ended.
+        let names = directory
+            .names()
+            .context("cannot read the state directory")?;
+        for name in names {
+            if target_of(&name).is_some_and(|target| RECORDS.contains(&target)) {
+                directory
+                    .remove(&name)
+                    .context("cannot remove a temporary file")?;
+            }
+        }
         Ok(Self {
             directory,
             _lock: lock,
         })
     }
 
-    fn stored_device_id(&self) -> Result<Option<Uuid>> {
+    /// Who this device is. This stores nothing, see [`keep_identity`](Self::keep_identity).
+    ///
+    /// An initialized device has its recorded ID and key, and anything else is an error: a
+    /// signer knows the device by its key. A new one gets the `given` ID, or else a random
+    /// one, and the key that an interrupted first start has left, or else a new one.
+    pub fn identity(&self, given: Option<&Uuid>) -> Result<DeviceIdentity> {
+        let record = read_record(&self.directory)?;
+        let (id, seed) = match &record {
+            Some(record) => (
+                record.device_id.clone(),
+                recorded_seed(&self.directory, record)?,
+            ),
+            None => {
+                ensure!(
+                    self.old_device_id()?.is_none(),
+                    "this device has an ID and no record of its key: if it is from before \
+                     there were device keys, use `ctl --offline new-device-key`"
+                );
+                let seed = match read_seed(&self.directory)? {
+                    Some(seed) => seed,
+                    None => new_seed().map_err(|_| anyhow!("the system has no randomness"))?,
+                };
+                (given.cloned().unwrap_or_else(new_uuid), seed)
+            }
+        };
+        ensure!(
+            given.is_none_or(|given| *given == id),
+            "the state directory belongs to another device ID than the command line or \
+             the device certificate"
+        );
+        Ok(DeviceIdentity {
+            id,
+            key: SigningKey::from_seed(&seed)?,
+            seed,
+            recorded: record.is_some(),
+        })
+    }
+
+    /// The ID in a directory from before [`IDENTITY`].
+    fn old_device_id(&self) -> Result<Option<Uuid>> {
         let text = self
             .directory
-            .read(DEVICE_ID)
+            .read(OLD_DEVICE_ID)
             .context("cannot read the device ID")?;
         text.map(|text| Uuid::new(text.trim()).context("the stored device ID is damaged"))
             .transpose()
     }
 
-    /// The ID of this device: the stored one, or else the `given` one, or else a random
-    /// one. A device never changes its ID, so another given one is an error. This stores
-    /// nothing.
-    pub fn device_id(&self, given: Option<&Uuid>) -> Result<Uuid> {
-        let stored = self.stored_device_id()?;
-        ensure!(
-            stored.is_none() || given.is_none() || stored.as_ref() == given,
-            "the state directory belongs to another device ID than the command line or \
-             the device certificate"
-        );
-        Ok(stored.or_else(|| given.cloned()).unwrap_or_else(new_uuid))
+    /// Store the result of [`identity`](Self::identity). The record comes last, so a device
+    /// that has one also has its key.
+    pub fn keep_identity(&self, identity: &DeviceIdentity) -> Result<()> {
+        if identity.recorded {
+            return Ok(());
+        }
+        let seed = format!("{}\n", STANDARD.encode(identity.seed));
+        self.directory
+            .replace(DEVICE_KEY, seed.as_bytes())
+            .context("cannot store the device key")?;
+        let record = IdentityRecord {
+            version: IDENTITY_VERSION,
+            device_id: identity.id.clone(),
+            key_id: identity.key.public().key_id().clone(),
+        };
+        let mut text = serde_json::to_vec(&record).context("cannot encode the identity")?;
+        text.push(b'\n');
+        self.directory
+            .replace(IDENTITY, &text)
+            .context("cannot store the identity of the device")
     }
 
-    /// Store the result of [`device_id`](Self::device_id).
-    pub fn keep_device_id(&self, id: &Uuid) -> Result<()> {
-        if self.stored_device_id()?.is_none() {
-            self.directory
-                .replace(DEVICE_ID, format!("{id}\n").as_bytes())
-                .context("cannot store the device ID")?;
-        }
-        Ok(())
+    /// Give a device another key, because an operator says so. It keeps its ID. If this is
+    /// interrupted, the device may refuse to start until it is repeated.
+    pub(crate) fn replace_device_key(&self) -> Result<SigningKey> {
+        let id = match read_record(&self.directory)? {
+            Some(record) => record.device_id,
+            None => self
+                .old_device_id()?
+                .context("this device has no key yet, routerd makes it at its first start")?,
+        };
+        let seed = new_seed().map_err(|_| anyhow!("the system has no randomness"))?;
+        let identity = DeviceIdentity {
+            id,
+            key: SigningKey::from_seed(&seed)?,
+            seed,
+            recorded: false,
+        };
+        self.keep_identity(&identity)?;
+        Ok(identity.key)
+    }
+
+    pub fn approvers(&self) -> Result<Approvers> {
+        read_approvers(&self.directory)
+    }
+
+    /// Store the approvers. Only `ctl` does this, never on behalf of Core.
+    pub(crate) fn keep_approvers(&self, approvers: &Approvers) -> Result<()> {
+        let mut text = serde_json::to_vec(approvers).context("cannot encode the approver keys")?;
+        text.push(b'\n');
+        self.directory
+            .replace(APPROVERS, &text)
+            .context("the approver keys may be stored or not, see `approver list`")
     }
 
     /// The device with its store.
@@ -444,8 +645,12 @@ impl Host for FileHost {
 mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::Instant;
 
     use super::*;
+    use crate::base::approver;
+    use crate::files::fault::{self, How, Step};
 
     fn generation(n: u64) -> Generation {
         Generation::new(n).unwrap()
@@ -474,30 +679,329 @@ mod tests {
         assert!(!place.path().join("elsewhere").exists());
     }
 
+    /// Another test can have a copy of the lock for a moment, right after a fork.
+    fn open(path: &Path) -> StateDir {
+        let begin = Instant::now();
+        loop {
+            match StateDir::open(path) {
+                Err(_) if begin.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                opened => return opened.unwrap(),
+            }
+        }
+    }
+
+    fn initialized(path: &Path) -> (StateDir, DeviceIdentity) {
+        let state = open(path);
+        state.keep_identity(&state.identity(None).unwrap()).unwrap();
+        let identity = state.identity(None).unwrap();
+        assert!(identity.recorded);
+        (state, identity)
+    }
+
+    fn refusal(state: &StateDir) -> String {
+        format!("{:#}", state.identity(None).err().unwrap())
+    }
+
+    fn temporary(path: &Path) -> usize {
+        let names = Directory::open(path).unwrap().names().unwrap();
+        names.iter().filter(|name| name.ends_with(".tmp")).count()
+    }
+
+    /// Run `change` up to a step of the write of `name`. It must not say that it worked.
+    fn interrupt(name: &'static str, step: Step, how: How, change: impl FnOnce() -> Result<()>) {
+        fault::set(name, step, how);
+        let ended = catch_unwind(AssertUnwindSafe(change));
+        assert!(fault::is_over(), "{name} {step:?} was not reached");
+        match how {
+            How::Fail => assert!(ended.unwrap().is_err(), "{name} {step:?}"),
+            How::Die => assert!(ended.is_err(), "{name} {step:?}"),
+        }
+    }
+
+    fn faults(names: &[&'static str]) -> Vec<(&'static str, Step, How)> {
+        let of = |name| Step::ALL.map(|step| [(name, step, How::Fail), (name, step, How::Die)]);
+        names.iter().flat_map(|name| of(*name)).flatten().collect()
+    }
+
     #[test]
     fn a_device_keeps_its_id() {
         let place = tempfile::tempdir().unwrap();
         let open = |name: &str| StateDir::open(&place.path().join(name)).unwrap();
         let (given, other) = (new_uuid(), new_uuid());
+        let id = |state: &StateDir, given| state.identity(given).map(|found| found.id);
 
         let state = open("random");
         assert_ne!(
-            state.device_id(None).unwrap(),
-            state.device_id(None).unwrap(),
+            id(&state, None).unwrap(),
+            id(&state, None).unwrap(),
             "nothing is stored yet"
         );
-        let id = state.device_id(None).unwrap();
-        state.keep_device_id(&id).unwrap();
-        assert_eq!(state.device_id(None).unwrap(), id);
-        assert!(state.device_id(Some(&other)).is_err());
+        let first = state.identity(None).unwrap();
+        state.keep_identity(&first).unwrap();
+        assert_eq!(id(&state, None).unwrap(), first.id);
+        assert!(id(&state, Some(&other)).is_err());
 
         let state = open("given");
-        assert_eq!(state.device_id(Some(&given)).unwrap(), given);
-        state.keep_device_id(&given).unwrap();
+        let first = state.identity(Some(&given)).unwrap();
+        assert_eq!(first.id, given);
+        state.keep_identity(&first).unwrap();
         for same in [None, Some(&given)] {
-            assert_eq!(state.device_id(same).unwrap(), given);
+            assert_eq!(id(&state, same).unwrap(), given);
         }
-        assert!(state.device_id(Some(&other)).is_err());
+        assert!(id(&state, Some(&other)).is_err());
+    }
+
+    #[test]
+    fn an_initialized_device_never_gets_another_key_by_itself() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let (state, first) = initialized(&path);
+        let file = path.join(DEVICE_KEY);
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let kept = fs::read_to_string(&file).unwrap();
+        let record = fs::read_to_string(path.join(IDENTITY)).unwrap();
+
+        fs::remove_file(&file).unwrap();
+        for _ in 0..2 {
+            assert!(refusal(&state).contains("is missing"));
+            assert!(read_device_key(&state.directory).is_err());
+            assert!(!file.exists());
+        }
+        // A valid key, but not the one of this device.
+        let (_, other) = initialized(&place.path().join("other"));
+        let other = STANDARD.encode(other.seed);
+        for (content, reason) in [
+            (other.as_str(), "is not the key of this device"),
+            ("", "damaged"),
+            ("precious", "damaged"),
+            ("cHJlY2lvdXM=", "damaged"),
+        ] {
+            state
+                .directory
+                .replace(DEVICE_KEY, content.as_bytes())
+                .unwrap();
+            let error = refusal(&state);
+            assert!(error.contains(reason), "{error}");
+            assert!(content.is_empty() || !error.contains(content), "{error}");
+            assert!(read_device_key(&state.directory).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), content);
+        }
+        state
+            .directory
+            .replace(DEVICE_KEY, kept.as_bytes())
+            .unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        assert!(state.identity(None).is_err());
+        fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        let found = state.identity(None).unwrap();
+        assert_eq!(
+            (&found.id, found.key.public()),
+            (&first.id, first.key.public())
+        );
+        assert_eq!(fs::read_to_string(path.join(IDENTITY)).unwrap(), record);
+    }
+
+    #[test]
+    fn a_damaged_identity_is_an_error_and_is_kept() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let (state, _) = initialized(&path);
+        let file = path.join(IDENTITY);
+        let good = fs::read_to_string(&file).unwrap();
+        let newer = good.replace("\"version\":1", "\"version\":2");
+        let more = good.replace('{', "{\"more\":1,");
+        let twice = good.replace('{', "{\"version\":1,");
+        assert!(newer != good);
+        for damaged in ["", "{}", "[]", &newer, &more, &twice] {
+            fs::write(&file, damaged).unwrap();
+            assert!(refusal(&state).contains(IDENTITY), "{damaged}");
+            assert!(state.replace_device_key().is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn only_an_operator_gives_a_device_another_key() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = open(&path);
+        // The first start does that.
+        assert!(state.replace_device_key().is_err());
+        assert!(!path.join(DEVICE_KEY).exists());
+
+        // From a version without a device key.
+        let id = new_uuid();
+        fs::write(path.join(OLD_DEVICE_ID), format!("{id}\n")).unwrap();
+        assert!(refusal(&state).contains("no record of its key"));
+        assert!(!path.join(DEVICE_KEY).exists());
+        let first = state.replace_device_key().unwrap();
+        let found = state.identity(Some(&id)).unwrap();
+        assert!(found.recorded);
+        assert_eq!(found.key.public(), first.public());
+
+        // The old one is lost.
+        fs::remove_file(path.join(DEVICE_KEY)).unwrap();
+        let second = state.replace_device_key().unwrap();
+        assert_ne!(second.public(), first.public());
+        let found = state.identity(Some(&id)).unwrap();
+        assert_eq!(found.key.public(), second.public());
+    }
+
+    /// Every step of both writes.
+    #[test]
+    fn an_interrupted_first_start_is_finished_by_the_next_one() {
+        for (name, step, how) in faults(&[DEVICE_KEY, IDENTITY]) {
+            let place = tempfile::tempdir().unwrap();
+            let path = place.path().join("state");
+            let state = open(&path);
+            let first = state.identity(None).unwrap();
+            interrupt(name, step, how, || state.keep_identity(&first));
+            drop(state);
+            let left = how == How::Die && step != Step::SyncDirectory;
+            assert_eq!(
+                temporary(&path),
+                usize::from(left),
+                "{name} {step:?} {how:?}"
+            );
+
+            let state = open(&path);
+            assert_eq!(temporary(&path), 0);
+            let second = state.identity(None).unwrap();
+            // A key that has reached its name stays, and so does a record.
+            let has_key = name == IDENTITY || step == Step::SyncDirectory;
+            assert_eq!(second.key.public() == first.key.public(), has_key);
+            let has_record = name == IDENTITY && step == Step::SyncDirectory;
+            assert_eq!(second.recorded, has_record);
+            assert_eq!(second.id == first.id, has_record);
+            state.keep_identity(&second).unwrap();
+            drop(state);
+
+            let third = open(&path).identity(None).unwrap();
+            assert!(third.recorded);
+            assert_eq!(third.id, second.id);
+            assert_eq!(third.key.public(), second.key.public());
+        }
+    }
+
+    #[test]
+    fn an_interrupted_new_key_is_the_old_one_the_new_one_or_an_error() {
+        for (name, step, how) in faults(&[DEVICE_KEY, IDENTITY]) {
+            let place = tempfile::tempdir().unwrap();
+            let path = place.path().join("state");
+            let (state, first) = initialized(&path);
+            interrupt(name, step, how, || state.replace_device_key().map(drop));
+            drop(state);
+
+            let state = open(&path);
+            assert_eq!(temporary(&path), 0);
+            let found = state.identity(None);
+            match (name == IDENTITY, step == Step::SyncDirectory) {
+                (false, false) => {
+                    assert_eq!(found.unwrap().key.public(), first.key.public());
+                }
+                (true, true) => assert_ne!(found.unwrap().key.public(), first.key.public()),
+                // The new key without its record.
+                _ => assert!(refusal(&state).contains("is not the key of this device")),
+            }
+            let last = state.replace_device_key().unwrap();
+            let found = state.identity(None).unwrap();
+            assert_eq!((&found.id, found.key.public()), (&first.id, last.public()));
+        }
+    }
+
+    #[test]
+    fn an_interrupted_change_of_the_approvers_leaves_the_old_or_the_new_ones() {
+        let key = |name: &str| approver(name).public().clone();
+        let old = {
+            let mut approvers = Approvers::default();
+            approvers.enroll(key("operator"));
+            approvers
+        };
+        let mut more = old.clone();
+        more.enroll(key("another operator"));
+        // To enroll the first one, to enroll another one, and to remove the last one.
+        for (old, new) in [
+            (None, &old),
+            (Some(&old), &more),
+            (Some(&old), &Approvers::default()),
+        ] {
+            for (name, step, how) in faults(&[APPROVERS]) {
+                let place = tempfile::tempdir().unwrap();
+                let path = place.path().join("state");
+                let state = open(&path);
+                if let Some(old) = old {
+                    state.keep_approvers(old).unwrap();
+                }
+                interrupt(name, step, how, || state.keep_approvers(new));
+                drop(state);
+
+                let state = open(&path);
+                assert_eq!(temporary(&path), 0);
+                let is_new = step == Step::SyncDirectory;
+                let expected = if is_new { Some(new) } else { old };
+                assert_eq!(
+                    state.approvers().unwrap(),
+                    expected.cloned().unwrap_or_default()
+                );
+                state.keep_approvers(new).unwrap();
+                assert_eq!(state.approvers().unwrap(), *new);
+            }
+        }
+    }
+
+    #[test]
+    fn only_own_temporary_files_are_removed_from_the_state_directory() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        drop(open(&path));
+        let own = RECORDS.map(|name| format!("{name}.{}.tmp", new_uuid()));
+        let foreign = [
+            format!("notes.{}.tmp", new_uuid()),
+            "device-key.tmp".to_owned(),
+        ];
+        for name in own.iter().chain(&foreign) {
+            fs::write(path.join(name), "x").unwrap();
+        }
+        drop(open(&path));
+        assert!(own.iter().all(|name| !path.join(name).exists()));
+        assert!(foreign.iter().all(|name| path.join(name).exists()));
+    }
+
+    #[test]
+    fn a_damaged_list_of_approvers_is_an_error_and_is_kept() {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("state");
+        let state = StateDir::open(&path).unwrap();
+        assert_eq!(state.approvers().unwrap(), Approvers::default());
+        let mut approvers = Approvers::default();
+        approvers.enroll(approver("operator").public().clone());
+        state.keep_approvers(&approvers).unwrap();
+        assert_eq!(state.approvers().unwrap(), approvers);
+
+        let file = path.join("approvers.json");
+        let good = fs::read_to_string(&file).unwrap();
+        let more = good.replace('{', "{\"more\":1,");
+        let fields = good.replace('{', "{\"ed25519\":[],");
+        for damaged in [
+            "",
+            "{}",
+            "[[]]",
+            " [[]]",
+            "{\"ed25519\":[\"x\"]}",
+            &more,
+            &fields,
+        ] {
+            fs::write(&file, damaged).unwrap();
+            assert!(state.approvers().is_err(), "{damaged}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+        }
+        // Who can write this file can approve everything.
+        state.keep_approvers(&approvers).unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o620)).unwrap();
+        assert!(state.approvers().is_err());
     }
 
     #[test]

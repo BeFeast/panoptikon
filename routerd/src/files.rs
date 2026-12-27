@@ -41,6 +41,11 @@ fn open(parent: impl std::os::fd::AsFd, path: impl Arg, flags: OFlags) -> io::Re
 
 /// Look at what is open, not at the name, which could be something else by now.
 fn check(opened: File, is_directory: bool) -> io::Result<File> {
+    check_mode(opened, is_directory, 0o022)
+}
+
+/// `closed` are the permission bits that must not be set.
+fn check_mode(opened: File, is_directory: bool, closed: u32) -> io::Result<File> {
     let found = opened.metadata()?;
     let right_type = if is_directory {
         found.is_dir()
@@ -50,9 +55,9 @@ fn check(opened: File, is_directory: bool) -> io::Result<File> {
     if !right_type {
         return Err(unexpected("it has the wrong type"));
     }
-    if found.uid() != geteuid().as_raw() || found.mode() & 0o022 != 0 {
+    if found.uid() != geteuid().as_raw() || found.mode() & closed != 0 {
         return Err(unexpected(
-            "it has to be writable for this user and no other",
+            "it has to belong to this user and be closed for others",
         ));
     }
     Ok(opened)
@@ -63,6 +68,56 @@ fn check(opened: File, is_directory: bool) -> io::Result<File> {
 pub fn target_of(name: &str) -> Option<&str> {
     let (target, id) = name.strip_suffix(TEMPORARY)?.rsplit_once('.')?;
     Uuid::new(id).ok().map(|_| target)
+}
+
+/// Lets the next write of a file end at one of its steps, for the thread of the test.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+    use std::io;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Step {
+        Write,
+        Sync,
+        Rename,
+        /// The new file has its name already.
+        SyncDirectory,
+    }
+
+    impl Step {
+        pub const ALL: [Self; 4] = [Self::Write, Self::Sync, Self::Rename, Self::SyncDirectory];
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum How {
+        /// The system call returns an error.
+        Fail,
+        /// The process ends and cleans nothing up. It is a panic that the test catches.
+        Die,
+    }
+
+    thread_local!(static NEXT: Cell<Option<(&'static str, Step, How)>> = const { Cell::new(None) });
+
+    pub fn set(name: &'static str, step: Step, how: How) {
+        NEXT.set(Some((name, step, how)));
+    }
+
+    /// Whether the fault has happened.
+    pub fn is_over() -> bool {
+        NEXT.get().is_none()
+    }
+
+    pub(super) fn reach(name: &str, step: Step) -> io::Result<()> {
+        match NEXT.get() {
+            Some((at, when, how)) if at == name && when == step => {
+                NEXT.set(None);
+                assert!(how == How::Fail, "the process ends here");
+                Err(io::Error::other("the test wants an error"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// An open directory.
@@ -117,7 +172,8 @@ impl Directory {
         check(open(&self.0, name, OFlags::WRONLY | OFlags::CREATE)?, false)
     }
 
-    /// Replace a file in one step. It is durable when this returns.
+    /// Replace a file in one step. It is durable when this returns. After an error the file is
+    /// the old one or the new one, and the next [`read`](Self::read) makes it durable.
     pub fn replace(&self, name: &str, content: &[u8]) -> io::Result<()> {
         if content.len() as u64 > MAX_FILE {
             // Nobody could read it again.
@@ -127,8 +183,14 @@ impl Directory {
         let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
         let mut file = open(&self.0, &temporary, new)?;
         let mut write = || {
+            #[cfg(test)]
+            fault::reach(name, fault::Step::Write)?;
             file.write_all(content)?;
+            #[cfg(test)]
+            fault::reach(name, fault::Step::Sync)?;
             file.sync_all()?;
+            #[cfg(test)]
+            fault::reach(name, fault::Step::Rename)?;
             io::Result::Ok(renameat(&self.0, &temporary, &self.0, name)?)
         };
         if let Err(error) = write() {
@@ -136,6 +198,8 @@ impl Directory {
             let _ = unlinkat(&self.0, &temporary, AtFlags::empty());
             return Err(error);
         }
+        #[cfg(test)]
+        fault::reach(name, fault::Step::SyncDirectory)?;
         self.sync()
     }
 
@@ -168,8 +232,17 @@ impl Directory {
 
     /// Content of a file, `None` if there is none. What it returns is durable.
     pub fn read(&self, name: &str) -> io::Result<Option<String>> {
+        self.read_closed(name, 0o022)
+    }
+
+    /// The same for a private key: nobody else may be able to read it either.
+    pub fn read_secret(&self, name: &str) -> io::Result<Option<String>> {
+        self.read_closed(name, 0o077)
+    }
+
+    fn read_closed(&self, name: &str, closed: u32) -> io::Result<Option<String>> {
         let file = match open(&self.0, name, OFlags::RDONLY) {
-            Ok(file) => check(file, false)?,
+            Ok(file) => check_mode(file, false, closed)?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 self.sync()?;
                 return Ok(None);
@@ -257,6 +330,22 @@ mod tests {
         fs::set_permissions(path("directory"), Permissions::from_mode(0o777)).unwrap();
         assert!(directory.subdirectory("directory").is_err());
         assert!(directory.create_subdirectory("directory").is_err());
+    }
+
+    #[test]
+    fn a_secret_that_others_can_read_is_refused() {
+        let place = tempfile::tempdir().unwrap();
+        let directory = Directory::open(place.path()).unwrap();
+        assert_eq!(directory.read_secret("key").unwrap(), None);
+        directory.replace("key", b"secret").unwrap();
+        let read = || directory.read_secret("key");
+        assert_eq!(read().unwrap().as_deref(), Some("secret"));
+        for mode in [0o640, 0o604] {
+            let mode = Permissions::from_mode(mode);
+            fs::set_permissions(place.path().join("key"), mode).unwrap();
+            assert!(read().is_err());
+            assert!(directory.read("key").is_ok());
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use routerd_engine::engine::commit::Progress;
-use routerd_engine::Session;
+use routerd_engine::{DeviceSigner, Session, SimulatorSigner};
 use routerd_linux::Reading;
 use routerd_protocol::capabilities::Access;
 use routerd_protocol::common::{Text, Uuid};
@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use crate::cli::{Config, DeviceConfig, Mode, RemoteConfig};
-use crate::device::{reads_host, Device, Platform};
+use crate::device::{reads_host, Device, Keys, Platform};
 use crate::random::new_uuid;
 use crate::reader::{HostReader, Worker};
 use crate::remote::{Arrival, Dialer, End};
@@ -473,6 +473,7 @@ async fn serve<A: Platform>(
 /// Serve the host as `read` shows it, until `stop`.
 pub async fn run_linux(
     id: Uuid,
+    signer: Box<dyn DeviceSigner + Send + Sync>,
     read: HostReader,
     links: Links,
     mut stop: Pin<&mut impl Future<Output = ()>>,
@@ -484,7 +485,7 @@ pub async fn run_linux(
         () = &mut stop => return Ok(()),
         reading = worker.next() => reading.context("the host does not answer")?,
     };
-    let device = Device::linux_read_only(id, reading)?;
+    let device = Device::linux_read_only(id, signer, reading)?;
     log_start(Mode::LinuxReadonly, &device, &links)?;
     serve(device, Some(worker), links, stop).await?;
     Ok(())
@@ -524,25 +525,29 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             state_dir,
             runtime_dir,
             device_id,
-            approver,
         } => {
             let state = StateDir::open(&state_dir)?;
             // If the file is not from here, nothing else is made next to it.
             let saved = state.events()?;
-            let id = state.device_id(device_id.as_ref())?;
+            let approvers = state.approvers()?;
+            let identity = state.identity(device_id.as_ref())?;
             let links = Links::open(local, remote).await?;
-            state.keep_device_id(&id)?;
-            if approver.is_none() {
+            state.keep_identity(&identity)?;
+            let id = identity.id;
+            let keys = Keys {
+                device: identity.key,
+                approvers,
+            };
+            if keys.approvers.keys().len() == 0 {
                 tracing::warn!("no approver is enrolled, so no change can be confirmed");
             }
-            let approver = approver.as_deref();
             match runtime_dir {
                 Some(runtime) => {
-                    let device = Device::guarded(&state, &runtime, id, approver, saved)?;
+                    let device = Device::guarded(&state, &runtime, id, keys, saved)?;
                     serve_simulator(&state, device, links, stop).await?;
                 }
                 None => {
-                    let device = Device::simulator(&state, id, approver, saved)?;
+                    let device = Device::simulator(&state, id, keys, saved)?;
                     serve_simulator(&state, device, links, stop).await?;
                 }
             }
@@ -552,16 +557,23 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             device_id,
         } => {
             let state = state_dir.as_deref().map(StateDir::open).transpose()?;
-            let id = match (&state, device_id) {
-                (Some(state), given) => state.device_id(given.as_ref())?,
-                (None, Some(given)) => given,
-                (None, None) => anyhow::bail!("the device has no ID"),
-            };
+            let identity = state
+                .as_ref()
+                .map(|state| state.identity(device_id.as_ref()))
+                .transpose()?;
             let links = Links::open(local, remote).await?;
-            if let Some(state) = &state {
-                state.keep_device_id(&id)?;
-            }
-            run_linux(id, Arc::new(Reading::host), links, stop).await?;
+            let (id, signer): (_, Box<dyn DeviceSigner + Send + Sync>) = match (&state, identity) {
+                (Some(state), Some(identity)) => {
+                    state.keep_identity(&identity)?;
+                    (identity.id, Box::new(identity.key))
+                }
+                // A key that ends with the process would tell nobody which device this is.
+                _ => (
+                    device_id.context("the device has no ID")?,
+                    Box::new(SimulatorSigner),
+                ),
+            };
+            run_linux(id, signer, Arc::new(Reading::host), links, stop).await?;
         }
     }
     tracing::info!("panoptikon-routerd has stopped");

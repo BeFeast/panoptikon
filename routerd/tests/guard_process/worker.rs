@@ -24,18 +24,17 @@ use std::time::Duration;
 
 use routerd::clock::boottime;
 use routerd::ctl;
-use routerd::device::{simulated_adapter, simulated_engine};
+use routerd::device::{simulated_adapter, simulated_engine, Keys};
 use routerd::files::Directory;
 use routerd::guard_process;
 use routerd::process_host::ProcessHost;
 use routerd::shared_device::SharedDevice;
 use routerd::state::StateDir;
 use routerd::store_io::{OpenStore, Patience, StoreFiles};
-use routerd_engine::confirm::SimulatedApprovers;
 use routerd_engine::engine::commit::Progress;
 use routerd_engine::host::{CrashPoint, File, Host, StoreFault, Target};
 use routerd_engine::taint::Keep;
-use routerd_engine::{RouterdEngine, Session};
+use routerd_engine::{Approvers, RouterdEngine, Session};
 use routerd_protocol::common::{Actor, Uuid};
 use routerd_protocol::transaction::{
     ApprovalPurpose, ConfigApply, ConfigConfirm, ConfirmEvidence, ConfirmWindowSeconds,
@@ -44,7 +43,7 @@ use routerd_protocol::transaction::{
 use routerd_protocol::ProtocolError;
 use rustix::process::{getpid, kill_process, Signal};
 
-use crate::base::{core, stage_request, uuid, variant};
+use crate::base::{approver, core, stage_request, uuid, variant};
 
 /// Directory with `state`, `run` and what else the processes share.
 pub const PLACE: &str = "GUARD_TEST_PLACE";
@@ -52,7 +51,7 @@ pub const PLACE: &str = "GUARD_TEST_PLACE";
 pub const CTL: &str = "GUARD_TEST_CTL";
 /// The answer of [`ctl`](self::ctl).
 pub const ANSWER: &str = "ctl-answer";
-const APPROVER: &str = "secret of the approver";
+const APPROVER: &str = "operator";
 
 fn place() -> Option<PathBuf> {
     std::env::var_os(PLACE).map(PathBuf::from)
@@ -326,7 +325,7 @@ impl Worker {
             evidence: vec![ConfirmEvidence {
                 kind: EvidenceType::OperatorSigned,
                 policy_id: None,
-                approval: Some(SimulatedApprovers::sign(APPROVER, &statement)?),
+                approval: Some(approver(APPROVER).approve(&statement)?),
                 path: None,
             }],
             actor: Actor::new("operator@example.test")?,
@@ -384,8 +383,13 @@ fn routerd() {
         at: None,
     };
     let device = SharedDevice::open(simulated_adapter().unwrap(), &runtime).unwrap();
-    let engine =
-        simulated_engine(device, Box::new(host), &uuid(0xd), Some(APPROVER), None).unwrap();
+    let mut approvers = Approvers::default();
+    approvers.enroll(approver(APPROVER).public().clone());
+    let keys = Keys {
+        approvers,
+        device: approver("the device"),
+    };
+    let engine = simulated_engine(device, Box::new(host), &uuid(0xd), keys, None).unwrap();
     let mut worker = Worker { engine, open: None };
 
     let answer = |text: String| {

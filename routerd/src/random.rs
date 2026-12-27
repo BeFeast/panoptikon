@@ -14,6 +14,13 @@ pub fn jitter() -> u32 {
     getrandom::u32().unwrap_or(u32::MAX)
 }
 
+/// A new private key.
+pub fn new_seed() -> Result<[u8; 32], getrandom::Error> {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed)?;
+    Ok(seed)
+}
+
 /// 128 bits for each apply and each confirm.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Challenges;

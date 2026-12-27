@@ -10,7 +10,7 @@
 > [PR #1034](https://git.oklabs.uk/BeFeast/panoptikon/pulls/1034) as
 > `docs/ADR-core-routerd-protocol.md`. "P§n" below means section n of that document.
 >
-> **Updated:** 2026-12-25
+> **Updated:** 2026-12-26
 
 This record defines how a network change is applied, confirmed, reverted and
 recovered on a Panoptikon Gateway or Edge. It is design only and ships no code.
@@ -77,7 +77,9 @@ ADR keeps what the lab proved and changes the parts listed in
 | Revert timer | On the gateway, never in the Controller. A transient systemd watcher with `ExecStopPost`, plus a transient backstop timer 60 s after the deadline. | Static packaged guard and a static check timer | CC-2, CC-4 |
 | Deadline clock | Seconds from `/proc/uptime` with the kernel boot ID | `CLOCK_BOOTTIME`, no wall-clock fallback | CC-1 |
 | Reboot or power loss while pending | `panoptikon-gw-boot.service` switches back before the gated daemons start. Passed in the lab after a hard VM power-off. | Boot always selects the LKG slot. The candidate is reachable only through a link on tmpfs. | CC-4, dm-log-writes and HIL runs |
-| Confirm | HTTP call over the Controller's mTLS session. Checks generation, boot, deadline and `applied`. No operator proof beyond the Controller's word. | New session, challenge, path evidence and an approval ([section 9](#9-confirmation-and-health)) | #884, CC-5, CC-6 |
+| Confirm | HTTP call over the Controller's mTLS session. Checks generation, boot, deadline and `applied`. No operator proof beyond the Controller's word. | New session, challenge, path evidence and an approval ([section 9](#9-confirmation-and-health)) | #884, CC-6 |
+| Signed approvals (CC-5) | On the simulated device only: `ed25519` approvals, approver keys and the exposure limit. See the [status in section 9.3](#93-compromised-core-resolution-of-884-113). Gateway v0 has none of it. | Passkeys, a standalone signer, the same rules on a device that forwards packets | CC-6, CC-12, CC-8a |
+| Device key | `panoptikon-routerd` makes an Ed25519 key in its state directory and signs its plans with it | Signed provenance records, a signer that checks the plan | CC-10, CC-12 |
 | Protected management settings | `PROTECTED` paths in `store.rs` (`lan`, `host`, `management` and others) can change by local CLI only | Management paths in local policy, compiled into the ruleset and checked on the artifact. The checks exist as a library, see [section 8.2](#82-how-it-is-enforced). | CC-8b, which compiles the ruleset |
 | UI countdown | The change banner shows a countdown, the diff, Confirm and Roll back for Gateway changes | Adds affected resources, management impact, external effects and the evidence still missing | CC-7 |
 | Controller-mode changes | [`server/src/api/changes.rs`](../server/src/api/changes.rs): the server's own database and wall clock hold the deadline. Correct for modules the server manages remotely. | Unchanged. It MUST NOT be used for the Gateway packet path. | None |
@@ -229,6 +231,9 @@ directory ([section 5.5](#55-openwrt-edge)).
 | `…/gen/<n>/` | `document.json`, `artifact/`, `manifest.json` with SHA-256, mode and artifact format version | Yes |
 | `…/lkg.a`, `…/lkg.b` | `seq`, `store_epoch`, `generation`, manifest digest, SHA-256 of the record itself | Yes |
 | `…/lkg-copy/` | Second copy of the LKG artifact | Yes |
+| `…/identity.json` | Version, device ID and fingerprint of the device key. Written after the key, so it says that the device is initialized. | Yes |
+| `…/device-key` | Private key of the device, mode 0600 | Yes |
+| `…/approvers.json` | Public keys of the approvers | Yes |
 | `…/tx.json` | Open transaction: IDs, base, candidate, boot ID, deadline, phase, touched resources, prior service states and sysctls | Yes, as evidence of an undecided change |
 | `…/journal/` | Append-only outcomes, each record with the hash of the previous one | Yes |
 | `…/reserve` | Preallocated file, proposed 8 MiB on x86 and 256 KiB on Edge | Yes |
@@ -879,6 +884,46 @@ with `ctl` on the device. Core cannot add
 one. If no key is enrolled, only `local` can confirm. That is inconvenient and
 safe, and the UI has to explain it before the operator applies anything.
 
+**Encoding.** A public key is 32 raw bytes and an `ed25519` signature is 64, each in
+standard base64 with padding. No other spelling is accepted. `key_id` is the SHA-256 of
+the 32 raw bytes. Verification is strict: the scalar has to be reduced, and a public key
+of small order or with a second encoding cannot be enrolled. A key that is no point of
+the curve is not recognized at enrollment. No signature fits it, so the operator has to
+compare the printed `key_id` with the one that the signer shows. Signing with a private
+key has to take constant time. Verification has only public input, so this does not
+apply to it. The device signs a plan in
+the same way as an approver signs a statement: the domain string
+`panoptikon-routerd/plan/v1`, a zero byte and the canonical JSON of the plan without
+`device_signature`.
+
+**Status of CC-5.**
+
+| | What |
+|---|---|
+| **Current**, in the simulator mode of `panoptikon-routerd` | `ed25519` approvals for `confirm` and `apply`, checked against the keys in `approvers.json` in the state directory. A list that is damaged or has another form stops the start. `ctl --offline approver` enrolls, lists and removes them. Without a key every `operator_signed` confirm fails with `approval_invalid`. The exposure limit (3 changes or 3600 s) is counted from the journal, so it survives a reboot. |
+| **Current**, in every mode with a state directory | The device key with its recorded fingerprint, and its signature on plans. `ctl --offline device-key` shows the public half. |
+| **Planned** | `webauthn`, which is refused until CC-6, and evidence from the real socket table (CC-6). The standalone signer (CC-12). `ctl` through `admin.sock`, and with it the `local` confirm and a command that resets the exposure limit. The engine has both and accepts them only from the local administrator, but no program calls them yet. |
+| **Blocked** | Any claim for a device that forwards packets. There is no write path to a real network configuration before CC-8a. |
+
+A change of the approver keys needs a stopped routerd until `admin.sock` exists. The new
+list counts from the next start.
+
+**The key of a device does not change by itself.** The first start writes `device-key` and
+then `identity.json` with its fingerprint. If it is interrupted in between, the next start
+goes on with the same key. After that, a key that is missing or has another fingerprint
+stops the start, and so does a directory that has a device ID and no such record. An
+operator restores the file, or uses `ctl --offline new-device-key` and tells every signer
+the new key. If a restore loses `identity.json` and `device-key` together with the old ID,
+the device counts as new.
+
+**What this needs from the operating system.** The guarantee that Core cannot change the
+approver keys has two parts. The protocol has no request for it, and P-31 tests that over
+both transports. The other part is that Core cannot write to the state directory. For that
+Core and routerd need separate service accounts, and every directory above the state
+directory has to belong to root or to the account of routerd. File modes do not separate
+two processes of one user. The simulator tests run both as one user, so they say nothing
+about this part. It has to be tested with the packages (CC-4), before anybody claims it.
+
 **What the resolution does not cover:**
 
 | Remaining risk | Limit |
@@ -1056,9 +1101,13 @@ with the same library.
 | `ctl backup`, `ctl import` | [Section 11.5](#115-backup-restore-and-provenance) |
 | `ctl factory-reset` | [Section 11.4](#114-factory-reset) |
 | `ctl resolve --keep lkg\|running` | Proposed. Decide about a tainted store, see below |
+| `ctl approver list`, `ctl approver enroll`, `ctl approver remove` | The keys whose signature can confirm a change ([section 9.3](#93-compromised-core-resolution-of-884-113)) |
+| `ctl device-key` | The public key of the device, for a standalone signer |
+| `ctl new-device-key` | Give the device a new key after a loss, and keep its ID |
 
-**Status: planned.** The repository has two of these commands, and only as
-`ctl --offline` on the simulated device: `status` and `resolve`. There is no
+**Status: planned.** The repository has five of these commands, and only as
+`ctl --offline`: `status` and `resolve` on the simulated device, and `approver`,
+`device-key` and `new-device-key` on the state directory of any routerd. There is no
 `admin.sock` and no write path to a real network configuration. All other
 commands are not implemented.
 
@@ -1071,7 +1120,10 @@ the record that tells whether routerd runs.
 A child process does the work of each command, because a thread in `D` state would
 keep the command itself from ending. The command waits for a limited time and then
 kills the child, and the child also ends with the command. A write that is stuck
-keeps the engine lock until it has ended.
+keeps its locks until it has ended. For `resolve` these are the engine lock and the lock of
+the state directory. A change of the approver keys or of the device key takes only the lock
+of the state directory. While it is stuck, routerd and the settle step cannot start. A guard
+that runs does not need this lock and can still revert.
 
 The offline commands run as the user of routerd, because the store accepts only
 files of one user. Whether `ctl` started by root changes to that user by itself
@@ -1437,7 +1489,7 @@ numbers refer to that table.
 | CC-2 | State machine and guard on the simulator adapter, with failpoints | CC-1, A3 | Model test over all orders of crash, confirm, revert and deadline. V1 to V5. |
 | CC-3 | Risk classes, management paths and artifact validator | CC-2 | P-12, P-15 and P-18 as unit and property tests on golden artifacts. For P-18 the platform checkers are simulated. The real ones come with CC-8a and CC-8b. |
 | CC-4 | x86 packaging: settle, net, guard and check timer, recovery profile, `ctl` status, revert and offline mode | CC-2, B2 | P-04 to P-09, P-20 to P-26 in the lab, with a dummy resource |
-| CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit | CC-2 | Test vectors, P-31 against the simulator |
+| CC-5 | Approval statement, approver keys, `ed25519` verification, exposure limit. Implemented for the simulator, see [section 9.3](#93-compromised-core-resolution-of-884-113). | CC-2 | Test vectors, P-31 against the simulator |
 | CC-6 | Confirm protocol: post-apply sessions, path evidence, WebAuthn verification | CC-5, A4, A5, A7 | Same suite on Unix socket and mTLS. P-02, P-03, P-10, P-13. |
 | CC-7 | Confirm UI: countdown, affected resources, missing evidence, reconnect | CC-6 | Playwright E2E on the simulator, including lost contact and a wrong browser clock |
 | CC-8a | Linux write path: DNS and DHCP | CC-3, CC-4, CC-6 | P-18, P-19, P-32 for these resources |

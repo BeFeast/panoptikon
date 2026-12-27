@@ -25,8 +25,13 @@ pub fn to_canonical(value: &impl Serialize) -> Result<String, ProtocolError> {
 
 /// SHA-256 over the canonical form.
 pub fn digest(value: &impl Serialize) -> Result<Sha256, ProtocolError> {
+    sha256(to_canonical(value)?.as_bytes())
+}
+
+/// SHA-256 over bytes as they are.
+pub(crate) fn sha256(bytes: &[u8]) -> Result<Sha256, ProtocolError> {
     let mut hex = String::with_capacity(64);
-    for byte in sha2::Sha256::digest(to_canonical(value)?) {
+    for byte in sha2::Sha256::digest(bytes) {
         write!(hex, "{byte:02x}").map_err(|_| internal("the digest does not format"))?;
     }
     Sha256::new(hex)
