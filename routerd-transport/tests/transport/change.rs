@@ -141,6 +141,9 @@ impl Device<'_> {
                 protocols: Vec::new(),
             };
             active.link.close(close).unwrap();
+            // As the daemon does: a session has to be opened later than the apply, and the next
+            // one can be ready before the next tick.
+            world.host.advance(ms(2));
         } else if active.link.negotiated().is_some() && active.link.is_flushed() {
             let streams = world.engine().telemetry_mut().unwrap();
             if let Some(frame) = streams.next_frame(now) {

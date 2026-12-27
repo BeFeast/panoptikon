@@ -1,4 +1,5 @@
-//! Ed25519 keys: those of the approvers and the one of the device.
+//! Ed25519 keys: those of the approvers and the one of the device. The list of the approvers
+//! has their passkeys too, see [`webauthn`](crate::webauthn).
 //!
 //! Both sign canonical JSON behind a domain string and a zero byte, so a signature for one
 //! purpose is worth nothing for another. A public key and a signature are standard base64
@@ -26,6 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::canonical::sha256;
 use crate::confirm::{signed_message, ApprovalVerifier};
 use crate::engine::DeviceSigner;
+use crate::webauthn::Passkey;
 
 const PLAN_DOMAIN: &str = "panoptikon-routerd/plan/v1";
 
@@ -193,6 +195,14 @@ impl DeviceSigner for SigningKey {
 pub struct Approvers {
     #[serde(deserialize_with = "distinct")]
     ed25519: BTreeSet<PublicKey>,
+    /// In the order of their enrollment. A list from before there were passkeys has no such
+    /// field, and one without passkeys is still written like that.
+    #[serde(
+        default,
+        deserialize_with = "distinct_passkeys",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    webauthn: Vec<Passkey>,
 }
 
 /// A key that is there twice means that somebody else has edited the list.
@@ -206,33 +216,81 @@ fn distinct<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeSet<PublicKey>, D
     Ok(keys)
 }
 
+/// The same key for two relying parties is one key too many as well.
+fn distinct_passkeys<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Passkey>, D::Error> {
+    let listed = Vec::<Passkey>::deserialize(from)?;
+    let ids: BTreeSet<_> = listed.iter().map(Passkey::key_id).collect();
+    if ids.len() < listed.len() {
+        return Err(D::Error::custom("a passkey is listed twice"));
+    }
+    Ok(listed)
+}
+
 impl Approvers {
     /// `false` if the key was enrolled already.
     pub fn enroll(&mut self, key: PublicKey) -> bool {
         self.ed25519.insert(key)
     }
 
+    /// `false` if the passkey was enrolled already. It is an error if that was for another
+    /// relying party or for other origins, because nothing here changes those quietly.
+    pub fn enroll_passkey(&mut self, key: Passkey) -> Result<bool, ProtocolError> {
+        match self
+            .webauthn
+            .iter()
+            .find(|own| own.key_id() == key.key_id())
+        {
+            Some(own) if *own == key => Ok(false),
+            Some(_) => Err(invalid(
+                "this passkey is enrolled with another relying party ID or other origins, \
+                 remove it first",
+            )),
+            None => {
+                self.webauthn.push(key);
+                Ok(true)
+            }
+        }
+    }
+
     /// `false` if there is no such key.
     pub fn remove(&mut self, key_id: &Sha256) -> bool {
-        let before = self.ed25519.len();
+        let count = |own: &Self| own.ed25519.len() + own.webauthn.len();
+        let before = count(self);
         self.ed25519.retain(|key| key.key_id != *key_id);
-        self.ed25519.len() < before
+        self.webauthn.retain(|key| key.key_id() != key_id);
+        count(self) < before
+    }
+
+    /// Whether nobody can approve anything.
+    pub fn is_empty(&self) -> bool {
+        self.ed25519.is_empty() && self.webauthn.is_empty()
     }
 
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &PublicKey> {
         self.ed25519.iter()
     }
+
+    pub fn passkeys(&self) -> impl ExactSizeIterator<Item = &Passkey> {
+        self.webauthn.iter()
+    }
 }
 
 impl ApprovalVerifier for Approvers {
     fn verify(&self, message: &[u8], approval: &Approval) -> Result<(), ProtocolError> {
-        if approval.scheme != ApprovalScheme::Ed25519 {
-            return Err(invalid("this device accepts ed25519 approvals only"));
+        let unknown = || invalid("the approver key is not enrolled");
+        // A key signs in one way only.
+        match approval.scheme {
+            ApprovalScheme::Ed25519 => self
+                .keys()
+                .find(|key| key.key_id == approval.key_id)
+                .ok_or_else(unknown)?
+                .verify(message, &approval.signature),
+            ApprovalScheme::Webauthn => self
+                .passkeys()
+                .find(|key| *key.key_id() == approval.key_id)
+                .ok_or_else(unknown)?
+                .verify(message, approval),
         }
-        self.keys()
-            .find(|key| key.key_id == approval.key_id)
-            .ok_or_else(|| invalid("the approver key is not enrolled"))?
-            .verify(message, &approval.signature)
     }
 }
 
@@ -243,6 +301,7 @@ mod tests {
     use routerd_protocol::transaction::ApprovalPurpose;
 
     use super::*;
+    use crate::authenticator::{Authenticator, ORIGIN, RP_ID};
 
     /// RFC 8032, section 7.1, test 1.
     const SEED: [u8; 32] = [
@@ -370,7 +429,7 @@ mod tests {
             client_data: Some(Text::new("x").unwrap()),
             ..good.clone()
         };
-        assert!(refusal(&approvers, &message, &passkey).contains("ed25519"));
+        assert!(refusal(&approvers, &message, &passkey).contains("not enrolled"));
 
         assert!(refusal(&Approvers::default(), &message, &good).contains("not enrolled"));
         let mut removed = approvers;
@@ -436,13 +495,90 @@ mod tests {
         let neutral = LOW_ORDER[0];
         for damaged in [
             "{}".to_owned(),
-            "{\"ed25519\":[],\"webauthn\":[]}".to_owned(),
+            "{\"ed25519\":[],\"passkeys\":[]}".to_owned(),
+            "{\"webauthn\":[]}".to_owned(),
+            "{\"ed25519\":[],\"webauthn\":null}".to_owned(),
+            "{\"ed25519\":[],\"webauthn\":[],\"webauthn\":[]}".to_owned(),
             format!("{{\"ed25519\":[\"{neutral}\"]}}"),
             format!("{{\"ed25519\":[\"{PUBLIC}\",\"{PUBLIC}\"]}}"),
             format!("{{\"ed25519\":[],\"ed25519\":[\"{PUBLIC}\"]}}"),
             format!("{{\"ed25519\":[\"{}\"]}}", PUBLIC.trim_end_matches('=')),
         ] {
             assert!(serde_json::from_str::<Approvers>(&damaged).is_err());
+        }
+    }
+
+    fn passkey(rp_id: &str, port: &str) -> Passkey {
+        let origin = format!("https://{rp_id}{port}");
+        Passkey::new(&Authenticator::first().public_key(), rp_id, vec![origin]).unwrap()
+    }
+
+    #[test]
+    fn a_passkey_and_an_ed25519_key_do_not_stand_in_for_each_other() {
+        let mut approvers = enrolled();
+        assert!(approvers.enroll_passkey(passkey(RP_ID, "")).unwrap());
+        let confirm = statement(ApprovalPurpose::Confirm);
+        let message = signed_message(&confirm).unwrap();
+        let ed25519 = key().approve(&confirm).unwrap();
+        let webauthn = Authenticator::first().approve(&message);
+        for good in [&ed25519, &webauthn] {
+            approvers.verify(&message, good).unwrap();
+        }
+        let mut renamed = ed25519.clone();
+        renamed.key_id = webauthn.key_id.clone();
+        let mut other_way = webauthn.clone();
+        other_way.scheme = ApprovalScheme::Ed25519;
+        let mut stranger = Authenticator::second().approve(&message);
+        for bad in [&renamed, &other_way, &stranger] {
+            assert!(refusal(&approvers, &message, bad).contains("not enrolled"));
+        }
+        stranger.key_id = webauthn.key_id.clone();
+        refusal(&approvers, &message, &stranger);
+        let apply = signed_message(&statement(ApprovalPurpose::Apply)).unwrap();
+        refusal(&approvers, &apply, &webauthn);
+
+        assert!(approvers.remove(&webauthn.key_id) && !approvers.remove(&webauthn.key_id));
+        assert!(refusal(&approvers, &message, &webauthn).contains("not enrolled"));
+        assert!(!approvers.is_empty());
+        assert!(approvers.remove(&ed25519.key_id) && approvers.is_empty());
+    }
+
+    #[test]
+    fn a_list_with_passkeys_has_one_form() {
+        let mut approvers = enrolled();
+        assert!(approvers.enroll_passkey(passkey(RP_ID, "")).unwrap());
+        assert!(!approvers.enroll_passkey(passkey(RP_ID, "")).unwrap());
+        for other in [passkey(RP_ID, ":8443"), passkey("ui.example.test", "")] {
+            assert!(approvers.enroll_passkey(other).is_err());
+        }
+        let key = Authenticator::first().public_key();
+        let entry = format!(
+            "{{\"public_key\":\"{key}\",\"rp_id\":\"{RP_ID}\",\"origins\":[\"{ORIGIN}\"]}}"
+        );
+        let list =
+            |entries: &str| format!("{{\"ed25519\":[\"{PUBLIC}\"],\"webauthn\":[{entries}]}}");
+        let text = serde_json::to_string(&approvers).unwrap();
+        assert_eq!(text, list(&entry));
+        assert_eq!(serde_json::from_str::<Approvers>(&text).unwrap(), approvers);
+
+        let other_port = entry.replace(ORIGIN, &format!("{ORIGIN}:8443"));
+        for damaged in [
+            format!("{entry},{entry}"),
+            format!("{entry},{other_port}"),
+            // The fields in their order, which is a struct for serde.
+            format!("[\"{key}\",\"{RP_ID}\",[\"{ORIGIN}\"]]"),
+            format!("\"{key}\""),
+            entry.replacen('{', "{\"more\":1,", 1),
+            entry.replacen('{', "{\"rp_id\":\"example.test\",", 1),
+            entry.replace("\"rp_id\"", "\"rp\""),
+            entry.replace("https:", "http:"),
+            entry.replace(&format!("[\"{ORIGIN}\"]"), "[]"),
+            entry.replace(&format!("[\"{ORIGIN}\"]"), &format!("\"{ORIGIN}\"")),
+            entry.replace(ORIGIN, "https://192.0.2.1"),
+            entry.replace(&key, PUBLIC),
+        ] {
+            let text = list(&damaged);
+            assert!(serde_json::from_str::<Approvers>(&text).is_err(), "{text}");
         }
     }
 }

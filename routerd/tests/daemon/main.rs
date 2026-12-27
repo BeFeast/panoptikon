@@ -1,5 +1,8 @@
 //! The binary as a child process, with Core on a real socket.
 
+#[path = "../../../routerd-engine/tests/common/authenticator.rs"]
+#[allow(dead_code)]
+mod authenticator;
 #[path = "../../../routerd-engine/tests/engine/support.rs"]
 #[allow(dead_code, unused_imports)]
 mod base;
@@ -12,6 +15,7 @@ mod setup;
 #[allow(dead_code, unused_imports)]
 mod support;
 
+mod conformance;
 mod core;
 mod daemon;
 mod guarded;
@@ -21,3 +25,4 @@ mod probe;
 mod process;
 mod remote;
 mod simulator;
+mod site;

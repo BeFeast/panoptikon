@@ -17,6 +17,7 @@
 //! * [`server`] runs the sessions and the clock of the device.
 //! * [`reader`] reads the host in a thread of its own, within a deadline.
 //! * [`remote`] dials Core over mutual TLS.
+//! * [`co_located`] has what a confirm needs in addition if Core runs on the device.
 //!
 //! With `--runtime-dir` the simulated device belongs to several processes, as a real one
 //! would. The guard then works without routerd and against a routerd that is stuck:
@@ -39,8 +40,9 @@
 //!   in `D` state, in a VM that can be thrown away.
 //! * `admin.sock` and with it `ctl` through a running routerd, enrollment and renewal of
 //!   certificates, and `core_instance_conflict`.
-//! * Passkeys. Only Ed25519 signatures are accepted as an approval. No program that shows a
-//!   plan and signs it is here either.
+//! * A program that shows a plan and signs it, for an approver without a passkey. The page that
+//!   asks for a passkey is not here either.
+//! * A local policy that `ctl` keeps. [`co_located`] takes one from a file, for the simulator.
 //! * A device key without `--state-dir`. The plans of `linux-readonly` then have the label of
 //!   the simulator in place of a signature.
 //! * The clock state in `hello` is always `synced`. A device without a valid clock
@@ -50,6 +52,7 @@
 
 pub mod cli;
 pub mod clock;
+pub mod co_located;
 pub mod ctl;
 pub mod device;
 pub mod fence;
@@ -73,3 +76,9 @@ mod fast_directory;
 #[path = "../../routerd-engine/tests/engine/support.rs"]
 #[allow(dead_code, unused_imports)]
 mod base;
+
+/// A passkey of the engine tests.
+#[cfg(test)]
+#[path = "../../routerd-engine/tests/common/authenticator.rs"]
+#[allow(dead_code)]
+mod authenticator;

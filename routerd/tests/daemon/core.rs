@@ -14,13 +14,13 @@ use routerd_core_client::{
     TelemetryConfig,
 };
 use routerd_engine::canonical::digest;
-use routerd_protocol::common::{Actor, Challenge, FrameLimit, RequestId, Uuid};
+use routerd_protocol::common::{Actor, Challenge, FrameLimit, RequestId, Sha256, Uuid};
 use routerd_protocol::frame::{RequestEnvelope, Response};
 use routerd_protocol::handshake::SUPPORTED_PROTOCOLS;
 use routerd_protocol::telemetry::Status;
 use routerd_protocol::transaction::{
     Approval, ApprovalPurpose, ApprovalStatement, ConfirmEvidence, ConfirmWindowSeconds,
-    EvidenceType, PlanReport, TransactionState, TransactionStatus,
+    EvidenceType, PathEvidence, PlanReport, TransactionState, TransactionStatus,
 };
 use routerd_protocol::{CoreFrame, RouterdFrame};
 use routerd_transport::unix::ConnectError;
@@ -74,6 +74,16 @@ pub fn confirm_statement(seen: &GatewaySessionSnapshot) -> ApprovalStatement {
     )
 }
 
+/// Let the device in. A connection that it has given up meanwhile is skipped.
+pub async fn admit(remote: &Remote) -> Connection {
+    loop {
+        let incoming = remote.listener.accept().await.unwrap();
+        if let Ok(device) = incoming.handshake().await {
+            return accepted(device.admit(&remote.devices).await).connection;
+        }
+    }
+}
+
 /// How this Core and the daemon find each other.
 enum Way {
     /// Core connects to the socket.
@@ -87,7 +97,23 @@ pub struct Core {
     connection: Option<Connection>,
     way: Way,
     start: Instant,
+    /// No connection gets through.
+    is_cut: bool,
+    /// Of the last change that was staged.
+    plan_digest: Option<Sha256>,
     pub events: Vec<CoreEvent>,
+}
+
+/// What is left of a Core that was killed: its database.
+pub struct DeadCore {
+    way: Way,
+    record: DeviceRecord,
+}
+
+impl DeadCore {
+    pub fn restart(self) -> Core {
+        Core::with(self.way, self.record)
+    }
 }
 
 impl Core {
@@ -100,6 +126,10 @@ impl Core {
     }
 
     fn over(way: Way) -> Self {
+        Self::with(way, DeviceRecord::default())
+    }
+
+    fn with(way: Way, record: DeviceRecord) -> Self {
         let config = ManagerConfig {
             core_id: uuid(1),
             core_instance_id: uuid(0xc),
@@ -109,12 +139,35 @@ impl Core {
             random: Box::new(|| 0),
         };
         Self {
-            manager: CoreSessionManager::new(config, DeviceRecord::default(), Duration::ZERO),
+            manager: CoreSessionManager::new(config, record, Duration::ZERO),
             connection: None,
             way,
             start: Instant::now(),
+            is_cut: false,
+            plan_digest: None,
             events: Vec::new(),
         }
+    }
+
+    /// End at once. The connection closes without a word, as that of a process does.
+    pub fn kill(self) -> DeadCore {
+        DeadCore {
+            record: self.manager.record().clone(),
+            way: self.way,
+        }
+    }
+
+    /// From now on nothing gets through, in either direction.
+    pub fn cut(&mut self) {
+        self.is_cut = true;
+        if self.connection.take().is_some() {
+            let now = self.now();
+            self.manager.disconnected(now);
+        }
+    }
+
+    pub fn mend(&mut self) {
+        self.is_cut = false;
     }
 
     fn now(&self) -> Duration {
@@ -131,8 +184,9 @@ impl Core {
         self.manager.handle_timeout(now);
         if self.connection.is_none() && self.manager.wants_connection(now) {
             let connection = match &self.way {
+                _ if self.is_cut => None,
                 Way::Socket(socket) => connect(socket, own().uid).await.ok(),
-                Way::Remote(remote) => Some(accepted(remote.admit().await).connection),
+                Way::Remote(remote) => Some(admit(remote).await),
             };
             match connection {
                 Some(connection) => {
@@ -201,10 +255,49 @@ impl Core {
         .await
     }
 
+    /// Work for some time.
+    pub async fn run_for(&mut self, time: Duration) {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            // A device that is not cut off may take its time to dial.
+            let _ = timeout(until - Instant::now(), self.step()).await;
+        }
+    }
+
+    /// Whether the session shows a change that can be confirmed.
+    pub fn can_confirm(&mut self) -> bool {
+        let pending = self.snapshot().pending;
+        pending.is_some_and(|pending| pending.confirm == ConfirmState::Ready)
+    }
+
+    /// Wait until a change of this Core is open and can be given up.
+    pub async fn wait_for_own(&mut self) {
+        self.wait("own change", |core| {
+            core.snapshot().pending?.can_revert.then_some(())
+        })
+        .await
+    }
+
     /// Plan, stage and apply a document. Returns when a second session shows the change
     /// waiting for a confirm.
     pub async fn change(&mut self, id: u64, doc: &Value, window: u32) -> GatewaySessionSnapshot {
-        let first = self.writable().await;
+        let first = self.start(id, doc, window).await;
+        let second = self.wait_for_confirm().await;
+        assert_ne!(second.session_id, first.session_id);
+        second
+    }
+
+    /// Plan, stage and apply a document. Returns when the device has begun, with the session
+    /// that has asked for it.
+    pub async fn start(&mut self, id: u64, doc: &Value, window: u32) -> GatewaySessionSnapshot {
+        let session = self.stage(id, doc).await;
+        self.apply(id, window).await;
+        session
+    }
+
+    /// Plan and stage a document.
+    pub async fn stage(&mut self, id: u64, doc: &Value) -> GatewaySessionSnapshot {
+        let session = self.writable().await;
         let now = self.now();
         let request = self.manager.plan(source(&document(doc)), now).unwrap();
         let Answer::Plan(plan) = self.answer(request).await else {
@@ -226,18 +319,25 @@ impl Core {
         };
         let transaction = staged.transaction.unwrap();
         assert_eq!(transaction.state, TransactionState::Validated);
+        self.plan_digest = transaction.plan_digest;
+        session
+    }
+
+    /// Apply what was staged last.
+    pub async fn apply(&mut self, id: u64, window: u32) {
         let apply = ApplyRequest {
             transaction_id: uuid(id),
-            plan_digest: transaction.plan_digest.unwrap(),
+            plan_digest: self.plan_digest.take().unwrap(),
             confirm_window_seconds: ConfirmWindowSeconds::new(window).unwrap(),
             actor: actor(),
             approval: None,
         };
         let now = self.now();
-        self.manager.apply(apply, now).unwrap();
-        let second = self.wait_for_confirm().await;
-        assert_ne!(second.session_id, first.session_id);
-        second
+        let request = self.manager.apply(apply, now).unwrap();
+        let Answer::Transaction(begun) = self.answer(request).await else {
+            panic!("not applied");
+        };
+        assert_eq!(begun.state, TransactionState::AppliedPending);
     }
 
     /// Wait until a session shows a change that can be confirmed.
@@ -261,6 +361,42 @@ impl Core {
         seen: &GatewaySessionSnapshot,
         approval: Approval,
     ) -> Answer {
+        self.confirm_over(seen, approval, None).await
+    }
+
+    /// Confirm with the connection of the operator, as a Core on the device does.
+    pub async fn confirm_over(
+        &mut self,
+        seen: &GatewaySessionSnapshot,
+        approval: Approval,
+        path: Option<PathEvidence>,
+    ) -> Answer {
+        let request = self.queue_confirm(seen, approval, path);
+        self.answer(request).await
+    }
+
+    /// Send a confirm to the last byte, and read nothing any more.
+    pub async fn send_confirm(&mut self, seen: &GatewaySessionSnapshot, approval: Approval) {
+        self.queue_confirm(seen, approval, None);
+        let connection = self.connection.as_mut().unwrap();
+        loop {
+            if !connection.is_writing() {
+                let Some(frame) = self.manager.poll_transmit() else {
+                    return;
+                };
+                connection.start_frame(frame);
+            }
+            let until = Instant::now() + PATIENCE;
+            connection.exchange(false, Some(until)).await.unwrap();
+        }
+    }
+
+    fn queue_confirm(
+        &mut self,
+        seen: &GatewaySessionSnapshot,
+        approval: Approval,
+        path: Option<PathEvidence>,
+    ) -> RequestId {
         let transaction = &seen.pending.as_ref().unwrap().transaction;
         let request = ConfirmRequest {
             transaction_id: transaction.transaction_id.clone(),
@@ -268,13 +404,12 @@ impl Core {
                 kind: EvidenceType::OperatorSigned,
                 policy_id: None,
                 approval: Some(approval),
-                path: None,
+                path,
             }],
             actor: actor(),
         };
         let now = self.now();
-        let request = self.manager.confirm(request, now).unwrap();
-        self.answer(request).await
+        self.manager.confirm(request, now).unwrap()
     }
 
     pub fn revert(&mut self, id: u64) {

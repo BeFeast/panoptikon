@@ -133,6 +133,8 @@ struct Server<A> {
     waiting: Option<CoreFrame>,
     /// The check of the platform needs a reading.
     check: bool,
+    /// When the last apply was over.
+    applied: Option<Instant>,
 }
 
 impl<A: Platform> Server<A> {
@@ -162,7 +164,9 @@ impl<A: Platform> Server<A> {
     }
 
     /// Core has one session. A new one replaces it, because the old one may be half open.
-    fn arrive(&mut self, admission: Admission, ended: Option<oneshot::Sender<End>>) {
+    ///
+    /// `made` is when the connection began, or later if nobody can tell.
+    fn arrive(&mut self, admission: Admission, made: Instant, ended: Option<oneshot::Sender<End>>) {
         audit(admission.audit());
         let Admission::Accepted(accepted) = admission else {
             return;
@@ -174,6 +178,19 @@ impl<A: Platform> Server<A> {
         if let Err(error) = self.start(accepted, ended) {
             tracing::error!(code = error.code.as_str(), "cannot start a session");
         }
+        // The new rules can let a connection live that they would not let begin. So this one
+        // does not show that Core can still be reached, and a challenge in it would.
+        if self.applied.is_some_and(|applied| made <= applied) {
+            tracing::info!("the connection is from before the end of the apply");
+            self.end_after_apply();
+        }
+    }
+
+    fn end_after_apply(&mut self) {
+        self.end_session(
+            close(CloseCode::PostApply, "the change waits for a confirm"),
+            End::PostApply,
+        );
     }
 
     fn start(
@@ -348,11 +365,11 @@ impl<A: Platform> Server<A> {
                 // Before new connections, so that those cannot pile up.
                 Some(()) = self.closing.next() => continue,
                 admission = next_local(&listener) => {
-                    self.arrive(admission, None);
+                    self.arrive(admission, Instant::now(), None);
                     continue;
                 }
-                Some((admission, ended)) = arrivals.recv() => {
-                    self.arrive(admission, Some(ended));
+                Some(Arrival { admission, dialled, ended }) = arrivals.recv() => {
+                    self.arrive(admission, dialled, Some(ended));
                     continue;
                 }
                 reading = next_reading(&mut self.worker) => self.refreshed(reading),
@@ -367,10 +384,8 @@ impl<A: Platform> Server<A> {
                 self.check_platform();
             }
             if tick.progress == Progress::CloseSessions {
-                self.end_session(
-                    close(CloseCode::PostApply, "the change waits for a confirm"),
-                    End::PostApply,
-                );
+                self.end_after_apply();
+                self.applied = Some(Instant::now());
                 // Times count in milliseconds, and only a session that is opened later
                 // than the apply can confirm.
                 sleep(Duration::from_millis(2)).await;
@@ -461,6 +476,7 @@ async fn serve<A: Platform>(
         worker,
         waiting: None,
         check: false,
+        applied: None,
     };
     tracing::info!("ready for Core");
     // This drops the listener, which removes the socket if it is still the own one.
@@ -525,6 +541,7 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
             state_dir,
             runtime_dir,
             device_id,
+            co_located,
         } => {
             let state = StateDir::open(&state_dir)?;
             // If the file is not from here, nothing else is made next to it.
@@ -538,12 +555,12 @@ pub async fn run(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
                 device: identity.key,
                 approvers,
             };
-            if keys.approvers.keys().len() == 0 {
+            if keys.approvers.is_empty() {
                 tracing::warn!("no approver is enrolled, so no change can be confirmed");
             }
             match runtime_dir {
                 Some(runtime) => {
-                    let device = Device::guarded(&state, &runtime, id, keys, saved)?;
+                    let device = Device::guarded(&state, &runtime, id, keys, saved, co_located)?;
                     serve_simulator(&state, device, links, stop).await?;
                 }
                 None => {

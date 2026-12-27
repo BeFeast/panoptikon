@@ -5,15 +5,13 @@
 //! away, and not that the operating system keeps Core away from the state directory. That
 //! needs an account for each of them.
 
-use std::process::Command;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use routerd_core_client::manager::Answer;
 use routerd_engine::engine::signed_text;
 use routerd_engine::keys::plan_message;
 use routerd_engine::PublicKey;
-use routerd_protocol::common::{Actor, Challenge, SpkiPin, Text};
+use routerd_protocol::common::{Actor, Challenge, Text};
 use routerd_protocol::handshake::CloseCode;
 use routerd_protocol::transaction::{
     ApprovalPurpose, ApprovalScheme, ApprovalStatement, ConfigApply, ConfigConfirm,
@@ -21,81 +19,14 @@ use routerd_protocol::transaction::{
 };
 use routerd_protocol::ErrorCode;
 use serde_json::json;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use crate::base::{approver, linux_json, uuid};
-use crate::core::{confirm_statement, Core, RawCore};
-use crate::daemon::{is_ordinary_user, Place};
+use crate::core::confirm_statement;
+use crate::daemon::is_ordinary_user;
 use crate::process::{code, end};
-use crate::remote;
-use crate::setup::{accepted, Authority, Issued, Leaf, Remote};
 use crate::simulator::{refusal, APPROVER};
-
-const PATIENCE: Duration = Duration::from_secs(30);
-
-struct Tls {
-    remote: Arc<Remote>,
-    device: Issued,
-    pin: SpkiPin,
-}
-
-/// A simulated device with an approver, and the way between it and Core.
-struct Site {
-    place: Place,
-    /// `None` is the Unix socket.
-    tls: Option<Tls>,
-}
-
-impl Site {
-    fn local() -> Self {
-        let place = Place::new();
-        place.enroll(APPROVER);
-        Self { place, tls: None }
-    }
-
-    async fn remote() -> Self {
-        let authority = Authority::new();
-        let (core, device) = (
-            authority.issue(Leaf::core()),
-            authority.issue(Leaf::routerd()),
-        );
-        let remote = Arc::new(Remote::with(&core, &device).await);
-        let pin = core.pin;
-        Self {
-            tls: Some(Tls {
-                remote,
-                device,
-                pin,
-            }),
-            ..Self::local()
-        }
-    }
-
-    fn command(&self) -> Command {
-        let Some(tls) = &self.tls else {
-            return self.place.simulator();
-        };
-        let mut command = remote::command(&self.place, &tls.remote, &tls.device, &tls.pin);
-        command.args(["--grants", "observe,plan,change,decide,action,identity"]);
-        command
-    }
-
-    fn core(&self) -> Core {
-        match &self.tls {
-            None => Core::new(self.place.socket()),
-            Some(tls) => Core::remote(Arc::clone(&tls.remote)),
-        }
-    }
-
-    /// A new session. The one before it has to be gone, because a device dials once.
-    async fn raw(&self) -> RawCore {
-        let Some(tls) = &self.tls else {
-            return RawCore::connect(&self.place.socket()).await;
-        };
-        let admission = timeout(PATIENCE, tls.remote.admit()).await;
-        RawCore::on(accepted(admission.expect("the device does not dial")).connection).await
-    }
-}
+use crate::site::Site;
 
 async fn only_the_enrolled_key_over_this_very_change_confirms_it(site: Site) {
     let place = &site.place;

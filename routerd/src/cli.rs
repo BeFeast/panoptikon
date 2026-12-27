@@ -17,6 +17,8 @@ use routerd_transport::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
+use crate::co_located::CoLocated;
+
 /// Longest file with a certificate or a key.
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -83,6 +85,16 @@ pub struct Cli {
     /// for the simulator
     #[arg(long, value_name = "DIR", requires = "state_dir")]
     pub runtime_dir: Option<PathBuf>,
+
+    /// Core runs on this device, so its own session does not show that an operator can still
+    /// reach the device. A confirm then needs the connection of the operator over one of the
+    /// management paths in this file. JSON, and only for the simulator with a guard of its own
+    #[arg(long, value_name = "FILE", requires = "runtime_dir")]
+    pub co_located_policy: Option<PathBuf>,
+
+    /// For tests: connections in a JSON file, in place of the TCP connections of this host
+    #[arg(long, value_name = "FILE", requires = "co_located_policy")]
+    pub simulated_connections: Option<PathBuf>,
 
     /// ID of this device, which it keeps in the state directory [default: the one in the
     /// device certificate, or else a random one]
@@ -156,6 +168,8 @@ pub enum DeviceConfig {
         runtime_dir: Option<PathBuf>,
         /// From the command line or the device certificate.
         device_id: Option<Uuid>,
+        /// `None` if Core runs elsewhere.
+        co_located: Option<CoLocated>,
     },
     LinuxReadOnly {
         /// For the ID and the key of the device. The store and the approvers are not used.
@@ -172,7 +186,8 @@ pub struct Config {
     pub remote: Option<RemoteConfig>,
 }
 
-fn read(path: &Path, what: &str, secret: bool) -> Result<Vec<u8>> {
+/// `closed` are the permissions that nobody but the owner may have.
+fn read(path: &Path, what: &str, closed: u32) -> Result<Vec<u8>> {
     // The path stays out of the message, because messages end up in the log.
     let file = File::open(path).with_context(|| format!("cannot open the {what}"))?;
     let found = file
@@ -180,7 +195,7 @@ fn read(path: &Path, what: &str, secret: bool) -> Result<Vec<u8>> {
         .with_context(|| format!("cannot read the {what}"))?;
     ensure!(found.is_file(), "the {what} is not a file");
     ensure!(
-        !secret || found.permissions().mode() & 0o077 == 0,
+        found.permissions().mode() & closed == 0,
         "others have access to the {what}, set its mode to 0600"
     );
     let mut bytes = Vec::new();
@@ -193,7 +208,7 @@ fn read(path: &Path, what: &str, secret: bool) -> Result<Vec<u8>> {
 
 fn certificates(path: Option<PathBuf>, what: &str) -> Result<Vec<CertificateDer<'static>>> {
     let path = path.with_context(|| format!("the {what} is missing"))?;
-    let found: Vec<_> = CertificateDer::pem_slice_iter(&read(&path, what, false)?)
+    let found: Vec<_> = CertificateDer::pem_slice_iter(&read(&path, what, 0)?)
         .collect::<Result<_, _>>()
         .with_context(|| format!("the {what} is not valid PEM"))?;
     ensure!(!found.is_empty(), "the {what} has no certificate");
@@ -217,7 +232,7 @@ impl MtlsArgs {
             "Core has one pin, or two while its key changes"
         );
         let key = self.mtls_key.context("the device key is missing")?;
-        let key = PrivateKeyDer::from_pem_slice(&read(&key, "device key", true)?)
+        let key = PrivateKeyDer::from_pem_slice(&read(&key, "device key", 0o077)?)
             // The reason could quote the file.
             .map_err(|_| anyhow::anyhow!("the device key is not valid PEM"))?;
         Ok(Some(RemoteConfig {
@@ -286,6 +301,14 @@ impl Cli {
                     .context("the simulator needs --state-dir for its store")?,
                 runtime_dir: self.runtime_dir,
                 device_id,
+                co_located: self
+                    .co_located_policy
+                    .map(|path| {
+                        // Who can write it decides which connection counts.
+                        let policy = read(&path, "management policy", 0o022)?;
+                        CoLocated::new(&policy, self.simulated_connections)
+                    })
+                    .transpose()?,
             },
             Mode::LinuxReadonly => {
                 ensure!(
@@ -361,5 +384,10 @@ mod tests {
         assert!(refused(&[&linux[..], &runtime].concat()).contains("--runtime-dir"));
         parse(&[&socket[..], &runtime].concat()).unwrap();
         refused(&[&socket[..], &runtime[2..]].concat());
+        // The clock of the connections is the one of the host, and that of a simulated device
+        // without a runtime directory is another one.
+        let co_located = ["--co-located-policy", "/z"];
+        refused(&[&socket[..], &runtime[..2], &co_located].concat());
+        refused(&[&socket[..], &runtime, &["--simulated-connections", "/z"]].concat());
     }
 }

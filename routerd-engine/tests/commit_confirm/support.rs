@@ -15,8 +15,8 @@ use routerd_engine::host::{File, Target};
 use routerd_engine::settle::{network_step, settle, SafeState, Settled};
 use routerd_engine::store::{Image, Journal};
 use routerd_engine::{
-    Approvers, EngineConfig, Guard, Host, Profile, ReplayLimits, RouterdEngine, Session, Shared,
-    SimulatedHost, SimulatorAdapter, SimulatorSigner, Store,
+    Approvers, EngineConfig, Guard, Host, LocalPolicy, Profile, ReplayLimits, RouterdEngine,
+    Session, Shared, SimulatedHost, SimulatorAdapter, SimulatorSigner, Store,
 };
 use routerd_protocol::common::{Actor, Ip, Port, ResourceKind};
 use routerd_protocol::desired_state::{DesiredState, Resources};
@@ -86,6 +86,12 @@ pub fn low_risk(target: Target, n: u64) -> Value {
 
 #[derive(Clone, Default)]
 pub struct Sockets(Arc<Mutex<Vec<PathEvidence>>>);
+
+impl Sockets {
+    pub fn add(&self, path: PathEvidence) {
+        self.0.lock().unwrap().push(path);
+    }
+}
 
 impl SocketTable for Sockets {
     fn is_established(&self, path: &PathEvidence) -> bool {
@@ -228,6 +234,8 @@ pub struct World {
     /// What the platform configures without routerd.
     pub platform: Resources,
     pub rules: ConfirmRules,
+    pub policy: LocalPolicy,
+    pub approvers: Approvers,
     pub sockets: Sockets,
     pub slow_approval: Delay,
     pub slow_observation: Delay,
@@ -258,6 +266,8 @@ impl World {
             live: Shared::new(device(profile)),
             platform: running.clone(),
             rules: ConfirmRules::default(),
+            policy: lan_policy(),
+            approvers: Approvers::default(),
             sockets: Sockets::default(),
             slow_approval: Delay::new(&host),
             slow_observation: Delay::new(&host),
@@ -268,6 +278,7 @@ impl World {
             starts: 0,
             host,
         };
+        assert!(world.approvers.enroll(approver(OPERATOR).public().clone()));
         world.write_boot_config(&running);
         let settled = world.boot();
         assert!(matches!(settled.state, SafeState::Lkg(_)), "{settled:?}");
@@ -330,12 +341,10 @@ impl World {
         self.starts += 1;
         self.routerd = self.host.start_routerd();
         let store = Store::new(Box::new(self.routerd.clone()));
-        let mut approvals = Approvers::default();
-        assert!(approvals.enroll(approver(OPERATOR).public().clone()));
         let config = EngineConfig {
             store_epoch: store.epoch()?,
             boot_id: self.host.boot_id(),
-            policy: lan_policy(),
+            policy: self.policy.clone(),
             history: store.history()?,
             replay: ReplayLimits::default(),
             signer: Box::new(SimulatorSigner),
@@ -345,7 +354,7 @@ impl World {
             device_id: uuid(0xd),
             rules: self.rules,
             approvals: Box::new(SlowApprovers {
-                keys: approvals,
+                keys: self.approvers.clone(),
                 delay: self.slow_approval.clone(),
             }),
             sockets: Box::new(self.sockets.clone()),
@@ -483,13 +492,18 @@ impl World {
 
     /// The operator opens a connection over the LAN.
     pub fn connect(&self) -> PathEvidence {
+        self.connect_from("192.0.2.50", "192.0.2.1", 443)
+    }
+
+    /// Somebody opens a connection, and the device has it from then on.
+    pub fn connect_from(&self, peer: &str, local: &str, port: u16) -> PathEvidence {
         let path = PathEvidence {
-            local_address: Ip::new("192.0.2.1").unwrap(),
-            local_port: Port::new(443).unwrap(),
-            peer_address: Ip::new("192.0.2.50").unwrap(),
+            local_address: Ip::new(local).unwrap(),
+            local_port: Port::new(port).unwrap(),
+            peer_address: Ip::new(peer).unwrap(),
             accepted_boot_ms: u64::try_from(self.now().as_millis()).unwrap(),
         };
-        self.sockets.0.lock().unwrap().push(path.clone());
+        self.sockets.add(path.clone());
         path
     }
 

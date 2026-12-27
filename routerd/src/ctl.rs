@@ -5,6 +5,7 @@
 //! ctl --offline --state-dir DIR --runtime-dir DIR resolve --keep lkg|running
 //! ctl --offline --state-dir DIR approver list
 //! ctl --offline --state-dir DIR approver enroll --public-key KEY
+//! ctl --offline --state-dir DIR approver enroll --passkey KEY --rp-id NAME --origin URL...
 //! ctl --offline --state-dir DIR approver remove --key-id ID
 //! ctl --offline --state-dir DIR device-key
 //! ctl --offline --state-dir DIR new-device-key
@@ -17,6 +18,8 @@
 //! `approver` is the only way to say whose signature confirms a change: no request of Core
 //! reaches these keys. `list` and `device-key` only read. The others need the lock of the
 //! state directory, so routerd has to be stopped, and it uses the new keys from its next start.
+//! A passkey is enrolled with the relying party ID and the origins of the pages that may use it.
+//! There is no other way to set them, so a change is to remove the key and to enroll it again.
 //! An error of a write can come after the file was replaced. The way to know is to look. A
 //! change of the approvers can be repeated, but each `new-device-key` makes another key.
 //!
@@ -48,7 +51,7 @@ use routerd_engine::confirm::ConfirmRules;
 use routerd_engine::inspect::{inspect, Inspection, Unknown};
 use routerd_engine::store::{Event, TaintDecision};
 use routerd_engine::taint::{self, Keep, Refusal};
-use routerd_engine::{PublicKey, Store};
+use routerd_engine::{Passkey, PublicKey, Store};
 use routerd_protocol::common::Sha256;
 use rustix::process::{getpid, getppid, set_parent_process_death_signal, Pid, Signal};
 use serde_json::{json, Value};
@@ -138,15 +141,43 @@ enum Action {
 
 #[derive(Debug, Subcommand)]
 enum ApproverAction {
-    /// Show the ID and the public key of each approver
+    /// Show the ID and the public key of each approver, and of a passkey where it may be used
     List,
     /// Accept approvals that are signed with this key. routerd has to be stopped. Not every
     /// wrong key can be told from a right one here, so compare the printed ID with the one that
     /// the signer shows. With a wrong key nobody can confirm
     Enroll {
         /// Ed25519 public key, 32 bytes in base64
-        #[arg(long, value_name = "KEY", value_parser = public_key)]
-        public_key: PublicKey,
+        #[arg(
+            long,
+            value_name = "KEY",
+            value_parser = public_key,
+            required_unless_present = "passkey",
+            conflicts_with = "passkey"
+        )]
+        public_key: Option<PublicKey>,
+        /// Public key of a passkey in place of an Ed25519 key: an ES256 key as an uncompressed
+        /// P-256 point, 65 bytes in base64. These are the last 65 bytes of what the browser
+        /// returns from `getPublicKey()`
+        #[arg(long, value_name = "KEY", requires_all = ["rp_id", "origin"])]
+        passkey: Option<String>,
+        /// Relying party ID that the passkey was made for: a full domain name
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "passkey",
+            conflicts_with = "public_key"
+        )]
+        rp_id: Option<String>,
+        /// Page that may use the passkey: https://NAME or https://NAME:PORT, never with an IP
+        /// address. It can be repeated
+        #[arg(
+            long,
+            value_name = "URL",
+            requires = "passkey",
+            conflicts_with = "public_key"
+        )]
+        origin: Vec<String>,
     },
     /// Accept no more approvals that are signed with this key. routerd has to be stopped
     Remove {
@@ -337,16 +368,41 @@ fn approver(state: &Path, action: ApproverAction) -> Result<Answer> {
             for key in approvers.keys() {
                 writeln!(text, "{} {key}", key.key_id())?;
             }
+            for key in approvers.passkeys() {
+                write!(text, "{} {key} rp_id={}", key.key_id(), key.rp_id())?;
+                for origin in key.origins() {
+                    write!(text, " origin={origin}")?;
+                }
+                text.push('\n');
+            }
             if text.is_empty() {
                 text.push_str(NO_APPROVER);
             }
             text
         }
-        ApproverAction::Enroll { public_key } => {
+        ApproverAction::Enroll {
+            public_key,
+            passkey,
+            rp_id,
+            origin,
+        } => {
+            let passkey = passkey
+                .zip(rp_id)
+                .map(|(key, rp_id)| Passkey::new(&key, rp_id, origin))
+                .transpose()
+                .map_err(|error| anyhow!(error.message))?;
             let state = StateDir::open(state)?;
             let mut approvers = state.approvers()?;
-            let id = public_key.key_id().clone();
-            if approvers.enroll(public_key) {
+            let (id, is_new) = match (public_key, passkey) {
+                (Some(key), None) => (key.key_id().clone(), approvers.enroll(key)),
+                (None, Some(key)) => {
+                    let id = key.key_id().clone();
+                    let enrolled = approvers.enroll_passkey(key);
+                    (id, enrolled.map_err(|error| anyhow!(error.message))?)
+                }
+                _ => bail!("one key is needed, --public-key or --passkey"),
+            };
+            if is_new {
                 state.keep_approvers(&approvers)?;
                 format!("Enrolled {id}. Compare this ID with the one that the signer shows.\n")
             } else {
@@ -362,7 +418,7 @@ fn approver(state: &Path, action: ApproverAction) -> Result<Answer> {
             );
             state.keep_approvers(&approvers)?;
             let mut text = format!("Removed {key_id}.\n");
-            if approvers.keys().len() == 0 {
+            if approvers.is_empty() {
                 text.push_str(NO_APPROVER);
             }
             text
@@ -847,6 +903,25 @@ mod tests {
         let neutral = format!("AQ{}=", "A".repeat(41));
         for refused in [&neutral, "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo", "x"] {
             assert!(key(refused).is_err(), "{refused}");
+        }
+        let enroll = |text: &str| parse(&format!("--state-dir /s approver enroll {text}"));
+        let origin = "--origin https://a.example.test";
+        enroll(&format!(
+            "--passkey x --rp-id example.test {origin} {origin}"
+        ))
+        .unwrap();
+        let ed25519 = "--public-key 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+        for refused in [
+            "",
+            "--passkey x",
+            "--passkey x --rp-id example.test",
+            &format!("--passkey x {origin}"),
+            &format!("--rp-id example.test {origin}"),
+            &format!("{ed25519} --rp-id example.test"),
+            &format!("{ed25519} {origin}"),
+            &format!("{ed25519} --passkey x --rp-id example.test {origin}"),
+        ] {
+            assert!(enroll(refused).is_err(), "{refused}");
         }
         assert!(parse("--state-dir /s approver remove").is_err());
         assert!(parse("--state-dir /s approver remove --key-id ABC").is_err());

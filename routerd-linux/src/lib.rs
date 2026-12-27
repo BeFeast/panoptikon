@@ -11,6 +11,9 @@
 //! timeout and an output limit. A [`Reading`] is the result of all of them, taken once
 //! and within one deadline.
 //!
+//! [`HostSockets`] is not part of the adapter. It reads the two TCP tables of the kernel and
+//! tells whether a connection exists, for the path evidence of a confirm.
+//!
 //! # What it reports
 //!
 //! * Interfaces and routes are described completely, as far as the v1 schema has a field
@@ -31,12 +34,14 @@ mod adapter;
 mod host;
 mod parse;
 mod reading;
+mod sockets;
 mod state;
 mod system;
 
 pub use adapter::LinuxReadOnlyAdapter;
 pub use host::HostProbe;
 pub use reading::Reading;
+pub use sockets::HostSockets;
 pub use state::{
     Address, Conntrack, Firewall, Link, LinuxState, NextHop, RouteEntry, ServiceHealth, Table,
     VlanTag, UNASSIGNED_ZONE,

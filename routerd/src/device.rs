@@ -24,6 +24,7 @@ use routerd_protocol::telemetry::Status;
 use routerd_protocol::{CoreFrame, ErrorCode, Operation, ProtocolError};
 
 use crate::clock;
+use crate::co_located::CoLocated;
 use crate::process_host::ProcessHost;
 use crate::random::{new_uuid, Challenges};
 use crate::shared_device::SharedDevice;
@@ -129,13 +130,24 @@ pub fn simulated_engine<A: WriteAdapter>(
     id: &Uuid,
     keys: Keys,
     saved: Option<SavedEvents>,
+    co_located: Option<CoLocated>,
 ) -> Result<RouterdEngine<A>> {
+    let rules = ConfirmRules {
+        // Nobody can open a connection to a simulated device, so without a policy there is
+        // none to ask for. The signed approval is always required.
+        co_located: co_located.is_some(),
+        ..ConfirmRules::default()
+    };
+    let CoLocated { policy, sockets } = co_located.unwrap_or_else(|| CoLocated {
+        policy: LocalPolicy::default(),
+        sockets: Box::new(SimulatedSockets::default()),
+    });
     let boot_id = host.boot_id();
     let store = Store::new(host);
     let config = EngineConfig {
         store_epoch: store.epoch()?,
         boot_id,
-        policy: LocalPolicy::default(),
+        policy,
         history: store.history()?,
         replay: ReplayLimits::default(),
         signer: Box::new(keys.device),
@@ -143,14 +155,9 @@ pub fn simulated_engine<A: WriteAdapter>(
     let commit = CommitConfirm {
         store,
         device_id: id.clone(),
-        rules: ConfirmRules {
-            // Nobody can open a connection to a simulated device, so there is none to
-            // ask for. The signed approval is still required.
-            co_located: false,
-            ..ConfirmRules::default()
-        },
+        rules,
         approvals: Box::new(keys.approvers),
-        sockets: Box::new(SimulatedSockets::default()),
+        sockets,
         challenges: Box::new(Challenges),
     };
     let mut engine = RouterdEngine::with_commit_confirm(adapter, config, commit)
@@ -188,7 +195,7 @@ impl Device<Shared<SimulatorAdapter>> {
         // It compares the device with the store. Changes are blocked until then.
         guard.poll();
 
-        let engine = simulated_engine(adapter, Box::new(host.routerd()), &id, keys, saved)?;
+        let engine = simulated_engine(adapter, Box::new(host.routerd()), &id, keys, saved, None)?;
         Ok(Self {
             engine,
             guard: Some(guard),
@@ -210,6 +217,7 @@ impl Device<SharedDevice> {
         id: Uuid,
         keys: Keys,
         saved: Option<SavedEvents>,
+        co_located: Option<CoLocated>,
     ) -> Result<Self> {
         let store = state.existing_store()?;
         let mut host = ProcessHost::routerd(Box::new(store), runtime)?;
@@ -221,7 +229,7 @@ impl Device<SharedDevice> {
         let boot_id = host.boot_id();
         let adapter = SharedDevice::open(simulated_adapter()?, runtime)?;
         Ok(Self {
-            engine: simulated_engine(adapter, Box::new(host), &id, keys, saved)?,
+            engine: simulated_engine(adapter, Box::new(host), &id, keys, saved, co_located)?,
             guard: None,
             can_change: true,
             clock: Clock::Host,
@@ -452,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_suspend_does_not_extend_the_confirm_window() {
+    fn a_suspend_does_not_extend_the_confirm_window_or_the_life_of_a_candidate() {
         let place = tempfile::tempdir().unwrap();
         let state = StateDir::open(&place.path().join("state")).unwrap();
         let keys = Keys {
@@ -496,5 +504,20 @@ mod tests {
         let ended = shown(&device);
         assert_eq!(ended.state, TransactionState::Reverted);
         assert_eq!(ended.reason, Some(EndReason::Deadline));
+
+        // P-10: Core is cut off between the stage and the apply.
+        let stage = stage_request(101, device.engine.revision(), &linux_json());
+        ask(&mut device, Operation::TxStage(stage))
+            .into_result::<StageResult>()
+            .unwrap();
+        let shown = |device: &Simulated| device.engine.transaction(&uuid(101)).unwrap();
+        host.suspend(Duration::from_secs(299));
+        run(&mut device);
+        assert_eq!(shown(&device).state, TransactionState::Validated);
+        host.suspend(Duration::from_secs(1));
+        run(&mut device);
+        let ended = shown(&device);
+        assert_eq!(ended.state, TransactionState::Reverted);
+        assert_eq!(ended.reason, Some(EndReason::StageExpired));
     }
 }
